@@ -162,6 +162,7 @@ pub use spawn_config::{
 };
 
 const OPENCODE_PRESET_ID: &str = "opencode";
+const ANTIGRAVITY_AGENT_ID: &str = "antigravity";
 const DEEPSEEK_HARNESS_AGENT_ID: &str = "deepseek-harness";
 const DEFAULT_OPENCODE_SMOKE_PROMPT: &str =
     "Reply with a one-line ACP smoke marker and do not edit files.";
@@ -334,6 +335,30 @@ const DEEPSEEK_HARNESS_ACP_PROVIDER_COMMANDS: &[DeepSeekHarnessAcpSlashCommand] 
     },
 ];
 
+/// Antigravity's command surface for the pre-session and inactive-session composer.
+///
+/// `agy_acp_server` announces its live catalog through
+/// `available_commands_update` once a session is attached; before a session
+/// exists or while a persisted session is inactive, there is no live
+/// attachment to ask, so the `/` command palette would otherwise be empty.
+/// This pinned list mirrors `agy_acp_server`'s built-in commands (`/plan`,
+/// `/logout`, `/usage`), matching the Codex, OpenCode, and DeepSeek Harness
+/// fallback catalogs.
+const ANTIGRAVITY_ACP_PROVIDER_COMMANDS: &[AntigravityAcpSlashCommand] = &[
+    AntigravityAcpSlashCommand {
+        name: "plan",
+        description: "Plan carefully before executing a task (generates an implementation plan artifact and awaits user approval).",
+    },
+    AntigravityAcpSlashCommand {
+        name: "logout",
+        description: "Log out and clear stored credentials.",
+    },
+    AntigravityAcpSlashCommand {
+        name: "usage",
+        description: "Show model token usage and quota limits.",
+    },
+];
+
 #[derive(Debug, Clone, Copy)]
 struct CodexAcpSlashCommand {
     name: &'static str,
@@ -350,6 +375,12 @@ struct OpenCodeAcpSlashCommand {
 
 #[derive(Debug, Clone, Copy)]
 struct DeepSeekHarnessAcpSlashCommand {
+    name: &'static str,
+    description: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AntigravityAcpSlashCommand {
     name: &'static str,
     description: &'static str,
 }
@@ -2665,6 +2696,19 @@ impl AgentProvider for AcpAgentProvider {
             });
         }
 
+        if self.request_supports_antigravity_commands(&request) {
+            return Ok(AgentCommandDiscoverResponse {
+                entries: ANTIGRAVITY_ACP_PROVIDER_COMMANDS
+                    .iter()
+                    .map(|command| antigravity_acp_command_entry(command, ProviderKind::Acp))
+                    .collect(),
+                diagnostics: vec![ProviderBindingMetadata {
+                    key: "catalogSource".to_string(),
+                    value: "antigravity-acp-static".to_string(),
+                }],
+            });
+        }
+
         if self.request_supports_deepseek_harness_commands(&request) {
             return Ok(AgentCommandDiscoverResponse {
                 entries: DEEPSEEK_HARNESS_ACP_PROVIDER_COMMANDS
@@ -2814,6 +2858,29 @@ impl AcpAgentProvider {
             .ok()
     }
 
+    fn request_matches_acp_config(
+        &self,
+        request: &AgentCommandDiscoverRequest,
+        predicate: fn(&AcpProviderConfig) -> bool,
+    ) -> bool {
+        if let Some(profile_id) = request.provider_profile_id.as_ref() {
+            return self
+                .acp_config_for_profile(profile_id)
+                .is_some_and(|config| predicate(&config));
+        }
+
+        let Some(service) = self.config_service.as_ref() else {
+            return true;
+        };
+        let Some(agent_id) = request.agent_id.as_ref() else {
+            return false;
+        };
+        service
+            .get_agent_acp_runtime_config(agent_id)
+            .ok()
+            .is_some_and(|config| predicate(&config))
+    }
+
     fn request_supports_opencode_commands(&self, request: &AgentCommandDiscoverRequest) -> bool {
         if let Some(profile_id) = request.provider_profile_id.as_ref() {
             if let Some(config) = self.acp_config_for_profile(profile_id) {
@@ -2823,7 +2890,7 @@ impl AcpAgentProvider {
             return self.config_service.is_none();
         }
 
-        self.config_service.is_none()
+        self.request_matches_acp_config(request, acp_config_supports_opencode_commands)
     }
 
     fn request_supports_codex_commands(&self, request: &AgentCommandDiscoverRequest) -> bool {
@@ -2833,11 +2900,16 @@ impl AcpAgentProvider {
             return false;
         }
 
-        let Some(profile_id) = request.provider_profile_id.as_ref() else {
-            return self.config_service.is_none();
-        };
-        self.acp_config_for_profile(profile_id)
-            .is_some_and(|config| acp_config_supports_codex_commands(&config))
+        self.request_matches_acp_config(request, acp_config_supports_codex_commands)
+    }
+
+    fn request_supports_antigravity_commands(&self, request: &AgentCommandDiscoverRequest) -> bool {
+        if request.agent_id.as_ref().map(vibex_core::AgentId::as_str) != Some(ANTIGRAVITY_AGENT_ID)
+        {
+            return false;
+        }
+
+        self.request_matches_acp_config(request, acp_config_supports_antigravity_commands)
     }
 
     fn request_supports_deepseek_harness_commands(
@@ -2850,16 +2922,17 @@ impl AcpAgentProvider {
             return false;
         }
 
-        let Some(profile_id) = request.provider_profile_id.as_ref() else {
-            return self.config_service.is_none();
-        };
-        self.acp_config_for_profile(profile_id)
-            .is_some_and(|config| acp_config_supports_deepseek_harness_commands(&config))
+        self.request_matches_acp_config(request, acp_config_supports_deepseek_harness_commands)
     }
 }
 
 fn acp_config_supports_codex_commands(config: &AcpProviderConfig) -> bool {
     acp_config_has_feature(config, &["slash_commands"]) && acp_runtime_looks_like_codex(config)
+}
+
+fn acp_config_supports_antigravity_commands(config: &AcpProviderConfig) -> bool {
+    acp_config_has_feature(config, &["slash_commands"])
+        && acp_runtime_looks_like_antigravity(config)
 }
 
 fn acp_config_supports_deepseek_harness_commands(config: &AcpProviderConfig) -> bool {
@@ -2911,6 +2984,21 @@ fn acp_runtime_looks_like_codex(config: &AcpProviderConfig) -> bool {
     std::iter::once(config.command.as_str())
         .chain(config.args.iter().map(String::as_str))
         .any(|value| normalize_acp_feature_token(value).contains(&adapter_token))
+}
+
+/// Whether the configured command is the Antigravity ACP server.
+///
+/// The bundled catalog launches `agy_acp_server`, and managed ACP Registry
+/// installs launch `agy_acp_server.par --uid=` under the `antigravity` agent
+/// directory (or an `antigravity-acp` wrapper); all three spellings resolve
+/// here.
+fn acp_runtime_looks_like_antigravity(config: &AcpProviderConfig) -> bool {
+    std::iter::once(config.command.as_str())
+        .chain(config.args.iter().map(String::as_str))
+        .any(|value| {
+            let normalized = normalize_acp_feature_token(value);
+            normalized.contains("agy_acp_server") || normalized.contains("antigravity_acp")
+        })
 }
 
 /// Whether the configured command is the DeepSeek Harness ACP bridge.
@@ -3056,6 +3144,32 @@ fn deepseek_harness_acp_command_entry(
         metadata: vec![ProviderBindingMetadata {
             key: "catalogSource".to_string(),
             value: "deepseek-harness-static".to_string(),
+        }],
+    }
+}
+
+fn antigravity_acp_command_entry(
+    command: &AntigravityAcpSlashCommand,
+    provider_kind: ProviderKind,
+) -> AgentCommandEntry {
+    AgentCommandEntry {
+        id: format!("provider:acp:antigravity:{}", command.name),
+        trigger: AgentCommandTrigger::Slash,
+        source_kind: AgentCommandSourceKind::Provider,
+        label: format!("/{}", command.name),
+        description: Some(command.description.to_string()),
+        insertion_text: format!("/{} ", command.name),
+        command_name: Some(command.name.to_string()),
+        provider_kind: Some(provider_kind),
+        prompt_id: None,
+        skill_id: None,
+        reference_path: None,
+        selection_behavior: AgentCommandSelectionBehavior::Insert,
+        execution_behavior: AgentCommandExecutionBehavior::ProviderCommand,
+        destructive: false,
+        metadata: vec![ProviderBindingMetadata {
+            key: "catalogSource".to_string(),
+            value: "antigravity-acp-static".to_string(),
         }],
     }
 }
@@ -4430,6 +4544,294 @@ mod tests {
         }));
 
         cleanup_db(db_path);
+    }
+
+    #[test]
+    fn detects_the_antigravity_server_in_catalog_and_managed_launch_spellings() {
+        let mut config = AcpProviderConfig {
+            command: "agy_acp_server".to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd_template: Some("{workspaceRoot}".to_string()),
+            process_strategy: vibex_core::AcpProcessStrategy::default(),
+            terminal_tools: true,
+            terminal_auth: false,
+            models: Vec::new(),
+            modes: Vec::new(),
+            features: vec!["slash_commands".to_string()],
+            disabled_tools: Vec::new(),
+        };
+        assert!(acp_config_supports_antigravity_commands(&config));
+
+        config.command =
+            "/home/dev/.vibex/acp-agents/agents/antigravity/1.5.2-fb5e673c7e09/agy_acp_server.par"
+                .to_string();
+        config.args = vec!["--uid=".to_string()];
+        assert!(acp_config_supports_antigravity_commands(&config));
+
+        config.command = "antigravity-acp".to_string();
+        config.args.clear();
+        assert!(acp_config_supports_antigravity_commands(&config));
+
+        config.command = "/usr/bin/custom-acp".to_string();
+        assert!(!acp_config_supports_antigravity_commands(&config));
+
+        config.command = "agy_acp_server".to_string();
+        config.features.clear();
+        assert!(!acp_config_supports_antigravity_commands(&config));
+    }
+
+    #[tokio::test]
+    async fn discovers_antigravity_commands_for_new_and_inactive_agent_account_sessions() {
+        let db_path = temp_db_path("commands-antigravity-agent-account");
+        let service = ProviderConfigService::new(db_path.clone());
+        let provider = Arc::new(AcpAgentProvider::with_config_service(
+            Arc::new(FixtureAcpClient::new(
+                AcpSession::default(),
+                Ok(AcpTurn {
+                    stop_reason: None,
+                    events: Vec::new(),
+                    binding_update: None,
+                    completed: true,
+                }),
+            )),
+            service,
+        ));
+        let antigravity = vibex_core::AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: antigravity.clone(),
+                    transport_kind: TransportKind::Acp,
+                    adapter_id: AcpAdapterId::parse("antigravity-acp").unwrap(),
+                },
+                provider.clone(),
+            )
+            .unwrap();
+
+        // New session with no Provider Profile configured (Agent Account only).
+        let new_session_response = manager
+            .discover_commands(AgentCommandDiscoverRequest {
+                agent_id: Some(antigravity.clone()),
+                provider_profile_id: None,
+                session_id: None,
+                workspace_id: None,
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: Some(String::new()),
+                limit: Some(10),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            new_session_response
+                .entries
+                .iter()
+                .map(|entry| entry.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/logout", "/plan", "/usage"]
+        );
+        assert!(new_session_response.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "catalogSource" && diagnostic.value == "antigravity-acp-static"
+        }));
+
+        // Inactive Agent-account session (session_id present, no live attachment,
+        // provider_profile_id is None while config_service is Some).
+        let inactive_response = provider
+            .discover_commands(AgentCommandDiscoverRequest {
+                agent_id: Some(antigravity),
+                provider_profile_id: None,
+                session_id: Some(VibexSessionId::new()),
+                workspace_id: None,
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+
+        for expected in ["/plan", "/logout", "/usage"] {
+            assert!(
+                inactive_response
+                    .entries
+                    .iter()
+                    .any(|entry| entry.label == expected
+                        && entry.source_kind == AgentCommandSourceKind::Provider
+                        && entry.execution_behavior
+                            == AgentCommandExecutionBehavior::ProviderCommand),
+                "inactive Antigravity catalog is missing {expected}"
+            );
+        }
+        assert!(inactive_response.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "catalogSource" && diagnostic.value == "antigravity-acp-static"
+        }));
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn discovers_antigravity_commands_for_profile_and_skips_generic_profile() {
+        let db_path = temp_db_path("commands-antigravity-profile");
+        let service = ProviderConfigService::new(db_path.clone());
+        let antigravity = vibex_core::AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap();
+        let managed_profile = service
+            .create_acp_profile(AcpProviderProfileCreateRequest {
+                agent_id: Some(antigravity.clone()),
+                display_name: "Antigravity ACP".to_string(),
+                account_alias: None,
+                preset_id: None,
+                config: Some(AcpProviderConfig {
+                    command: "/home/dev/.vibex/acp-agents/agents/antigravity/1.5.2-fb5e673c7e09/agy_acp_server.par".to_string(),
+                    args: vec!["--uid=".to_string()],
+                    env: Vec::new(),
+                    cwd_template: Some("{workspaceRoot}".to_string()),
+                    process_strategy: vibex_core::AcpProcessStrategy::default(),
+                    terminal_tools: true,
+                    terminal_auth: false,
+                    models: Vec::new(),
+                    modes: Vec::new(),
+                    features: vec!["slash_commands".to_string()],
+                    disabled_tools: Vec::new(),
+                }),
+            })
+            .unwrap();
+        let generic_profile = service
+            .create_acp_profile(AcpProviderProfileCreateRequest {
+                agent_id: Some(antigravity.clone()),
+                display_name: "Generic Antigravity ACP".to_string(),
+                account_alias: None,
+                preset_id: None,
+                config: Some(AcpProviderConfig {
+                    command: "/usr/bin/custom-acp".to_string(),
+                    args: vec!["acp".to_string()],
+                    env: Vec::new(),
+                    cwd_template: Some("{workspaceRoot}".to_string()),
+                    process_strategy: vibex_core::AcpProcessStrategy::default(),
+                    terminal_tools: false,
+                    terminal_auth: false,
+                    models: Vec::new(),
+                    modes: Vec::new(),
+                    features: vec!["slash_commands".to_string()],
+                    disabled_tools: Vec::new(),
+                }),
+            })
+            .unwrap();
+        let provider = AcpAgentProvider::with_config_service(
+            Arc::new(FixtureAcpClient::new(
+                AcpSession::default(),
+                Ok(AcpTurn {
+                    stop_reason: None,
+                    events: Vec::new(),
+                    binding_update: None,
+                    completed: true,
+                }),
+            )),
+            service,
+        );
+
+        let managed_response = provider
+            .discover_commands(AgentCommandDiscoverRequest {
+                agent_id: Some(antigravity.clone()),
+                provider_profile_id: Some(managed_profile.id.clone()),
+                session_id: None,
+                workspace_id: None,
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(managed_response.entries.len(), 3);
+        assert!(managed_response.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "catalogSource" && diagnostic.value == "antigravity-acp-static"
+        }));
+
+        let generic_response = provider
+            .discover_commands(AgentCommandDiscoverRequest {
+                agent_id: Some(antigravity),
+                provider_profile_id: Some(generic_profile.id.clone()),
+                session_id: None,
+                workspace_id: None,
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert!(generic_response.entries.is_empty());
+        assert!(generic_response.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "catalogSource" && diagnostic.value == "unsupported-acp-profile"
+        }));
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn live_acp_commands_override_the_antigravity_static_catalog() {
+        let antigravity = vibex_core::AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap();
+        let provider = AcpAgentProvider::new(Arc::new(
+            FixtureAcpClient::new(
+                AcpSession::default(),
+                Ok(AcpTurn {
+                    stop_reason: None,
+                    events: Vec::new(),
+                    binding_update: None,
+                    completed: true,
+                }),
+            )
+            .with_commands(vec![AcpRuntimeCommand {
+                name: "runtime-only".to_string(),
+                description: Some("Announced by the active Antigravity session.".to_string()),
+            }]),
+        ));
+
+        let live_response = provider
+            .discover_commands(AgentCommandDiscoverRequest {
+                agent_id: Some(antigravity.clone()),
+                provider_profile_id: None,
+                session_id: Some(VibexSessionId::new()),
+                workspace_id: None,
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(live_response.entries.len(), 1);
+        assert_eq!(live_response.entries[0].label, "/runtime-only");
+        assert!(live_response.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "catalogSource" && diagnostic.value == "acp-session-runtime"
+        }));
+
+        let empty_live_provider = AcpAgentProvider::new(Arc::new(
+            FixtureAcpClient::new(
+                AcpSession::default(),
+                Ok(AcpTurn {
+                    stop_reason: None,
+                    events: Vec::new(),
+                    binding_update: None,
+                    completed: true,
+                }),
+            )
+            .with_commands(Vec::new()),
+        ));
+        let empty_response = empty_live_provider
+            .discover_commands(AgentCommandDiscoverRequest {
+                agent_id: Some(antigravity),
+                provider_profile_id: None,
+                session_id: Some(VibexSessionId::new()),
+                workspace_id: None,
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert!(empty_response.entries.is_empty());
+        assert!(empty_response.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "catalogSource" && diagnostic.value == "acp-session-runtime"
+        }));
     }
 
     #[test]

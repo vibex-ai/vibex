@@ -4437,14 +4437,18 @@ impl AgentManager {
                     .map(|(_project, workspace)| workspace),
                 None => None,
             };
-            request.provider_profile_id = Some(resolve_provider_profile_id(
+            match resolve_provider_profile_id(
                 &conn,
                 &agent_id,
                 ProviderKind::Acp,
                 None,
                 workspace.as_ref().map(|workspace| &workspace.project_id),
                 workspace.as_ref().map(|workspace| &workspace.id),
-            )?);
+            ) {
+                Ok(profile_id) => request.provider_profile_id = Some(profile_id),
+                Err(error) if error.code == "provider_profile_not_configured" => {}
+                Err(error) => return Err(error),
+            }
         }
 
         Ok(request)
@@ -9877,6 +9881,149 @@ mod tests {
             AgentSessionState::Idle
         );
         drop(conn);
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[tokio::test]
+    async fn pre_session_command_discovery_preserves_none_profile_when_unconfigured() {
+        struct PreSessionCommandProvider {
+            discoveries: Mutex<Vec<AgentCommandDiscoverRequest>>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for PreSessionCommandProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                let mut caps = ProviderCapabilities::conservative(
+                    ProviderKind::Acp,
+                    "pre-session-command-test",
+                );
+                caps.slash_commands = true;
+                caps
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!("create_session is not called in pre-session command discovery test")
+            }
+
+            async fn resume_session(
+                &self,
+                _binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!("resume_session is not called in pre-session command discovery test")
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                _request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                unreachable!("send_turn is not called in pre-session command discovery test")
+            }
+
+            async fn discover_commands(
+                &self,
+                request: AgentCommandDiscoverRequest,
+            ) -> VibexResult<AgentCommandDiscoverResponse> {
+                self.discoveries.lock().unwrap().push(request);
+                Ok(AgentCommandDiscoverResponse {
+                    entries: vec![AgentCommandEntry {
+                        id: "provider:test:plan".to_string(),
+                        trigger: AgentCommandTrigger::Slash,
+                        source_kind: AgentCommandSourceKind::Provider,
+                        label: "/plan".to_string(),
+                        description: Some("Plan carefully.".to_string()),
+                        insertion_text: "/plan ".to_string(),
+                        command_name: Some("plan".to_string()),
+                        provider_kind: Some(ProviderKind::Acp),
+                        prompt_id: None,
+                        skill_id: None,
+                        reference_path: None,
+                        selection_behavior: AgentCommandSelectionBehavior::Insert,
+                        execution_behavior: AgentCommandExecutionBehavior::ProviderCommand,
+                        destructive: false,
+                        metadata: Vec::new(),
+                    }],
+                    diagnostics: Vec::new(),
+                })
+            }
+
+            async fn resolve_permission(
+                &self,
+                _request: ProviderPermissionResolution,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn interrupt(&self, _handle: ProviderSessionHandle) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn close_session(&self, _binding: ProviderBinding) -> VibexResult<()> {
+                Ok(())
+            }
+        }
+
+        let db_path = temp_db_path("pre-session-command-discovery-no-profile");
+        let workspace_root = temp_workspace_path("pre-session-command-discovery-no-profile");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let conn = manager.open_migrated().unwrap();
+        let (_project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        drop(conn);
+
+        let agent_id = AgentId::parse("antigravity").unwrap();
+        let adapter_id = AcpAdapterId::parse("antigravity-acp").unwrap();
+        let provider = Arc::new(PreSessionCommandProvider {
+            discoveries: Mutex::new(Vec::new()),
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id: agent_id.clone(),
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider.clone(),
+            )
+            .unwrap();
+
+        let request = AgentCommandDiscoverRequest {
+            agent_id: Some(agent_id),
+            provider_profile_id: None,
+            session_id: None,
+            workspace_id: Some(workspace.id),
+            trigger: Some(AgentCommandTrigger::Slash),
+            query: None,
+            limit: None,
+        };
+        assert!(
+            manager
+                .command_discovery_capabilities(&request)
+                .unwrap()
+                .slash_commands
+        );
+        let discovered = manager.discover_commands(request).await.unwrap();
+        assert!(
+            discovered
+                .entries
+                .iter()
+                .any(|entry| entry.label == "/plan")
+        );
+        assert_eq!(
+            provider.discoveries.lock().unwrap()[0].provider_profile_id,
+            None
+        );
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
