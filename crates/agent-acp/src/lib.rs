@@ -52,6 +52,7 @@ use vibex_core::{
 };
 
 mod adapter_activation;
+mod antigravity;
 mod auth;
 mod bridge_contract;
 mod claude;

@@ -112,6 +112,11 @@ use vibex_db::{
     open_database,
 };
 
+use crate::antigravity::{
+    ANTIGRAVITY_AGENT_ID, AntigravityOrphanedTaskSettlement, AntigravityTurnBaseline,
+    antigravity_gemini_home, detect_antigravity_orphaned_task_completion,
+    snapshot_antigravity_turn_baseline,
+};
 use crate::auth::{append_known_terminal_auth_fallback, parse_initialize_auth_catalog};
 use crate::claude::{claude_config_home, find_claude_transcript};
 use crate::claude_session;
@@ -239,6 +244,19 @@ const ACP_PROCESS_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const ACP_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const ACP_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Quiet window after the last ACP update before probing Antigravity's native
+/// trajectory store for the orphaned-task `STATE_WAITING_FOR_TASKS` wedge.
+/// Normal Antigravity `PromptResponse` packets arrive within milliseconds of
+/// the final `PLANNER_RESPONSE`; waiting five quiet seconds avoids racing any
+/// normal turn end while settling genuinely wedged sessions promptly.
+#[cfg(not(test))]
+const ANTIGRAVITY_ORPHAN_WEDGE_QUIET_WINDOW: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const ANTIGRAVITY_ORPHAN_WEDGE_QUIET_WINDOW: Duration = Duration::from_millis(120);
+#[cfg(not(test))]
+const ANTIGRAVITY_ORPHAN_WEDGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const ANTIGRAVITY_ORPHAN_WEDGE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const ACP_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 const ACP_PERMISSION_CANCELLED_RESPONSE: &str = "cancelled";
 const OPENCODE_AGENT_ID: &str = "opencode";
@@ -1520,6 +1538,10 @@ struct ActiveTurn {
     /// that ends with neither output nor any update is silent: the Adapter
     /// reported nothing, which only an internal failure explains.
     turn_activity_seen: bool,
+    /// Monotonic timestamp of the most recent ACP update or host interaction
+    /// on this turn, used to enforce a quiet grace window before checking for
+    /// Antigravity's orphaned-task `STATE_WAITING_FOR_TASKS` wedge.
+    last_activity_at: Instant,
     /// Set when the user interrupts the running turn. A user-initiated stop
     /// must never be reclassified as a provider failure, even when the Adapter
     /// answers the cancelled prompt with `end_turn` and no output.
@@ -2260,6 +2282,43 @@ fn grok_streamed_answer_overrides_capacity_failure(
         && has_assistant_output
 }
 
+async fn wait_for_antigravity_orphaned_task_completion(
+    payload: Arc<AcpSessionAttachment>,
+    gemini_home: PathBuf,
+    native_session_id: String,
+    baseline: AntigravityTurnBaseline,
+) -> AntigravityOrphanedTaskSettlement {
+    loop {
+        sleep(ANTIGRAVITY_ORPHAN_WEDGE_POLL_INTERVAL).await;
+        if !payload.is_antigravity_orphan_wedge_candidate(ANTIGRAVITY_ORPHAN_WEDGE_QUIET_WINDOW) {
+            continue;
+        }
+        let detected = tokio::task::spawn_blocking({
+            let gemini_home = gemini_home.clone();
+            let native_session_id = native_session_id.clone();
+            move || {
+                detect_antigravity_orphaned_task_completion(
+                    &gemini_home,
+                    &native_session_id,
+                    baseline,
+                )
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(settlement) = detected else {
+            continue;
+        };
+        // Re-check after the blocking disk probe so a concurrent ACP update,
+        // tool call, permission request, or user cancel that arrived while
+        // inspecting SQLite/JSONL is never preempted.
+        if payload.is_antigravity_orphan_wedge_candidate(ANTIGRAVITY_ORPHAN_WEDGE_QUIET_WINDOW) {
+            return settlement;
+        }
+    }
+}
+
 /// Some ACP adapters surface a terminal provider failure as an ordinary
 /// `agent_message_chunk` and still complete the prompt with `end_turn`.  The
 /// absence of `messageId` is the strongest signal, but Codex has also emitted
@@ -2923,6 +2982,10 @@ pub(crate) struct AcpProcess {
     /// the agent's native store and the wire is the only source of events.
     transcript_strategy: Option<TranscriptStrategy>,
     transcript_home: Option<PathBuf>,
+    /// Resolved `<GEMINI_HOME>` for Antigravity launches so the runtime can
+    /// read-only inspect the session's native trajectory store when a turn
+    /// wedges on pre-turn orphaned background tasks.
+    antigravity_home: Option<PathBuf>,
     /// Bounds concurrent `fs/*` work so a burst of agent requests cannot
     /// exhaust the blocking pool the rest of the runtime shares.
     fs_operation_permits: Arc<tokio::sync::Semaphore>,
@@ -3384,6 +3447,7 @@ impl AcpSessionAttachment {
             opencode_stream_error_watchdog: None,
             turn_output_seen: false,
             turn_activity_seen: false,
+            last_activity_at: Instant::now(),
             cancel_requested: false,
             assistant_text: String::new(),
             assistant_text_truncated: false,
@@ -3425,6 +3489,7 @@ impl AcpSessionAttachment {
             opencode_stream_error_watchdog: None,
             turn_output_seen: false,
             turn_activity_seen: false,
+            last_activity_at: Instant::now(),
             cancel_requested: false,
             assistant_text: String::new(),
             assistant_text_truncated: false,
@@ -4354,7 +4419,38 @@ impl AcpSessionAttachment {
             && let Some(turn) = state.active_turn.as_mut()
         {
             turn.turn_activity_seen = true;
+            turn.last_activity_at = Instant::now();
         }
+    }
+
+    fn touch_turn_activity(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(turn) = state.active_turn.as_mut()
+        {
+            turn.last_activity_at = Instant::now();
+        }
+    }
+
+    /// Whether the active turn has gone quiet with no open tool calls or
+    /// pending host interactions and is therefore eligible for a read-only
+    /// Antigravity orphaned-task wedge probe.
+    fn is_antigravity_orphan_wedge_candidate(&self, min_quiet: Duration) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        let Some(turn) = state.active_turn.as_ref() else {
+            return false;
+        };
+        !turn.history_replay
+            && !turn.cancel_requested
+            && turn.turn_activity_seen
+            && turn.turn_output_seen
+            && turn.last_activity_at.elapsed() >= min_quiet
+            && state.pending_permissions.is_empty()
+            && state.pending_elicitations.is_empty()
+            && state.pending_terminal_creates.is_empty()
+            && state.terminal_creates_in_flight == 0
+            && state.tool_calls.is_empty()
     }
 
     /// Marks the active turn as user-interrupted. Called before the Adapter
@@ -4399,6 +4495,9 @@ impl AcpSessionAttachment {
         self.state
             .lock()
             .map(|mut state| {
+                if let Some(turn) = state.active_turn.as_mut() {
+                    turn.last_activity_at = Instant::now();
+                }
                 state
                     .pending_permissions
                     .insert(request_id.as_str().to_string(), pending);
@@ -4408,10 +4507,15 @@ impl AcpSessionAttachment {
     }
 
     fn remove_pending_permission(&self, request_id: &str) -> Option<PendingPermission> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|mut state| state.pending_permissions.remove(request_id))
+        self.state.lock().ok().and_then(|mut state| {
+            let removed = state.pending_permissions.remove(request_id);
+            if removed.is_some()
+                && let Some(turn) = state.active_turn.as_mut()
+            {
+                turn.last_activity_at = Instant::now();
+            }
+            removed
+        })
     }
 
     fn insert_pending_elicitation(
@@ -4425,6 +4529,9 @@ impl AcpSessionAttachment {
                 if state.pending_elicitations.len() >= ACP_PENDING_ELICITATION_LIMIT {
                     return false;
                 }
+                if let Some(turn) = state.active_turn.as_mut() {
+                    turn.last_activity_at = Instant::now();
+                }
                 state
                     .pending_elicitations
                     .insert(request_id.as_str().to_string(), pending);
@@ -4434,10 +4541,15 @@ impl AcpSessionAttachment {
     }
 
     fn remove_pending_elicitation(&self, request_id: &str) -> Option<PendingElicitation> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|mut state| state.pending_elicitations.remove(request_id))
+        self.state.lock().ok().and_then(|mut state| {
+            let removed = state.pending_elicitations.remove(request_id);
+            if removed.is_some()
+                && let Some(turn) = state.active_turn.as_mut()
+            {
+                turn.last_activity_at = Instant::now();
+            }
+            removed
+        })
     }
 
     fn respond_to_pending_elicitation(
@@ -4459,6 +4571,9 @@ impl AcpSessionAttachment {
         let response = pending.encode(resolution)?;
         process.respond_ok_checked(pending.rpc_id.clone(), response)?;
         state.pending_elicitations.remove(request_id);
+        if let Some(turn) = state.active_turn.as_mut() {
+            turn.last_activity_at = Instant::now();
+        }
         Ok(true)
     }
 
@@ -4470,6 +4585,9 @@ impl AcpSessionAttachment {
         self.state
             .lock()
             .map(|mut state| {
+                if let Some(turn) = state.active_turn.as_mut() {
+                    turn.last_activity_at = Instant::now();
+                }
                 state
                     .pending_terminal_creates
                     .insert(request_id.as_str().to_string(), pending);
@@ -12690,6 +12808,18 @@ impl AcpRuntimeClient {
     }
 
     async fn detach_attachment(&self, expected: &SessionAttachmentEventFence) {
+        self.detach_attachment_inner(expected, false).await;
+    }
+
+    async fn detach_wedged_attachment(&self, expected: &SessionAttachmentEventFence) {
+        self.detach_attachment_inner(expected, true).await;
+    }
+
+    async fn detach_attachment_inner(
+        &self,
+        expected: &SessionAttachmentEventFence,
+        force_shutdown_if_unshared: bool,
+    ) {
         let Ok(Some(handle)) = self.attachment_router.registry.remove(expected) else {
             return;
         };
@@ -12707,12 +12837,13 @@ impl AcpRuntimeClient {
         let remaining = attachment.lease.detach().unwrap_or_default();
         if remaining == 0 {
             let instance_id = attachment.process_instance_id().clone();
-            let keep_warm = self
-                .process_registry
-                .snapshot(&instance_id)
-                .is_ok_and(|snapshot| {
-                    snapshot.reusable && snapshot.status == AcpProcessStatus::Ready
-                });
+            let keep_warm = !force_shutdown_if_unshared
+                && self
+                    .process_registry
+                    .snapshot(&instance_id)
+                    .is_ok_and(|snapshot| {
+                        snapshot.reusable && snapshot.status == AcpProcessStatus::Ready
+                    });
             if !keep_warm {
                 let _ = self.process_registry.shutdown(&instance_id).await;
                 let _ = self.process_registry.remove(&instance_id);
@@ -14337,6 +14468,9 @@ impl AcpRuntimeClient {
 
         let provider_auth_method =
             provider_backed_auth_method(&agent_id, auth_source, &env_overlays);
+        let antigravity_home = (agent_id.as_str() == ANTIGRAVITY_AGENT_ID)
+            .then(|| antigravity_gemini_home(&spawn_env_overlays))
+            .flatten();
         let process = Arc::new(AcpProcess {
             exit_reporter: (purpose == AcpProcessPurpose::Session).then(|| {
                 self.process_registry
@@ -14353,6 +14487,7 @@ impl AcpRuntimeClient {
             fs_write_roots: Mutex::new(acp_fs_write_roots(cwd, &spawn_env_overlays)),
             transcript_strategy,
             transcript_home: claude_config_home(&spawn_env_overlays),
+            antigravity_home,
             fs_operation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ACP_FS_CONCURRENT_OPERATION_LIMIT,
             )),
@@ -20137,6 +20272,24 @@ impl AcpClient for AcpRuntimeClient {
             .acquire_prompt(attachment.fence())
             .await?;
         let process = payload.process();
+        let antigravity_orphan_guard = if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID {
+            match process.antigravity_home.clone() {
+                Some(gemini_home) => {
+                    let native_session_id = payload.native_session_id.clone();
+                    let baseline = tokio::task::spawn_blocking({
+                        let gemini_home = gemini_home.clone();
+                        let native_session_id = native_session_id.clone();
+                        move || snapshot_antigravity_turn_baseline(&gemini_home, &native_session_id)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    Some((gemini_home, native_session_id, baseline))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let sink = match request.event_sender.clone() {
             Some(sender) => TurnSink::Channel(sender),
             None => TurnSink::Buffer(Vec::new()),
@@ -20176,17 +20329,69 @@ impl AcpClient for AcpRuntimeClient {
             },
         )??;
         drop(operation_guard);
+        let started_request_id = started.id;
         let turn_guard = AcpAttachmentTurnGuard::new(
             payload.clone(),
             Arc::clone(&process),
-            started.id,
+            started_request_id,
             prompt_guard,
         );
         let prompt_started = Instant::now();
-        let result = process
-            .finish_started_request_until_stopped(AcpOperation::SessionPrompt.method(), started)
-            .await
-            .map(|(response, _)| response);
+        let (result, antigravity_orphan_settlement) = match antigravity_orphan_guard {
+            Some((gemini_home, native_session_id, baseline)) => {
+                let prompt_future = process.finish_started_request_until_stopped(
+                    AcpOperation::SessionPrompt.method(),
+                    started,
+                );
+                let orphan_future = wait_for_antigravity_orphaned_task_completion(
+                    Arc::clone(&payload),
+                    gemini_home,
+                    native_session_id,
+                    baseline,
+                );
+                tokio::pin!(prompt_future);
+                tokio::pin!(orphan_future);
+                tokio::select! {
+                    response = &mut prompt_future => (response.map(|(response, _)| response), None),
+                    settlement = &mut orphan_future => {
+                        process.cancel_started_request(started_request_id);
+                        (Ok(json!({ "stopReason": "end_turn" })), Some(settlement))
+                    }
+                }
+            }
+            None => (
+                process
+                    .finish_started_request_until_stopped(
+                        AcpOperation::SessionPrompt.method(),
+                        started,
+                    )
+                    .await
+                    .map(|(response, _)| response),
+                None,
+            ),
+        };
+        if let Some(settlement) = antigravity_orphan_settlement {
+            process
+                .log_context
+                .for_operation("prompt")
+                .with_logical_session_id(&request.session_id)
+                .with_binding_id(attachment.binding_id())
+                .with_activation_generation(attachment.fence().activation_generation as i64)
+                .with_native_session_id(&attachment.fence().native_session_id)
+                .emit(
+                    RuntimeLogLevel::Warn,
+                    "acp_runtime_antigravity_orphaned_task_settled",
+                    RuntimeMetricResult::Success,
+                    Some("antigravity_orphaned_running_task_wedge"),
+                    Some(elapsed_ms(prompt_started)),
+                );
+            tracing::warn!(
+                baseline_max_step_idx = settlement.baseline_max_step_idx,
+                latest_step_idx = settlement.latest_step_idx,
+                orphaned_running_step_count = settlement.orphaned_running_step_count,
+                "Settled Antigravity turn wedged on orphaned pre-turn running task(s)"
+            );
+        }
         let prompt_result = if result.is_ok() {
             RuntimeMetricResult::Success
         } else {
@@ -20341,6 +20546,15 @@ impl AcpClient for AcpRuntimeClient {
         // client side.
         let emit_final_message = !has_pending_permissions && !user_initiated_stop;
         let buffered_events = turn_guard.complete(emit_final_message, usage_status)?;
+        let binding_update = Some(payload.acp_session());
+        if antigravity_orphan_settlement.is_some() {
+            // The adapter's in-flight `session/prompt` RPC never returned because
+            // `localharness_external` remained in `STATE_WAITING_FOR_TASKS` over
+            // orphaned pre-turn rows. Retire the wedged process/attachment now
+            // so the next turn starts cleanly instead of colliding with the
+            // adapter's stuck prompt loop.
+            self.detach_wedged_attachment(attachment.fence()).await;
+        }
         let mut events = buffered_events;
         if stop_reason != "end_turn" {
             events.push(AcpEvent::SystemNotice {
@@ -20352,7 +20566,7 @@ impl AcpClient for AcpRuntimeClient {
         Ok(AcpTurn {
             stop_reason: Some(stop_reason),
             events,
-            binding_update: Some(payload.acp_session()),
+            binding_update,
             completed: !has_pending_permissions,
         })
     }
@@ -20537,14 +20751,20 @@ impl AcpClient for AcpRuntimeClient {
                 )
                 .await?;
             return match response.get("outcome").and_then(Value::as_str) {
-                Some("injected") => Ok(AcpSteerOutcome::Injected),
+                Some("injected") => {
+                    payload.touch_turn_activity();
+                    Ok(AcpSteerOutcome::Injected)
+                }
                 // `queued` and `startedNewTurn` are the accepted-but-not-injected
                 // answers the same extension grew later: ZCode's bridge queues
                 // the text behind a turn that cannot take live injection, and
                 // both bridges start a new turn themselves when the liveness
                 // check lost its race. The Agent owns the text in every case, so
                 // reporting `PromptRequired` would submit it a second time.
-                Some("queued" | "startedNewTurn") => Ok(AcpSteerOutcome::Injected),
+                Some("queued" | "startedNewTurn") => {
+                    payload.touch_turn_activity();
+                    Ok(AcpSteerOutcome::Injected)
+                }
                 Some("promptRequired") => Ok(AcpSteerOutcome::PromptRequired),
                 _ => Err(VibexError::process(
                     "acp_steering_response_invalid",
@@ -20591,6 +20811,7 @@ impl AcpClient for AcpRuntimeClient {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
+                payload.touch_turn_activity();
                 AcpSteerOutcome::Injected
             } else {
                 AcpSteerOutcome::PromptRequired
@@ -24707,6 +24928,7 @@ mod tests {
             fs_write_roots: Mutex::new(vec![std::env::temp_dir()]),
             transcript_strategy: None,
             transcript_home: None,
+            antigravity_home: None,
             claude_session_settings: None,
             fs_operation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ACP_FS_CONCURRENT_OPERATION_LIMIT,
@@ -28703,6 +28925,22 @@ for line in sys.stdin:
         if prompt_mode == "ignore_cancel_forever":
             # Never answer `session/prompt`, even after `session/cancel`, to
             # exercise wedged-turn recovery on interrupt.
+            continue
+        if prompt_mode == "stream_answer_then_stall":
+            # Stream a normal assistant answer chunk and then withhold the
+            # JSON-RPC `PromptResponse`, reproducing `agy_acp_server` waiting
+            # forever in `STATE_WAITING_FOR_TASKS` over orphaned pre-turn rows.
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "echo:" + text},
+                    },
+                },
+            })
             continue
         if prompt_mode == "activity_only_end_turn":
             # Command-style acknowledgement: a session update with no model
@@ -38355,6 +38593,211 @@ for line in sys.stdin:
         .await
         .expect("follow-up turn after wedged interrupt must not collide with active turn");
         assert!(followup.completed);
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_orphaned_running_task_settles_wedged_turn_and_allows_followup() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-orphan-wedge",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("stream_answer_then_stall");
+
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session
+            .native_session_id
+            .clone()
+            .expect("mock ACP create_session should return native_session_id");
+        // Provider-profile launches project an isolated `GEMINI_HOME` into the
+        // child environment; seed the trajectory store under the exact home the
+        // spawned Antigravity process received.
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+
+        // Seed Antigravity's native trajectory store with a pre-turn orphaned
+        // RUNNING command (idx = 10, status = 2) and a prior completed reply
+        // (idx = 11, status = 3) before dispatching the turn.
+        let db_path = gemini_home
+            .join("antigravity-acp")
+            .join("conversations")
+            .join(format!("{native_session_id}.db"));
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE steps (
+                     idx INTEGER PRIMARY KEY,
+                     step_type INTEGER NOT NULL,
+                     status INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (10, 21, 2), (11, 15, 3)",
+                [],
+            )
+            .unwrap();
+        }
+        let transcript_path = gemini_home
+            .join("antigravity-acp")
+            .join("brain")
+            .join(&native_session_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript_path,
+            "{\"step_index\":11,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[]}\n",
+        )
+        .unwrap();
+
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn_request = AcpSendTurnRequest {
+            session_id: session_id.clone(),
+            message_submission_id: None,
+            required_runtime: None,
+            text: "finish despite orphan".to_string(),
+            attachments: Vec::new(),
+            workspace_root: fixture.workspace.display().to_string(),
+            binding: binding.clone(),
+            runtime_resources: ProviderRuntimeResources::default(),
+            execution_identity: None,
+            event_sender: Some(event_tx),
+            usage_execution_context: None,
+            usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+            usage_event_sender: None,
+        };
+        let turn_client = Arc::clone(&client);
+        let turn_handle =
+            tokio::spawn(async move { prepare_and_send_turn(&turn_client, turn_request).await });
+
+        for _ in 0..200 {
+            if logged_request_count(&fixture.request_log(), "session/prompt") >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            logged_request_count(&fixture.request_log(), "session/prompt") >= 1,
+            "turn prompt must reach the mock ACP server"
+        );
+
+        // Record an in-turn RUNNING step (idx = 12) alongside a final planner
+        // response (idx = 13). Even after the quiet window elapses, the active
+        // in-turn step must keep the turn open without settling early.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (12, 21, 2), (13, 15, 3)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                "{{\"step_index\":13,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[]}}"
+            )
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !turn_handle.is_finished(),
+            "an active in-turn background step must not be settled as an orphaned task"
+        );
+
+        // Once the in-turn step finishes (status = 3), only the pre-turn
+        // orphaned step (idx = 10) remains RUNNING, so the guard must settle
+        // the wedged turn cleanly and retire the wedged attachment.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("UPDATE steps SET status = 3 WHERE idx = 12", [])
+                .unwrap();
+        }
+        let settled_turn = tokio::time::timeout(Duration::from_secs(5), turn_handle)
+            .await
+            .expect("wedged Antigravity turn must settle once only pre-turn orphaned tasks remain")
+            .expect("turn task should not panic")
+            .expect("orphaned-task settlement should return a completed turn");
+        assert_eq!(settled_turn.stop_reason.as_deref(), Some("end_turn"));
+        assert!(settled_turn.completed);
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            events
+                .iter()
+                .chain(settled_turn.events.iter())
+                .any(|event| {
+                    matches!(
+                        event,
+                        AcpEvent::AssistantMessage {
+                            is_final: true,
+                            text,
+                            ..
+                        } if text.contains("echo:finish despite orphan")
+                    )
+                }),
+            "settled turn must emit the final streamed assistant answer"
+        );
+        assert!(
+            client.current_attachment(&session_id).is_none(),
+            "wedged attachment should be retired after settlement so the next turn starts cleanly"
+        );
+
+        // A follow-up turn must transparently reattach and complete normally.
+        fixture.set_prompt_mode("normal");
+        let followup = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "next turn works".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .expect("follow-up turn after orphaned-task settlement must succeed");
+        assert!(followup.completed);
+        assert_eq!(followup.stop_reason.as_deref(), Some("end_turn"));
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
