@@ -1,11 +1,13 @@
 //! Native subscription account and quota collectors for supported Agents.
 //!
-//! Each user-visible Agent stores its native credentials and exposes quota
-//! telemetry differently (OAuth usage APIs, credit balance endpoints, CLI
-//! commands, local session telemetry, or local account config). This service
-//! adapts to each Agent individually, caches results briefly in memory, never
-//! logs or returns secret credentials, and falls back honestly to local state
-//! when live quota telemetry is unavailable.
+//! Each user-visible Agent exposes account and quota telemetry differently
+//! (official CLI subcommands, official CLI JSON-RPC servers, official public
+//! API-key balance endpoints, local session telemetry, or non-secret local
+//! account state). This service adapts to each Agent individually, prefers
+//! official CLI interfaces over direct HTTP calls, never extracts or transmits
+//! third-party OAuth tokens to private endpoints, caches results briefly in
+//! memory, and falls back honestly to local state when live quota telemetry is
+//! unavailable.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +17,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
 use vibex_core::{
     AgentId, AgentQuotaBalance, AgentQuotaDetailItem, AgentQuotaStatus, AgentQuotaWindow,
@@ -23,8 +26,10 @@ use vibex_core::{
 };
 
 const CACHE_TTL_MS: i64 = 60_000;
+const COLLECTOR_TIMEOUT: Duration = Duration::from_secs(18);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const CLI_TIMEOUT: Duration = Duration::from_secs(4);
+const CODEX_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(8);
 const ANTIGRAVITY_CLI_TIMEOUT: Duration = Duration::from_secs(15);
 const USER_AGENT: &str = "Vibex-Desktop/0.1";
 
@@ -144,11 +149,8 @@ async fn collect_for_agent(agent_id: &AgentId) -> AgentSubscriptionQuota {
         );
     };
 
-    let result = tokio::time::timeout(
-        Duration::from_secs(9),
-        dispatch_agent_collector(agent_id, &home),
-    )
-    .await;
+    let result =
+        tokio::time::timeout(COLLECTOR_TIMEOUT, dispatch_agent_collector(agent_id, &home)).await;
 
     match result {
         Ok(snapshot) => snapshot,
@@ -300,30 +302,60 @@ async fn run_cli_capture_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<String> {
+    let (success, stdout, _) = run_cli_capture_output(program, args, timeout).await?;
+    success.then_some(stdout)
+}
+
+async fn run_cli_capture_output(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(bool, String, String)> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let output = tokio::time::timeout(timeout, cmd.output())
         .await
         .ok()?
         .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Some((output.status.success(), stdout, stderr))
 }
 
 fn push_detail(details: &mut Vec<AgentQuotaDetailItem>, label: impl Into<String>, value: String) {
+    let label = label.into();
     let trimmed = value.trim();
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty()
+        && !details
+            .iter()
+            .any(|item| item.label.eq_ignore_ascii_case(&label))
+    {
         details.push(AgentQuotaDetailItem {
-            label: label.into(),
+            label,
             value: trimmed.to_string(),
         });
     }
+}
+
+fn push_detail_str(details: &mut Vec<AgentQuotaDetailItem>, label: &str, value: String) {
+    push_detail(details, label, value);
+}
+
+fn is_file_fresh(path: &Path, max_age: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(elapsed) = modified.elapsed() else {
+        return true;
+    };
+    elapsed <= max_age
 }
 
 // ============================================================================
@@ -331,38 +363,9 @@ fn push_detail(details: &mut Vec<AgentQuotaDetailItem>, label: impl Into<String>
 // ============================================================================
 
 async fn collect_claude(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
-    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+    let mut claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"));
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut creds_json = read_json_file(&claude_dir.join(".credentials.json"));
-
-    #[cfg(target_os = "macos")]
-    if creds_json.is_none()
-        && let Some(raw) = run_cli_capture(
-            "security",
-            &[
-                "find-generic-password",
-                "-s",
-                "Claude Code-credentials",
-                "-w",
-            ],
-        )
-        .await
-    {
-        creds_json = serde_json::from_str(raw.trim()).ok();
-    }
-
-    let root_config = read_json_file(&home.join(".claude.json"));
-    let oauth_account = root_config.as_ref().and_then(|v| v.get("oauthAccount"));
-    let oauth_creds = creds_json.as_ref().and_then(|v| v.get("claudeAiOauth"));
-
-    let account_label = non_empty_str(oauth_account.and_then(|v| v.get("emailAddress")))
-        .or_else(|| non_empty_str(oauth_account.and_then(|v| v.get("displayName"))));
-    let subscription_type = non_empty_str(oauth_creds.and_then(|v| v.get("subscriptionType")));
-    let rate_limit_tier = non_empty_str(oauth_creds.and_then(|v| v.get("rateLimitTier")));
-    let org_name = non_empty_str(oauth_account.and_then(|v| v.get("organizationName")));
-    let access_token = non_empty_str(oauth_creds.and_then(|v| v.get("accessToken")));
 
     let mut snapshot = empty_snapshot(
         agent_id,
@@ -370,61 +373,149 @@ async fn collect_claude(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
         "local_state",
         None,
     );
-    snapshot.account_label = account_label;
-    snapshot.plan_label = subscription_type
-        .as_deref()
-        .map(title_case_plan)
-        .filter(|s| !s.is_empty());
 
-    if let Some(org) = org_name {
-        push_detail(&mut snapshot.details, "Organization", org);
-    }
-    if let Some(tier) = rate_limit_tier {
-        push_detail(&mut snapshot.details, "Rate limit tier", tier);
-    }
+    let mut cli_logged_in = false;
+    let mut cli_auth_method: Option<String> = None;
 
-    let Some(token) = access_token else {
-        if std::env::var("ANTHROPIC_API_KEY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            snapshot.status = AgentQuotaStatus::ApiKeyOnly;
-            snapshot.auth_mode = Some("API Key".to_string());
-            snapshot.note = Some(
-                "Using ANTHROPIC_API_KEY; subscription quota applies to OAuth sign-in".to_string(),
-            );
-        } else if snapshot.account_label.is_some() {
-            snapshot.status = AgentQuotaStatus::LocalOnly;
-            snapshot.auth_mode = Some("OAuth".to_string());
-            snapshot.note = Some("Local account found without an active OAuth token".to_string());
-        }
-        return snapshot;
-    };
-
-    snapshot.auth_mode = Some("OAuth".to_string());
-    if let Some(client) = build_http_client()
-        && let Ok(resp) = client
-            .get("https://api.anthropic.com/api/oauth/usage")
-            .header("Authorization", format!("Bearer {token}"))
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .header("Accept", "application/json")
-            .send()
-            .await
-        && resp.status().is_success()
-        && let Ok(payload) = resp.json::<Value>().await
+    // Query official `claude auth status --json` rather than extracting OAuth
+    // tokens or calling undocumented Anthropic OAuth endpoints directly.
+    if let Some((_, stdout, _)) =
+        run_cli_capture_output("claude", &["auth", "status", "--json"], CLI_TIMEOUT).await
+        && let Ok(status_json) = serde_json::from_str::<Value>(stdout.trim())
     {
-        parse_claude_usage_payload(&payload, &mut snapshot);
-        snapshot.status = AgentQuotaStatus::Available;
-        snapshot.source = "oauth_api".to_string();
+        cli_logged_in = status_json
+            .get("loggedIn")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        cli_auth_method = non_empty_str(status_json.get("authMethod"));
+
+        if let Some(dir) = non_empty_str(status_json.get("configDirectory")) {
+            claude_dir = PathBuf::from(dir);
+        }
+        if let Some(email) = non_empty_str(
+            status_json
+                .get("email")
+                .or_else(|| status_json.get("emailAddress")),
+        ) {
+            snapshot.account_label = Some(email);
+        }
+        if let Some(plan) = non_empty_str(status_json.get("subscriptionType")) {
+            let formatted = title_case_plan(&plan);
+            if !formatted.is_empty() {
+                snapshot.plan_label = Some(formatted);
+            }
+        }
+        if let Some(org) = non_empty_str(
+            status_json
+                .get("orgName")
+                .or_else(|| status_json.get("organizationName")),
+        ) {
+            push_detail_str(&mut snapshot.details, "Organization", org);
+        }
+        if let Some(provider) = non_empty_str(status_json.get("apiProvider")) {
+            push_detail_str(
+                &mut snapshot.details,
+                "API provider",
+                title_case_plan(&provider),
+            );
+        }
+        if cli_logged_in {
+            snapshot.source = "cli".to_string();
+        }
+    }
+
+    // Supplement non-secret display metadata from local ~/.claude.json.
+    if let Some(root_config) = read_json_file(&home.join(".claude.json"))
+        && let Some(oauth_account) = root_config.get("oauthAccount")
+    {
+        if snapshot.account_label.is_none() {
+            snapshot.account_label = non_empty_str(oauth_account.get("emailAddress"))
+                .or_else(|| non_empty_str(oauth_account.get("displayName")));
+        }
+        if let Some(org) = non_empty_str(oauth_account.get("organizationName")) {
+            push_detail_str(&mut snapshot.details, "Organization", org);
+        }
+    }
+
+    // Read only non-secret subscription tier display metadata from local state
+    // if present; never read or transmit OAuth access tokens.
+    if let Some(creds_json) = read_json_file(&claude_dir.join(".credentials.json"))
+        && let Some(oauth_creds) = creds_json.get("claudeAiOauth")
+    {
+        if snapshot.plan_label.is_none()
+            && let Some(sub) = non_empty_str(oauth_creds.get("subscriptionType"))
+        {
+            let formatted = title_case_plan(&sub);
+            if !formatted.is_empty() {
+                snapshot.plan_label = Some(formatted);
+            }
+        }
+        if let Some(tier) = non_empty_str(oauth_creds.get("rateLimitTier")) {
+            push_detail_str(&mut snapshot.details, "Rate limit tier", tier);
+        }
+    }
+
+    // Check optional local rate-limit snapshot mirrored by Claude Code's
+    // official `statusLine` hook if fresh (last 24 hours).
+    for cache_name in ["rate-limit.json", "rate_limits.json"] {
+        let cache_path = claude_dir.join(cache_name);
+        if is_file_fresh(&cache_path, Duration::from_secs(24 * 3600))
+            && let Some(payload) = read_json_file(&cache_path)
+        {
+            parse_claude_rate_limits_payload(&payload, &mut snapshot);
+            if !snapshot.windows.is_empty() {
+                snapshot.status = AgentQuotaStatus::Available;
+                snapshot.auth_mode = Some("Claude OAuth".to_string());
+                snapshot.source = "statusline_cache".to_string();
+                snapshot.note = Some("From local Claude Code statusLine telemetry".to_string());
+                return snapshot;
+            }
+        }
+    }
+
+    let is_api_key_auth = cli_auth_method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("api_key") || m.eq_ignore_ascii_case("apikey"));
+    if is_api_key_auth {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+        snapshot.note = Some(
+            "Using Anthropic API key; subscription quota applies to Claude OAuth sign-in"
+                .to_string(),
+        );
         return snapshot;
     }
 
-    snapshot.status = AgentQuotaStatus::LocalOnly;
-    snapshot.note = Some("Signed in via OAuth; live quota endpoint did not respond".to_string());
+    if cli_logged_in || snapshot.account_label.is_some() {
+        snapshot.status = AgentQuotaStatus::LocalOnly;
+        snapshot.auth_mode = Some(match cli_auth_method.as_deref() {
+            Some("oauth_token") | Some("claudeai") | Some("oauth") => "Claude OAuth".to_string(),
+            Some(other) => title_case_plan(other),
+            None => "Claude OAuth".to_string(),
+        });
+        snapshot.note = Some(
+            "Signed in via Claude CLI; check live limits via /usage inside Claude Code".to_string(),
+        );
+        return snapshot;
+    }
+
+    if std::env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+        snapshot.note = Some(
+            "Using ANTHROPIC_API_KEY; subscription quota applies to Claude OAuth sign-in"
+                .to_string(),
+        );
+    }
+
     snapshot
 }
 
-fn parse_claude_usage_payload(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
+fn parse_claude_rate_limits_payload(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
+    let root = payload.get("rate_limits").unwrap_or(payload);
     let known_windows = [
         ("five_hour", "5h window", Some(5 * 3600)),
         ("seven_day", "7d window", Some(7 * 86400)),
@@ -434,24 +525,28 @@ fn parse_claude_usage_payload(payload: &Value, snapshot: &mut AgentSubscriptionQ
     ];
 
     for (key, label, duration_secs) in known_windows {
-        let Some(bucket) = payload.get(key).filter(|v| v.is_object()) else {
+        let Some(bucket) = root.get(key).filter(|v| v.is_object()) else {
             continue;
         };
-        let Some(utilization) = value_as_f64(bucket.get("utilization")) else {
+        let Some(used_pct) = value_as_f64(
+            bucket
+                .get("used_percentage")
+                .or_else(|| bucket.get("utilization")),
+        ) else {
             continue;
         };
         let mut window = AgentQuotaWindow::from_used_percent(
             key,
             label,
             AgentQuotaWindowKind::RollingWindow,
-            utilization,
+            used_pct,
         );
         window.window_seconds = duration_secs;
         window.resets_at_ms = parse_timestamp_ms(bucket.get("resets_at"));
         snapshot.windows.push(window);
     }
 
-    if let Some(extra) = payload.get("extra_usage").filter(|v| v.is_object()) {
+    if let Some(extra) = root.get("extra_usage").filter(|v| v.is_object()) {
         let is_enabled = extra
             .get("is_enabled")
             .and_then(Value::as_bool)
@@ -473,7 +568,11 @@ fn parse_claude_usage_payload(payload: &Value, snapshot: &mut AgentSubscriptionQ
                     limit,
                 });
             }
-            if let Some(util) = value_as_f64(extra.get("utilization")) {
+            if let Some(util) = value_as_f64(
+                extra
+                    .get("used_percentage")
+                    .or_else(|| extra.get("utilization")),
+            ) {
                 snapshot.windows.push(AgentQuotaWindow::from_used_percent(
                     "extra_usage",
                     "Monthly extra usage",
@@ -493,7 +592,6 @@ async fn collect_codex(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuot
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
-    let auth_json = read_json_file(&codex_home.join("auth.json"));
 
     let mut snapshot = empty_snapshot(
         agent_id,
@@ -502,72 +600,73 @@ async fn collect_codex(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuot
         None,
     );
 
-    let Some(auth) = auth_json else {
-        if std::env::var("OPENAI_API_KEY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            snapshot.status = AgentQuotaStatus::ApiKeyOnly;
-            snapshot.auth_mode = Some("API Key".to_string());
-            snapshot.note = Some(
-                "Using OPENAI_API_KEY; subscription windows apply to ChatGPT OAuth".to_string(),
-            );
+    // 1. Prefer official `codex app-server` JSON-RPC (`account/read` and
+    //    `account/rateLimits/read`) so Codex CLI itself handles auth & quota
+    //    without extracting OAuth tokens or calling private ChatGPT endpoints.
+    if let Some(rpc_result) = query_codex_app_server_quota().await {
+        let mut saw_account = false;
+        if let Some(account_res) = rpc_result.account.as_ref() {
+            saw_account = parse_codex_app_server_account(account_res, &mut snapshot);
         }
-        return snapshot;
-    };
-
-    let auth_mode_raw = non_empty_str(auth.get("auth_mode"));
-    let tokens = auth.get("tokens");
-    let access_token = non_empty_str(tokens.and_then(|v| v.get("access_token")));
-    let account_id = non_empty_str(tokens.and_then(|v| v.get("account_id")));
-    let id_token = non_empty_str(tokens.and_then(|v| v.get("id_token")));
-
-    if let Some(jwt) = id_token.as_deref().and_then(decode_jwt_payload) {
-        snapshot.account_label = non_empty_str(jwt.get("email"));
-        if let Some(plan) = non_empty_str(
-            jwt.get("https://api.openai.com/auth")
-                .and_then(|v| v.get("chatgpt_plan_type")),
-        ) {
-            snapshot.plan_label = Some(title_case_plan(&plan));
+        if let Some(rate_limits_res) = rpc_result.rate_limits.as_ref() {
+            parse_codex_app_server_rate_limits(rate_limits_res, &mut snapshot);
+            if !snapshot.windows.is_empty() || !snapshot.balances.is_empty() {
+                if snapshot.auth_mode.is_none() {
+                    snapshot.auth_mode = Some("ChatGPT OAuth".to_string());
+                }
+                snapshot.status = AgentQuotaStatus::Available;
+                snapshot.source = "cli_app_server".to_string();
+                snapshot.note = None;
+                return snapshot;
+            }
         }
-    }
-
-    if auth_mode_raw.as_deref() == Some("apikey")
-        || (access_token.is_none() && non_empty_str(auth.get("OPENAI_API_KEY")).is_some())
-    {
-        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
-        snapshot.auth_mode = Some("API Key".to_string());
-        snapshot.note = Some("Configured with an OpenAI API key".to_string());
-        return snapshot;
-    }
-
-    snapshot.auth_mode = Some("ChatGPT OAuth".to_string());
-
-    if let Some(token) = access_token
-        && let Some(client) = build_http_client()
-    {
-        let mut req = client
-            .get("https://chatgpt.com/backend-api/wham/usage")
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/json");
-        if let Some(acc) = account_id.as_deref() {
-            req = req.header("ChatGPT-Account-Id", acc);
-        }
-        if let Ok(resp) = req.send().await
-            && resp.status().is_success()
-            && let Ok(payload) = resp.json::<Value>().await
-        {
-            parse_codex_wham_payload(&payload, &mut snapshot);
-            snapshot.status = AgentQuotaStatus::Available;
-            snapshot.source = "oauth_api".to_string();
+        if saw_account && snapshot.status == AgentQuotaStatus::ApiKeyOnly {
             return snapshot;
         }
     }
 
-    // Fallback: inspect newest local Codex rollout session log for recent rate_limits event.
+    // 2. Supplement non-secret local account metadata from auth.json if present.
+    if let Some(auth) = read_json_file(&codex_home.join("auth.json")) {
+        let auth_mode_raw = non_empty_str(auth.get("auth_mode"));
+        let tokens = auth.get("tokens");
+        let id_token = non_empty_str(tokens.and_then(|v| v.get("id_token")));
+        if let Some(jwt) = id_token.as_deref().and_then(decode_jwt_payload) {
+            if snapshot.account_label.is_none() {
+                snapshot.account_label = non_empty_str(jwt.get("email"));
+            }
+            if snapshot.plan_label.is_none()
+                && let Some(plan) = non_empty_str(
+                    jwt.get("https://api.openai.com/auth")
+                        .and_then(|v| v.get("chatgpt_plan_type")),
+                )
+            {
+                snapshot.plan_label = Some(title_case_plan(&plan));
+            }
+        }
+
+        if auth_mode_raw.as_deref() == Some("apikey")
+            || (tokens.is_none() && non_empty_str(auth.get("OPENAI_API_KEY")).is_some())
+        {
+            snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+            snapshot.auth_mode = Some("API Key".to_string());
+            snapshot.note = Some("Configured with an OpenAI API key".to_string());
+            return snapshot;
+        }
+        if tokens.is_some() || snapshot.account_label.is_some() {
+            snapshot.auth_mode = Some("ChatGPT OAuth".to_string());
+            if snapshot.status == AgentQuotaStatus::Unauthenticated {
+                snapshot.status = AgentQuotaStatus::LocalOnly;
+            }
+        }
+    }
+
+    // 3. Fallback: inspect newest local Codex rollout session log for recent rate_limits event.
     if let Some(rate_limits) = find_latest_codex_session_rate_limits(&codex_home.join("sessions")) {
         parse_codex_session_rate_limits(&rate_limits, &mut snapshot);
         if !snapshot.windows.is_empty() || !snapshot.balances.is_empty() {
+            if snapshot.auth_mode.is_none() {
+                snapshot.auth_mode = Some("ChatGPT OAuth".to_string());
+            }
             snapshot.status = AgentQuotaStatus::Available;
             snapshot.source = "session_log".to_string();
             snapshot.note = Some("From latest local Codex session telemetry".to_string());
@@ -575,24 +674,193 @@ async fn collect_codex(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuot
         }
     }
 
-    snapshot.status = AgentQuotaStatus::LocalOnly;
-    snapshot.note = Some("Signed in locally; live usage endpoint did not respond".to_string());
+    // 4. Fallback: check `codex login status` CLI output or OPENAI_API_KEY env.
+    if snapshot.status == AgentQuotaStatus::Unauthenticated
+        && let Some((success, stdout, stderr)) =
+            run_cli_capture_output("codex", &["login", "status"], CLI_TIMEOUT).await
+    {
+        let combined = format!("{stdout}\n{stderr}");
+        let lower = combined.to_ascii_lowercase();
+        if success && lower.contains("logged in") {
+            if lower.contains("api key") {
+                snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+                snapshot.auth_mode = Some("API Key".to_string());
+                snapshot.source = "cli".to_string();
+                snapshot.note = Some("Configured with an OpenAI API key".to_string());
+                return snapshot;
+            }
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some("ChatGPT OAuth".to_string());
+            snapshot.source = "cli".to_string();
+        }
+    }
+
+    if snapshot.status == AgentQuotaStatus::Unauthenticated
+        && std::env::var("OPENAI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+        snapshot.note =
+            Some("Using OPENAI_API_KEY; subscription windows apply to ChatGPT OAuth".to_string());
+        return snapshot;
+    }
+
+    if snapshot.status == AgentQuotaStatus::LocalOnly && snapshot.note.is_none() {
+        snapshot.note = Some(
+            "Signed in locally; Codex app-server did not return active rate limits".to_string(),
+        );
+    }
     snapshot
 }
 
-fn parse_codex_wham_payload(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
-    if let Some(plan) = non_empty_str(payload.get("plan_type")) {
-        snapshot.plan_label = Some(title_case_plan(&plan));
-    }
+struct CodexAppServerQuota {
+    account: Option<Value>,
+    rate_limits: Option<Value>,
+}
 
+async fn query_codex_app_server_quota() -> Option<CodexAppServerQuota> {
+    tokio::time::timeout(CODEX_APP_SERVER_TIMEOUT, async {
+        let mut child = Command::new("codex")
+            .arg("app-server")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+
+        let mut stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        let init_req = serde_json::json!({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "vibex-quota",
+                    "version": "0.1.0"
+                }
+            }
+        });
+        stdin
+            .write_all(format!("{init_req}\n").as_bytes())
+            .await
+            .ok()?;
+        stdin.flush().await.ok()?;
+
+        // Wait for initialize response (id == 1).
+        loop {
+            let line = lines.next_line().await.ok()??;
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg.get("id").and_then(Value::as_i64) == Some(1) {
+                if msg.get("error").is_some() {
+                    return None;
+                }
+                break;
+            }
+        }
+
+        let requests = concat!(
+            "{\"method\":\"initialized\"}\n",
+            "{\"id\":2,\"method\":\"account/read\",\"params\":{}}\n",
+            "{\"id\":3,\"method\":\"account/rateLimits/read\",\"params\":{}}\n"
+        );
+        stdin.write_all(requests.as_bytes()).await.ok()?;
+        stdin.flush().await.ok()?;
+
+        let mut account_res = None;
+        let mut rate_limits_res = None;
+        let mut saw_account_reply = false;
+        let mut saw_rate_limits_reply = false;
+
+        while !(saw_account_reply && saw_rate_limits_reply) {
+            let Some(line) = lines.next_line().await.ok()? else {
+                break;
+            };
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match msg.get("id").and_then(Value::as_i64) {
+                Some(2) => {
+                    saw_account_reply = true;
+                    account_res = msg.get("result").cloned();
+                }
+                Some(3) => {
+                    saw_rate_limits_reply = true;
+                    rate_limits_res = msg.get("result").cloned();
+                }
+                _ => {}
+            }
+        }
+
+        drop(stdin);
+        let _ = child.kill().await;
+        Some(CodexAppServerQuota {
+            account: account_res,
+            rate_limits: rate_limits_res,
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn parse_codex_app_server_account(result: &Value, snapshot: &mut AgentSubscriptionQuota) -> bool {
+    let Some(account) = result.get("account").filter(|v| v.is_object()) else {
+        return false;
+    };
+    let account_type = non_empty_str(account.get("type")).unwrap_or_default();
+    match account_type.as_str() {
+        "chatgpt" => {
+            snapshot.auth_mode = Some("ChatGPT OAuth".to_string());
+            snapshot.account_label = non_empty_str(account.get("email"));
+            if let Some(plan) = non_empty_str(account.get("planType")) {
+                snapshot.plan_label = Some(title_case_plan(&plan));
+            }
+            if let Some(ws) = non_empty_str(account.get("workspaceName")) {
+                push_detail_str(&mut snapshot.details, "Workspace", ws);
+            }
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.source = "cli_app_server".to_string();
+            true
+        }
+        "apiKey" => {
+            snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+            snapshot.auth_mode = Some("API Key".to_string());
+            snapshot.source = "cli_app_server".to_string();
+            snapshot.note = Some(
+                "Configured with an OpenAI API key; rate-limit windows apply to ChatGPT sign-in"
+                    .to_string(),
+            );
+            true
+        }
+        "amazonBedrock" | "gcp" => {
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some(title_case_plan(&account_type));
+            snapshot.source = "cli_app_server".to_string();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn parse_codex_app_server_rate_limits(result: &Value, snapshot: &mut AgentSubscriptionQuota) {
     let parse_window = |obj: &Value, id: &str, default_label: &str| -> Option<AgentQuotaWindow> {
-        let used = value_as_f64(obj.get("used_percent"))?;
-        let secs = obj.get("limit_window_seconds").and_then(Value::as_u64);
-        let label = match secs {
-            Some(18000) => "5h window".to_string(),
-            Some(604800) => "7d window".to_string(),
-            Some(s) if s >= 86400 => format!("{}d window", s / 86400),
-            Some(s) if s >= 3600 => format!("{}h window", s / 3600),
+        let used = value_as_f64(obj.get("usedPercent").or_else(|| obj.get("used_percent")))?;
+        let mins = obj
+            .get("windowDurationMins")
+            .or_else(|| obj.get("window_minutes"))
+            .and_then(Value::as_u64);
+        let label = match mins {
+            Some(300) => "5h window".to_string(),
+            Some(10080) => "7d window".to_string(),
+            Some(m) if m >= 1440 => format!("{}d window", m / 1440),
+            Some(m) if m >= 60 => format!("{}h window", m / 60),
             _ => default_label.to_string(),
         };
         let mut window = AgentQuotaWindow::from_used_percent(
@@ -601,55 +869,64 @@ fn parse_codex_wham_payload(payload: &Value, snapshot: &mut AgentSubscriptionQuo
             AgentQuotaWindowKind::RollingWindow,
             used,
         );
-        window.window_seconds = secs;
-        window.resets_at_ms = parse_timestamp_ms(obj.get("reset_at")).or_else(|| {
-            obj.get("reset_after_seconds")
-                .and_then(Value::as_i64)
-                .map(|after| unix_timestamp_ms().saturating_add(after.saturating_mul(1_000)))
-        });
+        window.window_seconds = mins.map(|m| m.saturating_mul(60));
+        window.resets_at_ms =
+            parse_timestamp_ms(obj.get("resetsAt").or_else(|| obj.get("resets_at")));
         Some(window)
     };
 
-    if let Some(rate_limit) = payload.get("rate_limit") {
-        if let Some(primary) = rate_limit.get("primary_window").filter(|v| v.is_object())
-            && let Some(window) = parse_window(primary, "primary", "Primary window")
+    if let Some(rl) = result.get("rateLimits").filter(|v| v.is_object()) {
+        if snapshot.plan_label.is_none()
+            && let Some(plan) = non_empty_str(rl.get("planType").or_else(|| rl.get("plan_type")))
+        {
+            snapshot.plan_label = Some(title_case_plan(&plan));
+        }
+        if let Some(primary) = rl.get("primary").filter(|v| v.is_object())
+            && let Some(window) = parse_window(primary, "primary", "5h window")
         {
             snapshot.windows.push(window);
         }
-        if let Some(secondary) = rate_limit.get("secondary_window").filter(|v| v.is_object())
-            && let Some(window) = parse_window(secondary, "secondary", "Weekly window")
+        if let Some(secondary) = rl.get("secondary").filter(|v| v.is_object())
+            && let Some(window) = parse_window(secondary, "secondary", "7d window")
         {
             snapshot.windows.push(window);
         }
+        if let Some(credits) = rl.get("credits").filter(|v| v.is_object()) {
+            let unlimited = credits
+                .get("unlimited")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if unlimited {
+                push_detail_str(&mut snapshot.details, "Credits", "Unlimited".to_string());
+            } else if let Some(balance) = value_as_f64(credits.get("balance")) {
+                snapshot.balances.push(AgentQuotaBalance {
+                    label: "Credits".to_string(),
+                    currency: "USD".to_string(),
+                    total: balance,
+                    granted: None,
+                    topped_up: None,
+                    used: None,
+                    limit: None,
+                });
+            }
+        }
     }
 
-    if let Some(review) = payload
-        .get("code_review_rate_limit")
-        .and_then(|v| v.get("primary_window"))
-        .filter(|v| v.is_object())
-        && let Some(mut window) = parse_window(review, "code_review", "Code review")
-    {
-        window.label = format!("Code review ({})", window.label);
-        snapshot.windows.push(window);
-    }
-
-    if let Some(credits) = payload.get("credits").filter(|v| v.is_object()) {
-        let unlimited = credits
-            .get("unlimited")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if unlimited {
-            push_detail(&mut snapshot.details, "Credits", "Unlimited".to_string());
-        } else if let Some(balance) = value_as_f64(credits.get("balance")) {
-            snapshot.balances.push(AgentQuotaBalance {
-                label: "Credits".to_string(),
-                currency: "USD".to_string(),
-                total: balance,
-                granted: None,
-                topped_up: None,
-                used: None,
-                limit: None,
-            });
+    // Surface extra model-specific limit buckets (e.g. code review) when distinct.
+    if let Some(by_id) = result.get("rateLimitsByLimitId").and_then(Value::as_object) {
+        for (limit_id, bucket) in by_id {
+            if limit_id.eq_ignore_ascii_case("codex") || !bucket.is_object() {
+                continue;
+            }
+            let prefix =
+                non_empty_str(bucket.get("limitName")).unwrap_or_else(|| title_case_plan(limit_id));
+            if let Some(primary) = bucket.get("primary").filter(|v| v.is_object())
+                && let Some(mut window) =
+                    parse_window(primary, &format!("{limit_id}_primary"), "Primary")
+            {
+                window.label = format!("{prefix} · {}", window.label);
+                snapshot.windows.push(window);
+            }
         }
     }
 }
@@ -756,7 +1033,8 @@ fn parse_codex_session_rate_limits(rl: &Value, snapshot: &mut AgentSubscriptionQ
 async fn collect_gemini(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
     let gemini_dir = home.join(".gemini");
     let accounts = read_json_file(&gemini_dir.join("google_accounts.json"));
-    let oauth_creds = read_json_file(&gemini_dir.join("oauth_creds.json"));
+    let oauth_creds_path = gemini_dir.join("oauth_creds.json");
+    let oauth_creds = read_json_file(&oauth_creds_path);
     let settings = read_json_file(&gemini_dir.join("settings.json"));
 
     let mut snapshot = empty_snapshot(
@@ -780,13 +1058,10 @@ async fn collect_gemini(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
             .and_then(|v| v.get("model"))
             .and_then(|m| m.get("name").or(Some(m))),
     ) {
-        push_detail(&mut snapshot.details, "Default model", model);
+        push_detail_str(&mut snapshot.details, "Default model", model);
     }
 
-    let has_oauth = non_empty_str(oauth_creds.as_ref().and_then(|v| v.get("access_token")))
-        .is_some()
-        || non_empty_str(oauth_creds.as_ref().and_then(|v| v.get("refresh_token"))).is_some()
-        || snapshot.account_label.is_some();
+    let has_oauth = oauth_creds_path.is_file() || snapshot.account_label.is_some();
 
     if has_oauth {
         snapshot.status = AgentQuotaStatus::LocalOnly;
@@ -1095,177 +1370,100 @@ async fn collect_copilot(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQu
         "local_state",
         None,
     );
-    let (token, user_hint) = discover_github_copilot_token(home);
-    snapshot.account_label = user_hint;
 
-    let Some(token) = token else {
-        return snapshot;
-    };
-    snapshot.auth_mode = Some("GitHub OAuth".to_string());
-
-    if let Some(client) = build_http_client()
-        && let Ok(resp) = client
-            .get("https://api.github.com/copilot_internal/user")
-            .header("Authorization", format!("token {token}"))
-            .header("Accept", "application/json")
-            .header("Editor-Version", "Vibex/0.1")
-            .send()
-            .await
-        && resp.status().is_success()
-        && let Ok(payload) = resp.json::<Value>().await
+    // 1. Prefer official `gh auth status` CLI output rather than extracting
+    //    OAuth tokens or calling undocumented internal GitHub endpoints.
+    let mut gh_logged_in = false;
+    if let Some((success, stdout, stderr)) =
+        run_cli_capture_output("gh", &["auth", "status"], CLI_TIMEOUT).await
     {
-        parse_copilot_user_payload(&payload, &mut snapshot);
-        snapshot.status = AgentQuotaStatus::Available;
-        snapshot.source = "oauth_api".to_string();
-        return snapshot;
+        let combined = format!("{stdout}\n{stderr}");
+        if let Some((user, ok)) = parse_gh_auth_status_user(&combined) {
+            snapshot.account_label = Some(user);
+            gh_logged_in = ok || success;
+            if gh_logged_in {
+                snapshot.source = "cli".to_string();
+            }
+        }
     }
 
-    snapshot.status = AgentQuotaStatus::LocalOnly;
-    snapshot.note =
-        Some("GitHub credentials detected; Copilot quota endpoint did not respond".to_string());
+    // 2. Supplement non-secret username from local Copilot / gh config files
+    //    without reading or transmitting any OAuth token values.
+    let local_user = discover_github_copilot_local_user(home);
+    if snapshot.account_label.is_none() {
+        snapshot.account_label = local_user.clone();
+    }
+
+    let has_env_token = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+        .into_iter()
+        .any(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+
+    if gh_logged_in || local_user.is_some() || has_env_token {
+        snapshot.status = AgentQuotaStatus::LocalOnly;
+        snapshot.auth_mode = Some(if has_env_token && !gh_logged_in && local_user.is_none() {
+            "GitHub Token".to_string()
+        } else {
+            "GitHub OAuth".to_string()
+        });
+        snapshot.note = Some(
+            "Signed in to GitHub; check remaining Copilot allowance via /usage or /statusline in Copilot CLI"
+                .to_string(),
+        );
+    }
+
     snapshot
 }
 
-fn discover_github_copilot_token(home: &Path) -> (Option<String>, Option<String>) {
-    // 1. ~/.config/github-copilot/apps.json or hosts.json
+fn parse_gh_auth_status_user(output: &str) -> Option<(String, bool)> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find("account ") {
+            let after = trimmed[pos + "account ".len()..].trim();
+            let user = after
+                .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let is_logged_in =
+                lower.contains("logged in to") && !lower.contains("failed to log in");
+            return Some((user.to_string(), is_logged_in));
+        }
+    }
+    None
+}
+
+fn discover_github_copilot_local_user(home: &Path) -> Option<String> {
     for file in [
         home.join(".config/github-copilot/apps.json"),
         home.join(".config/github-copilot/hosts.json"),
     ] {
         if let Some(Value::Object(map)) = read_json_file(&file) {
             for (_, entry) in map {
-                if let Some(token) = non_empty_str(entry.get("oauth_token")) {
-                    let user = non_empty_str(entry.get("user"));
-                    return (Some(token), user);
+                if let Some(user) = non_empty_str(entry.get("user")) {
+                    return Some(user);
                 }
             }
         }
     }
 
-    // 2. ~/.config/gh/hosts.yml
     if let Some(content) = read_text_file(&home.join(".config/gh/hosts.yml")) {
-        let mut token = None;
-        let mut user = None;
         for line in content.lines() {
             let trimmed = line.trim();
-            if let Some(val) = trimmed.strip_prefix("oauth_token:") {
+            if let Some(val) = trimmed.strip_prefix("user:") {
                 let clean = val.trim().trim_matches('"').trim_matches('\'');
                 if !clean.is_empty() {
-                    token = Some(clean.to_string());
-                }
-            } else if let Some(val) = trimmed.strip_prefix("user:") {
-                let clean = val.trim().trim_matches('"').trim_matches('\'');
-                if !clean.is_empty() {
-                    user = Some(clean.to_string());
+                    return Some(clean.to_string());
                 }
             }
         }
-        if token.is_some() {
-            return (token, user);
-        }
     }
 
-    // 3. Environment variable fallback
-    for var in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return (Some(trimmed.to_string()), None);
-            }
-        }
-    }
-
-    (None, None)
-}
-
-fn parse_copilot_user_payload(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
-    if let Some(plan) = non_empty_str(payload.get("copilot_plan")) {
-        snapshot.plan_label = Some(format!("Copilot {}", title_case_plan(&plan)));
-    } else if let Some(sku) = non_empty_str(payload.get("access_type_sku")) {
-        snapshot.plan_label = Some(title_case_plan(&sku));
-    }
-
-    if snapshot.account_label.is_none() {
-        snapshot.account_label = non_empty_str(payload.get("login"));
-    }
-
-    let reset_ms = parse_timestamp_ms(
-        payload
-            .get("quota_reset_date_utc")
-            .or_else(|| payload.get("quota_reset_date")),
-    );
-
-    if let Some(snapshots) = payload.get("quota_snapshots").and_then(Value::as_object) {
-        let specs = [
-            ("premium_interactions", "Premium requests"),
-            ("chat", "Chat"),
-            ("completions", "Completions"),
-        ];
-        for (key, label) in specs {
-            let Some(entry) = snapshots.get(key).filter(|v| v.is_object()) else {
-                continue;
-            };
-            let unlimited = entry
-                .get("unlimited")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let entitlement = value_as_f64(entry.get("entitlement"));
-            let remaining = value_as_f64(entry.get("remaining"));
-            let pct_remaining = value_as_f64(entry.get("percent_remaining"));
-            let overage = value_as_f64(entry.get("overage_count")).unwrap_or(0.0);
-
-            let used = match (entitlement, remaining) {
-                (Some(limit), Some(rem)) => Some((limit - rem).max(0.0)),
-                _ => None,
-            };
-
-            let mut window = if unlimited {
-                AgentQuotaWindow {
-                    id: key.to_string(),
-                    label: label.to_string(),
-                    kind: AgentQuotaWindowKind::BillingCycle,
-                    used_percent: Some(0.0),
-                    remaining_percent: Some(100.0),
-                    used_amount: None,
-                    limit_amount: None,
-                    remaining_amount: None,
-                    unit: Some("requests".to_string()),
-                    unlimited: true,
-                    window_seconds: None,
-                    resets_at_ms: reset_ms,
-                    detail: Some("Unlimited".to_string()),
-                }
-            } else {
-                let rem_pct = pct_remaining
-                    .or_else(|| match (remaining, entitlement) {
-                        (Some(r), Some(e)) if e > 0.0 => Some((r / e) * 100.0),
-                        _ => None,
-                    })
-                    .unwrap_or(0.0);
-                let mut w = AgentQuotaWindow::from_remaining_percent(
-                    key,
-                    label,
-                    AgentQuotaWindowKind::BillingCycle,
-                    rem_pct,
-                );
-                w.used_amount = used;
-                w.limit_amount = entitlement;
-                w.remaining_amount = remaining;
-                w.unit = Some("requests".to_string());
-                w.resets_at_ms = reset_ms;
-                if overage > 0.0 {
-                    w.detail = Some(format!("Overage: {:.0}", overage));
-                }
-                w
-            };
-            if window.detail.is_none()
-                && let (Some(rem), Some(lim)) = (window.remaining_amount, window.limit_amount)
-            {
-                window.detail = Some(format!("{:.0} / {:.0} left", rem, lim));
-            }
-            snapshot.windows.push(window);
-        }
-    }
+    None
 }
 
 // ============================================================================
@@ -1290,121 +1488,60 @@ async fn collect_cursor(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
         }
     }
 
-    if let Some(raw) = run_cli_capture("cursor-agent", &["about", "--format", "json"]).await
-        && let Ok(about) = serde_json::from_str::<Value>(&raw)
-    {
-        if let Some(email) = non_empty_str(about.get("userEmail")) {
-            snapshot.account_label = Some(email);
-        }
-        if let Some(tier) = non_empty_str(about.get("subscriptionTier")) {
-            snapshot.plan_label = Some(title_case_plan(&tier));
-        }
-        if let Some(version) = non_empty_str(about.get("cliVersion")) {
-            push_detail(&mut snapshot.details, "CLI", version);
-        }
-        snapshot.source = "cli".to_string();
-    }
-
-    // Attempt live usage-summary if local auth token is available.
-    if let Some(token) = discover_cursor_access_token(home)
-        && let Some(client) = build_http_client()
-        && let Ok(resp) = client
-            .get("https://cursor.com/api/usage-summary")
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/json")
-            .send()
-            .await
-        && resp.status().is_success()
-        && let Ok(payload) = resp.json::<Value>().await
-    {
-        parse_cursor_usage_summary(&payload, &mut snapshot);
-        snapshot.status = AgentQuotaStatus::Available;
-        snapshot.auth_mode = Some("Cursor Account".to_string());
-        snapshot.source = "oauth_api".to_string();
-        return snapshot;
-    }
-
-    if snapshot.account_label.is_some() || snapshot.plan_label.is_some() {
-        snapshot.status = AgentQuotaStatus::LocalOnly;
-        snapshot.auth_mode = Some("Cursor Account".to_string());
-        snapshot.note = Some("Signed-in account detected via Cursor CLI".to_string());
-    }
-    snapshot
-}
-
-fn discover_cursor_access_token(home: &Path) -> Option<String> {
-    if let Some(auth) = read_json_file(&home.join(".config/cursor/auth.json"))
-        && let Some(token) =
-            non_empty_str(auth.get("accessToken").or_else(|| auth.get("access_token")))
-    {
-        return Some(token);
-    }
-
-    // Check Cursor desktop state.vscdb if present.
-    let db_candidates = [
-        home.join(".config/Cursor/User/globalStorage/state.vscdb"),
-        home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb"),
-    ];
-    for db_path in db_candidates {
-        if !db_path.is_file() {
-            continue;
-        }
-        let Ok(conn) = rusqlite::Connection::open_with_flags(
-            &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else {
+    // Query official Cursor CLI (`cursor-agent` / `agent`) rather than reading
+    // editor SQLite databases or calling internal web endpoints.
+    let mut cli_authenticated = false;
+    for binary in ["cursor-agent", "agent"] {
+        let Some(raw) = run_cli_capture(binary, &["about", "--format", "json"]).await else {
             continue;
         };
-        let mut stmt = match conn
-            .prepare("SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken' LIMIT 1")
+        if let Ok(about) = serde_json::from_str::<Value>(&raw) {
+            if let Some(email) = non_empty_str(about.get("userEmail")) {
+                snapshot.account_label = Some(email);
+                cli_authenticated = true;
+            }
+            if let Some(tier) = non_empty_str(about.get("subscriptionTier")) {
+                snapshot.plan_label = Some(title_case_plan(&tier));
+                cli_authenticated = true;
+            }
+            if let Some(version) = non_empty_str(about.get("cliVersion")) {
+                push_detail(&mut snapshot.details, "CLI", version);
+            }
+            if let Some(model) = non_empty_str(about.get("model")) {
+                push_detail(&mut snapshot.details, "Default model", model);
+            }
+            snapshot.source = "cli".to_string();
+        }
+        if !cli_authenticated
+            && let Some((_, stdout, _)) =
+                run_cli_capture_output(binary, &["status", "--format", "json"], CLI_TIMEOUT).await
+            && let Ok(status_json) = serde_json::from_str::<Value>(stdout.trim())
+            && status_json
+                .get("isAuthenticated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
         {
-            Ok(stmt) => stmt,
-            Err(_) => continue,
-        };
-        if let Ok(token) = stmt.query_row([], |row| row.get::<_, String>(0)) {
-            let trimmed = token.trim().trim_matches('"');
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+            cli_authenticated = true;
+            if snapshot.account_label.is_none() {
+                snapshot.account_label = non_empty_str(
+                    status_json
+                        .get("email")
+                        .or_else(|| status_json.get("userEmail")),
+                );
             }
         }
+        break;
     }
-    None
-}
 
-fn parse_cursor_usage_summary(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
-    if let Some(plan) = non_empty_str(payload.get("membershipType")) {
-        snapshot.plan_label = Some(title_case_plan(&plan));
+    if cli_authenticated || snapshot.account_label.is_some() || snapshot.plan_label.is_some() {
+        snapshot.status = AgentQuotaStatus::LocalOnly;
+        snapshot.auth_mode = Some("Cursor Account".to_string());
+        snapshot.note = Some(
+            "Signed in via Cursor CLI; Cursor CLI does not expose a non-interactive quota command"
+                .to_string(),
+        );
     }
-    let reset_ms = parse_timestamp_ms(payload.get("billingCycleEnd"));
-    if let Some(plan_usage) = payload
-        .get("individualUsage")
-        .and_then(|v| v.get("plan"))
-        .filter(|v| v.is_object())
-    {
-        let used = value_as_f64(plan_usage.get("used"));
-        let limit = value_as_f64(plan_usage.get("limit"));
-        let pct =
-            value_as_f64(plan_usage.get("totalPercentUsed")).or_else(|| match (used, limit) {
-                (Some(u), Some(l)) if l > 0.0 => Some((u / l) * 100.0),
-                _ => None,
-            });
-        if let Some(used_pct) = pct {
-            let mut window = AgentQuotaWindow::from_used_percent(
-                "plan_cycle",
-                "Billing cycle",
-                AgentQuotaWindowKind::BillingCycle,
-                used_pct,
-            );
-            window.used_amount = used;
-            window.limit_amount = limit;
-            window.remaining_amount = match (used, limit) {
-                (Some(u), Some(l)) => Some((l - u).max(0.0)),
-                _ => None,
-            };
-            window.resets_at_ms = reset_ms;
-            snapshot.windows.push(window);
-        }
-    }
+    snapshot
 }
 
 // ============================================================================
@@ -1551,87 +1688,66 @@ async fn collect_zcode(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuot
         }
     }
 
-    if let Some(items) = cache
-        .as_ref()
-        .and_then(|v| v.get("entryStatus"))
-        .and_then(|v| v.get("items"))
-        .and_then(Value::as_array)
-    {
-        let active_plans: Vec<String> = items
-            .iter()
-            .filter_map(|item| {
-                let status = non_empty_str(item.get("status"))?;
-                if status.eq_ignore_ascii_case("active")
-                    || status.eq_ignore_ascii_case("subscribed")
-                    || item.get("active").and_then(Value::as_bool) == Some(true)
-                {
-                    non_empty_str(item.get("name").or_else(|| item.get("provider")))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !active_plans.is_empty() && snapshot.plan_label.is_none() {
-            snapshot.plan_label = Some(active_plans.join(" · "));
+    if let Some(cache_val) = cache.as_ref() {
+        if let Some(items) = cache_val
+            .get("entryStatus")
+            .and_then(|v| v.get("items"))
+            .and_then(Value::as_array)
+        {
+            let active_plans: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    let status = non_empty_str(item.get("status"))?;
+                    if status.eq_ignore_ascii_case("active")
+                        || status.eq_ignore_ascii_case("subscribed")
+                        || item.get("active").and_then(Value::as_bool) == Some(true)
+                    {
+                        non_empty_str(item.get("name").or_else(|| item.get("provider")))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !active_plans.is_empty() && snapshot.plan_label.is_none() {
+                snapshot.plan_label = Some(active_plans.join(" · "));
+            }
         }
+        // Parse any locally cached quota windows written by ZCode itself without
+        // sending extracted OAuth tokens to internal endpoints.
+        parse_zcode_local_cache_quota(cache_val, &mut snapshot);
     }
 
-    let token = non_empty_str(
-        creds
-            .as_ref()
-            .and_then(|v| v.get("oauth:bigmodel:access_token")),
-    )
-    .or_else(|| non_empty_str(creds.as_ref().and_then(|v| v.get("oauth:zai:access_token"))))
-    .or_else(|| non_empty_str(creds.as_ref().and_then(|v| v.get("zcodejwttoken"))));
+    let has_local_auth = creds.as_ref().is_some_and(|v| {
+        v.get("oauth:bigmodel:access_token").is_some()
+            || v.get("oauth:zai:access_token").is_some()
+            || v.get("zcodejwttoken").is_some()
+    }) || snapshot.account_label.is_some()
+        || snapshot.plan_label.is_some();
 
-    let Some(token) = token else {
-        if snapshot.account_label.is_some() || snapshot.plan_label.is_some() {
-            snapshot.status = AgentQuotaStatus::LocalOnly;
-            snapshot.auth_mode = Some("OAuth".to_string());
-        }
+    if !snapshot.windows.is_empty() {
+        snapshot.status = AgentQuotaStatus::Available;
+        snapshot.auth_mode = Some("Coding Plan OAuth".to_string());
+        snapshot.source = "local_cache".to_string();
+        snapshot.note = Some("From local ZCode coding-plan cache".to_string());
         return snapshot;
-    };
-
-    snapshot.auth_mode = Some("Coding Plan OAuth".to_string());
-
-    let endpoint = if active_provider
-        .as_deref()
-        .is_some_and(|p| p.eq_ignore_ascii_case("zai"))
-    {
-        "https://api.z.ai/api/monitor/usage/quota/limit"
-    } else {
-        "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
-    };
-
-    if let Some(client) = build_http_client()
-        && let Ok(resp) = client
-            .get(endpoint)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/json")
-            .send()
-            .await
-        && resp.status().is_success()
-        && let Ok(payload) = resp.json::<Value>().await
-    {
-        parse_zcode_quota_payload(&payload, &mut snapshot);
-        if !snapshot.windows.is_empty() {
-            snapshot.status = AgentQuotaStatus::Available;
-            snapshot.source = "oauth_api".to_string();
-            return snapshot;
-        }
     }
 
-    snapshot.status = AgentQuotaStatus::LocalOnly;
-    snapshot.note = Some(
-        "ZCode account found locally; Coding Plan quota endpoint did not return windows"
-            .to_string(),
-    );
+    if has_local_auth {
+        snapshot.status = AgentQuotaStatus::LocalOnly;
+        snapshot.auth_mode = Some("Coding Plan OAuth".to_string());
+        snapshot.note = Some(
+            "Signed in locally; ZCode CLI does not expose a non-interactive quota command"
+                .to_string(),
+        );
+    }
     snapshot
 }
 
-fn parse_zcode_quota_payload(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
+fn parse_zcode_local_cache_quota(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
     let data = payload.get("data").unwrap_or(payload);
-    if let Some(level) = non_empty_str(data.get("level").or_else(|| data.get("planName"))) {
+    if snapshot.plan_label.is_none()
+        && let Some(level) = non_empty_str(data.get("level").or_else(|| data.get("planName")))
+    {
         snapshot.plan_label = Some(title_case_plan(&level));
     }
     let Some(limits) = data.get("limits").and_then(Value::as_array) else {
@@ -1682,7 +1798,8 @@ async fn collect_kimi(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota
         .or_else(|| std::env::var_os("KIMI_HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".kimi"));
-    let creds = read_json_file(&kimi_home.join("credentials/kimi-code.json"));
+    let creds_path = kimi_home.join("credentials/kimi-code.json");
+    let creds = read_json_file(&creds_path);
 
     let mut snapshot = empty_snapshot(
         agent_id,
@@ -1690,108 +1807,42 @@ async fn collect_kimi(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota
         "local_state",
         None,
     );
-    let Some(token) = non_empty_str(creds.as_ref().and_then(|v| v.get("access_token"))) else {
-        if std::env::var("MOONSHOT_API_KEY")
-            .or_else(|_| std::env::var("KIMI_API_KEY"))
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            snapshot.status = AgentQuotaStatus::ApiKeyOnly;
-            snapshot.auth_mode = Some("API Key".to_string());
-            snapshot.note = Some("Configured with an API key".to_string());
-        }
-        return snapshot;
-    };
 
-    snapshot.auth_mode = Some("Kimi OAuth".to_string());
-    if let Some(client) = build_http_client()
-        && let Ok(resp) = client
-            .get("https://api.kimi.com/coding/v1/usages")
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/json")
-            .send()
-            .await
-        && resp.status().is_success()
-        && let Ok(payload) = resp.json::<Value>().await
-    {
-        parse_kimi_usage_payload(&payload, &mut snapshot);
-        snapshot.status = AgentQuotaStatus::Available;
-        snapshot.source = "oauth_api".to_string();
+    if let Some(creds_val) = creds.as_ref() {
+        snapshot.account_label = non_empty_str(
+            creds_val
+                .get("email")
+                .or_else(|| creds_val.get("username"))
+                .or_else(|| creds_val.get("user").and_then(|u| u.get("email"))),
+        );
+        if let Some(plan) = non_empty_str(creds_val.get("plan").or_else(|| creds_val.get("tier"))) {
+            snapshot.plan_label = Some(title_case_plan(&plan));
+        }
+    }
+
+    let has_oauth = creds_path.is_file()
+        && creds
+            .as_ref()
+            .is_some_and(|v| v.get("access_token").is_some() || v.get("refresh_token").is_some());
+
+    if has_oauth {
+        snapshot.status = AgentQuotaStatus::LocalOnly;
+        snapshot.auth_mode = Some("Kimi OAuth".to_string());
+        snapshot.note =
+            Some("Signed in via Kimi CLI; check live quota via /usage inside Kimi CLI".to_string());
         return snapshot;
     }
 
-    snapshot.status = AgentQuotaStatus::LocalOnly;
-    snapshot.note = Some("Kimi OAuth credentials found; usage API did not respond".to_string());
+    if std::env::var("MOONSHOT_API_KEY")
+        .or_else(|_| std::env::var("KIMI_API_KEY"))
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+        snapshot.note = Some("Configured with an API key".to_string());
+    }
     snapshot
-}
-
-fn parse_kimi_usage_payload(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
-    if let Some(user) = payload.get("user") {
-        snapshot.account_label = non_empty_str(user.get("email").or_else(|| user.get("name")));
-        if let Some(level) = non_empty_str(user.get("membership").and_then(|m| m.get("level"))) {
-            let clean = level.strip_prefix("LEVEL_").unwrap_or(&level);
-            snapshot.plan_label = Some(title_case_plan(clean));
-        }
-    }
-
-    let parse_bucket = |obj: &Value,
-                        id: &str,
-                        label: String,
-                        kind: AgentQuotaWindowKind|
-     -> Option<AgentQuotaWindow> {
-        let limit = value_as_f64(obj.get("limit"))?;
-        let used = value_as_f64(obj.get("used"));
-        let remaining = value_as_f64(obj.get("remaining"));
-        let used_val = used.or_else(|| remaining.map(|r| (limit - r).max(0.0)))?;
-        let rem_val = remaining.unwrap_or_else(|| (limit - used_val).max(0.0));
-        let used_pct = if limit > 0.0 {
-            (used_val / limit) * 100.0
-        } else {
-            0.0
-        };
-        let mut window = AgentQuotaWindow::from_used_percent(id, label, kind, used_pct);
-        window.used_amount = Some(used_val);
-        window.limit_amount = Some(limit);
-        window.remaining_amount = Some(rem_val);
-        window.resets_at_ms = parse_timestamp_ms(obj.get("resetTime"));
-        Some(window)
-    };
-
-    if let Some(usage) = payload.get("usage").filter(|v| v.is_object())
-        && let Some(window) = parse_bucket(
-            usage,
-            "kimi_overall",
-            "Overall allowance".to_string(),
-            AgentQuotaWindowKind::BillingCycle,
-        )
-    {
-        snapshot.windows.push(window);
-    }
-
-    if let Some(limits) = payload.get("limits").and_then(Value::as_array) {
-        for (idx, item) in limits.iter().enumerate() {
-            let detail = item.get("detail").unwrap_or(item);
-            let window_obj = item.get("window");
-            let duration = window_obj
-                .and_then(|w| w.get("duration"))
-                .and_then(Value::as_u64);
-            let unit = non_empty_str(window_obj.and_then(|w| w.get("timeUnit")));
-            let label = match (duration, unit.as_deref()) {
-                (Some(d), Some(u)) if u.contains("HOUR") => format!("{d}h window"),
-                (Some(d), Some(u)) if u.contains("MINUTE") => format!("{d}m window"),
-                (Some(d), Some(u)) if u.contains("DAY") => format!("{d}d window"),
-                _ => format!("Rolling window {}", idx + 1),
-            };
-            if let Some(window) = parse_bucket(
-                detail,
-                &format!("kimi_limit_{idx}"),
-                label,
-                AgentQuotaWindowKind::RollingWindow,
-            ) {
-                snapshot.windows.push(window);
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -2028,47 +2079,26 @@ async fn collect_cline(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuot
         }
     }
 
-    let cline_account_token = secrets.as_ref().and_then(|s| {
-        non_empty_str(
-            s.get("clineAccountId")
-                .or_else(|| s.get("cline:clineAccountId"))
-                .or_else(|| s.get("clineApiKey")),
-        )
-    });
+    let has_cline_account = secrets
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|s| {
+            ["clineAccountId", "cline:clineAccountId", "clineApiKey"]
+                .iter()
+                .any(|k| {
+                    s.get(*k)
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.trim().is_empty())
+                })
+        });
 
-    if let Some(token) = cline_account_token {
+    if has_cline_account {
         snapshot.auth_mode = Some("Cline Account".to_string());
-        if let Some(client) = build_http_client()
-            && let Ok(resp) = client
-                .get("https://api.cline.bot/api/v1/users/me")
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Accept", "application/json")
-                .send()
-                .await
-            && resp.status().is_success()
-            && let Ok(payload) = resp.json::<Value>().await
-        {
-            let data = payload.get("data").unwrap_or(&payload);
-            snapshot.account_label =
-                non_empty_str(data.get("email").or_else(|| data.get("displayName")));
-            if let Some(balance) = value_as_f64(data.get("balance").or_else(|| data.get("credits")))
-            {
-                snapshot.balances.push(AgentQuotaBalance {
-                    label: "Cline Credits".to_string(),
-                    currency: "USD".to_string(),
-                    total: balance,
-                    granted: None,
-                    topped_up: None,
-                    used: None,
-                    limit: None,
-                });
-                snapshot.status = AgentQuotaStatus::Available;
-                snapshot.source = "oauth_api".to_string();
-                return snapshot;
-            }
-        }
         snapshot.status = AgentQuotaStatus::LocalOnly;
-        snapshot.note = Some("Cline account credentials detected locally".to_string());
+        snapshot.note = Some(
+            "Signed in locally; check live credit balance via /account inside Cline CLI"
+                .to_string(),
+        );
         return snapshot;
     }
 
@@ -2391,32 +2421,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_claude_oauth_usage_windows_and_extra_usage() {
+    fn parses_claude_statusline_rate_limits_and_extra_usage() {
         let payload = serde_json::json!({
-            "five_hour": {
-                "utilization": 24.5,
-                "resets_at": "2026-11-29T18:00:00Z"
-            },
-            "seven_day": {
-                "utilization": 61.0,
-                "resets_at": "2026-12-03T00:00:00Z"
-            },
-            "seven_day_sonnet": {
-                "utilization": 12.0,
-                "resets_at": "2026-12-03T00:00:00Z"
-            },
-            "extra_usage": {
-                "is_enabled": true,
-                "monthly_limit": 5000,
-                "used_credits": 1250,
-                "utilization": 25.0,
-                "currency": "USD"
+            "rate_limits": {
+                "five_hour": {
+                    "used_percentage": 24.5,
+                    "resets_at": "2026-11-29T18:00:00Z"
+                },
+                "seven_day": {
+                    "used_percentage": 61.0,
+                    "resets_at": "2026-12-03T00:00:00Z"
+                },
+                "seven_day_sonnet": {
+                    "utilization": 12.0,
+                    "resets_at": "2026-12-03T00:00:00Z"
+                },
+                "extra_usage": {
+                    "is_enabled": true,
+                    "monthly_limit": 5000,
+                    "used_credits": 1250,
+                    "utilization": 25.0,
+                    "currency": "USD"
+                }
             }
         });
         let agent_id = AgentId::parse("claude").unwrap();
-        let mut snapshot =
-            empty_snapshot(&agent_id, AgentQuotaStatus::Available, "oauth_api", None);
-        parse_claude_usage_payload(&payload, &mut snapshot);
+        let mut snapshot = empty_snapshot(
+            &agent_id,
+            AgentQuotaStatus::Available,
+            "local_statusline",
+            None,
+        );
+        parse_claude_rate_limits_payload(&payload, &mut snapshot);
 
         assert_eq!(snapshot.windows.len(), 4);
         assert_eq!(snapshot.windows[0].label, "5h window");
@@ -2431,36 +2467,65 @@ mod tests {
     }
 
     #[test]
-    fn parses_codex_wham_payload_and_credits() {
-        let payload = serde_json::json!({
-            "plan_type": "pro",
-            "rate_limit": {
-                "primary_window": {
-                    "used_percent": 15.0,
-                    "limit_window_seconds": 18000,
-                    "reset_at": 1795970000
+    fn parses_codex_app_server_account_and_rate_limits() {
+        let account_result = serde_json::json!({
+            "account": {
+                "type": "chatgpt",
+                "email": "dev@example.com",
+                "planType": "pro",
+                "workspaceName": "Acme"
+            }
+        });
+        let rate_limits_result = serde_json::json!({
+            "rateLimits": {
+                "planType": "pro",
+                "primary": {
+                    "usedPercent": 15.0,
+                    "windowDurationMins": 300,
+                    "resetsAt": 1795970000
                 },
-                "secondary_window": {
-                    "used_percent": 42.0,
-                    "limit_window_seconds": 604800,
-                    "reset_at": 1796500000
+                "secondary": {
+                    "usedPercent": 42.0,
+                    "windowDurationMins": 10080,
+                    "resetsAt": 1796500000
+                },
+                "credits": {
+                    "hasCredits": true,
+                    "unlimited": false,
+                    "balance": "19.50"
                 }
             },
-            "credits": {
-                "has_credits": true,
-                "unlimited": false,
-                "balance": "19.50"
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": { "usedPercent": 15.0, "windowDurationMins": 300 }
+                },
+                "code_review": {
+                    "limitName": "Code Review",
+                    "primary": { "usedPercent": 30.0, "windowDurationMins": 10080 }
+                }
             }
         });
         let agent_id = AgentId::parse("codex").unwrap();
-        let mut snapshot =
-            empty_snapshot(&agent_id, AgentQuotaStatus::Available, "oauth_api", None);
-        parse_codex_wham_payload(&payload, &mut snapshot);
+        let mut snapshot = empty_snapshot(
+            &agent_id,
+            AgentQuotaStatus::Unauthenticated,
+            "local_state",
+            None,
+        );
+        assert!(parse_codex_app_server_account(
+            &account_result,
+            &mut snapshot
+        ));
+        parse_codex_app_server_rate_limits(&rate_limits_result, &mut snapshot);
 
+        assert_eq!(snapshot.account_label.as_deref(), Some("dev@example.com"));
         assert_eq!(snapshot.plan_label.as_deref(), Some("Pro"));
-        assert_eq!(snapshot.windows.len(), 2);
+        assert_eq!(snapshot.windows.len(), 3);
         assert_eq!(snapshot.windows[0].label, "5h window");
+        assert_eq!(snapshot.windows[0].effective_used_percent(), Some(15.0));
         assert_eq!(snapshot.windows[1].label, "7d window");
+        assert_eq!(snapshot.windows[1].effective_used_percent(), Some(42.0));
+        assert_eq!(snapshot.windows[2].label, "Code Review · 7d window");
         assert_eq!(snapshot.balances.len(), 1);
         assert!((snapshot.balances[0].total - 19.5).abs() < 0.01);
     }
@@ -2552,39 +2617,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_copilot_internal_user_quota_snapshots() {
-        let payload = serde_json::json!({
-            "copilot_plan": "pro",
-            "quota_reset_date_utc": "2026-12-01T00:00:00Z",
-            "quota_snapshots": {
-                "premium_interactions": {
-                    "entitlement": 300,
-                    "remaining": 210,
-                    "percent_remaining": 70.0,
-                    "unlimited": false,
-                    "overage_count": 0
-                },
-                "chat": {
-                    "unlimited": true
-                }
-            }
-        });
-        let agent_id = AgentId::parse("copilot").unwrap();
-        let mut snapshot =
-            empty_snapshot(&agent_id, AgentQuotaStatus::Available, "oauth_api", None);
-        parse_copilot_user_payload(&payload, &mut snapshot);
-
-        assert_eq!(snapshot.plan_label.as_deref(), Some("Copilot Pro"));
-        assert_eq!(snapshot.windows.len(), 2);
+    fn parses_gh_auth_status_accounts() {
+        let logged_in = "github.com\n  ✓ Logged in to github.com account octocat (keyring)\n";
         assert_eq!(
-            snapshot.windows[0].effective_remaining_percent(),
-            Some(70.0)
+            parse_gh_auth_status_user(logged_in),
+            Some(("octocat".to_string(), true))
         );
-        assert!(snapshot.windows[1].unlimited);
+
+        let expired = "github.com\n  X Failed to log in to github.com account octocat (default)\n";
+        assert_eq!(
+            parse_gh_auth_status_user(expired),
+            Some(("octocat".to_string(), false))
+        );
     }
 
     #[test]
-    fn parses_zcode_and_kimi_and_deepseek_and_hermes_payloads() {
+    fn parses_zcode_local_cache_and_deepseek_and_hermes_payloads() {
         let zcode_payload = serde_json::json!({
             "data": {
                 "level": "coding_pro",
@@ -2602,31 +2650,13 @@ mod tests {
         let mut zcode = empty_snapshot(
             &AgentId::parse("zcode").unwrap(),
             AgentQuotaStatus::Available,
-            "oauth_api",
+            "local_cache",
             None,
         );
-        parse_zcode_quota_payload(&zcode_payload, &mut zcode);
+        parse_zcode_local_cache_quota(&zcode_payload, &mut zcode);
         assert_eq!(zcode.windows.len(), 1);
         assert_eq!(zcode.windows[0].label, "5h token window");
         assert_eq!(zcode.windows[0].effective_used_percent(), Some(38.0));
-
-        let kimi_payload = serde_json::json!({
-            "user": { "email": "dev@example.com", "membership": { "level": "LEVEL_MODERATO" } },
-            "usage": { "limit": "100", "used": "22", "remaining": "78", "resetTime": "2026-12-01T00:00:00Z" },
-            "limits": [
-                { "window": { "duration": 5, "timeUnit": "TIME_UNIT_HOUR" }, "detail": { "limit": "50", "used": "10", "remaining": "40" } }
-            ]
-        });
-        let mut kimi = empty_snapshot(
-            &AgentId::parse("kimi").unwrap(),
-            AgentQuotaStatus::Available,
-            "oauth_api",
-            None,
-        );
-        parse_kimi_usage_payload(&kimi_payload, &mut kimi);
-        assert_eq!(kimi.plan_label.as_deref(), Some("Moderato"));
-        assert_eq!(kimi.windows.len(), 2);
-        assert_eq!(kimi.windows[1].label, "5h window");
 
         let ds_payload = serde_json::json!({
             "is_available": true,

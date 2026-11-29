@@ -452,8 +452,8 @@ impl ModelChart {
             self.days.iter().map(|day| day.label.clone()),
             [0., plot_width],
         )
-        .padding_inner(0.3)
-        .padding_outer(0.1);
+        .padding_inner(0.28)
+        .padding_outer(0.15);
         ModelLayout {
             plot_bounds,
             plot_height,
@@ -481,7 +481,7 @@ impl Plot for ModelChart {
             band_width,
             x,
         } = self.layout(bounds);
-        let y = ScaleLinear::new(vec![0., 1.], [plot_height, 0.]);
+        let y = ScaleLinear::new(vec![0., 1.], [plot_height, VALUE_HEADROOM]);
 
         // 0–100% axis in the left gutter.
         PlotAxis::new()
@@ -502,7 +502,7 @@ impl Plot for ModelChart {
 
         // The floor grid line is the band axis itself.
         Grid::new()
-            .y(vec![0.0, plot_height / 2.0])
+            .y(vec![VALUE_HEADROOM, (plot_height + VALUE_HEADROOM) / 2.0])
             .stroke(cx.theme().chart_grid)
             .dash_array(&[px(4.), px(2.)])
             .paint(&plot_bounds, window);

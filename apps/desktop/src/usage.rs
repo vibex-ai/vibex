@@ -44,10 +44,12 @@ use crate::{
 };
 
 const USAGE_CHART_HEIGHT: f32 = 188.0;
-const USAGE_HEATMAP_CELL_SIZE: f32 = 12.0;
+const USAGE_HEATMAP_CELL_MIN_HEIGHT: f32 = 12.0;
+const USAGE_HEATMAP_CELL_MAX_HEIGHT: f32 = 20.0;
 const USAGE_HEATMAP_GAP: f32 = 3.0;
 const USAGE_HEATMAP_MIN_WIDTH: f32 = 840.0;
-const USAGE_MODEL_CHART_MIN_WIDTH: f32 = 720.0;
+const USAGE_MODEL_CHART_MIN_WIDTH: f32 = 520.0;
+const USAGE_MODEL_WINDOW_DAYS: usize = 30;
 const USAGE_SESSION_FILTER_MENU_WIDTH: f32 = 420.0;
 const USAGE_SESSION_FILTER_LABEL_MAX_WIDTH_UNITS: usize = 48;
 /// One toolbar control: the range shell's segment plus its inset on both edges.
@@ -987,6 +989,7 @@ impl UsageView {
     fn render_trend(
         &mut self,
         statistics: &AgentUsageStatistics,
+        viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let trend_view = self.trend_view;
@@ -994,9 +997,12 @@ impl UsageView {
             UsageTrendView::Bars => {
                 render_stacked_trend(statistics, self.enabled_trend_metrics.as_slice(), cx)
             }
-            UsageTrendView::Heatmap => {
-                render_usage_heatmap(statistics.annual.as_ref(), self.heatmap_metric, cx)
-            }
+            UsageTrendView::Heatmap => render_usage_heatmap(
+                statistics.annual.as_ref(),
+                self.heatmap_metric,
+                viewport_width,
+                cx,
+            ),
             UsageTrendView::Models => {
                 render_model_usage(statistics.annual.as_ref(), self.model_metric, cx)
             }
@@ -1013,9 +1019,11 @@ impl UsageView {
                 "年度用量热力图",
                 "年度用量熱力圖",
             ),
-            UsageTrendView::Models => {
-                locale::text("Daily model share", "每日模型占比", "每日模型佔比")
-            }
+            UsageTrendView::Models => locale::text(
+                "Daily model share (30d)",
+                "每日模型占比（近 30 天）",
+                "每日模型佔比（近 30 天）",
+            ),
         };
         usage_card(cx)
             .gap_3()
@@ -1986,9 +1994,9 @@ impl Render for UsageView {
                         .children(status)
                         .child(self.render_toolbar(window, cx))
                         .child(self.render_summary(&statistics.totals, viewport_width, cx))
-                        .children(subscription_quotas)
-                        .child(self.render_trend(&statistics, cx))
+                        .child(self.render_trend(&statistics, viewport_width, cx))
                         .child(self.render_insights_grid(&statistics, viewport_width, cx))
+                        .children(subscription_quotas)
                         .children(weekday_heatmap)
                         .child(self.render_dimensions(window, cx))
                         .into_any_element()
@@ -2031,7 +2039,6 @@ impl Render for UsageView {
                                     skeleton::skeleton_bar(USAGE_SUMMARY_TILE_HEIGHT, 1.0, cx)
                                 })),
                         )
-                        .children(subscription_quotas)
                         .child(
                             usage_card(cx)
                                 .gap_3()
@@ -2040,6 +2047,7 @@ impl Render for UsageView {
                                 .child(skeleton::skeleton_bar(24.0, 0.34, cx))
                                 .child(skeleton::skeleton_bar(USAGE_CHART_HEIGHT, 1.0, cx)),
                         )
+                        .children(subscription_quotas)
                         .child(
                             usage_card(cx)
                                 .overflow_hidden()
@@ -3063,9 +3071,19 @@ fn render_heatmap_legend(cx: &mut Context<UsageView>) -> AnyElement {
         .into_any_element()
 }
 
+fn heatmap_cell_height(viewport_width: f32, columns: usize) -> f32 {
+    let available_matrix_width = (viewport_width - 360.0).max(USAGE_HEATMAP_MIN_WIDTH - 36.0);
+    let total_gap = USAGE_HEATMAP_GAP * columns.saturating_sub(1) as f32;
+    let width_per_column = (available_matrix_width - total_gap) / columns.max(1) as f32;
+    width_per_column
+        .clamp(USAGE_HEATMAP_CELL_MIN_HEIGHT, USAGE_HEATMAP_CELL_MAX_HEIGHT)
+        .round()
+}
+
 fn render_usage_heatmap(
     annual: Option<&AgentUsageAnnualProjection>,
     metric: UsageHeatmapMetric,
+    viewport_width: f32,
     cx: &mut Context<UsageView>,
 ) -> AnyElement {
     let Some(annual) = annual else {
@@ -3097,11 +3115,12 @@ fn render_usage_heatmap(
     let row_count = 7;
     let start_row = heatmap_start_row(&entries);
     let columns = (start_row + entries.len()).div_ceil(row_count).max(1);
+    let cell_height = heatmap_cell_height(viewport_width, columns);
     let mut weekday_labels = v_flex().flex_none().gap(px(USAGE_HEATMAP_GAP));
     for row in 0..7 {
         weekday_labels = weekday_labels.child(
             div()
-                .h(px(USAGE_HEATMAP_CELL_SIZE))
+                .h(px(cell_height))
                 .w(px(28.0))
                 .flex()
                 .items_center()
@@ -3110,8 +3129,13 @@ fn render_usage_heatmap(
                 .child(heatmap_weekday_label(row)),
         );
     }
-    let mut month_labels = h_flex().items_start().gap(px(USAGE_HEATMAP_GAP));
+    let mut month_labels = h_flex()
+        .flex_1()
+        .min_w_0()
+        .items_start()
+        .gap(px(USAGE_HEATMAP_GAP));
     let mut previous_month = None;
+    let mut last_labeled_column: Option<usize> = None;
     for column in 0..columns {
         let entry_index = column
             .checked_mul(row_count)
@@ -3122,15 +3146,21 @@ fn render_usage_heatmap(
             .map(|date| date.month());
         let label = if month.is_some() && month != previous_month {
             previous_month = month;
-            month.map(month_label).unwrap_or_default()
+            if last_labeled_column.is_none_or(|prev| column.saturating_sub(prev) >= 3) {
+                last_labeled_column = Some(column);
+                month.map(month_label).unwrap_or_default()
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
         month_labels = month_labels.child(
             div()
-                .w(px(USAGE_HEATMAP_CELL_SIZE))
-                .h(px(14.0))
-                .flex_none()
+                .flex_1()
+                .min_w_0()
+                .h(px(16.0))
+                .whitespace_nowrap()
                 .text_size(px(10.0))
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
@@ -3140,9 +3170,13 @@ fn render_usage_heatmap(
         UsageHeatmapMetric::Tokens => "Token",
         UsageHeatmapMetric::Turns => locale::text("turns", "轮次", "輪次"),
     };
-    let mut matrix = h_flex().items_start().gap(px(USAGE_HEATMAP_GAP));
+    let mut matrix = h_flex()
+        .flex_1()
+        .min_w_0()
+        .items_start()
+        .gap(px(USAGE_HEATMAP_GAP));
     for column in 0..columns {
-        let mut week = v_flex().gap(px(USAGE_HEATMAP_GAP));
+        let mut week = v_flex().flex_1().min_w_0().gap(px(USAGE_HEATMAP_GAP));
         for row in 0..row_count {
             let slot = column * row_count + row;
             let entry_index = slot.checked_sub(start_row);
@@ -3159,8 +3193,9 @@ fn render_usage_heatmap(
                 week = week.child(
                     div()
                         .id(SharedString::from(format!("usage-heatmap-cell-{slot}")))
-                        .size(px(USAGE_HEATMAP_CELL_SIZE))
-                        .rounded(px(2.0))
+                        .w_full()
+                        .h(px(cell_height))
+                        .rounded(px(3.0))
                         .bg(heatmap_color(level, cx))
                         .when(level.is_none(), |this| {
                             this.border_1().border_color(cx.theme().border)
@@ -3168,7 +3203,7 @@ fn render_usage_heatmap(
                         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
                 );
             } else {
-                week = week.child(div().size(px(USAGE_HEATMAP_CELL_SIZE)));
+                week = week.child(div().w_full().h(px(cell_height)));
             }
         }
         matrix = matrix.child(week);
@@ -3192,10 +3227,14 @@ fn render_usage_heatmap(
                 .overflow_x_scroll()
                 .child(
                     v_flex()
+                        .w_full()
                         .min_w(px(USAGE_HEATMAP_MIN_WIDTH))
-                        .gap(px(2.0))
+                        .flex_none()
+                        .gap(px(4.0))
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
                                 .items_start()
                                 .gap_2()
                                 .child(div().w(px(28.0)).flex_none())
@@ -3260,9 +3299,38 @@ fn model_category_color(index: usize, cx: &Context<UsageView>) -> Hsla {
     theme::semantic_color(TOKENS[index.min(TOKENS.len() - 1)], cx.theme().is_dark())
 }
 
-fn ranked_model_identities(annual: &AgentUsageAnnualProjection) -> Vec<UsageModelIdentity> {
+fn recent_model_days(annual: &AgentUsageAnnualProjection) -> &[vibex_core::AgentUsageAnnualDay] {
+    let start = annual.days.len().saturating_sub(USAGE_MODEL_WINDOW_DAYS);
+    &annual.days[start..]
+}
+
+fn model_axis_tick_label(index: usize, total: usize, iso_date: &str) -> Option<SharedString> {
+    if total == 0 {
+        return None;
+    }
+    let show = if total <= 7 {
+        true
+    } else {
+        let step = (total / 6).max(1);
+        let last = total - 1;
+        index == 0
+            || index == last
+            || (index.is_multiple_of(step) && last.saturating_sub(index) >= 3)
+    };
+    if !show {
+        return None;
+    }
+    let text = NaiveDate::parse_from_str(iso_date, "%Y-%m-%d")
+        .map(|date| format!("{:02}-{:02}", date.month(), date.day()))
+        .unwrap_or_else(|_| iso_date.to_string());
+    Some(SharedString::from(text))
+}
+
+fn ranked_model_identities_for_days(
+    days: &[vibex_core::AgentUsageAnnualDay],
+) -> Vec<UsageModelIdentity> {
     let mut totals = BTreeMap::<String, (String, u64, Option<u64>)>::new();
-    for day in &annual.days {
+    for day in days {
         for model in &day.models {
             let entry = totals
                 .entry(usage_model_series_id(model))
@@ -3312,10 +3380,10 @@ fn ranked_model_identities(annual: &AgentUsageAnnualProjection) -> Vec<UsageMode
 }
 
 fn model_categories(
-    annual: &AgentUsageAnnualProjection,
+    days: &[vibex_core::AgentUsageAnnualDay],
     cx: &Context<UsageView>,
 ) -> Vec<UsageModelCategory> {
-    ranked_model_identities(annual)
+    ranked_model_identities_for_days(days)
         .into_iter()
         .enumerate()
         .map(|(index, identity)| UsageModelCategory {
@@ -3376,30 +3444,32 @@ fn render_model_usage(
             cx,
         );
     };
-    let categories = model_categories(annual, cx);
+    let recent_days = recent_model_days(annual);
+    let categories = model_categories(recent_days, cx);
+    if recent_days.is_empty() || categories.is_empty() {
+        return centered_message(
+            locale::text(
+                "No model usage in the last 30 days",
+                "最近 30 天暂无模型用量",
+                "最近 30 天暫無模型用量",
+            ),
+            cx,
+        );
+    }
     let visible_model_ids = categories
         .iter()
         .filter(|category| !category.other)
         .map(|category| category.id.clone())
         .collect::<BTreeSet<_>>();
-    let mut previous_month = None;
-    let days = annual
-        .days
+    let total_days = recent_days.len();
+    let days = recent_days
         .iter()
-        .map(|day| {
-            let month = NaiveDate::parse_from_str(&day.label, "%Y-%m-%d")
-                .ok()
-                .map(|date| date.month());
-            // Only the first day of each month carries a label, so the band
-            // axis reads as a calendar instead of a date smear.
-            let month_label = (month.is_some() && month != previous_month)
-                .then(|| SharedString::from(month.map(month_label).unwrap_or_default()));
-            if month.is_some() {
-                previous_month = month;
-            }
+        .enumerate()
+        .map(|(index, day)| {
+            let axis_label = model_axis_tick_label(index, total_days, &day.label);
             ModelChartDay::new(
                 day.label.clone(),
-                month_label,
+                axis_label,
                 categories
                     .iter()
                     .map(|category| model_day_value(day, category, metric, &visible_model_ids))
@@ -3425,7 +3495,7 @@ fn render_model_usage(
                 .child(div().text_xs().child(category.label.clone())),
         );
     }
-    // The chart owns its percentage axis, month labels, and tooltip; the card
+    // The chart owns its percentage axis, date labels, and tooltip; the card
     // only keeps the horizontal scroll and the category legend around it.
     v_flex()
         .w_full()
@@ -3438,7 +3508,9 @@ fn render_model_usage(
                 .child(
                     div()
                         .relative()
+                        .w_full()
                         .min_w(px(USAGE_MODEL_CHART_MIN_WIDTH))
+                        .flex_none()
                         .h(px(USAGE_CHART_HEIGHT))
                         .child(chart),
                 ),
@@ -4628,10 +4700,81 @@ mod tests {
             }],
         };
 
-        let categories = ranked_model_identities(&annual);
+        let categories = ranked_model_identities_for_days(recent_model_days(&annual));
         assert_eq!(categories.len(), USAGE_MODEL_LIMIT);
         assert_eq!(categories[0].id, "model-00");
         assert!(categories.last().unwrap().other);
+    }
+
+    #[test]
+    fn model_view_scopes_to_trailing_thirty_days_and_clean_date_ticks() {
+        let metric = |value| AgentUsageMetricValue {
+            value: Some(value),
+            coverage: AgentUsageMetricCoverage::Complete,
+            known_requests: 1,
+            derived_requests: 0,
+            total_requests: 1,
+        };
+        let start = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let days = (0..45)
+            .map(|offset| {
+                let date = start + chrono::Duration::days(offset as i64);
+                let model_id = if offset < 15 {
+                    "legacy-model"
+                } else {
+                    "recent-model"
+                };
+                vibex_core::AgentUsageAnnualDay {
+                    id: offset.to_string(),
+                    label: date.format("%Y-%m-%d").to_string(),
+                    start_at_ms: offset as i64,
+                    end_at_ms: offset as i64 + 1,
+                    requests: 1,
+                    total_tokens: metric(1_000),
+                    models: vec![AgentUsageDailyModelUsage {
+                        model_id: Some(model_id.to_string()),
+                        label: model_id.to_string(),
+                        requests: 1,
+                        total_tokens: metric(1_000),
+                    }],
+                }
+            })
+            .collect();
+        let annual = AgentUsageAnnualProjection {
+            effective_range: vibex_core::AgentUsageEffectiveRange {
+                start_at_ms: 0,
+                end_at_ms: 45,
+                bucket_kind: "day".to_string(),
+            },
+            days,
+        };
+
+        let recent = recent_model_days(&annual);
+        assert_eq!(recent.len(), USAGE_MODEL_WINDOW_DAYS);
+        assert_eq!(recent.first().unwrap().label, "2026-10-16");
+        assert_eq!(recent.last().unwrap().label, "2026-11-14");
+
+        let categories = ranked_model_identities_for_days(recent);
+        assert_eq!(categories.len(), 1);
+        assert_eq!(categories[0].id, "recent-model");
+
+        assert_eq!(
+            model_axis_tick_label(0, 30, "2026-10-16").as_deref(),
+            Some("10-16")
+        );
+        assert_eq!(model_axis_tick_label(1, 30, "2026-10-17"), None);
+        assert_eq!(
+            model_axis_tick_label(29, 30, "2026-11-14").as_deref(),
+            Some("11-14")
+        );
+        assert_eq!(model_axis_tick_label(28, 30, "2026-11-13"), None);
+
+        assert!(heatmap_cell_height(1920.0, 53) >= USAGE_HEATMAP_CELL_MIN_HEIGHT);
+        assert!(heatmap_cell_height(1920.0, 53) <= USAGE_HEATMAP_CELL_MAX_HEIGHT);
+        assert_eq!(
+            heatmap_cell_height(900.0, 53),
+            USAGE_HEATMAP_CELL_MIN_HEIGHT
+        );
     }
 
     #[test]
