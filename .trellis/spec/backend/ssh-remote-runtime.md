@@ -537,10 +537,13 @@ validate_reinstall(current, target, channel) -> Result<(), String>
   `development_server_artifact(...)` first and fall back to
   `release_server_artifact(...)`. A new path resolves through the same two
   helpers instead of calling `latest_verified_manifest()` directly.
-- The override is compiled out of release builds: `from_environment` is
-  `#[cfg(not(debug_assertions))] -> Ok(None)`, so a packaged desktop can only
-  follow the signed manifest. This is the whole reason the override is
-  acceptable: the trust chain documented for releases is unchanged.
+- The override is enabled for debug builds (`cfg!(debug_assertions)`) and
+  unsigned `preview` builds (compiled with `VIBEX_CHANNEL=preview` or no
+  compile-time channel running as `preview`, and no non-empty
+  `VIBEX_UPDATE_PUBLIC_KEY`). RC, Stable, and any signed release build carrying
+  `VIBEX_UPDATE_PUBLIC_KEY` compile `ALLOW_LOCAL_ARTIFACT_OVERRIDE` to `false`,
+  so `from_environment` always answers `Ok(None)` and the signed manifest stays
+  the sole authority.
 - The artifact's size and SHA-256 are computed from the file, so the host
   verifies the same digest a release artifact carries. Nothing is signed,
   because the file never leaves the developer's machine.
@@ -559,8 +562,9 @@ validate_reinstall(current, target, channel) -> Result<(), String>
 
 | Condition | Behaviour |
 | --- | --- |
-| no variable set, debug build | signed manifest, as before |
-| no variable set, release build | signed manifest; the override is compiled out |
+| no variable set, debug or unsigned preview build | signed manifest, as before |
+| variable set, debug or unsigned preview build | installs local tarball after verifying digest |
+| RC, Stable, or signed release build (`VIBEX_UPDATE_PUBLIC_KEY` embedded) | signed manifest; the override is compiled out |
 | file missing or unreadable | `ssh_dev_artifact_unreadable`, naming the variable |
 | file empty | `ssh_dev_artifact_empty` |
 | version not a safe directory name | `ssh_dev_artifact_version_invalid`, before any upload |
@@ -582,12 +586,13 @@ validate_reinstall(current, target, channel) -> Result<(), String>
 ### 6. Tests Required
 
 - `ssh_connection::dev_artifact::tests::*` — digest and size describe the bytes,
-  version precedence, a safe-name rejection, and the variable names.
+  version precedence, a safe-name rejection, the variable names, and the
+  debug/unsigned-preview vs RC/Stable/signed policy matrix.
 - `ssh_connection::upgrade::tests::a_development_reinstall_accepts_the_installed_version_but_not_an_older_one`
   — equal installs, older does not, and the channel boundary still applies.
 - `app::tests::a_development_build_resolves_the_server_artifact_before_the_manifest`
   — all three paths consult the override before the manifest, and the module
-  keeps both `cfg` arms.
+  gates the override on compile-time channel and verification key.
 
 ## Scenario: A paired runtime must reach the instance list
 

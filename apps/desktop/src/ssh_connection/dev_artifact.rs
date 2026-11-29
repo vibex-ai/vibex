@@ -1,13 +1,14 @@
-//! Debug-only local server artifact override.
+//! Debug and unsigned preview local server artifact override.
 //!
 //! Provisioning normally resolves the headless runtime through the signed
 //! release manifest, which needs `VIBEX_UPDATE_PUBLIC_KEY` embedded at compile
 //! time. Only the release workflow injects that key, so a `dev:desktop` or
-//! preview build answers every provisioning attempt with
+//! locally built `preview` desktop answers every provisioning attempt with
 //! `app_update_verification_key_unavailable` and the Remote instances feature
-//! cannot be exercised while developing it.
+//! cannot be exercised while developing or testing preview builds.
 //!
-//! A debug build therefore accepts a locally built tarball instead:
+//! A debug build or an unsigned preview build therefore accepts a locally built
+//! tarball instead:
 //!
 //! ```text
 //! VIBEX_DEV_SERVER_ARTIFACT=target/dev-server-artifacts/vibex-server-0.1.9-linux-x86_64.tar.gz
@@ -19,9 +20,9 @@
 //! the file, which is what the installer verifies; there is no signature to
 //! check because the artifact never left this machine.
 //!
-//! This module is compiled out of release builds: `from_environment` always
-//! answers `None` there, so a packaged desktop can only ever follow the signed
-//! manifest.
+//! RC, Stable, and any signed build carrying `VIBEX_UPDATE_PUBLIC_KEY` compile
+//! this override out: `from_environment` always answers `None` there, so a
+//! signed or official release desktop can only ever follow the signed manifest.
 
 use std::fs;
 use std::path::Path;
@@ -38,8 +39,86 @@ pub const VERSION_ENV: &str = "VIBEX_DEV_SERVER_VERSION";
 /// The WSL-only spelling this hook shipped with, kept working.
 const LEGACY_ARTIFACT_ENV: &str = "VIBEX_WSL_E2E_ARTIFACT";
 const LEGACY_VERSION_ENV: &str = "VIBEX_WSL_E2E_VERSION";
+const CHANNEL_ENV: &str = "VIBEX_CHANNEL";
 const TARBALL_PREFIX: &str = "vibex-server-";
 const MAX_VERSION_CHARS: usize = 64;
+
+const fn eq_ignore_ascii_case(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if !left[index].eq_ignore_ascii_case(&right[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn has_verification_key(update_public_key: Option<&str>) -> bool {
+    match update_public_key {
+        Some(key) => !key.trim_ascii().is_empty(),
+        None => false,
+    }
+}
+
+/// Whether a build with these compile-time parameters may accept a local
+/// server tarball override.
+///
+/// Debug builds always allow it, and unsigned preview builds (packaged with
+/// `VIBEX_CHANNEL=preview` or unpackaged local `--release` builds without an
+/// embedded verification key) allow it too. RC, Stable, and any signed release
+/// carrying `VIBEX_UPDATE_PUBLIC_KEY` compile the override out so the signed
+/// manifest remains the only authority.
+const fn allows_compile_time_override(
+    debug_assertions: bool,
+    packaged_channel: Option<&str>,
+    update_public_key: Option<&str>,
+) -> bool {
+    if debug_assertions {
+        return true;
+    }
+    if has_verification_key(update_public_key) {
+        return false;
+    }
+    match packaged_channel {
+        None => true,
+        Some(channel) => eq_ignore_ascii_case(channel.trim_ascii(), "preview"),
+    }
+}
+
+const ALLOW_LOCAL_ARTIFACT_OVERRIDE: bool = allows_compile_time_override(
+    cfg!(debug_assertions),
+    option_env!("VIBEX_CHANNEL"),
+    option_env!("VIBEX_UPDATE_PUBLIC_KEY"),
+);
+
+/// Full policy check including the runtime `VIBEX_CHANNEL` variable when an
+/// unpackaged `--release` binary was built without a compile-time channel.
+fn allows_override(
+    debug_assertions: bool,
+    packaged_channel: Option<&str>,
+    runtime_channel: Option<&str>,
+    update_public_key: Option<&str>,
+) -> bool {
+    if !allows_compile_time_override(debug_assertions, packaged_channel, update_public_key) {
+        return false;
+    }
+    if debug_assertions || packaged_channel.is_some() {
+        return true;
+    }
+    match runtime_channel
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => true,
+        Some(channel) => channel.eq_ignore_ascii_case("preview"),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevArtifactError {
@@ -64,15 +143,28 @@ impl std::fmt::Display for DevArtifactError {
 
 impl std::error::Error for DevArtifactError {}
 
-/// The artifact a development build should install, when one was requested.
+/// The artifact a debug or unsigned preview build should install, when one was
+/// requested.
 ///
 /// `fallback_version` is the desktop's own version, used when neither the
-/// environment nor the file name names one.
-#[cfg(debug_assertions)]
+/// environment nor the file name names one. RC, Stable, and signed builds
+/// carrying `VIBEX_UPDATE_PUBLIC_KEY` never read the override and always
+/// answer `Ok(None)`.
 pub fn from_environment(
     arch: RemoteArch,
     fallback_version: &str,
 ) -> Result<Option<LocalArtifact>, DevArtifactError> {
+    if !ALLOW_LOCAL_ARTIFACT_OVERRIDE {
+        return Ok(None);
+    }
+    if !allows_override(
+        cfg!(debug_assertions),
+        option_env!("VIBEX_CHANNEL"),
+        environment_value(CHANNEL_ENV).as_deref(),
+        option_env!("VIBEX_UPDATE_PUBLIC_KEY"),
+    ) {
+        return Ok(None);
+    }
     resolve(
         environment_value(ARTIFACT_ENV),
         environment_value(VERSION_ENV),
@@ -88,7 +180,6 @@ pub fn from_environment(
 /// Split out so "no variable set means the signed manifest" and the legacy
 /// alias are both testable: a test that set process environment variables would
 /// race every other test in this binary.
-#[cfg(debug_assertions)]
 fn resolve(
     artifact: Option<String>,
     version: Option<String>,
@@ -102,16 +193,6 @@ fn resolve(
     };
     let version = version.or(legacy_version);
     from_path(Path::new(&path), version.as_deref(), fallback_version, arch).map(Some)
-}
-
-/// Release builds never read the override: the signed manifest is the only
-/// authority for what a packaged desktop installs.
-#[cfg(not(debug_assertions))]
-pub fn from_environment(
-    _arch: RemoteArch,
-    _fallback_version: &str,
-) -> Result<Option<LocalArtifact>, DevArtifactError> {
-    Ok(None)
 }
 
 /// Builds a [`LocalArtifact`] from a file on disk, computing its digest.
@@ -383,5 +464,69 @@ mod tests {
 
         assert_eq!(resolved.path, documented);
         assert_eq!(resolved.version, "0.2.0");
+    }
+
+    #[test]
+    fn debug_and_unsigned_preview_builds_allow_the_local_override() {
+        assert!(allows_compile_time_override(true, None, None));
+        assert!(allows_compile_time_override(
+            true,
+            Some("stable"),
+            Some("key")
+        ));
+        assert!(allows_compile_time_override(false, Some("preview"), None));
+        assert!(allows_compile_time_override(false, Some(" PREVIEW "), None));
+        assert!(allows_compile_time_override(
+            false,
+            Some("preview"),
+            Some("  ")
+        ));
+        assert!(allows_compile_time_override(false, None, None));
+
+        assert!(allows_override(false, Some("preview"), None, None));
+        assert!(allows_override(
+            false,
+            Some("preview"),
+            Some("preview"),
+            None
+        ));
+        assert!(allows_override(false, None, None, None));
+        assert!(allows_override(false, None, Some("preview"), None));
+        assert!(allows_override(false, None, Some("  "), None));
+    }
+
+    #[test]
+    fn rc_stable_and_signed_release_builds_never_allow_the_local_override() {
+        assert!(!allows_compile_time_override(false, Some("rc"), None));
+        assert!(!allows_compile_time_override(false, Some("stable"), None));
+        assert!(!allows_compile_time_override(false, Some("RC"), None));
+        assert!(!allows_compile_time_override(false, Some("STABLE"), None));
+        assert!(!allows_compile_time_override(false, Some("nightly"), None));
+        assert!(!allows_compile_time_override(
+            false,
+            Some("preview"),
+            Some("dGVzdC1wdWJsaWMta2V5")
+        ));
+        assert!(!allows_compile_time_override(
+            false,
+            None,
+            Some("dGVzdC1wdWJsaWMta2V5")
+        ));
+
+        assert!(!allows_override(false, Some("rc"), Some("preview"), None));
+        assert!(!allows_override(
+            false,
+            Some("stable"),
+            Some("preview"),
+            None
+        ));
+        assert!(!allows_override(
+            false,
+            Some("preview"),
+            Some("preview"),
+            Some("dGVzdC1wdWJsaWMta2V5")
+        ));
+        assert!(!allows_override(false, None, Some("rc"), None));
+        assert!(!allows_override(false, None, Some("stable"), None));
     }
 }

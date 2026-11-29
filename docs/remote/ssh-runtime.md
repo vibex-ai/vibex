@@ -306,7 +306,7 @@ every add answered
 app_update_verification_key_unavailable: this Vibex build does not contain an update verification key
 ```
 
-A **debug** build therefore also accepts a locally built tarball:
+A **debug** or unsigned **preview** build therefore also accepts a locally built tarball:
 
 ```bash
 # 1. Build and package the server once, then again after each server change.
@@ -314,7 +314,7 @@ pnpm dev:server-artifact                       # debug build, host platform
 pnpm dev:server-artifact --release             # release build, faster runtime
 pnpm dev:server-artifact --target aarch64-unknown-linux-gnu
 
-# 2. Start the desktop with the artifact it just printed.
+# 2. Start the debug or preview desktop with the artifact it just printed.
 export VIBEX_DEV_SERVER_ARTIFACT="$PWD/target/dev-server-artifacts/vibex-server-0.1.9-linux-x86_64.tar.gz"
 pnpm dev:desktop
 ```
@@ -326,13 +326,17 @@ host exactly as a release artifact is.
 
 | Variable | Meaning |
 | --- | --- |
-| `VIBEX_DEV_SERVER_ARTIFACT` | Path to the tarball. Unset means "use the signed manifest", which is what a release build does. |
+| `VIBEX_DEV_SERVER_ARTIFACT` | Path to the tarball. Unset means "use the signed manifest", which is what RC, Stable, and signed release builds do. |
 | `VIBEX_DEV_SERVER_VERSION` | Version to install it as. Defaults to the version in the file name (`vibex-server-0.1.9-linux-x86_64.tar.gz` → `0.1.9`), then to this desktop's own version. |
 
 Notes:
 
-- The override is compiled out of release builds: `cargo build --release` and
-  every packaged desktop resolve artifacts only through the signed manifest.
+- The override is compiled out of RC, Stable, and any signed release build
+  carrying `VIBEX_UPDATE_PUBLIC_KEY`: those builds resolve artifacts only
+  through the signed manifest. Local unsigned `preview` builds (`pnpm
+  package:preview`, `node scripts/build-channel.mjs preview`, or `cargo build
+  -p vibex-desktop --release`) honor `VIBEX_DEV_SERVER_ARTIFACT` just like
+  `pnpm dev:desktop`.
 - The upgrade transaction accepts an **equal** version for a development
   artifact, so the loop is "rebuild the server, Update runtime" without editing
   a version by hand. A downgrade is still refused, and a release artifact keeps

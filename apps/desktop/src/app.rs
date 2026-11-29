@@ -12153,13 +12153,13 @@ struct ResolvedServerArtifact {
     development: bool,
 }
 
-/// The headless runtime artifact a development build should install, if one was
-/// pointed at with `VIBEX_DEV_SERVER_ARTIFACT`.
+/// The headless runtime artifact a debug or unsigned preview build should
+/// install, if one was pointed at with `VIBEX_DEV_SERVER_ARTIFACT`.
 ///
-/// Release builds never resolve an artifact this way: they carry no such
-/// override, and the signed release manifest is the only trust anchor a
-/// packaged desktop may use. A debug build has no update verification key at
-/// all, so without this it answers every provisioning attempt with
+/// RC, Stable, and signed release builds never resolve an artifact this way:
+/// they compile the override out so the signed release manifest stays the only
+/// trust anchor. Debug and unsigned preview builds carry no update verification
+/// key, so without this they answer every provisioning attempt with
 /// `app_update_verification_key_unavailable`.
 fn development_server_artifact(
     arch: crate::ssh_connection::environment::RemoteArch,
@@ -12185,7 +12185,7 @@ enum ReleaseArtifactStage {
 
 /// Resolves the server artifact for `arch` from the signed release manifest.
 ///
-/// This is the release path only; a debug build may take
+/// This is the release path only; a debug or unsigned preview build may take
 /// [`development_server_artifact`] instead. The caller keeps its own stage
 /// publishing so each surface — the SSH progress dialog and the WSL dialog —
 /// can word the same two steps for its own reader.
@@ -135706,16 +135706,17 @@ mod tests {
         );
     }
 
-    /// A development build may install a locally built server tarball.
+    /// A debug or unsigned preview build may install a locally built server
+    /// tarball.
     ///
     /// Every provisioning path used to go straight to the signed release
-    /// manifest, which only a release build can verify: `dev:desktop` and the
-    /// preview package carry no `VIBEX_UPDATE_PUBLIC_KEY`, so adding an SSH
-    /// host or a WSL distro answered
+    /// manifest, which only a signed release build can verify: `dev:desktop`
+    /// and a locally built preview package carry no `VIBEX_UPDATE_PUBLIC_KEY`,
+    /// so adding an SSH host or a WSL distro answered
     /// `app_update_verification_key_unavailable` and the feature could not be
-    /// exercised while developing it. Each path now asks the development
-    /// override first and falls back to the manifest, and the override is
-    /// compiled out of release builds.
+    /// exercised while developing or testing preview builds. Each path now asks
+    /// the local override first and falls back to the manifest, and RC, Stable,
+    /// and signed builds compile the override out.
     #[test]
     fn a_development_build_resolves_the_server_artifact_before_the_manifest() {
         let source = include_str!("app.rs");
@@ -135760,12 +135761,17 @@ mod tests {
             "the override reads the one module that owns the environment names"
         );
 
-        // Release builds must not be able to reach the override at all.
+        // RC, Stable, and signed release builds must compile the override out.
         let module = include_str!("ssh_connection/dev_artifact.rs");
-        assert!(module.contains("#[cfg(debug_assertions)]"));
+        assert!(module.contains("const ALLOW_LOCAL_ARTIFACT_OVERRIDE: bool"));
+        assert!(module.contains("option_env!(\"VIBEX_CHANNEL\")"));
         assert!(
-            module.contains("#[cfg(not(debug_assertions))]"),
-            "a packaged desktop has to answer None, never a local file"
+            module.contains("option_env!(\"VIBEX_UPDATE_PUBLIC_KEY\")"),
+            "a signed desktop has to answer None, never a local file"
+        );
+        assert!(
+            module.contains("if !ALLOW_LOCAL_ARTIFACT_OVERRIDE {"),
+            "RC, Stable, and signed release builds must compile the override out"
         );
         assert!(
             source.contains("release_server_artifact("),

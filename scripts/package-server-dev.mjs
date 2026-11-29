@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Package a local `vibex-server` for the development Remote-instances flow.
+// Package a local `vibex-server` for the development/preview Remote-instances flow.
 //
-// The signed release manifest is the only artifact source a release build has,
-// and it needs `VIBEX_UPDATE_PUBLIC_KEY` at compile time. A debug build has no
-// such key, so `apps/desktop` accepts a locally built tarball through
-// `VIBEX_DEV_SERVER_ARTIFACT` instead (see
-// `apps/desktop/src/ssh_connection/dev_artifact.rs`). This script builds that
-// tarball and prints the environment it wants.
+// The signed release manifest is the only artifact source RC, Stable, and
+// signed release builds have, and it needs `VIBEX_UPDATE_PUBLIC_KEY` at compile
+// time. A debug or unsigned preview build has no such key, so `apps/desktop`
+// accepts a locally built tarball through `VIBEX_DEV_SERVER_ARTIFACT` instead
+// (see `apps/desktop/src/ssh_connection/dev_artifact.rs`). This script builds
+// that tarball and prints the environment it wants.
 //
 // The output is the same shape the release ships — a gzipped tar whose only
 // top-level entry is `vibex-server` — because the remote install script and the
@@ -17,7 +17,7 @@
 //   node scripts/package-server-dev.mjs --release       # release build
 //   node scripts/package-server-dev.mjs --target aarch64-unknown-linux-gnu
 //
-// Then, in the shell that runs `pnpm dev:desktop`:
+// Then, in the shell that runs `pnpm dev:desktop` or a preview build:
 //   export VIBEX_DEV_SERVER_ARTIFACT=target/dev-server-artifacts/vibex-server-<version>-linux-<arch>.tar.gz
 
 import { execFileSync } from "node:child_process";
@@ -149,7 +149,7 @@ console.log("packaged the development server artifact:");
 console.log(`  ${tarball}`);
 console.log(`  version ${version}  ${system}/${arch}  ${statSync(tarball).size} bytes  sha256 ${sha256}`);
 console.log("");
-console.log("point the development desktop at it before `pnpm dev:desktop`:");
+console.log("point the debug or preview desktop at it before launching:");
 console.log(`  export VIBEX_DEV_SERVER_ARTIFACT=${tarball}`);
 console.log("");
-console.log("this override only exists in debug builds; a packaged desktop keeps using the signed manifest.");
+console.log("this override works in debug and unsigned preview builds; RC, Stable, and signed release builds keep using the signed manifest.");
