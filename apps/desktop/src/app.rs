@@ -6267,6 +6267,7 @@ fn map_backend_event(event: BackendEvent) -> Option<DesktopEvent> {
         BackendEvent::SessionInterrupted(session_id) => {
             Some(DesktopEvent::SessionInterrupted(session_id))
         }
+        BackendEvent::MessageSubmission(event) => Some(DesktopEvent::MessageSubmission(event)),
         BackendEvent::Runtime(event) => Some(DesktopEvent::Runtime(event)),
         BackendEvent::RuntimeSelection(event) => Some(DesktopEvent::RuntimeSelection(event)),
         BackendEvent::ModelGateway(event) => Some(DesktopEvent::ModelGateway(event)),
@@ -13185,6 +13186,11 @@ pub struct VibexWorkbench {
     /// here until the reader retries or discards it — and the next send in the
     /// same session appends beside it instead of replacing it.
     optimistic_user_messages: BTreeMap<String, Vec<OptimisticUserMessage>>,
+    /// Idempotency keys of optimistic rows hydrated from authority-level
+    /// pending submissions initiated by another client (e.g. mobile/TUI/IM),
+    /// keyed by idempotency key to session id so terminal settlement cleans up
+    /// only remote-originated projections without disturbing local retry rows.
+    remote_pending_submission_keys: BTreeMap<String, VibexSessionId>,
     startup_loading: bool,
     startup_loading_indicator_visible: bool,
     startup_loading_started_at: Instant,
@@ -14930,6 +14936,7 @@ impl VibexWorkbench {
             native_steering_supported_session_ids: BTreeSet::new(),
             native_steering_probed_generations: BTreeMap::new(),
             optimistic_user_messages: BTreeMap::new(),
+            remote_pending_submission_keys: BTreeMap::new(),
             startup_loading: true,
             startup_loading_indicator_visible: false,
             startup_loading_started_at: Instant::now(),
@@ -21213,6 +21220,7 @@ impl VibexWorkbench {
         self.pending_user_request_ids.clear();
         self.notified_timeline_sequences.clear();
         self.optimistic_user_messages.clear();
+        self.remote_pending_submission_keys.clear();
         self.turn_stall_watches.clear();
         self.session_views.clear();
         self.session_view_lru.clear();
@@ -23584,6 +23592,7 @@ impl VibexWorkbench {
             .shared_workflow
             .as_ref()
             .map(|workflow| workflow.agent.clone());
+        let local_authority = self.local_authority();
         self.agent_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let sessions = if let Some(shared_agent) = shared_agent {
@@ -23591,6 +23600,16 @@ impl VibexWorkbench {
             } else {
                 backend.agent().list_sessions(false).await?
             };
+            let pending_submissions = local_authority
+                .as_ref()
+                .and_then(|runtime| {
+                    runtime
+                        .agent()
+                        .message_submission()
+                        .list_pending_submissions()
+                        .ok()
+                })
+                .unwrap_or_default();
             let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = backend
                 .workspace()
                 .list_workspaces()
@@ -23607,7 +23626,13 @@ impl VibexWorkbench {
                 .map(|response| new_session_agent_snapshots(response.agents))
                 .unwrap_or_default();
             let profiles = backend.management().list_profiles().await?;
-            Ok::<_, vibex_backend::BackendError>((sessions, workspaces, agents, profiles))
+            Ok::<_, vibex_backend::BackendError>((
+                sessions,
+                pending_submissions,
+                workspaces,
+                agents,
+                profiles,
+            ))
         });
         self.agent_overview_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -23617,7 +23642,7 @@ impl VibexWorkbench {
                         return;
                     }
                     match outcome {
-                        Ok(Ok((sessions, workspaces, agents, profiles))) => {
+                        Ok(Ok((sessions, pending_submissions, workspaces, agents, profiles))) => {
                             if reconciles_optimistic_session_deletions {
                                 // The runtime's answer decides the optimistic
                                 // removals: a failed deletion restores its rows
@@ -23627,6 +23652,9 @@ impl VibexWorkbench {
                                 // this load must not undo.
                                 this.optimistic_session_deletion_reconciliation_pending = false;
                                 this.optimistically_removed_session_ids.clear();
+                            }
+                            for pending in pending_submissions {
+                                this.apply_remote_pending_message_submission(pending);
                             }
                             // A hidden session wins over the list: this read
                             // may have been issued before the deletion it is
@@ -32568,6 +32596,124 @@ impl VibexWorkbench {
             .find(|row| row.message_idempotency_key.as_deref() == Some(message_idempotency_key))
     }
 
+    /// Projects a pre-dispatch durable submission from another client (e.g.
+    /// mobile, TUI, IM) using the same optimistic user row, prompt-derived
+    /// title, and running posture as a locally initiated new session.
+    ///
+    /// Submissions this workbench already installed locally are skipped so
+    /// local failed-send retry/recovery state remains untouched.
+    fn apply_remote_pending_message_submission(
+        &mut self,
+        pending: vibex_core::PendingMessageSubmission,
+    ) -> bool {
+        if self
+            .optimistic_user_message_for_submission(
+                &pending.session_id,
+                &pending.message_idempotency_key,
+            )
+            .is_some()
+        {
+            return false;
+        }
+        let session_id = pending.session_id.clone();
+        let session_key = session_id.as_str().to_string();
+        let key = pending.message_idempotency_key.clone();
+        let prompt_title = session_title_from_first_message(&pending.text, &pending.attachments);
+        self.remote_pending_submission_keys
+            .insert(key.clone(), session_id.clone());
+        self.install_optimistic_user_message(OptimisticUserMessage {
+            session_id: session_id.clone(),
+            message_idempotency_key: Some(key),
+            item_id: TimelineItemId::new(),
+            after_sequence: pending.after_sequence,
+            submitted_at_ms: pending.submitted_at_ms,
+            text: pending.text,
+            attachments: pending.attachments,
+            mentions: pending.mentions,
+        });
+        let mut sidebar_changed = false;
+        if let Some(title) = prompt_title {
+            let needs_title = self.registered_session(&session_key).is_none_or(|session| {
+                session.title == agent_session_fallback_title(&session.agent_id)
+            });
+            if needs_title {
+                self.pending_new_session_titles
+                    .entry(session_key.clone())
+                    .or_insert_with(|| title.clone());
+                if let Some(session) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|session| session.id == session_id)
+                    && session.title == agent_session_fallback_title(&session.agent_id)
+                {
+                    session.title = title.clone();
+                    sidebar_changed = true;
+                }
+                if let Some(session) = self.delegated_sessions.get_mut(&session_key)
+                    && session.title == agent_session_fallback_title(&session.agent_id)
+                {
+                    session.title = title;
+                    sidebar_changed = true;
+                }
+            }
+        }
+        if !self.session_turn_pending(&session_id) {
+            self.set_session_turn_pending(&session_id, true);
+            sidebar_changed = true;
+        }
+        if sidebar_changed {
+            self.invalidate_sidebar_projection_cache();
+            self.reconcile_sidebar_state();
+            self.publish_sidebar_invalidation();
+        }
+        true
+    }
+
+    /// Retires the optimistic projection installed for a remote-originated
+    /// submission once the authority marks it terminal.
+    fn settle_remote_pending_message_submission(
+        &mut self,
+        session_id: &VibexSessionId,
+        message_idempotency_key: &str,
+        status: vibex_core::MessageSubmissionStatus,
+    ) -> bool {
+        if self
+            .remote_pending_submission_keys
+            .remove(message_idempotency_key)
+            .is_none()
+        {
+            return false;
+        }
+        let mut changed = self.discard_optimistic_user_message(session_id, message_idempotency_key);
+        let has_other_remote_pending = self
+            .remote_pending_submission_keys
+            .values()
+            .any(|id| id == session_id);
+        if !has_other_remote_pending {
+            let release_pending = match status {
+                vibex_core::MessageSubmissionStatus::Completed => self
+                    .registered_session(session_id.as_str())
+                    .cloned()
+                    .is_none_or(|session| {
+                        !self.reconcile_pending_agent_turn(&session)
+                            && !matches!(
+                                session.state,
+                                AgentSessionState::Running | AgentSessionState::NeedsInput
+                            )
+                    }),
+                _ => {
+                    self.pending_new_session_titles.remove(session_id.as_str());
+                    true
+                }
+            };
+            if release_pending && self.session_turn_pending(session_id) {
+                self.set_session_turn_pending(session_id, false);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn apply_runtime_selection_state(
         &mut self,
         session_id: &VibexSessionId,
@@ -33195,6 +33341,10 @@ impl VibexWorkbench {
         if had_view {
             self.agent_loading = false;
             self.refresh_borrowed_view_geometry();
+        } else if !self.pending_optimistic_user_messages().is_empty() {
+            self.agent_loading = false;
+            self.invalidate_timeline_render_caches();
+            self.rebuild_timeline_sizes();
         } else {
             self.agent_loading = true;
         }
@@ -35050,6 +35200,7 @@ impl VibexWorkbench {
                 if changed {
                     let session_id = session.id.clone();
                     if unknown {
+                        let session = self.reconcile_pending_new_session_title(session);
                         self.delegated_sessions
                             .insert(session_id.as_str().to_string(), session);
                         self.delegated_roots_dirty = true;
@@ -35106,6 +35257,8 @@ impl VibexWorkbench {
                     .retain(|session_id| !removed.contains(session_id));
                 self.pending_session_deletion_ids
                     .retain(|session_id| !removed.contains(session_id));
+                self.remote_pending_submission_keys
+                    .retain(|_, session_id| !removed.contains(session_id.as_str()));
                 if removed_selected {
                     self.clear_child_agent_context();
                     self.selected_session_id = None;
@@ -35138,6 +35291,21 @@ impl VibexWorkbench {
                 self.pause_next_auto_continue(&session_id);
                 had_countdown
             }
+            DesktopEvent::MessageSubmission(event) => match event {
+                vibex_core::MessageSubmissionLiveEvent::Queued(pending) => {
+                    self.apply_remote_pending_message_submission(pending)
+                }
+                vibex_core::MessageSubmissionLiveEvent::Settled {
+                    session_id,
+                    message_idempotency_key,
+                    status,
+                    ..
+                } => self.settle_remote_pending_message_submission(
+                    &session_id,
+                    &message_idempotency_key,
+                    status,
+                ),
+            },
             DesktopEvent::Runtime(event) => {
                 let changed = self
                     .selected_session_id
@@ -93892,10 +94060,12 @@ fn sidebar_session_state_label(
 ) -> Option<&'static str> {
     match state {
         AgentSessionState::NeedsInput => Some(strings.sidebar_state_pending),
-        AgentSessionState::Initializing => Some(strings.sidebar_state_initializing),
         AgentSessionState::Error => Some(strings.sidebar_state_error),
         AgentSessionState::Archived => Some(strings.sidebar_state_archived),
-        AgentSessionState::Idle | AgentSessionState::Running | AgentSessionState::Closed => None,
+        AgentSessionState::Idle
+        | AgentSessionState::Initializing
+        | AgentSessionState::Running
+        | AgentSessionState::Closed => None,
     }
 }
 

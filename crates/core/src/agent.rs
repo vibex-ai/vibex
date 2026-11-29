@@ -927,6 +927,79 @@ impl fmt::Debug for MessageSubmissionState {
     }
 }
 
+/// Pre-dispatch message submission projected to UI shells so a session created
+/// or messaged from another client renders optimistically while the runtime
+/// materializes, without writing a timeline row before dispatch admission.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMessageSubmission {
+    pub submission_id: MessageSubmissionId,
+    pub session_id: VibexSessionId,
+    pub message_idempotency_key: String,
+    pub after_sequence: i64,
+    pub submitted_at_ms: i64,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<MessageAttachment>,
+    #[serde(default)]
+    pub mentions: Vec<crate::VibexUseMention>,
+}
+
+impl fmt::Debug for PendingMessageSubmission {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PendingMessageSubmission")
+            .field("submission_id", &self.submission_id)
+            .field("session_id", &self.session_id)
+            .field(
+                "has_message_idempotency_key",
+                &!self.message_idempotency_key.is_empty(),
+            )
+            .field("after_sequence", &self.after_sequence)
+            .field("submitted_at_ms", &self.submitted_at_ms)
+            .field("has_text", &!self.text.is_empty())
+            .field("attachment_count", &self.attachments.len())
+            .field("mention_count", &self.mentions.len())
+            .finish()
+    }
+}
+
+/// Live lifecycle notification for a durable message submission.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum MessageSubmissionLiveEvent {
+    Queued(PendingMessageSubmission),
+    Settled {
+        submission_id: MessageSubmissionId,
+        session_id: VibexSessionId,
+        message_idempotency_key: String,
+        status: MessageSubmissionStatus,
+    },
+}
+
+impl fmt::Debug for MessageSubmissionLiveEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Queued(pending) => formatter.debug_tuple("Queued").field(pending).finish(),
+            Self::Settled {
+                submission_id,
+                session_id,
+                message_idempotency_key,
+                status,
+            } => formatter
+                .debug_struct("Settled")
+                .field("submission_id", submission_id)
+                .field("session_id", session_id)
+                .field(
+                    "has_message_idempotency_key",
+                    &!message_idempotency_key.is_empty(),
+                )
+                .field("status", status)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchTimelineRequest {

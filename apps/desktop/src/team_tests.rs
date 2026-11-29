@@ -4025,3 +4025,145 @@ fn disabling_auto_continue_clears_countdown_and_probe_state(cx: &mut TestAppCont
         });
     });
 }
+
+#[gpui::test]
+fn remote_pending_message_submission_projects_optimistically_and_hides_initializing_label(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let existing_session_id = session(0).id.clone();
+
+    let remote_session_id = VibexSessionId::new();
+    let remote_agent_id = AgentId::parse("codex").unwrap();
+    let fallback_title = agent_session_fallback_title(&remote_agent_id);
+    let mut remote_session = session(0);
+    remote_session.id = remote_session_id.clone();
+    remote_session.agent_id = remote_agent_id;
+    remote_session.title = fallback_title.clone();
+    remote_session.state = AgentSessionState::Initializing;
+
+    let pending = PendingMessageSubmission {
+        submission_id: MessageSubmissionId::new(),
+        session_id: remote_session_id.clone(),
+        message_idempotency_key: "mobile-turn-1".to_string(),
+        after_sequence: 1,
+        submitted_at_ms: 1_000,
+        text: "Investigate mobile startup flash".to_string(),
+        attachments: Vec::new(),
+        mentions: Vec::new(),
+    };
+
+    assert_eq!(
+        map_backend_event(BackendEvent::MessageSubmission(
+            MessageSubmissionLiveEvent::Queued(pending.clone())
+        )),
+        Some(DesktopEvent::MessageSubmission(
+            MessageSubmissionLiveEvent::Queued(pending.clone())
+        ))
+    );
+    assert_eq!(
+        sidebar_session_state_label(
+            AgentSessionState::Initializing,
+            crate::locale::strings(crate::locale::ResolvedLocale::En),
+        ),
+        None,
+        "initializing sessions should render the running spinner without an Initializing text badge"
+    );
+
+    cx.update(|_, cx| {
+        workbench.update(cx, |workbench, cx| {
+            // Remote session arrives in Initializing with fallback title, then
+            // its pre-dispatch durable submission arrives via live event.
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(remote_session.clone()), cx);
+            assert!(workbench.apply_desktop_event(
+                DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Queued(
+                    pending.clone()
+                )),
+                cx
+            ));
+
+            let projected = workbench
+                .registered_session(remote_session_id.as_str())
+                .expect("remote session should be registered");
+            assert_eq!(projected.title, "Investigate mobile startup flash");
+            assert!(workbench.session_turn_pending(&remote_session_id));
+            assert!(
+                workbench
+                    .optimistic_user_message_for_submission(&remote_session_id, "mobile-turn-1")
+                    .is_some()
+            );
+
+            // Selecting the remote session while initializing must display the
+            // optimistic user message immediately without a loading skeleton.
+            workbench.select_session_with_history(remote_session_id.clone(), false, cx);
+            assert!(!workbench.agent_loading);
+            assert_eq!(workbench.pending_optimistic_user_messages().len(), 1);
+            assert_eq!(
+                workbench.pending_optimistic_user_messages()[0].text,
+                "Investigate mobile startup flash"
+            );
+
+            // A locally installed optimistic row with the same key must never be
+            // overwritten or cleared by remote MessageSubmission live events.
+            workbench.install_optimistic_user_message(OptimisticUserMessage {
+                session_id: existing_session_id.clone(),
+                message_idempotency_key: Some("local-turn-1".to_string()),
+                item_id: TimelineItemId::new(),
+                after_sequence: 0,
+                submitted_at_ms: 500,
+                text: "Local draft".to_string(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            });
+            let local_duplicate = PendingMessageSubmission {
+                submission_id: MessageSubmissionId::new(),
+                session_id: existing_session_id.clone(),
+                message_idempotency_key: "local-turn-1".to_string(),
+                after_sequence: 0,
+                submitted_at_ms: 500,
+                text: "Remote copy".to_string(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            };
+            assert!(!workbench.apply_desktop_event(
+                DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Queued(
+                    local_duplicate.clone()
+                )),
+                cx
+            ));
+            assert!(!workbench.apply_desktop_event(
+                DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Settled {
+                    submission_id: local_duplicate.submission_id,
+                    session_id: existing_session_id.clone(),
+                    message_idempotency_key: "local-turn-1".to_string(),
+                    status: MessageSubmissionStatus::Failed,
+                }),
+                cx
+            ));
+            assert_eq!(
+                workbench
+                    .optimistic_user_message_for_submission(&existing_session_id, "local-turn-1")
+                    .map(|row| row.text.as_str()),
+                Some("Local draft")
+            );
+
+            // Settling the remote submission with Failed clears its optimistic
+            // row and releases the running turn-pending indicator.
+            assert!(workbench.apply_desktop_event(
+                DesktopEvent::MessageSubmission(MessageSubmissionLiveEvent::Settled {
+                    submission_id: pending.submission_id,
+                    session_id: remote_session_id.clone(),
+                    message_idempotency_key: "mobile-turn-1".to_string(),
+                    status: MessageSubmissionStatus::Failed,
+                }),
+                cx
+            ));
+            assert!(
+                workbench
+                    .optimistic_user_message_for_submission(&remote_session_id, "mobile-turn-1")
+                    .is_none()
+            );
+            assert!(!workbench.session_turn_pending(&remote_session_id));
+        });
+    });
+}

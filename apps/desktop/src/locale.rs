@@ -349,6 +349,7 @@ pub struct Strings {
     /// Tooltip for the sidebar marker that tells the user the Agent is waiting
     /// on an approval or an answer.
     pub sidebar_needs_input: &'static str,
+    #[allow(dead_code)]
     pub sidebar_state_initializing: &'static str,
     pub sidebar_state_error: &'static str,
     pub sidebar_state_archived: &'static str,

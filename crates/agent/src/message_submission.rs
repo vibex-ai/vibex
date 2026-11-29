@@ -4,15 +4,17 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::sync::broadcast;
 use tokio::time::sleep;
 use vibex_core::{
     AgentSessionRuntimeSelectionState, GetMessageSubmissionRequest, MessageSubmissionId,
-    MessageSubmissionState, MessageSubmissionStatus, RuntimeLeaseRole,
-    RuntimeSelectionActionableError, RuntimeSelectionInteraction, RuntimeSwitchId,
-    RuntimeSwitchPolicy, RuntimeSwitchStatus, SendAgentMessageRequest, SessionRuntimeSelection,
-    SessionRuntimeSelectionStatus, SetDesiredAgentSessionRuntimeRequest,
-    SwitchAgentSessionRuntimeRequest, SwitchAgentSessionRuntimeResponse, TimelineItem,
-    TimelinePayload, VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
+    MessageSubmissionLiveEvent, MessageSubmissionState, MessageSubmissionStatus,
+    PendingMessageSubmission, RuntimeLeaseRole, RuntimeSelectionActionableError,
+    RuntimeSelectionInteraction, RuntimeSwitchId, RuntimeSwitchPolicy, RuntimeSwitchStatus,
+    SendAgentMessageRequest, SessionRuntimeSelection, SessionRuntimeSelectionStatus,
+    SetDesiredAgentSessionRuntimeRequest, SwitchAgentSessionRuntimeRequest,
+    SwitchAgentSessionRuntimeResponse, TimelineItem, TimelinePayload, VibexError, VibexResult,
+    VibexSessionId, unix_timestamp_ms,
 };
 use vibex_db::{
     MessageSubmissionRecord, MessageSubmissionRepository, RuntimeSwitchRepository,
@@ -224,6 +226,7 @@ pub struct MessageSubmissionCoordinator {
     /// this instead of re-reading the record every 25 ms turns a whole turn of
     /// "Agent is thinking" into one wake-up per state transition.
     progress: tokio::sync::Notify,
+    events: broadcast::Sender<MessageSubmissionLiveEvent>,
 }
 
 impl MessageSubmissionCoordinator {
@@ -258,6 +261,7 @@ impl MessageSubmissionCoordinator {
         let db_path = db_path.into();
         let mut conn = open_database(&db_path)?;
         apply_migrations(&mut conn)?;
+        let (events, _) = broadcast::channel(256);
         Ok(Self {
             db_path,
             runtime_selection,
@@ -268,7 +272,50 @@ impl MessageSubmissionCoordinator {
             dispatch_gates: Mutex::new(std::collections::HashMap::new()),
             runtime_lifecycle: Mutex::new(None),
             progress: tokio::sync::Notify::new(),
+            events,
         })
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<MessageSubmissionLiveEvent> {
+        self.events.subscribe()
+    }
+
+    /// Returns durable pre-dispatch submissions that are still waiting for
+    /// runtime materialization or dispatch admission.
+    ///
+    /// Only `AwaitingRuntime` and `ReadyToDispatch` are included: once a
+    /// submission enters `AboutToPrompt`, `AgentManager` writes the
+    /// authoritative `UserMessage` row before calling ACP, so callers read the
+    /// real timeline row instead.
+    pub fn list_pending_submissions(&self) -> VibexResult<Vec<PendingMessageSubmission>> {
+        let conn = self.open_connection()?;
+        let records = MessageSubmissionRepository::list_non_terminal(&conn)?;
+        let mut pending = Vec::new();
+        for record in records {
+            if !matches!(
+                record.status,
+                MessageSubmissionStatus::AwaitingRuntime | MessageSubmissionStatus::ReadyToDispatch
+            ) {
+                continue;
+            }
+            let Some(payload) =
+                MessageSubmissionRepository::get_payload(&conn, &record.submission_id)?
+            else {
+                continue;
+            };
+            let after_sequence = TimelineRepository::latest_sequence(&conn, &record.session_id)?;
+            pending.push(PendingMessageSubmission {
+                submission_id: record.submission_id,
+                session_id: record.session_id,
+                message_idempotency_key: record.message_idempotency_key,
+                after_sequence,
+                submitted_at_ms: record.created_at_ms,
+                text: payload.request.text,
+                attachments: payload.request.attachments,
+                mentions: payload.request.mentions,
+            });
+        }
+        Ok(pending)
     }
 
     pub fn install_runtime_lifecycle(
@@ -368,9 +415,10 @@ impl MessageSubmissionCoordinator {
         }
 
         let proposed_id = MessageSubmissionId::new();
-        let record = {
+        let (record, after_sequence) = {
             let mut conn = self.open_connection()?;
-            match granted_by {
+            let after_sequence = TimelineRepository::latest_sequence(&conn, &request.session_id)?;
+            let record = match granted_by {
                 Some(granted_by) => MessageSubmissionRepository::enqueue_with_mentions(
                     &mut conn,
                     proposed_id.clone(),
@@ -380,7 +428,8 @@ impl MessageSubmissionCoordinator {
                 None => {
                     MessageSubmissionRepository::enqueue(&mut conn, proposed_id.clone(), &request)?
                 }
-            }
+            };
+            (record, after_sequence)
         };
         if record.submission_id != proposed_id {
             self.observability.increment(
@@ -397,6 +446,19 @@ impl MessageSubmissionCoordinator {
                     None,
                     None,
                 );
+        } else if !record.status.is_terminal() {
+            let _ = self.events.send(MessageSubmissionLiveEvent::Queued(
+                PendingMessageSubmission {
+                    submission_id: record.submission_id.clone(),
+                    session_id: record.session_id.clone(),
+                    message_idempotency_key: record.message_idempotency_key.clone(),
+                    after_sequence,
+                    submitted_at_ms: record.created_at_ms,
+                    text: request.text,
+                    attachments: request.attachments,
+                    mentions: request.mentions,
+                },
+            ));
         }
         Ok(record.submission_id)
     }
@@ -655,6 +717,16 @@ impl MessageSubmissionCoordinator {
                 Err(error) => {
                     self.terminalize_drive_error(&record.submission_id, &error);
                 }
+            }
+            if let Ok(updated) = self.required_submission(&record.submission_id)
+                && updated.status.is_terminal()
+            {
+                let _ = self.events.send(MessageSubmissionLiveEvent::Settled {
+                    submission_id: updated.submission_id,
+                    session_id: updated.session_id,
+                    message_idempotency_key: updated.message_idempotency_key,
+                    status: updated.status,
+                });
             }
             self.publish_progress();
         }
@@ -3300,6 +3372,78 @@ mod tests {
                 "Internal error: Network connection failed to CCPA API: EOF occurred in violation of protocol (_ssl.c:1105)"
             )
         );
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn prepare_submission_emits_live_events_and_lists_pending_until_settled() {
+        let db_path = temp_db_path("pending-live-events");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "pending live events", initial.clone());
+        {
+            let mut conn = open_database(&db_path).unwrap();
+            TimelineRepository::append(
+                &mut conn,
+                &session_id,
+                TimelineSource::System,
+                TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                    level: vibex_core::SystemNoticeLevel::Info,
+                    message: vibex_core::SESSION_INITIALIZING_NOTICE.to_string(),
+                }),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .unwrap();
+        }
+        let (coordinator, _runtime, dispatcher) =
+            harness(&db_path, &session_id, initial.clone(), false);
+        let mut events = coordinator.subscribe_events();
+
+        let mut req = request(&session_id, "mobile-first-turn", initial);
+        req.text = "Build mobile timeline".to_string();
+        let submission_id = coordinator.prepare_submission(req).unwrap();
+
+        match events.try_recv().unwrap() {
+            MessageSubmissionLiveEvent::Queued(pending) => {
+                assert_eq!(pending.submission_id, submission_id);
+                assert_eq!(pending.session_id, session_id);
+                assert_eq!(pending.message_idempotency_key, "mobile-first-turn");
+                assert_eq!(pending.after_sequence, 1);
+                assert_eq!(pending.text, "Build mobile timeline");
+            }
+            other => panic!("expected Queued live event, got {other:?}"),
+        }
+
+        let listed = coordinator.list_pending_submissions().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].submission_id, submission_id);
+        assert_eq!(listed[0].after_sequence, 1);
+        assert_eq!(listed[0].text, "Build mobile timeline");
+
+        let items = coordinator
+            .wait_for_submission(&submission_id)
+            .await
+            .unwrap();
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(items.len(), 2);
+
+        match events.try_recv().unwrap() {
+            MessageSubmissionLiveEvent::Settled {
+                submission_id: settled_id,
+                session_id: settled_session,
+                message_idempotency_key,
+                status,
+            } => {
+                assert_eq!(settled_id, submission_id);
+                assert_eq!(settled_session, session_id);
+                assert_eq!(message_idempotency_key, "mobile-first-turn");
+                assert_eq!(status, MessageSubmissionStatus::Completed);
+            }
+            other => panic!("expected Settled live event, got {other:?}"),
+        }
+
+        assert!(coordinator.list_pending_submissions().unwrap().is_empty());
         cleanup_db(db_path);
     }
 }

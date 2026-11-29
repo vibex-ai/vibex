@@ -72,11 +72,12 @@ pub use agent::{
     ContinueAgentTurnRequest, CreateAgentSessionRequest, FetchTimelineItemRequest,
     FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
     GetMessageSubmissionRequest, MAX_AGENT_SESSION_TITLE_CHARS, MAX_ARCHIVED_SESSION_PAGE_SIZE,
-    MAX_MESSAGE_IDEMPOTENCY_KEY_LEN, MessageSubmissionState, ProviderCapabilitiesResponse,
-    RenameAgentSessionRequest, ReplaceUserMessagePayload, ResolveElicitationRequest,
-    ResolvePermissionRequest, SendAgentMessageRequest, SessionToolChoice, SessionToolSettings,
-    SteerAgentMessageRequest, SteerAgentMessageResult, SteerMessageOutcome,
-    agent_session_turn_requires_continuation, normalize_agent_session_title,
+    MAX_MESSAGE_IDEMPOTENCY_KEY_LEN, MessageSubmissionLiveEvent, MessageSubmissionState,
+    PendingMessageSubmission, ProviderCapabilitiesResponse, RenameAgentSessionRequest,
+    ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
+    SendAgentMessageRequest, SessionToolChoice, SessionToolSettings, SteerAgentMessageRequest,
+    SteerAgentMessageResult, SteerMessageOutcome, agent_session_turn_requires_continuation,
+    normalize_agent_session_title,
 };
 pub use agent_auth::{
     AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,

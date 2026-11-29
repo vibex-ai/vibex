@@ -13,13 +13,13 @@ use vibex_core::{
     AgentUsageStatisticsRequest, CancelAgentSessionRuntimeSwitchRequest, ContinueAgentTurnRequest,
     CreateAgentSessionRequest, FetchTimelineItemRequest, FetchTimelineRequest,
     FetchTurnIndexRequest, ForkAgentSessionRequest, GetMessageSubmissionRequest,
-    MessageSubmissionState, ProviderConfiguredModel, ProviderProfile, RemoteDeepLinkResolution,
-    RenameAgentSessionRequest, ReplaceUserMessagePayload, ResolveElicitationRequest,
-    ResolvePermissionRequest, RuntimeSessionEvent, SendAgentMessageRequest, SessionCloneBundle,
-    SessionCloneExportRequest, SessionCloneImportRequest, SessionCloneImportResult,
-    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, SteerAgentMessageRequest,
-    SteerAgentMessageResult, TimelineItem, TimelineLiveEvent, TimelinePage, TimelineTurnIndex,
-    VibexSessionId,
+    MessageSubmissionLiveEvent, MessageSubmissionState, ProviderConfiguredModel, ProviderProfile,
+    RemoteDeepLinkResolution, RenameAgentSessionRequest, ReplaceUserMessagePayload,
+    ResolveElicitationRequest, ResolvePermissionRequest, RuntimeSessionEvent,
+    SendAgentMessageRequest, SessionCloneBundle, SessionCloneExportRequest,
+    SessionCloneImportRequest, SessionCloneImportResult, SessionRuntimeOptionCatalog,
+    SetDesiredAgentSessionRuntimeRequest, SteerAgentMessageRequest, SteerAgentMessageResult,
+    TimelineItem, TimelineLiveEvent, TimelinePage, TimelineTurnIndex, VibexSessionId,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult, MutationRequest};
@@ -70,6 +70,8 @@ pub enum BackendEvent {
     SessionsRemoved(Vec<vibex_core::VibexSessionId>),
     /// A session whose running turn was explicitly interrupted.
     SessionInterrupted(vibex_core::VibexSessionId),
+    /// A durable message submission queued before dispatch or settled.
+    MessageSubmission(MessageSubmissionLiveEvent),
     Notification(AgentNotificationIntent),
     Runtime(RuntimeSessionEvent),
     RuntimeSelection(AgentSessionRuntimeSelectionEvent),

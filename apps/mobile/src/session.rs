@@ -2199,7 +2199,9 @@ impl SessionService {
                         if let Some(pending) = pending.as_ref()
                             && pending.session_id == session.id.as_str()
                         {
-                            if session.title.trim().is_empty() && !pending.title.trim().is_empty() {
+                            if is_placeholder_session_title(session)
+                                && !pending.title.trim().is_empty()
+                            {
                                 row.title = pending.title.clone();
                             }
                             if !self
@@ -2483,7 +2485,7 @@ impl SessionService {
                 if let Some(pending) = self.pending_turn.get_untracked()
                     && pending.session_id == session.id.as_str()
                 {
-                    if session.title.trim().is_empty() && !pending.title.trim().is_empty() {
+                    if is_placeholder_session_title(&session) && !pending.title.trim().is_empty() {
                         row.title = pending.title.clone();
                     }
                     if !live_state
@@ -5112,7 +5114,8 @@ impl SessionService {
         let model = self.model.borrow();
         let pending_has_authoritative = pending_for_active.as_ref().is_some_and(|pending| {
             model.items.iter().any(|item| {
-                item.session_id.as_str() == pending.session_id
+                is_authoritative_turn_item(item)
+                    && item.session_id.as_str() == pending.session_id
                     && pending
                         .baseline_sequence
                         .is_none_or(|baseline| item.sequence > baseline)
@@ -5149,16 +5152,31 @@ impl SessionService {
         // in `model.items`, mobile appends its own optimistic placeholder rows
         // below. Avoid asking `conversation_turns_with_reasoning_mode` to
         // synthesize a second placeholder turn above the optimistic user bubble
-        // (which would otherwise jump out of the transcript on handoff).
+        // (which would otherwise jump out of the transcript on handoff), and
+        // ignore `SystemNotice` rows such as `SESSION_INITIALIZING_NOTICE` so
+        // desktop runtime startup never flashes an empty transcript.
         let show_optimistic_placeholder =
             pending_for_active.is_some() && !pending_has_authoritative;
+        let has_visible_items = model.items.iter().any(is_authoritative_turn_item);
         let turns_state = if show_optimistic_placeholder {
-            if model.items.is_empty() { None } else { state }
+            if has_visible_items {
+                state.filter(|state| {
+                    !matches!(
+                        state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    )
+                })
+            } else {
+                None
+            }
         } else {
             effective_state
         };
-        let turns_pending_active =
-            !show_optimistic_placeholder && effective_state == Some(AgentSessionState::Running);
+        let turns_pending_active = !show_optimistic_placeholder
+            && matches!(
+                effective_state,
+                Some(AgentSessionState::Running | AgentSessionState::Initializing)
+            );
         let turns = model.conversation_turns_with_reasoning_mode(
             turns_state,
             turns_pending_active,
@@ -6534,7 +6552,7 @@ impl SessionService {
                 title: draft.title.clone(),
                 safety: None,
                 session_id: Some(VibexSessionId::new()),
-                defer_runtime_materialization: false,
+                defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
             };
             let result = crate::runtime::handle()
@@ -8092,7 +8110,7 @@ impl SessionService {
                 title: draft.title.clone(),
                 safety: None,
                 session_id: Some(request_id),
-                defer_runtime_materialization: false,
+                defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
             };
             let result = crate::runtime::handle()
@@ -8160,7 +8178,8 @@ impl SessionService {
         baseline_sequence: Option<i64>,
     ) -> bool {
         self.model.borrow().items.iter().any(|item| {
-            item.session_id.as_str() == session_id
+            is_authoritative_turn_item(item)
+                && item.session_id.as_str() == session_id
                 && baseline_sequence.is_none_or(|baseline| item.sequence > baseline)
         })
     }
@@ -8510,7 +8529,7 @@ impl SessionService {
         let mut row = self
             .workspace_records
             .with(|workspaces| summary(&session, workspaces));
-        if session.title.trim().is_empty() && !pending_title.trim().is_empty() {
+        if is_placeholder_session_title(&session) && !pending_title.trim().is_empty() {
             row.title = pending_title;
         }
         if has_prompt {
@@ -8769,7 +8788,7 @@ impl SessionService {
                 title: draft.title.clone(),
                 safety: None,
                 session_id: Some(VibexSessionId::new()),
-                defer_runtime_materialization: false,
+                defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
             };
             let result = crate::runtime::handle()
@@ -12450,6 +12469,15 @@ fn display_state(state: AgentSessionState) -> SessionState {
     }
 }
 
+fn is_authoritative_turn_item(item: &vibex_core::TimelineItem) -> bool {
+    item.kind != vibex_core::TimelineItemKind::SystemNotice
+}
+
+fn is_placeholder_session_title(session: &AgentSession) -> bool {
+    let title = session.title.trim();
+    title.is_empty() || title == format!("{} session", session.agent_id)
+}
+
 fn summary(session: &AgentSession, spaces: &[WorkspaceSummary]) -> SessionSummary {
     let space = spaces
         .iter()
@@ -14886,6 +14914,195 @@ mod optimistic_send_tests {
         let config = EngineConfig::new(Root::of::<NewSessionOptimisticHandoffProbe>());
         let mut app = Headless::start(config).unwrap();
         app.wait_for("new-session-handoff-ok").unwrap();
+    }
+
+    #[component]
+    fn NewSessionInitializingNoticeProbe() -> impl IntoElement {
+        let done = signal(false);
+        let service = SessionService::build_unstarted(
+            &test_bundle(),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        )
+        .unwrap();
+
+        let project_id = ProjectId::new();
+        let workspace_id = WorkspaceId::new();
+        let workspace = WorkspaceSummary {
+            project: vibex_core::ProjectRecord {
+                id: project_id.clone(),
+                name: "vibex".to_owned(),
+                root_path: "/work".to_owned(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            },
+            workspace: vibex_core::WorkspaceRecord {
+                id: workspace_id.clone(),
+                project_id: project_id.clone(),
+                root_path: "/work".to_owned(),
+                mode: vibex_core::WorkspaceMode::CurrentCheckout,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            },
+            git_branch: Some("main".to_owned()),
+        };
+        service.workspace_records.set(vec![workspace.clone()]);
+
+        let selection = SessionRuntimeSelection {
+            agent_id: AgentId::parse("codex").unwrap(),
+            auth_source: vibex_core::RuntimeAuthSource::ProviderProfile {
+                provider_profile_id: vibex_core::ProviderProfileId::new(),
+            },
+            model: vibex_core::RuntimeModelSelection::Explicit {
+                model_id: "gpt-5.4".to_owned(),
+            },
+            reasoning_effort: None,
+            mode_id: None,
+            config_values: BTreeMap::new(),
+        };
+        let session_id = VibexSessionId::new();
+        let draft = NewSessionDraft {
+            title: None,
+            text: "Inspect build".to_owned(),
+            attachments: Vec::new(),
+            command: None,
+            mentions: Vec::new(),
+            folder: None,
+        };
+
+        assert!(
+            service
+                .begin_pending_turn(&session_id, &workspace, &draft, &selection)
+                .is_some()
+        );
+        let initial_entries = service.timeline.get_untracked();
+        assert_eq!(initial_entries.len(), 3);
+        let initial_keys = render_keys(&initial_entries);
+        let initial_started_at_ms = initial_entries[1].started_at_ms;
+
+        let saw_empty_timeline = Rc::new(Cell::new(false));
+        {
+            let timeline = service.timeline;
+            let saw_empty = saw_empty_timeline.clone();
+            effect(move || {
+                if timeline.with(Vec::is_empty) {
+                    saw_empty.set(true);
+                }
+            });
+        }
+
+        // Desktop broadcasts SessionUpdated(Initializing) with fallback title
+        // `<agent> session`, and `finish_new_session` completes while runtime
+        // initialization is still running.
+        let mut initializing = AgentSession {
+            id: session_id.clone(),
+            project_id,
+            workspace_id,
+            agent_id: AgentId::parse("codex").unwrap(),
+            title: "codex session".to_owned(),
+            state: AgentSessionState::Initializing,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            workspace_root: "/work".to_owned(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            created_at_ms: initial_started_at_ms + 500,
+            updated_at_ms: initial_started_at_ms + 500,
+            last_message_at_ms: initial_started_at_ms + 500,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: Default::default(),
+            terminal: None,
+        };
+        service.apply_event(BackendEvent::SessionUpdated(initializing.clone()));
+        service.finish_new_session(initializing.clone(), draft, Some(selection));
+
+        // Desktop writes SystemNotice("Agent session is initializing") at seq 1
+        // before ACP finishes initializing and before UserMessage is written.
+        let init_notice = make_timeline_item(
+            &session_id,
+            1,
+            initial_started_at_ms + 600,
+            vibex_core::TimelineSource::System,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: vibex_core::SESSION_INITIALIZING_NOTICE.to_owned(),
+            }),
+        );
+        service.apply_event(BackendEvent::Timeline(vibex_core::TimelineLiveEvent {
+            session_id: session_id.clone(),
+            sequence: 1,
+            item: init_notice,
+        }));
+        service.apply_event(BackendEvent::SessionUpdated(initializing.clone()));
+
+        assert!(
+            !saw_empty_timeline.get(),
+            "SystemNotice during session initialization must never flash an empty timeline"
+        );
+        assert!(
+            service.pending_turn.get_untracked().is_some(),
+            "SystemNotice must not settle the optimistic pending turn"
+        );
+        assert_eq!(render_keys(&service.timeline.get_untracked()), initial_keys);
+        assert_eq!(
+            service.sessions.with_untracked(|rows| {
+                rows.iter()
+                    .find(|row| row.id == session_id.as_str())
+                    .map(|row| (row.title.clone(), row.state))
+            }),
+            Some(("Inspect build".to_owned(), SessionState::Running))
+        );
+
+        // Once ACP finishes initializing and dispatches the prompt, authoritative
+        // UserMessage arrives at seq 2 and takes over seamlessly.
+        let user_item = make_timeline_item(
+            &session_id,
+            2,
+            initial_started_at_ms + 2_000,
+            vibex_core::TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Inspect build".to_owned(),
+                ..UserMessagePayload::default()
+            }),
+        );
+        service.apply_event(BackendEvent::Timeline(vibex_core::TimelineLiveEvent {
+            session_id: session_id.clone(),
+            sequence: 2,
+            item: user_item,
+        }));
+        initializing.state = AgentSessionState::Running;
+        service.apply_event(BackendEvent::SessionUpdated(initializing));
+
+        let handed_off = service.timeline.get_untracked();
+        assert!(!saw_empty_timeline.get());
+        assert!(service.pending_turn.get_untracked().is_none());
+        assert_eq!(render_keys(&handed_off), initial_keys);
+        assert!(
+            handed_off
+                .iter()
+                .all(|entry| !entry.id.starts_with("pending-"))
+        );
+
+        service.alive.set(false);
+        done.set(true);
+        view().child(text(move || {
+            if done.get() {
+                "initializing-notice-ok"
+            } else {
+                "pending"
+            }
+        }))
+    }
+
+    #[test]
+    fn new_session_optimistic_placeholder_survives_initializing_notice_and_fallback_title() {
+        let config = EngineConfig::new(Root::of::<NewSessionInitializingNoticeProbe>());
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("initializing-notice-ok").unwrap();
     }
 
     #[component]

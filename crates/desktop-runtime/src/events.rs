@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use vibex_core::{
-    AgentSession, AgentSessionRuntimeSelectionEvent, ProviderProfileId, RuntimeSessionEvent,
-    TimelineLiveEvent, VibexSessionId,
+    AgentSession, AgentSessionRuntimeSelectionEvent, MessageSubmissionLiveEvent, ProviderProfileId,
+    RuntimeSessionEvent, TimelineLiveEvent, VibexSessionId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +82,12 @@ pub enum DesktopEvent {
     /// signal to pause auto-continue for that stopped turn without disabling
     /// the session's auto-continue preference.
     SessionInterrupted(VibexSessionId),
+    /// A durable message submission entered the pre-dispatch queue or settled.
+    ///
+    /// UI shells use this to project optimistic turns for sessions created or
+    /// messaged from another client (e.g. mobile) while the runtime is still
+    /// initializing, without writing a timeline row before dispatch admission.
+    MessageSubmission(MessageSubmissionLiveEvent),
     Runtime(RuntimeSessionEvent),
     RuntimeSelection(AgentSessionRuntimeSelectionEvent),
     ProviderConfigChanged(ProviderConfigChangedEvent),
