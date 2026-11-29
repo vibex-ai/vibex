@@ -191,8 +191,9 @@ const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ACP_SESSION_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bounded in-place retries for transient JSON-RPC failures during
-/// `session/resume` or `session/load` (for example, a proxy TLS EOF while an
-/// adapter refreshes an OAuth token or fetches available models on cold start).
+/// `session/new`, `session/fork`, `session/resume`, or `session/load`
+/// (for example, a proxy TLS EOF while an adapter refreshes an OAuth token
+/// or fetches available models on cold start).
 const ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES: usize = 2;
 #[cfg(not(test))]
 const ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS: [Duration; ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES] =
@@ -15207,7 +15208,31 @@ impl AcpRuntimeClient {
         process: &Arc<AcpProcess>,
     ) -> VibexResult<OpenedAcpSession> {
         let started = Instant::now();
-        let result = self.open_new_session_for_attachment_inner(process).await;
+        let mut retry_index = 0usize;
+        let result = loop {
+            match self.open_new_session_for_attachment_inner(process).await {
+                Ok(opened) => break Ok(opened),
+                Err(error)
+                    if is_retryable_restore_transient_error(&error)
+                        && retry_index < ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES =>
+                {
+                    let backoff = ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS[retry_index];
+                    retry_index += 1;
+                    tracing::warn!(
+                        target: "vibex_agent_acp",
+                        agent_id = %process.agent_id,
+                        method = "session/new",
+                        retry = retry_index,
+                        max_retries = ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES,
+                        backoff_ms = backoff.as_millis() as u64,
+                        error_code = %error.code,
+                        "Retrying ACP session/new after transient RPC failure"
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+                Err(error) => break Err(error),
+            }
+        };
         self.record_session_open(
             process,
             RuntimeMetricOperation::New,
@@ -15323,14 +15348,39 @@ impl AcpRuntimeClient {
         generation: i64,
     ) -> VibexResult<OpenedAcpSession> {
         let started = Instant::now();
-        let result = self
-            .fork_new_session_for_attachment_inner(
-                process,
-                source_native_session_id,
-                cut_message_id,
-                generation,
-            )
-            .await;
+        let mut retry_index = 0usize;
+        let result = loop {
+            match self
+                .fork_new_session_for_attachment_inner(
+                    process,
+                    source_native_session_id,
+                    cut_message_id,
+                    generation,
+                )
+                .await
+            {
+                Ok(opened) => break Ok(opened),
+                Err(error)
+                    if is_retryable_restore_transient_error(&error)
+                        && retry_index < ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES =>
+                {
+                    let backoff = ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS[retry_index];
+                    retry_index += 1;
+                    tracing::warn!(
+                        target: "vibex_agent_acp",
+                        agent_id = %process.agent_id,
+                        method = "session/fork",
+                        retry = retry_index,
+                        max_retries = ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES,
+                        backoff_ms = backoff.as_millis() as u64,
+                        error_code = %error.code,
+                        "Retrying ACP session/fork after transient RPC failure"
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+                Err(error) => break Err(error),
+            }
+        };
         self.record_session_open(
             process,
             RuntimeMetricOperation::New,
@@ -28573,6 +28623,7 @@ terminal_auth_gated = os.environ.get("VIBEX_MOCK_TERMINAL_LOGIN_GATED") == "true
 initialize_mode = os.environ.get("VIBEX_MOCK_ACP_INITIALIZE_MODE", "success")
 session_new_delay = float(os.environ.get("VIBEX_MOCK_ACP_SESSION_NEW_DELAY", "0"))
 fail_first_session_new = os.environ.get("VIBEX_MOCK_ACP_FAIL_FIRST_SESSION_NEW") == "true"
+session_new_transient_mode = os.environ.get("VIBEX_MOCK_ACP_SESSION_NEW_TRANSIENT_MODE", "")
 model_prefix = os.environ.get("VIBEX_MOCK_ACP_MODEL_PREFIX", "").strip("/")
 # Claude Code never echoes the id it is handed: it resolves the selection onto an
 # alias picker row (`opus`/`sonnet`/`haiku`) and reports that row. The switch that
@@ -28796,6 +28847,16 @@ for line in sys.stdin:
                 "jsonrpc": "2.0",
                 "id": mid,
                 "error": {"code": -32000, "message": "mock first session/new failure"},
+            })
+            continue
+        if (session_new_transient_mode == "once" and session_counter == 1) or session_new_transient_mode == "always":
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {
+                    "code": -32603,
+                    "message": "Internal error: HTTPSConnectionPool(host='oauth2.googleapis.com', port=443): Max retries exceeded with url: /token (Caused by SSLError(SSLEOFError(8, 'EOF occurred in violation of protocol (_ssl.c:1105)')))",
+                },
             })
             continue
         session_id = "mock-session-" + str(session_counter)
@@ -30579,6 +30640,29 @@ for line in sys.stdin:
                 value: Some("true".to_string()),
                 secret_lookup_key: None,
                 redacted_hint: "mock first session/new failure".to_string(),
+            });
+            service
+                .update_acp_profile_config(vibex_core::AcpProviderProfileUpdateRequest {
+                    provider_profile_id: self.profile_id.clone(),
+                    config,
+                })
+                .unwrap();
+        }
+
+        fn set_session_new_transient_mode(&self, mode: &str) {
+            let service = self.service();
+            let mut config = service
+                .get_acp_profile_config_for_launch(self.profile_id.clone())
+                .unwrap();
+            config
+                .env
+                .retain(|entry| entry.key != "VIBEX_MOCK_ACP_SESSION_NEW_TRANSIENT_MODE");
+            config.env.push(vibex_core::AcpProviderEnvReference {
+                key: "VIBEX_MOCK_ACP_SESSION_NEW_TRANSIENT_MODE".to_string(),
+                source: AcpProviderEnvSource::Literal,
+                value: Some(mode.to_string()),
+                secret_lookup_key: None,
+                redacted_hint: "mock transient session/new mode".to_string(),
             });
             service
                 .update_acp_profile_config(vibex_core::AcpProviderProfileUpdateRequest {
@@ -38381,6 +38465,59 @@ for line in sys.stdin:
         );
         assert_eq!(logged_request_count(&log, "session/new"), 0);
         assert_eq!(logged_request_count(&log, "session/prompt"), 0);
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_new_retries_on_transient_oauth_ssl_eof_and_succeeds() {
+        let Some(fixture) = MockAcpFixture::create("session-new-transient-ssl-once") else {
+            return;
+        };
+        fixture.set_session_new_transient_mode("once");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(session.native_session_id.as_deref(), Some("mock-session-2"));
+        let log = fixture.request_log();
+        assert_eq!(logged_request_count(&log, "session/new"), 2);
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_new_persistent_transient_oauth_ssl_eof_stops_after_bounded_retries() {
+        let Some(fixture) = MockAcpFixture::create("session-new-transient-ssl-always") else {
+            return;
+        };
+        fixture.set_session_new_transient_mode("always");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let error = client
+            .create_session(AcpCreateSessionRequest {
+                session_id,
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "acp_rpc_error");
+        let log = fixture.request_log();
+        assert_eq!(
+            logged_request_count(&log, "session/new"),
+            1 + ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES
+        );
         fixture.cleanup();
     }
 
