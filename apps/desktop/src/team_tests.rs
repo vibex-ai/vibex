@@ -3923,3 +3923,105 @@ fn remote_interrupt_event_pauses_next_auto_continue_without_disabling_session(
         });
     });
 }
+
+#[gpui::test]
+fn delayed_or_stale_running_snapshot_does_not_clear_stop_pause(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let session_id = session(0).id.clone();
+
+    cx.update(|_, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_auto_continue_enabled(session_id.clone(), true, cx);
+
+            // Race 1: user sends a message (turn pending while snapshot is still Idle),
+            // clicks Stop before the first Running snapshot arrives, and then the
+            // delayed Running snapshot arrives for that same turn.
+            let mut idle = session(0);
+            idle.state = AgentSessionState::Idle;
+            idle.updated_at_ms = 100;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(idle), cx);
+            workbench.set_session_turn_pending(&session_id, true);
+            workbench.pause_next_auto_continue(&session_id);
+
+            let mut delayed_running = session(0);
+            delayed_running.state = AgentSessionState::Running;
+            delayed_running.updated_at_ms = 110;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(delayed_running), cx);
+            assert!(
+                workbench
+                    .auto_continue_paused_turn_session_ids
+                    .contains(session_id.as_str()),
+                "a delayed Running snapshot while the stopped send is still pending must not clear the turn-scoped pause"
+            );
+
+            // Race 2: interrupt already settled the session to Idle at t=200, then an
+            // out-of-order older Running snapshot at t=150 arrives.
+            workbench.set_session_turn_pending(&session_id, false);
+            let mut settled = session(0);
+            settled.state = AgentSessionState::Idle;
+            settled.updated_at_ms = 200;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(settled), cx);
+            workbench.pause_next_auto_continue(&session_id);
+
+            let mut stale_running = session(0);
+            stale_running.state = AgentSessionState::Running;
+            stale_running.updated_at_ms = 150;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(stale_running), cx);
+            assert!(
+                workbench
+                    .auto_continue_paused_turn_session_ids
+                    .contains(session_id.as_str()),
+                "a stale out-of-order Running snapshot must not clear the stop's turn-scoped pause"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn disabling_auto_continue_clears_countdown_and_probe_state(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let session_id = session(0).id.clone();
+
+    cx.update(|_, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_auto_continue_enabled(session_id.clone(), true, cx);
+
+            let mut settled = session(0);
+            settled.state = AgentSessionState::Idle;
+            settled.updated_at_ms = 70;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(settled), cx);
+            workbench.cache_auto_continue_turn_status(&session_id, 70, Some(false), cx);
+            workbench.sync_auto_continue_for_session(&session_id, cx);
+            assert!(
+                workbench
+                    .auto_continue_remaining_seconds(&session_id)
+                    .is_some(),
+                "an incomplete settled turn with auto-continue enabled must arm the countdown"
+            );
+
+            workbench.set_auto_continue_enabled(session_id.clone(), false, cx);
+            assert!(
+                !workbench.auto_continue_enabled(&session_id),
+                "disabling auto-continue must remove the session from the enabled set"
+            );
+            assert!(
+                workbench
+                    .auto_continue_remaining_seconds(&session_id)
+                    .is_none(),
+                "disabling auto-continue must immediately cancel any active countdown"
+            );
+            assert!(
+                !workbench
+                    .auto_continue_probe_tasks
+                    .contains_key(session_id.as_str()),
+                "disabling auto-continue must clear in-flight probe tasks"
+            );
+            assert!(
+                !workbench
+                    .auto_continue_probe_attempts
+                    .contains_key(session_id.as_str()),
+                "disabling auto-continue must clear probe retry backoff state"
+            );
+        });
+    });
+}

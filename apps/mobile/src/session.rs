@@ -589,6 +589,8 @@ pub struct SessionService {
     /// Sessions whose running turn was explicitly stopped by the user; holds
     /// back auto-continue for that stopped turn without disabling the setting.
     auto_continue_paused_turn_sessions: Rc<RefCell<BTreeSet<String>>>,
+    /// Sessions explicitly disabled for auto-continue via per-session override.
+    auto_continue_disabled_sessions: Rc<RefCell<BTreeSet<String>>>,
     find_open: Signal<bool>,
     plan: Signal<Option<PlanView>>,
     goal: Signal<Option<GoalView>>,
@@ -901,6 +903,7 @@ impl SessionService {
             auto_continue: signal(crate::settings::auto_continue()),
             auto_continue_armed: Rc::new(Cell::new(false)),
             auto_continue_paused_turn_sessions: Rc::new(RefCell::new(BTreeSet::new())),
+            auto_continue_disabled_sessions: Rc::new(RefCell::new(BTreeSet::new())),
             find_open: signal(false),
             plan: signal(None),
             goal: signal(None),
@@ -1489,7 +1492,10 @@ impl SessionService {
                 let service = self.clone();
                 Rc::new(move || {
                     let next = !service.auto_continue.get_untracked();
-                    service.auto_continue.set(next);
+                    service.set_auto_continue(next);
+                    if let Some(active) = service.active.get_untracked() {
+                        service.set_session_auto_continue(&active, next);
+                    }
                 })
             },
             find_open: self.find_open,
@@ -2456,8 +2462,13 @@ impl SessionService {
                     .session_states
                     .borrow_mut()
                     .insert(session.id.as_str().to_owned(), session.state);
+                let has_pending_turn = self
+                    .pending_turn
+                    .get_untracked()
+                    .is_some_and(|pending| pending.session_id == session.id.as_str());
                 if previous_state
                     .is_some_and(|prev| session_snapshot_starts_a_turn(prev, session.state))
+                    && !has_pending_turn
                 {
                     self.clear_paused_turn_auto_continue(session.id.as_str());
                 }
@@ -3490,11 +3501,27 @@ impl SessionService {
 
     pub fn set_auto_continue(&self, enabled: bool) {
         self.auto_continue.set(enabled);
-        self.auto_continue_paused_turn_sessions.borrow_mut().clear();
-        if !enabled {
+        if enabled {
+            self.auto_continue_paused_turn_sessions.borrow_mut().clear();
+        } else {
             self.auto_continue_armed.set(false);
         }
         self.publish();
+    }
+
+    fn auto_continue_blocked_for_session(&self, session_id: &str) -> bool {
+        self.auto_continue_paused_turn_sessions
+            .borrow()
+            .contains(session_id)
+            || self
+                .auto_continue_disabled_sessions
+                .borrow()
+                .contains(session_id)
+            || self
+                .auto_continue_paused
+                .get_untracked()
+                .iter()
+                .any(|candidate| candidate == session_id)
     }
 
     fn pause_next_auto_continue(&self, session_id: &str) {
@@ -5397,12 +5424,10 @@ impl SessionService {
         self.plan.set(plan);
         self.goal.set(goal);
         self.needs_continue.set(needs_continue);
-        let paused_turn = active.as_ref().is_some_and(|id| {
-            self.auto_continue_paused_turn_sessions
-                .borrow()
-                .contains(id)
-        });
-        if !needs_continue || paused_turn {
+        let blocked = active
+            .as_deref()
+            .is_some_and(|id| self.auto_continue_blocked_for_session(id));
+        if !needs_continue || blocked {
             self.auto_continue_armed.set(false);
         } else if let Some(armed_session) = active.clone()
             && self.auto_continue.get_untracked()
@@ -5415,10 +5440,7 @@ impl SessionService {
                 if service.active.get_untracked().as_deref() == Some(armed_session.as_str())
                     && service.needs_continue.get_untracked()
                     && service.auto_continue.get_untracked()
-                    && !service
-                        .auto_continue_paused_turn_sessions
-                        .borrow()
-                        .contains(&armed_session)
+                    && !service.auto_continue_blocked_for_session(&armed_session)
                 {
                     service.continue_turn();
                 }
@@ -6676,7 +6698,17 @@ impl SessionService {
     }
 
     fn set_session_auto_continue(&self, id: &str, enabled: bool) {
-        self.clear_paused_turn_auto_continue(id);
+        if enabled {
+            self.clear_paused_turn_auto_continue(id);
+            self.auto_continue_disabled_sessions.borrow_mut().remove(id);
+        } else {
+            self.auto_continue_disabled_sessions
+                .borrow_mut()
+                .insert(id.to_owned());
+            if self.active.get_untracked().as_deref() == Some(id) {
+                self.auto_continue_armed.set(false);
+            }
+        }
         self.auto_continue_sessions.update(|sessions| {
             if enabled {
                 if !sessions.iter().any(|candidate| candidate == id) {
@@ -6845,12 +6877,20 @@ impl SessionService {
             .iter()
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
+        let mut disabled = std::collections::BTreeSet::new();
         for (id, enabled) in &snapshot.auto_continue_session_overrides {
             if *enabled {
                 auto.insert(id.clone());
             } else {
                 auto.remove(id);
+                disabled.insert(id.clone());
             }
+        }
+        *self.auto_continue_disabled_sessions.borrow_mut() = disabled;
+        if let Some(active) = self.active.get_untracked()
+            && self.auto_continue_blocked_for_session(&active)
+        {
+            self.auto_continue_armed.set(false);
         }
         self.auto_continue_sessions.set(auto.into_iter().collect());
         let mut sections = Vec::new();
@@ -15428,6 +15468,97 @@ mod optimistic_send_tests {
         let config = EngineConfig::new(Root::of::<InterruptAutoContinuePauseProbe>());
         let mut app = Headless::start(config).unwrap();
         app.wait_for("interrupt-auto-continue-pause-ok").unwrap();
+    }
+
+    #[component]
+    fn SessionAutoContinueDisableProbe() -> impl IntoElement {
+        let done = signal(false);
+        let service = SessionService::build_unstarted(
+            &test_bundle(),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        )
+        .unwrap();
+
+        let (session_a, mut session_record) = seed_existing_session(&service);
+        service.set_auto_continue(true);
+
+        // User stops the session and disables per-session auto-continue while
+        // the global flag remains enabled.
+        session_record.state = AgentSessionState::Running;
+        service.apply_event(BackendEvent::SessionUpdated(session_record.clone()));
+        service.interrupt_active();
+        service.set_session_auto_continue(session_a.as_str(), false);
+
+        assert!(
+            service
+                .auto_continue_paused_turn_sessions
+                .borrow()
+                .contains(session_a.as_str()),
+            "disabling per-session auto-continue must not erase the stop's turn-scoped pause"
+        );
+        assert!(
+            service
+                .auto_continue_disabled_sessions
+                .borrow()
+                .contains(session_a.as_str()),
+            "disabling per-session auto-continue must record the session as disabled"
+        );
+
+        let incomplete_items = vec![make_timeline_item(
+            &session_a,
+            1,
+            1_000,
+            vibex_core::TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Stopped and disabled".to_owned(),
+                ..UserMessagePayload::default()
+            }),
+        )];
+        session_record.state = AgentSessionState::Idle;
+        service.apply_event(BackendEvent::SessionUpdated(session_record.clone()));
+        service.apply_page(
+            &session_a,
+            make_timeline_page(&session_a, incomplete_items.clone()),
+        );
+        assert!(service.needs_continue.get_untracked());
+        assert!(
+            !service.auto_continue_armed.get(),
+            "auto-continue timer must stay disarmed when the session is disabled"
+        );
+
+        // Even on a later turn, the per-session disable override keeps the
+        // 2-second auto-continue timer disarmed.
+        session_record.state = AgentSessionState::Running;
+        service.apply_event(BackendEvent::SessionUpdated(session_record.clone()));
+        session_record.state = AgentSessionState::Idle;
+        service.apply_event(BackendEvent::SessionUpdated(session_record));
+        service.apply_page(&session_a, make_timeline_page(&session_a, incomplete_items));
+        assert!(
+            !service.auto_continue_armed.get(),
+            "a session with per-session auto-continue disabled must not arm on later turns"
+        );
+
+        service.shutdown();
+        done.set(true);
+        view().child(text(move || {
+            if done.get() {
+                "session-auto-continue-disable-ok"
+            } else {
+                "pending"
+            }
+        }))
+    }
+
+    #[test]
+    fn disabling_session_auto_continue_after_interrupt_keeps_timer_disarmed() {
+        let config = EngineConfig::new(Root::of::<SessionAutoContinueDisableProbe>());
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("session-auto-continue-disable-ok").unwrap();
     }
 }
 

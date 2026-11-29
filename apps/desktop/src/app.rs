@@ -16573,6 +16573,8 @@ impl VibexWorkbench {
                             self.queue_ui_state();
                         }
                         if effect.navigation {
+                            let previous_auto_continue_sessions =
+                                self.auto_continue_session_ids.clone();
                             self.sidebar_state.collapsed_ids = view.collapsed_project_ids.clone();
                             self.ui_state.sidebar.collapsed_workspace_ids =
                                 view.collapsed_workspace_ids.clone();
@@ -16595,6 +16597,41 @@ impl VibexWorkbench {
                                 view.auto_continue_paused_session_ids.clone();
                             self.ui_state.session.auto_continue_paused_session_ids =
                                 view.auto_continue_paused_session_ids.clone();
+                            let removed_ids = previous_auto_continue_sessions
+                                .difference(&self.auto_continue_session_ids)
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            for removed_id in removed_ids {
+                                self.auto_continue_paused_turn_session_ids
+                                    .remove(removed_id.as_str());
+                                self.auto_continue_handled_turns.remove(removed_id.as_str());
+                                self.auto_continue_probe_tasks.remove(removed_id.as_str());
+                                self.auto_continue_probe_attempts
+                                    .remove(removed_id.as_str());
+                                if let Ok(session_id) = VibexSessionId::parse(removed_id) {
+                                    self.cancel_auto_continue_countdown(&session_id);
+                                }
+                            }
+                            for paused_id in self.auto_continue_paused_session_ids.clone() {
+                                self.auto_continue_probe_tasks.remove(paused_id.as_str());
+                                self.auto_continue_probe_attempts.remove(paused_id.as_str());
+                                if let Ok(session_id) = VibexSessionId::parse(paused_id) {
+                                    self.cancel_auto_continue_countdown(&session_id);
+                                }
+                            }
+                            let newly_enabled_ids = self
+                                .auto_continue_session_ids
+                                .difference(&previous_auto_continue_sessions)
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            for added_id in newly_enabled_ids {
+                                self.auto_continue_paused_turn_session_ids
+                                    .remove(added_id.as_str());
+                                self.auto_continue_handled_turns.remove(added_id.as_str());
+                                if let Ok(session_id) = VibexSessionId::parse(added_id) {
+                                    self.sync_auto_continue_for_session(&session_id, cx);
+                                }
+                            }
                             self.queue_agent_ui_state();
                             self.queue_ui_state();
                         }
@@ -24632,8 +24669,16 @@ impl VibexWorkbench {
             self.cancel_auto_continue_countdown(&session.id);
             // A turn that starts after the reader stopped one is a different
             // turn: the stop held back the continuation of the one before it,
-            // not of this one.
-            if session_snapshot_starts_a_turn(existing_state, session.state) {
+            // not of this one. Guard against two races that can produce an
+            // `Idle -> Running` snapshot for the turn the reader just stopped:
+            // (1) the send was still pending locally when Stop ran, so the
+            //     first `Running` snapshot arrives after the pause was recorded;
+            // (2) an out-of-order `Running` snapshot with an older timestamp
+            //     arrives after `interrupt()` already installed `Idle`.
+            if session_snapshot_starts_a_turn(existing_state, session.state)
+                && !self.session_turn_pending(&session.id)
+                && session.updated_at_ms >= existing_updated_at_ms
+            {
                 self.auto_continue_paused_turn_session_ids
                     .remove(session.id.as_str());
             }
@@ -24646,6 +24691,8 @@ impl VibexWorkbench {
         if auto_continue_enabled {
             self.auto_continue_session_ids
                 .insert(session.id.as_str().to_string());
+        } else {
+            self.auto_continue_session_ids.remove(session.id.as_str());
         }
         if delegated {
             self.sessions.retain(|root| root.id != session.id);
@@ -24932,6 +24979,7 @@ impl VibexWorkbench {
         let session_ids = self
             .sessions
             .iter()
+            .chain(self.delegated_sessions.values())
             .filter(|session| session.project_id.as_str() == project_id.as_str())
             .map(|session| session.id.clone())
             .collect::<Vec<_>>();
@@ -25403,6 +25451,9 @@ impl VibexWorkbench {
                 .remove(session_id.as_str());
             self.auto_continue_handled_turns.remove(session_id.as_str());
             self.auto_continue_paused_session_ids
+                .remove(session_id.as_str());
+            self.auto_continue_probe_tasks.remove(session_id.as_str());
+            self.auto_continue_probe_attempts
                 .remove(session_id.as_str());
             self.cancel_auto_continue_countdown(session_id);
         }
@@ -45234,6 +45285,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> u64 {
         let session_id = session.id.clone();
+        let project_id = session.project_id.clone();
         self.pending_new_session = Some(PendingNewSession {
             session_id: session_id.clone(),
             previous_session_id: self.selected_session_id.clone(),
@@ -45251,6 +45303,9 @@ impl VibexWorkbench {
         // default, so a session created before its project row exists would
         // otherwise start off and only turn on at the next session-list read.
         if self.auto_continue_enabled_by_default
+            && !self
+                .auto_continue_disabled_project_ids
+                .contains(project_id.as_str())
             && !self
                 .ui_state
                 .session
@@ -47041,11 +47096,7 @@ impl VibexWorkbench {
                         }
                     } else {
                         if *initial_turn_interrupt_rx.borrow() {
-                            message_backend
-                                .agent()
-                                .interrupt(MutationRequest::new(session_id.clone()))
-                                .await
-                                .map_err(backend_error_to_vibex)?;
+                            return Err(initial_message_interrupted_error());
                         }
                         let submission = message_backend.agent().send_message_with_mentions(
                             MutationRequest::new(vibex_core::HumanAgentMessageRequest {
@@ -47178,7 +47229,11 @@ impl VibexWorkbench {
                                 this.pending_new_session = None;
                             }
                             this.upsert_session_snapshot(session);
-                            if has_initial_message {
+                            let initial_turn_interrupted = this
+                                .pending_initial_turn_interrupts
+                                .get(session_id.as_str())
+                                .is_some_and(|interrupt| *interrupt.borrow());
+                            if has_initial_message && !initial_turn_interrupted {
                                 this.set_session_turn_pending(&session_id, true);
                             }
                             this.reconcile_sidebar_state();

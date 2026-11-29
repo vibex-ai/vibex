@@ -267,6 +267,13 @@ pub struct AgentManager {
     /// Wakes waiters (such as a turn arriving right after `interrupt`) as soon
     /// as the in-flight turn's [`ActiveTurnGuard`] drops and releases its slot.
     active_turn_notify: Arc<tokio::sync::Notify>,
+    /// Monotonic counter bumped on every explicit `interrupt()` for a session.
+    ///
+    /// A turn or continuation that is still waiting for a previous turn to
+    /// unwind, materializing its runtime, or preparing provider execution
+    /// before `send_turn` checks this epoch so an explicit stop cannot be
+    /// overtaken moments later by an in-flight dispatch.
+    session_interrupt_epochs: Arc<StdMutex<HashMap<String, u64>>>,
     /// The PTY host a terminal-mode session starts its Agent in.
     ///
     /// Installed by the composition root that owns the terminal manager. A
@@ -720,6 +727,7 @@ impl AgentManager {
             session_event_pumps: Arc::new(StdMutex::new(HashSet::new())),
             active_turn_sessions: Arc::new(StdMutex::new(HashSet::new())),
             active_turn_notify: Arc::new(tokio::sync::Notify::new()),
+            session_interrupt_epochs: Arc::new(StdMutex::new(HashMap::new())),
             session_terminal_launcher: OnceLock::new(),
             user_input_expiry_task: StdMutex::new(None),
         };
@@ -3877,6 +3885,7 @@ impl AgentManager {
         &self,
         request: ContinueAgentTurnRequest,
     ) -> VibexResult<Vec<TimelineItem>> {
+        let start_interrupt_epoch = self.session_interrupt_epoch(&request.session_id);
         // An immediately preceding `interrupt` may still be unwinding its
         // in-flight turn in the background; wait briefly for it to finish
         // persisting its final state and releasing its slot before inspecting
@@ -3885,6 +3894,9 @@ impl AgentManager {
             let _ = self
                 .wait_for_active_turn_to_settle(&request.session_id, Duration::from_secs(5))
                 .await;
+        }
+        if self.session_interrupted_since(&request.session_id, start_interrupt_epoch) {
+            return Err(Self::turn_interrupted_before_dispatch_error());
         }
         let conn = self.open_migrated()?;
         let session = SessionRepository::get(&conn, &request.session_id)?.ok_or_else(|| {
@@ -3913,8 +3925,11 @@ impl AgentManager {
                 format!("continue:{}", request.session_id.as_str()),
             )
             .await?;
+        if self.session_interrupted_since(&request.session_id, start_interrupt_epoch) {
+            return Err(Self::turn_interrupted_before_dispatch_error());
+        }
 
-        self.run_agent_turn(
+        self.run_agent_turn_with_interrupt_epoch(
             AgentTurnRequest {
                 mentions: Vec::new(),
                 session_id: request.session_id,
@@ -3939,6 +3954,7 @@ impl AgentManager {
             AgentTurnDisplayPolicy::INTERNAL,
             ContextBridgeTurnBehavior::ConsumePending,
             None,
+            start_interrupt_epoch,
             |provider, handle, turn_request| async move {
                 provider.send_turn(handle, turn_request).await
             },
@@ -4191,6 +4207,36 @@ impl AgentManager {
                 return !self.session_turn_in_flight(session_id);
             }
         }
+    }
+
+    fn session_interrupt_epoch(&self, session_id: &VibexSessionId) -> u64 {
+        self.session_interrupt_epochs
+            .lock()
+            .expect("session interrupt epoch mutex poisoned")
+            .get(session_id.as_str())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_session_interrupt_epoch(&self, session_id: &VibexSessionId) -> u64 {
+        let mut epochs = self
+            .session_interrupt_epochs
+            .lock()
+            .expect("session interrupt epoch mutex poisoned");
+        let entry = epochs.entry(session_id.as_str().to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    fn session_interrupted_since(&self, session_id: &VibexSessionId, start_epoch: u64) -> bool {
+        self.session_interrupt_epoch(session_id) != start_epoch
+    }
+
+    fn turn_interrupted_before_dispatch_error() -> VibexError {
+        VibexError::conflict(
+            "agent_turn_interrupted",
+            "Agent turn was interrupted before dispatch",
+        )
     }
 
     /// Settles a session after one of its user-input requests is resolved.
@@ -4691,6 +4737,31 @@ impl AgentManager {
         F: Fn(Arc<dyn AgentProvider>, ProviderSessionHandle, ProviderTurnRequest) -> Fut,
         Fut: Future<Output = VibexResult<ProviderTurnResult>>,
     {
+        let start_interrupt_epoch = self.session_interrupt_epoch(&request.session_id);
+        self.run_agent_turn_with_interrupt_epoch(
+            request,
+            display,
+            context_bridge_behavior,
+            message_submission_id,
+            start_interrupt_epoch,
+            runner,
+        )
+        .await
+    }
+
+    async fn run_agent_turn_with_interrupt_epoch<F, Fut>(
+        &self,
+        request: AgentTurnRequest,
+        display: AgentTurnDisplayPolicy,
+        context_bridge_behavior: ContextBridgeTurnBehavior,
+        message_submission_id: Option<MessageSubmissionId>,
+        start_interrupt_epoch: u64,
+        runner: F,
+    ) -> VibexResult<Vec<TimelineItem>>
+    where
+        F: Fn(Arc<dyn AgentProvider>, ProviderSessionHandle, ProviderTurnRequest) -> Fut,
+        Fut: Future<Output = VibexResult<ProviderTurnResult>>,
+    {
         if request.text.trim().is_empty() && request.attachments.is_empty() {
             return Err(VibexError::validation(
                 "empty_agent_message",
@@ -4710,6 +4781,9 @@ impl AgentManager {
                 "agent_turn_already_running",
                 "Agent session already has a running turn",
             ));
+        }
+        if self.session_interrupted_since(&request.session_id, start_interrupt_epoch) {
+            return Err(Self::turn_interrupted_before_dispatch_error());
         }
 
         let mut conn = self.open_migrated()?;
@@ -4802,6 +4876,9 @@ impl AgentManager {
             && let Some(payload) = MessageSubmissionRepository::get_payload(&conn, id)?
         {
             vibex_db::authorize_vibex_use_submission(&conn, &payload.request, true)?;
+        }
+        if self.session_interrupted_since(&session.id, start_interrupt_epoch) {
+            return Err(Self::turn_interrupted_before_dispatch_error());
         }
         SessionRepository::claim_running_turn(&conn, &session.id, session.state)?;
         // The provider turn is now admitted and runs below; every exit path
@@ -4965,6 +5042,7 @@ impl AgentManager {
                 Some(expected_execution_identity.clone()),
                 coalesce_after_sequence,
                 session_title_policy.clone(),
+                Some(start_interrupt_epoch),
                 &runner,
             )
             .await;
@@ -5230,15 +5308,39 @@ impl AgentManager {
         expected_execution_identity: Option<ProviderTurnExecutionIdentity>,
         coalesce_after_sequence: i64,
         session_title_policy: ProviderSessionTitlePolicy,
+        start_interrupt_epoch: Option<u64>,
         runner: &F,
     ) -> ProviderTurnAttemptOutcome
     where
         F: Fn(Arc<dyn AgentProvider>, ProviderSessionHandle, ProviderTurnRequest) -> Fut,
         Fut: Future<Output = VibexResult<ProviderTurnResult>>,
     {
+        let interrupted_before_dispatch = || {
+            start_interrupt_epoch
+                .is_some_and(|epoch| self.session_interrupted_since(&session.id, epoch))
+        };
+        let cancelled_outcome = || {
+            ProviderTurnAttemptOutcome::Success(ProviderTurnAttemptSuccess {
+                turn_result: ProviderTurnResult {
+                    stop_reason: Some("cancelled".to_string()),
+                    events: Vec::new(),
+                    binding_update: None,
+                    completed: false,
+                },
+                appended: Vec::new(),
+                needs_input: false,
+                execution_attribution: None,
+            })
+        };
+        if interrupted_before_dispatch() {
+            return cancelled_outcome();
+        }
         let handle = match provider.resume_session(binding.clone()).await {
             Ok(handle) => handle,
             Err(error) => {
+                if interrupted_before_dispatch() {
+                    return cancelled_outcome();
+                }
                 return ProviderTurnAttemptOutcome::Failure(ProviderTurnAttemptFailure {
                     error,
                     appended: Vec::new(),
@@ -5247,6 +5349,9 @@ impl AgentManager {
                 });
             }
         };
+        if interrupted_before_dispatch() {
+            return cancelled_outcome();
+        }
         let runtime_resources = match self.runtime_resources_for_session(
             &session.id,
             &session.agent_id,
@@ -5286,6 +5391,9 @@ impl AgentManager {
         {
             Ok(identity) => identity,
             Err(error) => {
+                if interrupted_before_dispatch() {
+                    return cancelled_outcome();
+                }
                 return ProviderTurnAttemptOutcome::Failure(ProviderTurnAttemptFailure {
                     error,
                     appended: Vec::new(),
@@ -5294,6 +5402,9 @@ impl AgentManager {
                 });
             }
         };
+        if interrupted_before_dispatch() {
+            return cancelled_outcome();
+        }
         if expected_execution_identity.is_some()
             && expected_execution_identity.as_ref() != execution_identity.as_ref()
         {
@@ -5352,6 +5463,9 @@ impl AgentManager {
         turn_request.execution_identity = execution_identity;
         turn_request.usage_execution_context = usage_execution_context;
         turn_request.usage_counter_origin = usage_counter_origin;
+        if interrupted_before_dispatch() {
+            return cancelled_outcome();
+        }
         let turn = runner(provider.clone(), handle, turn_request);
         tokio::pin!(turn);
 
@@ -6098,21 +6212,22 @@ impl AgentManager {
         let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
+        self.bump_session_interrupt_epoch(&session.id);
+        let cancelled = MessageSubmissionRepository::cancel_before_dispatch_for_session(
+            &mut conn,
+            &session.id,
+        )?;
+        let had_cancelled_submissions = !cancelled.is_empty();
+        for item in cancelled {
+            self.publish_timeline_item(item)?;
+        }
         if !matches!(
             session.state,
             AgentSessionState::Running | AgentSessionState::NeedsInput
-        ) {
-            let cancelled = MessageSubmissionRepository::cancel_before_dispatch_for_session(
-                &mut conn,
-                &session.id,
-            )?;
-            if !cancelled.is_empty() {
-                for item in cancelled {
-                    self.publish_timeline_item(item)?;
-                }
-                let _ = self.session_interrupts.send(session.id.clone());
-                return Ok(());
-            }
+        ) && had_cancelled_submissions
+        {
+            let _ = self.session_interrupts.send(session.id.clone());
+            return Ok(());
         }
         let runtime_state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session.id)?;
         let (selection, binding, _identity, route_key) = match self
@@ -6133,7 +6248,7 @@ impl AgentManager {
                     &mut conn,
                     &session.id,
                 )?;
-                if !cancelled.is_empty() {
+                if had_cancelled_submissions || !cancelled.is_empty() {
                     for item in cancelled {
                         self.publish_timeline_item(item)?;
                     }
@@ -11951,6 +12066,410 @@ mod tests {
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
     }
+
+    #[tokio::test]
+    async fn interrupt_cancels_queued_pre_dispatch_submissions_even_while_running() {
+        let db_path = temp_db_path("interrupt-cancels-queued-while-running");
+        let workspace_root = temp_workspace_path("interrupt-cancels-queued-while-running");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("interrupt-queued-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("interrupt-queued-acp").unwrap();
+        let provider_profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let session = insert_session(
+            &conn,
+            "interrupt queued while running",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Running,
+        );
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id,
+            "interrupt-queued-model",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "interrupt-queued-acp@1".to_string(),
+            native_session_id: Some("native-interrupt-queued".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "interrupt-queued".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+        let submission = MessageSubmissionRepository::enqueue(
+            &mut conn,
+            MessageSubmissionId::new(),
+            &SendAgentMessageRequest {
+                mentions: Vec::new(),
+                session_id: session.id.clone(),
+                message_idempotency_key: "queued-while-running".to_string(),
+                desired_runtime: selection,
+                text: "queued followup".to_string(),
+                attachments: Vec::new(),
+                reasoning_effort: None,
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        struct QueuedInterruptProvider {
+            interrupted: AtomicBool,
+        }
+
+        #[async_trait]
+        impl AgentProvider for QueuedInterruptProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                let mut capabilities =
+                    ProviderCapabilities::conservative(ProviderKind::Acp, "interrupt-queued-test");
+                capabilities.interrupt = true;
+                capabilities
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!("seeded binding")
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                _request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                unreachable!("not called")
+            }
+
+            async fn resolve_permission(
+                &self,
+                _request: ProviderPermissionResolution,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn interrupt(&self, _handle: ProviderSessionHandle) -> VibexResult<()> {
+                self.interrupted.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let provider = Arc::new(QueuedInterruptProvider {
+            interrupted: AtomicBool::new(false),
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider.clone(),
+            )
+            .unwrap();
+
+        manager.interrupt(&session.id).await.unwrap();
+
+        assert!(
+            provider.interrupted.load(Ordering::SeqCst),
+            "interrupt on a Running session must still interrupt the live provider"
+        );
+        let conn = manager.open_migrated().unwrap();
+        let cancelled = MessageSubmissionRepository::get(&conn, &submission.submission_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cancelled.status,
+            MessageSubmissionStatus::Cancelled,
+            "interrupt on a Running session must also cancel queued pre-dispatch submissions"
+        );
+        assert_eq!(
+            SessionRepository::get(&conn, &session.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentSessionState::Idle
+        );
+        drop(conn);
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_pre_prompt_preparation_aborts_turn_without_calling_send_turn() {
+        let db_path = temp_db_path("interrupt-during-pre-prompt-prep");
+        let workspace_root = temp_workspace_path("interrupt-during-pre-prompt-prep");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("interrupt-prep-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("interrupt-prep-acp").unwrap();
+        let provider_profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let session = insert_session(
+            &conn,
+            "interrupt during pre-prompt prep",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id,
+            "interrupt-prep-model",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: selection.model_id().map(str::to_string),
+            effective_model: selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "interrupt-prep-acp@1".to_string(),
+            native_session_id: Some("native-interrupt-prep".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "interrupt-prep".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+        // Seed an incomplete user turn so `continue_turn` is eligible to run.
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "seed incomplete turn".to_string(),
+                attachments: Vec::new(),
+                delivery: UserMessageDelivery::Prompt,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+                mentions: Vec::new(),
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        drop(conn);
+
+        struct SlowPrepareProvider {
+            identity: ProviderTurnExecutionIdentity,
+            prepare_entered: tokio::sync::Notify,
+            prepare_release: tokio::sync::Notify,
+            send_turn_called: AtomicBool,
+        }
+
+        #[async_trait]
+        impl AgentProvider for SlowPrepareProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                let mut capabilities =
+                    ProviderCapabilities::conservative(ProviderKind::Acp, "interrupt-prep-test");
+                capabilities.interrupt = true;
+                capabilities
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!("seeded binding")
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn prepare_turn_execution(
+                &self,
+                _handle: &ProviderSessionHandle,
+                _request: &ProviderTurnRequest,
+            ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+                self.prepare_entered.notify_one();
+                self.prepare_release.notified().await;
+                Ok(Some(self.identity.clone()))
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                _request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                self.send_turn_called.store(true, Ordering::SeqCst);
+                Ok(ProviderTurnResult {
+                    stop_reason: Some("end_turn".to_string()),
+                    events: Vec::new(),
+                    binding_update: None,
+                    completed: true,
+                })
+            }
+
+            async fn resolve_permission(
+                &self,
+                _request: ProviderPermissionResolution,
+            ) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn interrupt(&self, _handle: ProviderSessionHandle) -> VibexResult<()> {
+                Ok(())
+            }
+        }
+
+        let provider = Arc::new(SlowPrepareProvider {
+            identity: ProviderTurnExecutionIdentity {
+                binding_id: binding.binding_id.clone(),
+                activation_generation: binding.activation_generation,
+                model_id: Some(selection.model_id().unwrap().to_string()),
+            },
+            prepare_entered: tokio::sync::Notify::new(),
+            prepare_release: tokio::sync::Notify::new(),
+            send_turn_called: AtomicBool::new(false),
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider.clone(),
+            )
+            .unwrap();
+
+        let manager = Arc::new(manager);
+        let continue_manager = Arc::clone(&manager);
+        let continue_session_id = session.id.clone();
+        let continue_task = tokio::spawn(async move {
+            continue_manager
+                .continue_turn(ContinueAgentTurnRequest {
+                    session_id: continue_session_id,
+                    correlation_id: None,
+                })
+                .await
+        });
+
+        provider.prepare_entered.notified().await;
+        // User stops the session while `continue_turn` is still preparing.
+        manager.interrupt(&session.id).await.unwrap();
+        provider.prepare_release.notify_one();
+
+        let result = continue_task.await.unwrap();
+        assert!(
+            result.is_ok(),
+            "aborted pre-prompt continuation must settle cleanly without writing a provider error: {result:?}"
+        );
+        assert!(
+            !provider.send_turn_called.load(Ordering::SeqCst),
+            "provider.send_turn must never be invoked after interrupt() bumped the session epoch"
+        );
+        let conn = manager.open_migrated().unwrap();
+        assert_eq!(
+            SessionRepository::get(&conn, &session.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentSessionState::Idle
+        );
+        drop(conn);
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
     /// secrets stay with the configured backend and are resolved only when the
     /// server is actually forwarded.
     ///
@@ -12384,6 +12903,7 @@ mod tests {
                     Some(identity.clone()),
                     0,
                     ProviderSessionTitlePolicy::new(true, None),
+                    None,
                     &runner,
                 )
                 .await;

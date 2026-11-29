@@ -151,6 +151,8 @@ impl AutoContinue {
             .collect::<BTreeSet<_>>();
         effective.retain(|session_id| !suspended.contains(session_id));
         self.enabled = effective;
+        self.countdowns.retain(|id, _| self.enabled.contains(id));
+        self.probes.retain(|id, _| self.enabled.contains(id));
     }
 
     pub fn is_enabled(&self, session_id: &VibexSessionId) -> bool {
@@ -198,6 +200,7 @@ impl AutoContinue {
             self.paused_turns.remove(&key);
             self.handled_turns.remove(&key);
             self.countdowns.remove(&key);
+            self.probes.remove(&key);
         }
         self.overrides.insert(key, enabled);
     }
@@ -310,7 +313,7 @@ impl AutoContinue {
             // running revision changing under the stop is still the same turn
             // winding down, and its settle is exactly what the pause suppresses.
             let started_a_turn = !resting && self.resting.contains(&key);
-            if started_a_turn {
+            if started_a_turn && !turn_pending(&session.id) {
                 self.paused_turns.remove(&key);
             }
             if resting {
@@ -752,5 +755,47 @@ mod tests {
         // authority suspended is not waiting to continue.
         assert!(!machine.is_enabled(&session_id("session_a")));
         assert!(machine.is_paused(&session_id("session_b")));
+    }
+
+    #[test]
+    fn apply_authority_disabling_session_cancels_active_countdown_and_probes() {
+        let sessions = vec![session("session_a", "p", AgentSessionState::Idle, 10)];
+        let mut machine = machine();
+        machine.sync(&sessions, 1_000, |_| false);
+        machine.note_status(&session_id("session_a"), 10, Some(false));
+        machine.sync(&sessions, 1_010, |_| false);
+        assert!(machine.is_counting_down(&session_id("session_a")));
+
+        machine.apply_authority(
+            false,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeMap::from([("session_a".to_string(), false)]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &sessions,
+        );
+        assert!(!machine.is_enabled(&session_id("session_a")));
+        assert!(!machine.is_counting_down(&session_id("session_a")));
+        let (actions, _) = machine.tick(&sessions, 1_010 + COUNTDOWN_MS, |_| false);
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn delayed_running_snapshot_while_turn_pending_preserves_stop_pause() {
+        let idle = vec![session("session_a", "p", AgentSessionState::Idle, 10)];
+        let running = vec![session("session_a", "p", AgentSessionState::Running, 20)];
+        let settled = vec![session("session_a", "p", AgentSessionState::Idle, 30)];
+
+        let mut machine = machine();
+        machine.sync(&idle, 1_000, |_| false);
+        // User sends a message (turn_pending = true) and stops before Running arrives.
+        machine.pause_next(&session_id("session_a"));
+        machine.sync(&running, 1_050, |_| true);
+        // Stopped turn settles as incomplete; turn-scoped pause must still suppress it.
+        machine.note_status(&session_id("session_a"), 30, Some(false));
+        let actions = machine.sync(&settled, 1_100, |_| false);
+        assert!(actions.is_empty());
+        assert!(!machine.is_counting_down(&session_id("session_a")));
     }
 }

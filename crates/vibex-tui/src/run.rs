@@ -3556,6 +3556,9 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
             if let vibex_backend::BackendEvent::SessionsRemoved(session_ids) = &event {
                 app.forget_removed_sessions(session_ids);
             }
+            if let vibex_backend::BackendEvent::SessionInterrupted(session_id) = &event {
+                app.auto_continue.pause_next(session_id);
+            }
             let decision = app.agent.apply_event(event);
             match decision {
                 vibex_ui::AgentEventDecision::Applied => {
