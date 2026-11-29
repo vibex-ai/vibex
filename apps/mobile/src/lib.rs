@@ -542,6 +542,7 @@ fn install_service_effect(
                 if rebuilt {
                     service.retry();
                 } else if lifecycle_now == Lifecycle::Active {
+                    host::sync_connection_service_language();
                     service.resume();
                 }
             }

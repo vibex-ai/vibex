@@ -165,7 +165,7 @@ function validateContract(read = source, exists = (path) => existsSync(join(ROOT
     assert(android.includes(permission), `android_permission_missing:${permission}`);
   }
   assert(
-    /<service\b(?=[^>]*android:foregroundServiceType="connectedDevice")(?=[^>]*android:stopWithTask="false")[^>]*>/u.test(
+    /<service\b(?=[^>]*android:foregroundServiceType="connectedDevice")(?=[^>]*android:stopWithTask="true")[^>]*>/u.test(
       android
     ),
     "android_connection_service_metadata_missing"
@@ -232,6 +232,10 @@ function validateContract(read = source, exists = (path) => existsSync(join(ROOT
   assert(
     /startForeground\(\s*NOTIFICATION_ID\s*,/u.test(service),
     "android_service_foreground_promotion_missing"
+  );
+  assert(
+    service.includes("onTaskRemoved") && service.includes("STOP_FOREGROUND_REMOVE"),
+    "android_service_task_cleanup_missing"
   );
   assert(service.includes("NotificationChannel"), "android_service_channel_missing");
   assert(scanner.includes("class ScannerActivity"), "android_scanner_class_missing");
@@ -400,6 +404,12 @@ function runSelfTest() {
     'android:foregroundServiceType="connectedDevice"',
     'android:foregroundServiceType="dataSync"',
     "self_test_accepted_a_service_without_the_connection_type"
+  );
+  expectRejected(
+    ANDROID,
+    'android:stopWithTask="true"',
+    'android:stopWithTask="false"',
+    "self_test_accepted_a_service_that_outlives_the_app_task"
   );
   expectRejected(
     ANDROID_PATHS,

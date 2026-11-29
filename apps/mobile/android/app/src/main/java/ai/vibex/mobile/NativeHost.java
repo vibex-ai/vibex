@@ -40,6 +40,15 @@ public final class NativeHost {
     /** The pending connection-service change: -1 none, 0 stop, 1 start. */
     public static native int nativeTakeConnectionService();
 
+    /** The localized notification body for the foreground connection service. */
+    public static native String nativeConnectionServiceText();
+
+    /** The localized channel name for the foreground connection service. */
+    public static native String nativeConnectionServiceChannelName();
+
+    /** The localized channel description for the foreground connection service. */
+    public static native String nativeConnectionServiceChannelDescription();
+
     /** The pending screen-awake change: -1 none, 0 off, 1 on. */
     public static native int nativeTakeKeepScreenOn();
 

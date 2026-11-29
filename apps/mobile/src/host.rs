@@ -126,10 +126,104 @@ static DEVICE_NAME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static KEEP_SCREEN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static KEEP_SCREEN_ON_REQUEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// Localized strings for Android's foreground connection service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionServiceCopy {
+    pub content_text: &'static str,
+    pub channel_name: &'static str,
+    pub channel_description: &'static str,
+}
+
+impl ConnectionServiceCopy {
+    /// Returns the foreground-service notification copy in `language`.
+    pub fn for_language(language: vibex_mobile_ui::copy::Language) -> Self {
+        use vibex_mobile_ui::copy::Language;
+        match language {
+            Language::English => Self {
+                content_text: "Connected to your desktop",
+                channel_name: "Vibex connection",
+                channel_description: "Keeps the desktop connection alive in the background",
+            },
+            Language::SimplifiedChinese => Self {
+                content_text: "已连接桌面端",
+                channel_name: "Vibex 连接",
+                channel_description: "在后台保持与桌面端的连接",
+            },
+            Language::TraditionalChinese => Self {
+                content_text: "已連線桌面版",
+                channel_name: "Vibex 連線",
+                channel_description: "在背景保持與桌面版的連線",
+            },
+            Language::Japanese => Self {
+                content_text: "デスクトップに接続中",
+                channel_name: "Vibex 接続",
+                channel_description: "バックグラウンドでデスクトップとの接続を維持します",
+            },
+            Language::Korean => Self {
+                content_text: "데스크톱에 연결됨",
+                channel_name: "Vibex 연결",
+                channel_description: "백그라운드에서 데스크톱 연결을 유지합니다",
+            },
+            Language::German => Self {
+                content_text: "Mit dem Desktop verbunden",
+                channel_name: "Vibex-Verbindung",
+                channel_description: "Hält die Desktop-Verbindung im Hintergrund aufrecht",
+            },
+            Language::French => Self {
+                content_text: "Connecté à votre ordinateur",
+                channel_name: "Connexion Vibex",
+                channel_description: "Maintient la connexion au bureau active en arrière-plan",
+            },
+            Language::Spanish => Self {
+                content_text: "Conectado a tu escritorio",
+                channel_name: "Conexión de Vibex",
+                channel_description: "Mantiene activa la conexión con el escritorio en segundo plano",
+            },
+            Language::BrazilianPortuguese => Self {
+                content_text: "Conectado ao seu desktop",
+                channel_name: "Conexão do Vibex",
+                channel_description: "Mantém a conexão com o desktop ativa em segundo plano",
+            },
+            Language::Russian => Self {
+                content_text: "Подключено к компьютеру",
+                channel_name: "Подключение Vibex",
+                channel_description: "Поддерживает подключение к компьютеру в фоновом режиме",
+            },
+        }
+    }
+}
+
+impl Default for ConnectionServiceCopy {
+    fn default() -> Self {
+        Self::for_language(vibex_mobile_ui::copy::Language::English)
+    }
+}
+
+/// Whether the connection service is currently desired to be running.
+static CONNECTION_SERVICE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The connection-service change the host has not taken yet: -1 none, 0 stop,
 /// 1 start. The service keeps the process runnable while the app is away.
 static CONNECTION_SERVICE_REQUEST: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(-1);
+
+/// The localized notification strings last resolved on the engine thread.
+///
+/// `vibex_mobile_ui::copy` keeps the app's language preference in thread-local
+/// storage on the engine thread, while the Android host polls JNI on the UI
+/// thread; caching the resolved copy here bridges the two threads safely.
+static CONNECTION_SERVICE_COPY: OnceLock<Mutex<ConnectionServiceCopy>> = OnceLock::new();
+
+fn store_connection_service_copy(copy: ConnectionServiceCopy) -> bool {
+    let slot = CONNECTION_SERVICE_COPY.get_or_init(|| Mutex::new(ConnectionServiceCopy::default()));
+    let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+    if *guard == copy {
+        return false;
+    }
+    *guard = copy;
+    true
+}
 
 /// Asks the host to hold the display awake (a running turn, an open terminal).
 pub fn set_keep_screen_on(on: bool) {
@@ -149,7 +243,39 @@ pub fn take_keep_screen_on() -> i32 {
 /// Asks the host to keep the process runnable while the app is in the
 /// background.
 pub fn set_connection_service(on: bool) {
+    if on {
+        store_connection_service_copy(ConnectionServiceCopy::for_language(
+            vibex_mobile_ui::copy::language(),
+        ));
+    }
+    CONNECTION_SERVICE_ACTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
     CONNECTION_SERVICE_REQUEST.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Refreshes the cached notification copy for the current app language, and
+/// asks the host to update the live banner if the service is already active.
+pub fn sync_connection_service_language() {
+    let changed = store_connection_service_copy(ConnectionServiceCopy::for_language(
+        vibex_mobile_ui::copy::language(),
+    ));
+    if changed && CONNECTION_SERVICE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        CONNECTION_SERVICE_REQUEST.store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Returns the cached foreground-service copy for the Android host.
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(
+        dead_code,
+        reason = "the Android foreground service displays this copy"
+    )
+)]
+pub fn connection_service_copy() -> ConnectionServiceCopy {
+    CONNECTION_SERVICE_COPY
+        .get()
+        .and_then(|slot| slot.lock().ok().map(|guard| *guard))
+        .unwrap_or_default()
 }
 
 /// The pending connection-service change: -1 none, 0 stop, 1 start.
@@ -648,5 +774,92 @@ mod shared_text_tests {
         share_text("  hello  ");
         assert_eq!(take_shared_text().as_deref(), Some("hello"));
         assert_eq!(take_shared_text(), None);
+    }
+}
+
+#[cfg(test)]
+mod connection_service_tests {
+    use vibex_mobile_ui::copy::{self, Language, LanguagePreference};
+
+    use super::*;
+
+    #[test]
+    fn connection_service_copy_covers_every_shipped_language() {
+        let languages = [
+            Language::English,
+            Language::SimplifiedChinese,
+            Language::TraditionalChinese,
+            Language::Japanese,
+            Language::Korean,
+            Language::German,
+            Language::French,
+            Language::Spanish,
+            Language::BrazilianPortuguese,
+            Language::Russian,
+        ];
+        for language in languages {
+            let copy = ConnectionServiceCopy::for_language(language);
+            assert!(!copy.content_text.is_empty());
+            assert!(!copy.channel_name.is_empty());
+            assert!(!copy.channel_description.is_empty());
+        }
+        assert_eq!(
+            ConnectionServiceCopy::for_language(Language::English).content_text,
+            "Connected to your desktop"
+        );
+        assert_eq!(
+            ConnectionServiceCopy::for_language(Language::SimplifiedChinese).content_text,
+            "已连接桌面端"
+        );
+        assert_eq!(
+            ConnectionServiceCopy::for_language(Language::TraditionalChinese).content_text,
+            "已連線桌面版"
+        );
+    }
+
+    #[test]
+    fn connection_service_refreshes_copy_on_start_and_language_change() {
+        let previous = copy::preference();
+
+        set_connection_service(false);
+        let _ = take_connection_service();
+
+        // Changing language while disconnected updates cached copy without
+        // starting the foreground service.
+        copy::set_preference(LanguagePreference::SimplifiedChinese);
+        sync_connection_service_language();
+        assert_eq!(connection_service_copy().content_text, "已连接桌面端");
+        assert_eq!(take_connection_service(), -1);
+
+        // Starting the service picks up the active language.
+        set_connection_service(true);
+        assert_eq!(take_connection_service(), 1);
+        assert_eq!(connection_service_copy().content_text, "已连接桌面端");
+
+        // Changing language while connected triggers a banner refresh.
+        copy::set_preference(LanguagePreference::Japanese);
+        sync_connection_service_language();
+        assert_eq!(
+            connection_service_copy().content_text,
+            "デスクトップに接続中"
+        );
+        assert_eq!(take_connection_service(), 1);
+
+        // Re-syncing the same language is a no-op.
+        sync_connection_service_language();
+        assert_eq!(take_connection_service(), -1);
+
+        // Stopping clears active state so subsequent language changes stay idle.
+        set_connection_service(false);
+        assert_eq!(take_connection_service(), 0);
+        copy::set_preference(LanguagePreference::English);
+        sync_connection_service_language();
+        assert_eq!(
+            connection_service_copy().content_text,
+            "Connected to your desktop"
+        );
+        assert_eq!(take_connection_service(), -1);
+
+        copy::set_preference(previous);
     }
 }

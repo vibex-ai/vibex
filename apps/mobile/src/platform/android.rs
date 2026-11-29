@@ -206,3 +206,43 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeTakeConnectionServi
 ) -> i32 {
     crate::host::take_connection_service()
 }
+
+fn jstring_from_str(mut env: EnvUnowned<'_>, value: &str) -> jni::sys::jstring {
+    let mut out = std::ptr::null_mut();
+    env.with_env(|env| -> jni::errors::Result<()> {
+        out = env.new_string(value)?.into_raw();
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+    out
+}
+
+/// The localized notification body for the foreground connection service.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeConnectionServiceText(
+    env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) -> jni::sys::jstring {
+    jstring_from_str(env, crate::host::connection_service_copy().content_text)
+}
+
+/// The localized channel name for the foreground connection service.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeConnectionServiceChannelName(
+    env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) -> jni::sys::jstring {
+    jstring_from_str(env, crate::host::connection_service_copy().channel_name)
+}
+
+/// The localized channel description for the foreground connection service.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeConnectionServiceChannelDescription(
+    env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) -> jni::sys::jstring {
+    jstring_from_str(
+        env,
+        crate::host::connection_service_copy().channel_description,
+    )
+}

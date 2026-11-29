@@ -14,16 +14,41 @@ import android.os.IBinder;
  * while the activity is in the background.
  *
  * <p>The Rust app starts it once a runtime is connected and stops it when the
- * connection ends; the notification is the system's statement that the app is
- * still working, and its tap returns to the session.
+ * connection ends or the app exits; the notification is the system's statement
+ * that the app is still working, and its tap returns to the session.
  */
 public final class ConnectionService extends Service {
     private static final String CHANNEL_ID = "vibex_connection";
     private static final int NOTIFICATION_ID = 0x564258;
+    private static final String EXTRA_CONTENT_TEXT =
+            "ai.vibex.mobile.extra.CONNECTION_CONTENT_TEXT";
+    private static final String EXTRA_CHANNEL_NAME =
+            "ai.vibex.mobile.extra.CONNECTION_CHANNEL_NAME";
+    private static final String EXTRA_CHANNEL_DESCRIPTION =
+            "ai.vibex.mobile.extra.CONNECTION_CHANNEL_DESCRIPTION";
+    private static final String DEFAULT_CONTENT_TEXT = "Connected to your desktop";
+    private static final String DEFAULT_CHANNEL_NAME = "Vibex connection";
+    private static final String DEFAULT_CHANNEL_DESCRIPTION =
+            "Keeps the desktop connection alive in the background";
 
-    public static void start(Context context) {
+    public static void start(
+            Context context,
+            String contentText,
+            String channelName,
+            String channelDescription) {
         Context app = context.getApplicationContext();
-        app.startForegroundService(new Intent(app, ConnectionService.class));
+        Intent intent = new Intent(app, ConnectionService.class)
+                .putExtra(EXTRA_CONTENT_TEXT, nonBlankOrDefault(contentText, DEFAULT_CONTENT_TEXT))
+                .putExtra(EXTRA_CHANNEL_NAME, nonBlankOrDefault(channelName, DEFAULT_CHANNEL_NAME))
+                .putExtra(
+                        EXTRA_CHANNEL_DESCRIPTION,
+                        nonBlankOrDefault(channelDescription, DEFAULT_CHANNEL_DESCRIPTION));
+        try {
+            app.startForegroundService(intent);
+        } catch (IllegalStateException ignored) {
+            // Android 12+ rejects starting a foreground service while the app
+            // is already backgrounded; the next foreground resume will retry.
+        }
     }
 
     public static void stop(Context context) {
@@ -34,16 +59,25 @@ public final class ConnectionService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        NotificationChannel channel = new NotificationChannel(
-                CHANNEL_ID, "Vibex connection", NotificationManager.IMPORTANCE_LOW);
-        channel.setDescription("Keeps the desktop connection alive in the background");
-        channel.setShowBadge(false);
-        manager.createNotificationChannel(channel);
+        ensureChannel(DEFAULT_CHANNEL_NAME, DEFAULT_CHANNEL_DESCRIPTION);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        String contentText = intent == null
+                ? DEFAULT_CONTENT_TEXT
+                : nonBlankOrDefault(
+                        intent.getStringExtra(EXTRA_CONTENT_TEXT), DEFAULT_CONTENT_TEXT);
+        String channelName = intent == null
+                ? DEFAULT_CHANNEL_NAME
+                : nonBlankOrDefault(
+                        intent.getStringExtra(EXTRA_CHANNEL_NAME), DEFAULT_CHANNEL_NAME);
+        String channelDescription = intent == null
+                ? DEFAULT_CHANNEL_DESCRIPTION
+                : nonBlankOrDefault(
+                        intent.getStringExtra(EXTRA_CHANNEL_DESCRIPTION),
+                        DEFAULT_CHANNEL_DESCRIPTION);
+        ensureChannel(channelName, channelDescription);
         Intent open = new Intent(this, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content = PendingIntent.getActivity(
@@ -51,7 +85,7 @@ public final class ConnectionService extends Service {
         Notification notification = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("Vibex")
-                .setContentText("Connected to your desktop")
+                .setContentText(contentText)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setContentIntent(content)
                 .setOnlyAlertOnce(true)
@@ -63,7 +97,36 @@ public final class ConnectionService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        super.onDestroy();
+    }
+
+    @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    private void ensureChannel(String name, String description) {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return;
+        }
+        NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID, name, NotificationManager.IMPORTANCE_LOW);
+        channel.setDescription(description);
+        channel.setShowBadge(false);
+        manager.createNotificationChannel(channel);
+    }
+
+    private static String nonBlankOrDefault(String value, String fallback) {
+        return value != null && !value.trim().isEmpty() ? value : fallback;
     }
 }

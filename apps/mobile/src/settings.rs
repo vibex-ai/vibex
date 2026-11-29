@@ -247,6 +247,7 @@ impl SettingsState {
     pub fn apply(&self) {
         nsh_core::element::set_color_scheme(self.appearance.get_untracked());
         copy::set_preference(self.language.get_untracked());
+        crate::host::sync_connection_service_language();
         HAPTICS_ENABLED.store(self.haptics.get_untracked(), Ordering::Relaxed);
         vibex_mobile_ui::motion::set_haptics(self.haptics.get_untracked());
         KEEP_SCREEN_ON.store(self.keep_screen_on.get_untracked(), Ordering::Relaxed);
@@ -278,6 +279,7 @@ impl SettingsState {
         }
         self.language.set(language);
         copy::set_preference(language);
+        crate::host::sync_connection_service_language();
         self.revision
             .update(|revision| *revision = revision.wrapping_add(1));
         self.persist();

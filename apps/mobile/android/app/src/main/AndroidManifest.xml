@@ -76,6 +76,6 @@
             android:name="com.longbridge.nsh.ConnectionService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
-            android:stopWithTask="false" />
+            android:stopWithTask="true" />
     </application>
 </manifest>

@@ -64,7 +64,11 @@ public final class MainActivity extends Activity {
             }
             int connectionService = NativeHost.nativeTakeConnectionService();
             if (connectionService == 1) {
-                ConnectionService.start(MainActivity.this);
+                ConnectionService.start(
+                        MainActivity.this,
+                        NativeHost.nativeConnectionServiceText(),
+                        NativeHost.nativeConnectionServiceChannelName(),
+                        NativeHost.nativeConnectionServiceChannelDescription());
             } else if (connectionService == 0) {
                 ConnectionService.stop(MainActivity.this);
             }
@@ -327,11 +331,15 @@ public final class MainActivity extends Activity {
         }
         // The activity goes, the app does not: the system is making this one
         // again for a configuration change, and `onCreate` will take the view
-        // over. Only a real exit destroys it.
+        // over. Only a real exit destroys it and dismisses the connection
+        // service notification.
         if (isChangingConfigurations() && view != null && view.canMove()) {
             view.leaveActivity();
-        } else if (view != null) {
-            view.destroy();
+        } else {
+            ConnectionService.stop(this);
+            if (view != null) {
+                view.destroy();
+            }
         }
         super.onDestroy();
     }
