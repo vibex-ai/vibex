@@ -11,10 +11,11 @@ use vibex_core::{
     AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
     AgentAuthContextRefreshModelsRequest, AgentAuthContextStatus, AgentAuthContextVerifyRequest,
     AgentAuthExecutionLocation, AgentAuthMethodEffect, AgentAuthMethodKind,
-    AgentAuthModelCatalogSnapshot, AgentAuthenticateRequest, AgentAuthenticationCancelRequest,
-    AgentAuthenticationCompleteRequest, AgentAuthenticationOperation,
-    AgentAuthenticationOperationState, AgentLogoutRequest, RuntimeAuthSource,
-    TerminalAuthActionDescriptor, VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
+    AgentAuthModelCatalogSnapshot, AgentAuthModelCatalogStatus, AgentAuthenticateRequest,
+    AgentAuthenticationCancelRequest, AgentAuthenticationCompleteRequest,
+    AgentAuthenticationOperation, AgentAuthenticationOperationState, AgentLogoutRequest,
+    RuntimeAuthSource, TerminalAuthActionDescriptor, VibexError, VibexResult, VibexSessionId,
+    unix_timestamp_ms,
 };
 use vibex_db::{
     AgentAuthContextRepository, AgentAuthModelCatalogRepository,
@@ -992,12 +993,19 @@ impl AgentAuthContextService {
                 AgentAuthenticationOperationState::Succeeded => {
                     let context = self.get(&operation.auth_context_id)?;
                     let conn = open_database(&self.db_path)?;
-                    let model_catalog = AgentAuthModelCatalogRepository::list_current(
+                    let snapshots = AgentAuthModelCatalogRepository::list_current(
                         &conn,
                         std::slice::from_ref(&context),
-                    )?
-                    .into_iter()
-                    .max_by_key(|snapshot| snapshot.last_attempt_at_ms);
+                    )?;
+                    let current_fingerprint = self
+                        .acp_runtime
+                        .current_agent_account_catalog_fingerprint(&context)
+                        .ok();
+                    let model_catalog = select_agent_account_catalog_snapshot(
+                        &snapshots,
+                        current_fingerprint.as_deref(),
+                    )
+                    .cloned();
                     return Ok(AgentAuthContextMutationResult {
                         affected_session_ids: self.affected_sessions(&context.id)?,
                         context,
@@ -1226,6 +1234,61 @@ fn catalog_snapshot_is_current(
     })
 }
 
+/// Picks the stored account model catalogue that best describes
+/// `current_fingerprint`.
+///
+/// The table retains one row per `(auth_context_id, revision, runtime_fingerprint)`
+/// so a launch-identity change can fall back to the last complete usable catalogue
+/// while re-discovery runs. If another build (such as an older binary) later writes
+/// a row under a different fingerprint with a newer `last_attempt_at_ms`, the
+/// snapshot for the current launch identity must still win over that foreign row.
+pub(crate) fn select_agent_account_catalog_snapshot<'a>(
+    snapshots: &'a [AgentAuthModelCatalogSnapshot],
+    current_fingerprint: Option<&str>,
+) -> Option<&'a AgentAuthModelCatalogSnapshot> {
+    let exact = current_fingerprint.and_then(|fingerprint| {
+        snapshots
+            .iter()
+            .filter(|snapshot| snapshot.runtime_fingerprint == fingerprint)
+            .max_by_key(|snapshot| snapshot.last_attempt_at_ms)
+    });
+
+    if let Some(exact) = exact
+        && matches!(
+            exact.status,
+            AgentAuthModelCatalogStatus::Available
+                | AgentAuthModelCatalogStatus::AgentDefaultOnly
+                | AgentAuthModelCatalogStatus::AuthenticationRequired
+        )
+    {
+        return Some(exact);
+    }
+
+    let usable_fallback = snapshots
+        .iter()
+        .filter(|snapshot| {
+            matches!(
+                snapshot.status,
+                AgentAuthModelCatalogStatus::Available
+                    | AgentAuthModelCatalogStatus::AgentDefaultOnly
+            ) && snapshot.runtime_options_complete
+                && snapshot.model_names_complete
+        })
+        .max_by_key(|snapshot| {
+            (
+                snapshot.status == AgentAuthModelCatalogStatus::Available,
+                snapshot.last_success_at_ms.unwrap_or(0),
+                snapshot.last_attempt_at_ms,
+            )
+        });
+
+    usable_fallback.or(exact).or_else(|| {
+        snapshots
+            .iter()
+            .max_by_key(|snapshot| snapshot.last_attempt_at_ms)
+    })
+}
+
 /// Keeps the Models of a still-usable catalogue when a re-discovery came back
 /// empty.
 ///
@@ -1353,6 +1416,102 @@ mod tests {
 
         let current = [snapshot("sha256:new", true)];
         assert!(catalog_snapshot_is_current(Some(&current), "sha256:new"));
+    }
+
+    #[test]
+    fn select_snapshot_prefers_current_fingerprint_over_newer_foreign_snapshot() {
+        let context_id = AgentAuthContextId::new();
+        let make_snapshot = |fingerprint: &str,
+                             status: AgentAuthModelCatalogStatus,
+                             complete: bool,
+                             last_attempt_at_ms: i64| {
+            AgentAuthModelCatalogSnapshot {
+                auth_context_id: context_id.clone(),
+                auth_context_revision: 5,
+                runtime_fingerprint: fingerprint.to_string(),
+                discovery_source: vibex_core::AgentModelDiscoverySource::SessionConfig,
+                status,
+                models: Vec::new(),
+                runtime_options_complete: complete,
+                model_names_complete: complete,
+                default_reasoning_efforts: Vec::new(),
+                default_modes: Vec::new(),
+                default_features: Vec::new(),
+                last_success_at_ms: (status == AgentAuthModelCatalogStatus::Available)
+                    .then_some(last_attempt_at_ms),
+                last_attempt_at_ms,
+                last_error_code: None,
+            }
+        };
+
+        let current_snapshot = make_snapshot(
+            "sha256:current",
+            AgentAuthModelCatalogStatus::Available,
+            true,
+            100,
+        );
+        let newer_foreign_snapshot = make_snapshot(
+            "sha256:older-binary",
+            AgentAuthModelCatalogStatus::Available,
+            true,
+            200,
+        );
+
+        let snapshots = [newer_foreign_snapshot.clone(), current_snapshot.clone()];
+        let selected = select_agent_account_catalog_snapshot(&snapshots, Some("sha256:current"))
+            .expect("current fingerprint snapshot should be selected");
+        assert_eq!(selected.runtime_fingerprint, "sha256:current");
+
+        // When no exact snapshot exists yet (e.g. mid-upgrade before refresh),
+        // fall back to the best complete usable snapshot.
+        let upgrade_snapshots = [
+            make_snapshot(
+                "sha256:agent-default",
+                AgentAuthModelCatalogStatus::AgentDefaultOnly,
+                true,
+                300,
+            ),
+            current_snapshot.clone(),
+        ];
+        let upgrade_fallback =
+            select_agent_account_catalog_snapshot(&upgrade_snapshots, Some("sha256:upgraded"))
+                .expect("usable fallback should be selected");
+        assert_eq!(upgrade_fallback.runtime_fingerprint, "sha256:current");
+
+        // If the current fingerprint failed transiently (Unavailable), fall
+        // back to a complete usable snapshot so models remain selectable.
+        let current_unavailable = make_snapshot(
+            "sha256:current",
+            AgentAuthModelCatalogStatus::Unavailable,
+            false,
+            400,
+        );
+        let unavailable_snapshots = [newer_foreign_snapshot.clone(), current_unavailable];
+        let fallback_on_unavailable =
+            select_agent_account_catalog_snapshot(&unavailable_snapshots, Some("sha256:current"))
+                .expect("usable fallback should win over transient unavailability");
+        assert_eq!(
+            fallback_on_unavailable.runtime_fingerprint,
+            "sha256:older-binary"
+        );
+
+        // AuthenticationRequired under the current fingerprint must surface
+        // instead of being masked by an older Available snapshot.
+        let current_auth_required = make_snapshot(
+            "sha256:current",
+            AgentAuthModelCatalogStatus::AuthenticationRequired,
+            false,
+            50,
+        );
+        let auth_required_snapshots = [newer_foreign_snapshot, current_auth_required];
+        let selected_auth_required =
+            select_agent_account_catalog_snapshot(&auth_required_snapshots, Some("sha256:current"))
+                .expect("current authentication-required status should be preserved");
+        assert_eq!(
+            selected_auth_required.status,
+            AgentAuthModelCatalogStatus::AuthenticationRequired
+        );
+        assert_eq!(selected_auth_required.runtime_fingerprint, "sha256:current");
     }
 
     /// An empty discovery after a launch-identity change must not erase the

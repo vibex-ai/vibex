@@ -25,6 +25,7 @@ use vibex_desktop_model::{AgentOrderEntry, AgentOrdering, UiStateStore, ordered_
 use vibex_remote::RemoteRuntimeOptionCatalogSource;
 
 use crate::AgentAuthContextService;
+use crate::agent_auth_context::select_agent_account_catalog_snapshot;
 
 /// Placeholder credential for Agent-owned catalogue discovery.
 ///
@@ -432,16 +433,12 @@ impl RuntimeOptionCatalogService {
         let contexts = auth_contexts.list()?;
         let connection = open_database(self.provider_config.database_path())?;
         let snapshots = AgentAuthModelCatalogRepository::list_current(&connection, &contexts)?;
-        let mut latest_snapshot_by_context = BTreeMap::new();
+        let mut snapshots_by_context: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for snapshot in snapshots {
-            let replace = latest_snapshot_by_context
-                .get(&snapshot.auth_context_id)
-                .is_none_or(|current: &vibex_core::AgentAuthModelCatalogSnapshot| {
-                    snapshot.last_attempt_at_ms > current.last_attempt_at_ms
-                });
-            if replace {
-                latest_snapshot_by_context.insert(snapshot.auth_context_id.clone(), snapshot);
-            }
+            snapshots_by_context
+                .entry(snapshot.auth_context_id.clone())
+                .or_default()
+                .push(snapshot);
         }
         let contexts_by_agent = contexts
             .iter()
@@ -455,7 +452,17 @@ impl RuntimeOptionCatalogService {
             let Some(context) = contexts_by_agent.get(&agent.id).copied() else {
                 continue;
             };
-            let snapshot = latest_snapshot_by_context.get(&context.id);
+            let snapshot = snapshots_by_context
+                .get(&context.id)
+                .and_then(|context_snapshots| {
+                    let current_fingerprint = runtime
+                        .current_agent_account_catalog_fingerprint(context)
+                        .ok();
+                    select_agent_account_catalog_snapshot(
+                        context_snapshots,
+                        current_fingerprint.as_deref(),
+                    )
+                });
             if let Some(snapshot) = snapshot {
                 fingerprints.push(format!(
                     "{}:{}:{}",
