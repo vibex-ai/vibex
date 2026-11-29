@@ -7,7 +7,7 @@
 //! logs or returns secret credentials, and falls back honestly to local state
 //! when live quota telemetry is unavailable.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +25,7 @@ use vibex_core::{
 const CACHE_TTL_MS: i64 = 60_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const CLI_TIMEOUT: Duration = Duration::from_secs(4);
+const ANTIGRAVITY_CLI_TIMEOUT: Duration = Duration::from_secs(15);
 const USER_AGENT: &str = "Vibex-Desktop/0.1";
 
 #[derive(Debug, Clone)]
@@ -291,12 +292,21 @@ fn title_case_plan(raw: &str) -> String {
 }
 
 async fn run_cli_capture(program: &str, args: &[&str]) -> Option<String> {
+    run_cli_capture_with_timeout(program, args, CLI_TIMEOUT).await
+}
+
+async fn run_cli_capture_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let output = tokio::time::timeout(CLI_TIMEOUT, cmd.output())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, cmd.output())
         .await
         .ok()?
         .ok()?;
@@ -747,6 +757,7 @@ async fn collect_gemini(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
     let gemini_dir = home.join(".gemini");
     let accounts = read_json_file(&gemini_dir.join("google_accounts.json"));
     let oauth_creds = read_json_file(&gemini_dir.join("oauth_creds.json"));
+    let settings = read_json_file(&gemini_dir.join("settings.json"));
 
     let mut snapshot = empty_snapshot(
         agent_id,
@@ -763,40 +774,50 @@ async fn collect_gemini(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
         snapshot.account_label = non_empty_str(jwt.get("email"));
     }
 
-    let access_token = non_empty_str(oauth_creds.as_ref().and_then(|v| v.get("access_token")));
-    let Some(token) = access_token else {
-        if std::env::var("GEMINI_API_KEY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            snapshot.status = AgentQuotaStatus::ApiKeyOnly;
-            snapshot.auth_mode = Some("API Key".to_string());
-            snapshot.note =
-                Some("Using GEMINI_API_KEY; quota windows apply to Google OAuth login".to_string());
-        } else if snapshot.account_label.is_some() {
-            snapshot.status = AgentQuotaStatus::LocalOnly;
-            snapshot.auth_mode = Some("Google OAuth".to_string());
-        }
-        return snapshot;
-    };
+    if let Some(model) = non_empty_str(
+        settings
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .and_then(|m| m.get("name").or(Some(m))),
+    ) {
+        push_detail(&mut snapshot.details, "Default model", model);
+    }
 
-    snapshot.auth_mode = Some("Google OAuth".to_string());
-    if query_cloudcode_quota(&token, None, &mut snapshot).await {
-        snapshot.status = AgentQuotaStatus::Available;
-        snapshot.source = "oauth_api".to_string();
+    let has_oauth = non_empty_str(oauth_creds.as_ref().and_then(|v| v.get("access_token")))
+        .is_some()
+        || non_empty_str(oauth_creds.as_ref().and_then(|v| v.get("refresh_token"))).is_some()
+        || snapshot.account_label.is_some();
+
+    if has_oauth {
+        snapshot.status = AgentQuotaStatus::LocalOnly;
+        snapshot.auth_mode = Some("Google OAuth".to_string());
+        snapshot.note = Some(
+            "Signed in with Google OAuth; Gemini CLI does not expose a non-interactive quota command"
+                .to_string(),
+        );
         return snapshot;
     }
 
-    snapshot.status = AgentQuotaStatus::LocalOnly;
-    snapshot.note = Some(
-        "Signed in with Google OAuth; quota endpoint did not return active buckets".to_string(),
-    );
+    if std::env::var("GEMINI_API_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+        snapshot.note =
+            Some("Using GEMINI_API_KEY; quota windows apply to Google OAuth login".to_string());
+    }
+
     snapshot
 }
 
 async fn collect_antigravity(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
     let acp_token = read_json_file(&home.join(".gemini/antigravity-acp/acp_token.json"));
+    let onboarding = read_json_file(&home.join(".gemini/antigravity-cli/cache/onboarding.json"));
     let google_accounts = read_json_file(&home.join(".gemini/google_accounts.json"));
+    let has_cli_credential_scope = home
+        .join(".config/antigravity/credential-user-scope")
+        .is_file();
 
     let mut snapshot = empty_snapshot(
         agent_id,
@@ -804,158 +825,261 @@ async fn collect_antigravity(agent_id: &AgentId, home: &Path) -> AgentSubscripti
         "local_state",
         None,
     );
-    snapshot.account_label = non_empty_str(google_accounts.as_ref().and_then(|v| v.get("active")));
 
-    let Some(token_cfg) = acp_token else {
-        return snapshot;
-    };
+    let (log_email, log_auth_method) = read_antigravity_cli_log_account(home);
+    snapshot.account_label =
+        log_email.or_else(|| non_empty_str(google_accounts.as_ref().and_then(|v| v.get("active"))));
 
-    snapshot.auth_mode = Some("OAuth".to_string());
-    let project_id = non_empty_str(token_cfg.get("project_id"));
-    if let Some(ref pid) = project_id {
-        push_detail(&mut snapshot.details, "Project", pid.clone());
+    let has_local_login = acp_token.is_some()
+        || has_cli_credential_scope
+        || onboarding
+            .as_ref()
+            .and_then(|v| v.get("onboardingComplete"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || snapshot.account_label.is_some();
+
+    if let Some(ref auth_method) = log_auth_method {
+        snapshot.auth_mode = Some(format!("Google OAuth ({})", title_case_plan(auth_method)));
+    } else if has_local_login {
+        snapshot.auth_mode = Some("Google OAuth".to_string());
     }
 
-    let access_token = exchange_refresh_token(&token_cfg).await;
-    if let Some(token) = access_token
-        && query_cloudcode_quota(&token, project_id.as_deref(), &mut snapshot).await
-    {
-        snapshot.status = AgentQuotaStatus::Available;
-        snapshot.source = "oauth_api".to_string();
-        return snapshot;
+    if let Some(pid) = non_empty_str(acp_token.as_ref().and_then(|v| v.get("project_id"))) {
+        push_detail(&mut snapshot.details, "Project", pid);
     }
 
-    snapshot.status = AgentQuotaStatus::LocalOnly;
-    snapshot.note =
-        Some("Native OAuth credentials found; live quota endpoint did not respond".to_string());
+    // Query live quota strictly through the official `agy` CLI binary rather than
+    // calling internal Google HTTP endpoints directly.
+    let mut ran_official_cli = false;
+    for candidate in antigravity_cli_candidates(home) {
+        let Some(raw) = run_cli_capture_with_timeout(
+            &candidate,
+            &[
+                "--print",
+                "/quota",
+                "--output-format",
+                "json",
+                "--print-timeout",
+                "12s",
+            ],
+            ANTIGRAVITY_CLI_TIMEOUT,
+        )
+        .await
+        else {
+            continue;
+        };
+        ran_official_cli = true;
+        if let Ok(payload) = serde_json::from_str::<Value>(&raw) {
+            parse_antigravity_cli_quota_payload(&payload, &mut snapshot);
+        }
+        if !snapshot.windows.is_empty() {
+            let (fresh_email, fresh_method) = read_antigravity_cli_log_account(home);
+            if let Some(email) = fresh_email {
+                snapshot.account_label = Some(email);
+            }
+            if snapshot.auth_mode.is_none() {
+                snapshot.auth_mode = Some(
+                    fresh_method
+                        .as_deref()
+                        .map(|m| format!("Google OAuth ({})", title_case_plan(m)))
+                        .unwrap_or_else(|| "Antigravity CLI".to_string()),
+                );
+            }
+            snapshot.status = AgentQuotaStatus::Available;
+            snapshot.source = "cli_command".to_string();
+            snapshot.note = None;
+            return snapshot;
+        }
+        break;
+    }
+
+    if has_local_login {
+        snapshot.status = AgentQuotaStatus::LocalOnly;
+        snapshot.note = Some(if ran_official_cli {
+            "Signed in locally; official agy CLI did not return active quota buckets".to_string()
+        } else {
+            "Signed in locally; install and sign in to the official agy CLI to inspect live quota"
+                .to_string()
+        });
+    }
+
     snapshot
 }
 
-async fn exchange_refresh_token(cfg: &Value) -> Option<String> {
-    let client_id = non_empty_str(cfg.get("client_id"))?;
-    let client_secret = non_empty_str(cfg.get("client_secret"))?;
-    let refresh_token = non_empty_str(cfg.get("refresh_token"))?;
-    let token_uri = non_empty_str(cfg.get("token_uri"))
-        .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_string());
-    let client = build_http_client()?;
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("client_id", client_id.as_str())
-        .append_pair("client_secret", client_secret.as_str())
-        .append_pair("refresh_token", refresh_token.as_str())
-        .append_pair("grant_type", "refresh_token")
-        .finish();
-    let resp = client
-        .post(&token_uri)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(body)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+fn antigravity_cli_candidates(home: &Path) -> Vec<String> {
+    let mut candidates = vec!["agy".to_string()];
+    #[cfg(windows)]
+    let binary_name = "agy.exe";
+    #[cfg(not(windows))]
+    let binary_name = "agy";
+
+    for path in [
+        home.join(".gemini/antigravity-cli/bin").join(binary_name),
+        home.join(".gemini/antigravity/bin").join(binary_name),
+        home.join(".local/bin").join(binary_name),
+        #[cfg(unix)]
+        PathBuf::from("/usr/local/bin/agy"),
+        #[cfg(unix)]
+        PathBuf::from("/opt/homebrew/bin/agy"),
+    ] {
+        if path.is_file() {
+            candidates.push(path.to_string_lossy().into_owned());
+        }
     }
-    let body = resp.json::<Value>().await.ok()?;
-    non_empty_str(body.get("access_token"))
+    candidates
 }
 
-async fn query_cloudcode_quota(
-    access_token: &str,
-    known_project: Option<&str>,
-    snapshot: &mut AgentSubscriptionQuota,
-) -> bool {
-    let Some(client) = build_http_client() else {
-        return false;
+fn read_antigravity_cli_log_account(home: &Path) -> (Option<String>, Option<String>) {
+    let log_path = home.join(".gemini/antigravity-cli/cli.log");
+    let Some(content) = read_text_file(&log_path) else {
+        return (None, None);
     };
-    let mut project = known_project.map(ToString::to_string);
-
-    // Load Code Assist tier + project id
-    if let Ok(resp) = client
-        .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
-        .header("Authorization", format!("Bearer {access_token}"))
-        .json(&serde_json::json!({
-            "metadata": {
-                "ideType": "IDE_UNSPECIFIED",
-                "platform": "PLATFORM_UNSPECIFIED",
-                "pluginType": "GEMINI"
+    for line in content.lines().rev() {
+        let Some(idx) = line.find("applyAuthResult:") else {
+            continue;
+        };
+        let rest = &line[idx + "applyAuthResult:".len()..];
+        let mut email = None;
+        let mut auth_method = None;
+        for part in rest.split(',') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix("email=") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    email = Some(v.to_string());
+                }
+            } else if let Some(val) = trimmed.strip_prefix("authMethod=") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    auth_method = Some(v.to_string());
+                }
             }
-        }))
-        .send()
-        .await
-        && resp.status().is_success()
-        && let Ok(body) = resp.json::<Value>().await
-    {
-        if project.is_none() {
-            project = non_empty_str(body.get("cloudaicompanionProject"));
         }
-        if let Some(tier) = non_empty_str(
-            body.get("currentTier")
-                .and_then(|t| t.get("name"))
-                .or_else(|| body.get("currentTier").and_then(|t| t.get("id"))),
-        ) {
-            snapshot.plan_label = Some(tier);
+        if email.is_some() || auth_method.is_some() {
+            return (email, auth_method);
         }
     }
-
-    let quota_body = match project {
-        Some(ref pid) => serde_json::json!({ "project": pid }),
-        None => serde_json::json!({}),
-    };
-
-    if let Ok(resp) = client
-        .post("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota")
-        .header("Authorization", format!("Bearer {access_token}"))
-        .json(&quota_body)
-        .send()
-        .await
-        && resp.status().is_success()
-        && let Ok(payload) = resp.json::<Value>().await
-    {
-        parse_cloudcode_quota_buckets(&payload, snapshot);
-        return !snapshot.windows.is_empty();
-    }
-    false
+    (None, None)
 }
 
-fn parse_cloudcode_quota_buckets(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
-    let Some(buckets) = payload.get("buckets").and_then(Value::as_array) else {
+fn shorten_antigravity_group_label(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("gemini models") {
+        "Gemini".to_string()
+    } else if trimmed.eq_ignore_ascii_case("claude and gpt models") {
+        "Claude & GPT".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_antigravity_window_meta(window_raw: &str, name_raw: &str) -> (String, Option<u64>, u8) {
+    let lower = window_raw.trim().to_ascii_lowercase();
+    let name_lower = name_raw.trim().to_ascii_lowercase();
+    if lower == "5h" || name_lower.contains("five hour") || name_lower.contains("5-hour") {
+        ("5h".to_string(), Some(5 * 3600), 0)
+    } else if lower == "weekly" || lower == "7d" || name_lower.contains("weekly") {
+        ("7d".to_string(), Some(7 * 86_400), 1)
+    } else if !lower.is_empty() {
+        (lower, None, 2)
+    } else {
+        (name_raw.trim().to_string(), None, 3)
+    }
+}
+
+fn parse_antigravity_cli_quota_payload(payload: &Value, snapshot: &mut AgentSubscriptionQuota) {
+    if let Some(groups) = payload
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(Value::as_array)
+    {
+        for group in groups {
+            let group_name =
+                non_empty_str(group.get("name")).unwrap_or_else(|| "Quota".to_string());
+            let group_short = shorten_antigravity_group_label(&group_name);
+
+            if let Some(desc) = non_empty_str(group.get("description")) {
+                let models_summary = desc
+                    .strip_prefix("Models within this group:")
+                    .map(str::trim)
+                    .unwrap_or(desc.as_str());
+                if !models_summary.is_empty() {
+                    push_detail(
+                        &mut snapshot.details,
+                        group_short.clone(),
+                        models_summary.to_string(),
+                    );
+                }
+            }
+
+            let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+                continue;
+            };
+            let mut group_windows: Vec<(u8, AgentQuotaWindow)> = Vec::new();
+            for bucket in buckets {
+                let Some(fraction) = value_as_f64(bucket.get("remaining_fraction")) else {
+                    continue;
+                };
+                let remaining_pct = (fraction * 100.0).clamp(0.0, 100.0);
+                let win_raw = non_empty_str(bucket.get("window")).unwrap_or_default();
+                let name_raw = non_empty_str(bucket.get("name")).unwrap_or_default();
+                let (win_short, window_seconds, sort_rank) =
+                    parse_antigravity_window_meta(&win_raw, &name_raw);
+
+                let id = non_empty_str(bucket.get("id"))
+                    .unwrap_or_else(|| format!("{group_short}:{win_short}"));
+                let label = format!("{group_short} · {win_short}");
+                let mut window = AgentQuotaWindow::from_remaining_percent(
+                    id,
+                    label,
+                    AgentQuotaWindowKind::RollingWindow,
+                    remaining_pct,
+                );
+                window.window_seconds = window_seconds;
+                // Official CLI reports Unix epoch 0 (1970-01-01T00:00:00Z) when a
+                // 100%-remaining bucket has no active countdown window yet.
+                window.resets_at_ms =
+                    parse_timestamp_ms(bucket.get("reset_time")).filter(|&ms| ms > 0);
+                window.detail = non_empty_str(bucket.get("description"));
+                group_windows.push((sort_rank, window));
+            }
+            group_windows.sort_by_key(|(rank, _)| *rank);
+            snapshot
+                .windows
+                .extend(group_windows.into_iter().map(|(_, w)| w));
+        }
+        if !snapshot.windows.is_empty() {
+            return;
+        }
+    }
+
+    // Fallback: parse TSV lines in `response` if `command.data.groups` is absent.
+    let Some(response) = non_empty_str(payload.get("response")) else {
         return;
     };
-    // Deduplicate by modelId keeping the lowest remaining fraction when both
-    // request and token buckets exist for the same model.
-    let mut by_model: BTreeMap<String, (f64, Option<i64>)> = BTreeMap::new();
-    for bucket in buckets {
-        let Some(model_id) = non_empty_str(bucket.get("modelId")) else {
+    for (idx, line) in response.lines().enumerate() {
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let Some(pct) = cols[2].trim_end_matches('%').parse::<f64>().ok() else {
             continue;
         };
-        let Some(fraction) = value_as_f64(bucket.get("remainingFraction")) else {
-            continue;
-        };
-        let remaining_pct = (fraction * 100.0).clamp(0.0, 100.0);
-        let reset_ms = parse_timestamp_ms(bucket.get("resetTime"));
-        by_model
-            .entry(model_id)
-            .and_modify(|entry| {
-                if remaining_pct < entry.0 {
-                    entry.0 = remaining_pct;
-                }
-                if entry.1.is_none() {
-                    entry.1 = reset_ms;
-                }
-            })
-            .or_insert((remaining_pct, reset_ms));
-    }
-
-    let mut entries = by_model.into_iter().collect::<Vec<_>>();
-    entries.sort_by(|a, b| a.1.0.total_cmp(&b.1.0).then_with(|| a.0.cmp(&b.0)));
-
-    for (model_id, (remaining_pct, reset_ms)) in entries.into_iter().take(6) {
+        let group_short = shorten_antigravity_group_label(cols[0]);
+        let (win_short, window_seconds, _) = parse_antigravity_window_meta("", cols[1]);
         let mut window = AgentQuotaWindow::from_remaining_percent(
-            format!("model:{model_id}"),
-            model_id,
-            AgentQuotaWindowKind::ModelQuota,
-            remaining_pct,
+            format!("agy-tsv-{idx}"),
+            format!("{group_short} · {win_short}"),
+            AgentQuotaWindowKind::RollingWindow,
+            pct,
         );
-        window.resets_at_ms = reset_ms;
+        window.window_seconds = window_seconds;
+        if let Some(ts_col) = cols.get(3) {
+            window.resets_at_ms = parse_timestamp_ms(Some(&Value::String((*ts_col).to_string())))
+                .filter(|&ms| ms > 0);
+        }
         snapshot.windows.push(window);
     }
 }
@@ -2342,32 +2466,89 @@ mod tests {
     }
 
     #[test]
-    fn parses_cloudcode_model_quota_buckets() {
+    fn parses_antigravity_cli_quota_json_and_tsv_fallback() {
         let payload = serde_json::json!({
-            "buckets": [
-                {
-                    "modelId": "gemini-2.5-pro",
-                    "remainingFraction": 0.45,
-                    "resetTime": "2026-11-30T00:00:00Z"
-                },
-                {
-                    "modelId": "gemini-2.5-flash",
-                    "remainingFraction": 0.92,
-                    "resetTime": "2026-11-30T00:00:00Z"
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Neon, Gemini 3.8 Flash",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.92,
+                                    "reset_time": "2026-12-05T15:43:03Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.94,
+                                    "reset_time": "2026-11-29T13:06:41Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "description": "Models within this group: Claude Opus 5.5, GPT-OSS 120B",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
                 }
-            ]
+            }
         });
-        let agent_id = AgentId::parse("gemini").unwrap();
+        let agent_id = AgentId::parse("antigravity").unwrap();
         let mut snapshot =
-            empty_snapshot(&agent_id, AgentQuotaStatus::Available, "oauth_api", None);
-        parse_cloudcode_quota_buckets(&payload, &mut snapshot);
+            empty_snapshot(&agent_id, AgentQuotaStatus::Available, "cli_command", None);
+        parse_antigravity_cli_quota_payload(&payload, &mut snapshot);
 
-        assert_eq!(snapshot.windows.len(), 2);
-        assert_eq!(snapshot.windows[0].label, "gemini-2.5-pro");
+        assert_eq!(snapshot.windows.len(), 4);
+        assert_eq!(snapshot.windows[0].label, "Gemini · 5h");
+        assert!((snapshot.windows[0].effective_remaining_percent().unwrap() - 94.0).abs() < 0.01);
+        assert!(snapshot.windows[0].resets_at_ms.is_some());
+        assert_eq!(snapshot.windows[1].label, "Gemini · 7d");
+        assert!((snapshot.windows[1].effective_remaining_percent().unwrap() - 92.0).abs() < 0.01);
+        assert_eq!(snapshot.windows[2].label, "Claude & GPT · 5h");
+        assert_eq!(snapshot.windows[2].resets_at_ms, None);
+        assert_eq!(snapshot.windows[3].label, "Claude & GPT · 7d");
+        assert_eq!(snapshot.windows[3].resets_at_ms, None);
+        assert_eq!(snapshot.details.len(), 2);
+
+        let tsv_payload = serde_json::json!({
+            "response": "Gemini Models\tFive Hour Limit Remaining\t88%\t2026-11-29T13:06:41Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+        });
+        let mut tsv_snapshot =
+            empty_snapshot(&agent_id, AgentQuotaStatus::Available, "cli_command", None);
+        parse_antigravity_cli_quota_payload(&tsv_payload, &mut tsv_snapshot);
+        assert_eq!(tsv_snapshot.windows.len(), 2);
+        assert_eq!(tsv_snapshot.windows[0].label, "Gemini · 5h");
         assert_eq!(
-            snapshot.windows[0].effective_remaining_percent(),
-            Some(45.0)
+            tsv_snapshot.windows[0].effective_remaining_percent(),
+            Some(88.0)
         );
+        assert!(tsv_snapshot.windows[0].resets_at_ms.is_some());
+        assert_eq!(tsv_snapshot.windows[1].label, "Claude & GPT · 7d");
+        assert_eq!(tsv_snapshot.windows[1].resets_at_ms, None);
     }
 
     #[test]
