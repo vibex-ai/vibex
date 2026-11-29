@@ -367,6 +367,7 @@ impl AgentAuthenticationOperationRepository {
                 error_code: raw.4,
                 created_at_ms: raw.5,
                 updated_at_ms: raw.6,
+                browser_handoff: None,
             })
         })
         .transpose()
@@ -1007,6 +1008,7 @@ mod tests {
             error_code: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            browser_handoff: None,
         };
         AgentAuthenticationOperationRepository::insert(&connection, &operation).unwrap();
 

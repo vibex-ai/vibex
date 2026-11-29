@@ -17,15 +17,16 @@ use vibex_backend::{
 };
 use vibex_core::{
     AcpProviderCatalogListResponse, AcpProviderConfig, AcpProviderProfileUpdateRequest,
-    AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
-    AgentAuthContextAuthenticateResult, AgentAuthContextCancelAuthenticationRequest,
-    AgentAuthContextId, AgentAuthContextLogoutPreview, AgentAuthContextLogoutRequest,
-    AgentAuthContextMutationResult, AgentAuthContextRefreshModelsRequest,
-    AgentAuthContextVerifyRequest, AgentAuthEnvironmentUpdateRequest, AgentAuthenticateRequest,
-    AgentAuthenticateResult, AgentAuthenticationCancelRequest, AgentAuthenticationOperation,
-    AgentAuthenticationOperationId, AgentCatalogListResponse, AgentCommandDiscoverRequest,
-    AgentCommandDiscovery, AgentCommandExecuteRequest, AgentCommandExecuteResult, AgentId,
-    AgentListRequest, AgentListResponse, AgentLogoutRequest, AgentManagedInstallState,
+    AgentAuthCallbackForwardRequest, AgentAuthCallbackForwardResponse, AgentAuthCatalog,
+    AgentAuthContext, AgentAuthContextAuthenticateRequest, AgentAuthContextAuthenticateResult,
+    AgentAuthContextCancelAuthenticationRequest, AgentAuthContextId, AgentAuthContextLogoutPreview,
+    AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
+    AgentAuthContextRefreshModelsRequest, AgentAuthContextVerifyRequest,
+    AgentAuthEnvironmentUpdateRequest, AgentAuthenticateRequest, AgentAuthenticateResult,
+    AgentAuthenticationCancelRequest, AgentAuthenticationOperation, AgentAuthenticationOperationId,
+    AgentCatalogListResponse, AgentCommandDiscoverRequest, AgentCommandDiscovery,
+    AgentCommandExecuteRequest, AgentCommandExecuteResult, AgentId, AgentListRequest,
+    AgentListResponse, AgentLogoutRequest, AgentManagedInstallState,
     AgentModelProviderProfileCreateRequest, AgentModelProviderProfileSecretValueRequest,
     AgentModelProviderProfileSecretValueResponse,
     AgentModelProviderProfileSecretValueUpdateRequest, AgentModelProviderProfileUpdateRequest,
@@ -74,6 +75,7 @@ use vibex_core::{
     RemoteAgentDeepLinkResolveRequest, RemoteAgentDeepLinkResolveResponse,
     RemoteAgentExportSessionCloneBundleRequest, RemoteAgentExportSessionCloneBundleResponse,
     RemoteAgentForkSessionRequest, RemoteAgentForkSessionResponse,
+    RemoteAgentForwardAuthCallbackRequest, RemoteAgentForwardAuthCallbackResponse,
     RemoteAgentImportSessionCloneBundleRequest, RemoteAgentImportSessionCloneBundleResponse,
     RemoteAgentInterruptRequest, RemoteAgentInterruptResponse, RemoteAgentLogoutAuthContextRequest,
     RemoteAgentMessageSubmissionRequest, RemoteAgentMessageSubmissionResponse,
@@ -329,13 +331,13 @@ impl WebRemoteBackend {
             })?;
             loop {
                 #[cfg(not(target_family = "wasm"))]
-                let next_event = tokio::time::timeout(
+                let next_event = crate::transport::timeout_future(
                     std::time::Duration::from_secs(30),
                     self.transport
                         .next_binary_event_for(Some(attachment_id.clone())),
                 )
                 .await
-                .map_err(|_| {
+                .ok_or_else(|| {
                     BackendError::offline(
                         "remote_file_transfer_timeout",
                         "timed out waiting for the next remote file transfer chunk",
@@ -2231,6 +2233,32 @@ impl AgentBackend for WebRemoteBackend {
         })
     }
 
+    fn forward_agent_auth_callback(
+        &self,
+        request: MutationRequest<AgentAuthCallbackForwardRequest>,
+    ) -> BackendFuture<'_, AgentAuthCallbackForwardResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteAgentRequest::ForwardAuthCallback(RemoteAgentForwardAuthCallbackRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentForwardAuthCallbackResponse>(value)?.response)
+        })
+    }
+
     fn cancel_agent_context_authentication(
         &self,
         request: MutationRequest<AgentAuthContextCancelAuthenticationRequest>,
@@ -3498,11 +3526,9 @@ impl Drop for RemoteTerminalSubscription {
             let transport = self.backend.transport.clone();
             let attachment_id = self.attachment_id.clone();
             #[cfg(not(target_family = "wasm"))]
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = transport.detach(attachment_id).await;
-                });
-            }
+            crate::transport::spawn_background(async move {
+                let _ = transport.detach(attachment_id).await;
+            });
         }
     }
 }
@@ -3545,24 +3571,21 @@ impl TerminalFrameSubscription for RemoteTerminalSubscription {
                         if frame.header.stream_id == self.terminal_id.as_str() =>
                     {
                         let eof = frame.header.end_of_stream;
-                        if !eof || !frame.payload.is_empty() || frame.header.snapshot {
-                            if self.buffer.push_frame(&frame).is_err() {
-                                // A gap/rebuild is represented by a reset batch;
-                                // never append bytes across an unknown cursor.  A
-                                // fresh buffer starts at the received frame so the
-                                // caller gets the first rebuild byte instead of
-                                // silently dropping it.
-                                let sequence = i64::try_from(frame.header.sequence)
-                                    .unwrap_or(i64::MAX)
-                                    .max(1);
-                                self.buffer = TerminalBinaryBuffer::new(
-                                    self.terminal_id.clone(),
-                                    128,
-                                    sequence,
-                                );
-                                self.buffer.require_reset(sequence);
-                                let _ = self.buffer.push_frame(&frame);
-                            }
+                        if (!eof || !frame.payload.is_empty() || frame.header.snapshot)
+                            && self.buffer.push_frame(&frame).is_err()
+                        {
+                            // A gap/rebuild is represented by a reset batch;
+                            // never append bytes across an unknown cursor.  A
+                            // fresh buffer starts at the received frame so the
+                            // caller gets the first rebuild byte instead of
+                            // silently dropping it.
+                            let sequence = i64::try_from(frame.header.sequence)
+                                .unwrap_or(i64::MAX)
+                                .max(1);
+                            self.buffer =
+                                TerminalBinaryBuffer::new(self.terminal_id.clone(), 128, sequence);
+                            self.buffer.require_reset(sequence);
+                            let _ = self.buffer.push_frame(&frame);
                         }
                         if eof {
                             self.ended = true;

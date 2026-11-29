@@ -13,10 +13,11 @@ use std::{
     path::Path,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
-use gpui::{BackgroundExecutor, Task};
+use tokio::runtime::Handle;
 use vibex_backend::{
     BackendError, BackendErrorKind, MutationRequest, TerminalBackend, TerminalFrame,
     TerminalFrameBatch,
@@ -250,25 +251,71 @@ const REMOTE_TERMINAL_BUFFER_BYTES: usize = TERMINAL_RAW_BUFFER_BYTES;
 /// still reports the terminal as running.
 const REMOTE_TERMINAL_REATTACH_DELAY: Duration = Duration::from_millis(1_000);
 
+/// Polls `future` with `handle`'s Tokio runtime context installed.
+///
+/// `TerminalSurface` drives `TerminalTransport` from GPUI's foreground (`main`
+/// thread) and background executors, neither of which carries a Tokio reactor.
+/// Entering the desktop's `gpui_tokio` handle for each poll lets Remote v2 RPC
+/// timeouts and I/O register cleanly on that runtime without panicking with
+/// "there is no reactor running".
+fn runtime_context<F: Future>(handle: Handle, future: F) -> RuntimeContext<F> {
+    RuntimeContext {
+        handle,
+        future: Box::pin(future),
+    }
+}
+
+struct RuntimeContext<F> {
+    handle: Handle,
+    future: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for RuntimeContext<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _entered = this.handle.enter();
+        this.future.as_mut().poll(cx)
+    }
+}
+
+/// Cancels a spawned Tokio pump task when the owning [`RemoteTerminal`] is
+/// closed or replaced.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Terminal transport backed by a paired runtime's [`TerminalBackend`].
 ///
 /// The backend delivers output as a frame subscription, while the surface polls
-/// a cursor. Each terminal therefore gets a pump task that buffers whatever the
-/// subscription delivers, so a poll only drains frames the parser has not seen
-/// and never waits on a quiet terminal.
+/// a cursor. Each terminal therefore gets a Tokio pump task that buffers
+/// whatever the subscription delivers, so a poll only drains frames the parser
+/// has not seen and never waits on a quiet terminal.
 pub struct RemoteTerminalTransport {
     backend: Arc<dyn TerminalBackend>,
-    executor: BackgroundExecutor,
+    runtime: Handle,
     terminals: Arc<Mutex<BTreeMap<String, Arc<RemoteTerminal>>>>,
 }
 
 impl RemoteTerminalTransport {
-    pub fn new(backend: Arc<dyn TerminalBackend>, executor: BackgroundExecutor) -> Self {
+    pub fn new(backend: Arc<dyn TerminalBackend>, runtime: Handle) -> Self {
         Self {
             backend,
-            executor,
+            runtime,
             terminals: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    fn run<'a, T: 'a>(
+        &'a self,
+        future: impl Future<Output = T> + 'a,
+    ) -> impl Future<Output = T> + 'a {
+        runtime_context(self.runtime.clone(), future)
     }
 }
 
@@ -280,7 +327,7 @@ impl TerminalTransport for RemoteTerminalTransport {
     ) -> TerminalTransportFuture<'_, TerminalSession> {
         let backend = self.backend.clone();
         let terminals = self.terminals.clone();
-        Box::pin(async move {
+        Box::pin(self.run(async move {
             let session = backend
                 .create_terminal(MutationRequest::new(request))
                 .await?;
@@ -289,7 +336,7 @@ impl TerminalTransport for RemoteTerminalTransport {
                 Arc::new(RemoteTerminal::new(session.clone())),
             );
             Ok(session)
-        })
+        }))
     }
 
     fn restore_terminal(
@@ -299,7 +346,7 @@ impl TerminalTransport for RemoteTerminalTransport {
     ) -> TerminalTransportFuture<'_, TerminalSession> {
         let backend = self.backend.clone();
         let terminals = self.terminals.clone();
-        Box::pin(async move {
+        Box::pin(self.run(async move {
             let requested_id = session.id.clone();
             let restored = match backend.terminal_snapshot(requested_id.clone()).await {
                 Ok(snapshot) if snapshot.session.status == TerminalStatus::Running => {
@@ -343,7 +390,7 @@ impl TerminalTransport for RemoteTerminalTransport {
             );
             drop(terminals);
             Ok(restored)
-        })
+        }))
     }
 
     fn switch_shell(
@@ -352,7 +399,7 @@ impl TerminalTransport for RemoteTerminalTransport {
     ) -> TerminalTransportFuture<'_, TerminalSession> {
         let backend = self.backend.clone();
         let terminals = self.terminals.clone();
-        Box::pin(async move {
+        Box::pin(self.run(async move {
             let cached = lock_unpoisoned(&terminals)
                 .get(request.terminal_id.as_str())
                 .cloned();
@@ -388,7 +435,7 @@ impl TerminalTransport for RemoteTerminalTransport {
             );
             drop(terminals);
             Ok(session)
-        })
+        }))
     }
 
     fn write_bytes(
@@ -409,7 +456,7 @@ impl TerminalTransport for RemoteTerminalTransport {
             });
         };
         let data = data.to_string();
-        Box::pin(async move {
+        Box::pin(self.run(async move {
             backend
                 .write_terminal(MutationRequest::new(TerminalWriteRequest {
                     terminal_id,
@@ -417,7 +464,7 @@ impl TerminalTransport for RemoteTerminalTransport {
                 }))
                 .await?;
             Ok(())
-        })
+        }))
     }
 
     fn resize_terminal(
@@ -428,7 +475,7 @@ impl TerminalTransport for RemoteTerminalTransport {
         let terminals = self.terminals.clone();
         let terminal_id = request.terminal_id.clone();
         let request = request.clone();
-        Box::pin(async move {
+        Box::pin(self.run(async move {
             let session = backend
                 .resize_terminal(MutationRequest::new(request))
                 .await?;
@@ -439,7 +486,7 @@ impl TerminalTransport for RemoteTerminalTransport {
                 terminal.set_session(session.clone());
             }
             Ok(session)
-        })
+        }))
     }
 
     fn close_terminal(
@@ -449,14 +496,14 @@ impl TerminalTransport for RemoteTerminalTransport {
         let backend = self.backend.clone();
         let terminals = self.terminals.clone();
         let terminal_id = terminal_id.clone();
-        Box::pin(async move {
+        Box::pin(self.run(async move {
             let session = backend
                 .close_terminal(MutationRequest::new(terminal_id.clone()))
                 .await?;
             // Dropping the entry cancels the frame pump with it.
             lock_unpoisoned(&terminals).remove(terminal_id.as_str());
             Ok(session)
-        })
+        }))
     }
 
     fn poll_terminal(
@@ -465,10 +512,10 @@ impl TerminalTransport for RemoteTerminalTransport {
         next_sequence: i64,
     ) -> TerminalTransportFuture<'_, TerminalRawSnapshot> {
         let backend = self.backend.clone();
-        let executor = self.executor.clone();
+        let runtime = self.runtime.clone();
         let terminals = self.terminals.clone();
         let terminal_id = terminal_id.clone();
-        Box::pin(async move {
+        Box::pin(self.run(async move {
             let cached = lock_unpoisoned(&terminals)
                 .get(terminal_id.as_str())
                 .cloned();
@@ -501,9 +548,9 @@ impl TerminalTransport for RemoteTerminalTransport {
                     }
                 },
             };
-            terminal.ensure_pump(&backend, &executor, next_sequence)?;
+            terminal.ensure_pump(&backend, &runtime, next_sequence)?;
             terminal.poll_snapshot(next_sequence)
-        })
+        }))
     }
 }
 
@@ -542,7 +589,7 @@ struct RemoteTerminalState {
     retained_bytes: usize,
     dropped_frames: u64,
     pending_reset: bool,
-    pump: Option<Task<()>>,
+    pump: Option<AbortOnDrop>,
 }
 
 impl RemoteTerminal {
@@ -595,7 +642,7 @@ impl RemoteTerminal {
     fn ensure_pump(
         self: &Arc<Self>,
         backend: &Arc<dyn TerminalBackend>,
-        executor: &BackgroundExecutor,
+        runtime: &Handle,
         next_sequence: i64,
     ) -> TerminalTransportResult<()> {
         let mut state = self.state();
@@ -605,10 +652,8 @@ impl RemoteTerminal {
         let subscription =
             backend.subscribe_terminal(self.terminal_id.clone(), next_sequence.max(1))?;
         let backend = backend.clone();
-        let spawn_executor = executor.clone();
-        let timer_executor = executor.clone();
         let terminal = Arc::downgrade(self);
-        state.pump = Some(spawn_executor.spawn(async move {
+        state.pump = Some(AbortOnDrop(runtime.spawn(async move {
             let mut subscription = subscription;
             let mut cursor = next_sequence.max(1);
             loop {
@@ -634,7 +679,7 @@ impl RemoteTerminal {
                         if !terminal.refresh_after_stream_end(&backend).await {
                             break;
                         }
-                        timer_executor.timer(REMOTE_TERMINAL_REATTACH_DELAY).await;
+                        tokio::time::sleep(REMOTE_TERMINAL_REATTACH_DELAY).await;
                         match backend.subscribe_terminal(terminal.terminal_id.clone(), cursor) {
                             Ok(next) => subscription = next,
                             Err(error) if is_permanent_terminal_error(&error) => {
@@ -649,7 +694,7 @@ impl RemoteTerminal {
             if let Some(terminal) = terminal.upgrade() {
                 terminal.state().pump = None;
             }
-        }));
+        })));
         Ok(())
     }
 
@@ -943,5 +988,206 @@ mod tests {
             error.message,
             "terminal raw snapshot sequence must be positive"
         );
+    }
+
+    /// Drives a future on the calling thread, which — like GPUI's foreground
+    /// (`main`) and background executors — has no Tokio context installed.
+    fn drive_outside_tokio<F: Future>(future: F) -> F::Output {
+        struct ThreadWaker(std::thread::Thread);
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test must run outside any Tokio runtime"
+        );
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut future = Box::pin(future);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    struct ReactorRequiringTerminalSubscription {
+        terminal_id: TerminalId,
+        sent: bool,
+    }
+
+    impl vibex_backend::TerminalFrameSubscription for ReactorRequiringTerminalSubscription {
+        fn next(&mut self) -> vibex_backend::BackendFuture<'_, Option<TerminalFrameBatch>> {
+            let terminal_id = self.terminal_id.clone();
+            let already_sent = self.sent;
+            self.sent = true;
+            Box::pin(async move {
+                // Panics with "there is no reactor running" unless polled inside Tokio.
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                if already_sent {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Some(batch(&terminal_id, &[(1, b"hello")], 2, 0)))
+            })
+        }
+    }
+
+    struct ReactorRequiringTerminalBackend {
+        session: Mutex<TerminalSession>,
+    }
+
+    impl TerminalBackend for ReactorRequiringTerminalBackend {
+        fn list_terminals(
+            &self,
+            _workspace_id: WorkspaceId,
+        ) -> vibex_backend::BackendFuture<'_, Vec<TerminalSession>> {
+            let session = lock_unpoisoned(&self.session).clone();
+            Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(vec![session])
+            })
+        }
+
+        fn create_terminal(
+            &self,
+            _request: MutationRequest<TerminalCreateRequest>,
+        ) -> vibex_backend::BackendFuture<'_, TerminalSession> {
+            let session = lock_unpoisoned(&self.session).clone();
+            Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(session)
+            })
+        }
+
+        fn terminal_snapshot(
+            &self,
+            _terminal_id: TerminalId,
+        ) -> vibex_backend::BackendFuture<'_, vibex_core::TerminalSnapshot> {
+            let session = lock_unpoisoned(&self.session).clone();
+            Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(vibex_core::TerminalSnapshot {
+                    session,
+                    chunks: Vec::new(),
+                    next_sequence: 1,
+                })
+            })
+        }
+
+        fn subscribe_terminal(
+            &self,
+            terminal_id: TerminalId,
+            _next_sequence: i64,
+        ) -> vibex_backend::BackendResult<Box<dyn vibex_backend::TerminalFrameSubscription>>
+        {
+            Ok(Box::new(ReactorRequiringTerminalSubscription {
+                terminal_id,
+                sent: false,
+            }))
+        }
+
+        fn write_terminal(
+            &self,
+            _request: MutationRequest<TerminalWriteRequest>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(())
+            })
+        }
+
+        fn resize_terminal(
+            &self,
+            request: MutationRequest<TerminalResizeRequest>,
+        ) -> vibex_backend::BackendFuture<'_, TerminalSession> {
+            let mut session = lock_unpoisoned(&self.session).clone();
+            session.rows = request.payload.rows;
+            session.cols = request.payload.cols;
+            Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(session)
+            })
+        }
+
+        fn close_terminal(
+            &self,
+            _request: MutationRequest<TerminalId>,
+        ) -> vibex_backend::BackendFuture<'_, TerminalSession> {
+            let mut session = lock_unpoisoned(&self.session).clone();
+            session.status = TerminalStatus::Killed;
+            Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(session)
+            })
+        }
+    }
+
+    #[test]
+    fn remote_terminal_transport_enters_tokio_runtime_when_polled_from_a_foreign_executor() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+        let terminal_id = TerminalId::new();
+        let initial = session(terminal_id.clone());
+        let backend: Arc<dyn TerminalBackend> = Arc::new(ReactorRequiringTerminalBackend {
+            session: Mutex::new(initial.clone()),
+        });
+        let transport = RemoteTerminalTransport::new(backend, runtime.handle().clone());
+
+        drive_outside_tokio(async {
+            let resized = transport
+                .resize_terminal(&TerminalResizeRequest {
+                    terminal_id: terminal_id.clone(),
+                    rows: 40,
+                    cols: 120,
+                })
+                .await
+                .expect("resize should enter the tokio runtime");
+            assert_eq!((resized.rows, resized.cols), (40, 120));
+
+            transport
+                .write_bytes(&terminal_id, b"ls\n")
+                .await
+                .expect("write should enter the tokio runtime");
+
+            // First poll fetches the snapshot and spawns the Tokio pump; wait
+            // briefly for the pump to deliver the initial frame batch.
+            let _ = transport
+                .poll_terminal(&terminal_id, 1)
+                .await
+                .expect("poll should enter the tokio runtime");
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut observed = Vec::new();
+            while std::time::Instant::now() < deadline {
+                let polled = transport
+                    .poll_terminal(&terminal_id, 1)
+                    .await
+                    .expect("subsequent poll should succeed");
+                if !polled.chunks.is_empty() {
+                    observed = polled.chunks;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].data, b"hello");
+
+            let closed = transport
+                .close_terminal(&terminal_id)
+                .await
+                .expect("close should enter the tokio runtime");
+            assert_eq!(closed.status, TerminalStatus::Killed);
+        });
+        runtime.shutdown_background();
     }
 }

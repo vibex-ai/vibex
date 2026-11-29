@@ -490,6 +490,7 @@ fn run() {
         .with_assets(assets::VibexAssets)
         .run(move |cx: &mut App| {
             gpui_tokio::init(cx);
+            vibex_remote_client::install_background_runtime(gpui_tokio::Tokio::handle(cx));
             gpui_component::init(cx);
             hint_layer::init(cx);
             // Every window root, the workbench and its detached panels alike:

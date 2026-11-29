@@ -234,6 +234,11 @@ pub trait RemoteAgentAuthContextSource: Send + Sync {
         operation_id: vibex_core::AgentAuthenticationOperationId,
     ) -> VibexResult<vibex_core::AgentAuthenticationOperation>;
 
+    async fn forward_auth_callback(
+        &self,
+        request: vibex_core::AgentAuthCallbackForwardRequest,
+    ) -> VibexResult<vibex_core::AgentAuthCallbackForwardResponse>;
+
     async fn cancel_authentication(
         &self,
         request: vibex_core::AgentAuthContextCancelAuthenticationRequest,
@@ -5812,6 +5817,38 @@ async fn dispatch_agent_request(
             })
             .map_err(remote_payload_encode_error)
         }
+        RemoteAgentRequest::ForwardAuthCallback(request) => {
+            let target_id = request.request.operation_id.as_str().to_string();
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentAuthentication,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let result = remote_agent_auth_contexts(state)?
+                .forward_auth_callback(request.request)
+                .await
+                .map_err(|error| {
+                    safe_remote_agent_auth_error(
+                        error,
+                        "Agent authentication callback could not be forwarded",
+                    )
+                });
+            audit_agent_mutation(
+                &manager,
+                Some(auth.device_id),
+                RemoteAuditTargetKind::AgentAuthentication,
+                target_id,
+                "Agent authentication OAuth callback forward",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let response = result?;
+            serde_json::to_value(vibex_core::RemoteAgentForwardAuthCallbackResponse { response })
+                .map_err(remote_payload_encode_error)
+        }
         RemoteAgentRequest::CancelContextAuthentication(request) => {
             let target_id = request.request.auth_context_id.as_str().to_string();
             let auth = authorize_agent_action(
@@ -8604,6 +8641,7 @@ mod tests {
                 error_code: None,
                 created_at_ms: 11,
                 updated_at_ms: 12,
+                browser_handoff: None,
             };
             Self {
                 context,
@@ -8723,6 +8761,13 @@ mod tests {
             assert_eq!(operation_id, self.operation.operation_id);
             self.operation_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.operation.clone())
+        }
+
+        async fn forward_auth_callback(
+            &self,
+            _request: vibex_core::AgentAuthCallbackForwardRequest,
+        ) -> VibexResult<vibex_core::AgentAuthCallbackForwardResponse> {
+            Err(VibexError::capability("test_auth_unused", "unused"))
         }
 
         async fn cancel_authentication(

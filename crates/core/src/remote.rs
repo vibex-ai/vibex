@@ -563,6 +563,7 @@ pub enum RemoteAgentOperationKind {
     ListAuthMethods,
     AuthenticateContext,
     GetAuthenticationOperation,
+    ForwardAuthCallback,
     CancelContextAuthentication,
     VerifyAuthContext,
     RefreshAuthModels,
@@ -1001,6 +1002,8 @@ impl RemoteAgentAuthenticateRequest {
             agent_id: self.agent_id,
             provider_profile_id: self.provider_profile_id,
             method_id: self.method_id,
+            extra_env: Vec::new(),
+            extra_env_unsets: Vec::new(),
         }
     }
 }
@@ -1096,6 +1099,19 @@ pub struct RemoteAgentAuthenticationOperationRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentAuthenticationOperationResponse {
     pub operation: AgentAuthenticationOperation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentForwardAuthCallbackRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::AgentAuthCallbackForwardRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentForwardAuthCallbackResponse {
+    pub response: crate::AgentAuthCallbackForwardResponse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1499,6 +1515,7 @@ pub enum RemoteAgentRequest {
     ListAuthMethods(RemoteAgentAuthMethodListRequest),
     AuthenticateContext(RemoteAgentAuthenticateContextRequest),
     GetAuthenticationOperation(RemoteAgentAuthenticationOperationRequest),
+    ForwardAuthCallback(RemoteAgentForwardAuthCallbackRequest),
     CancelContextAuthentication(RemoteAgentCancelContextAuthenticationRequest),
     VerifyAuthContext(RemoteAgentVerifyAuthContextRequest),
     RefreshAuthModels(RemoteAgentRefreshAuthModelsRequest),
@@ -1573,6 +1590,7 @@ impl RemoteAgentRequest {
             Self::GetAuthenticationOperation(_) => {
                 RemoteAgentOperationKind::GetAuthenticationOperation
             }
+            Self::ForwardAuthCallback(_) => RemoteAgentOperationKind::ForwardAuthCallback,
             Self::CancelContextAuthentication(_) => {
                 RemoteAgentOperationKind::CancelContextAuthentication
             }

@@ -60,9 +60,9 @@ use vibex_backend::{
     MutationRequest,
 };
 use vibex_core::{
-    AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
-    AgentAuthContextCancelAuthenticationRequest, AgentAuthContextLogoutPreview,
-    AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
+    AgentAuthBrowserHandoff, AgentAuthCallbackForwardRequest, AgentAuthCatalog, AgentAuthContext,
+    AgentAuthContextAuthenticateRequest, AgentAuthContextCancelAuthenticationRequest,
+    AgentAuthContextLogoutPreview, AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
     AgentAuthContextRefreshModelsRequest, AgentAuthContextStatus, AgentAuthContextVerifyRequest,
     AgentAuthEnvironmentUpdateRequest, AgentAuthEnvironmentValue, AgentAuthMethodEffect,
     AgentAuthMethodKind, AgentAuthModelCatalogSnapshot, AgentAuthStatus, AgentAuthenticateRequest,
@@ -2191,6 +2191,15 @@ pub struct ManagementCenter {
     agent_auth_terminal_surface_pending: Option<String>,
     agent_auth_terminal_surface_task: Option<Task<()>>,
     agent_auth_terminal_state: Option<AgentAuthTerminalState>,
+    agent_auth_browser_handoff_task: Option<Task<()>>,
+    agent_auth_browser_handoff: Option<AgentAuthBrowserHandoff>,
+    agent_auth_browser_handoff_operation_id: Option<AgentAuthenticationOperationId>,
+    agent_auth_callback_bridge: Option<crate::agent_auth_bridge::LocalOAuthCallbackBridge>,
+    agent_auth_callback_bridge_error: Option<String>,
+    agent_auth_callback_url_input: Entity<InputState>,
+    agent_auth_callback_submitting: bool,
+    agent_auth_callback_submit_task: Option<Task<()>>,
+    agent_auth_callback_submit_error: Option<String>,
     provider_display_order_drag_state: Option<ProviderDisplayOrderDragState>,
     provider_display_order_drop_target: Option<ProviderDisplayOrderDropTarget>,
     /// The order the Agent page's route-group rows were last dragged into.
@@ -3212,6 +3221,17 @@ impl ManagementCenter {
             agent_auth_terminal_surface_pending: None,
             agent_auth_terminal_surface_task: None,
             agent_auth_terminal_state: None,
+            agent_auth_browser_handoff_task: None,
+            agent_auth_browser_handoff: None,
+            agent_auth_browser_handoff_operation_id: None,
+            agent_auth_callback_bridge: None,
+            agent_auth_callback_bridge_error: None,
+            agent_auth_callback_url_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("http://localhost:.../callback?code=...")
+            }),
+            agent_auth_callback_submitting: false,
+            agent_auth_callback_submit_task: None,
+            agent_auth_callback_submit_error: None,
             provider_display_order_drag_state: None,
             selected_mcp_id: None,
             selected_skill_id: None,
@@ -3443,7 +3463,7 @@ impl ManagementCenter {
     pub fn set_backend(&mut self, backend: BackendFacade, cx: &mut Context<Self>) {
         self.terminal_transport = Some(Arc::new(RemoteTerminalTransport::new(
             backend.terminal().clone(),
-            cx.background_executor().clone(),
+            gpui_tokio::Tokio::handle(cx),
         )));
         self.backend = Some(backend);
         self.error = None;
@@ -4173,6 +4193,17 @@ impl ManagementCenter {
         let Some(transport_for_callback) = self.terminal_transport.clone() else {
             return;
         };
+        let is_remote = self.runtime.is_none();
+        self.clear_agent_auth_browser_bridge();
+        if is_remote {
+            self.start_agent_auth_browser_handoff_monitor(
+                backend_for_callback.clone(),
+                scope.clone(),
+                generation,
+                operation_id.clone(),
+                cx,
+            );
+        }
         let scope_for_callback = scope.clone();
         let operation_id_for_request = operation_id.clone();
         let operation_id_for_callback = operation_id.clone();
@@ -4185,6 +4216,7 @@ impl ManagementCenter {
                         auth_context_id: context.id,
                         expected_context_revision: context.revision,
                         method_id: method.id,
+                        client_handles_browser: is_remote,
                     },
                 ))
                 .await
@@ -4216,6 +4248,11 @@ impl ManagementCenter {
                     this.agent_mutations.remove(&agent_id_for_callback);
                 }
                 if !operation_is_registered || !scope_is_current {
+                    if this.agent_auth_browser_handoff_operation_id.as_ref()
+                        == Some(&operation_id_for_callback)
+                    {
+                        this.clear_agent_auth_browser_bridge();
+                    }
                     if let Ok(Ok(result)) = &outcome
                         && let Some(terminal_id) = result
                             .terminal
@@ -4241,7 +4278,7 @@ impl ManagementCenter {
                             .as_ref()
                             .and_then(|terminal| terminal.terminal_id.clone());
                         if let Some(terminal) = result.terminal {
-                            this.clear_agent_auth_terminal(cx);
+                            this.clear_agent_auth_terminal_only(cx);
                             this.agent_auth_terminal = Some(terminal);
                             if let Some(terminal_id) = terminal_id {
                                 this.start_agent_auth_context_terminal_monitor(
@@ -4264,6 +4301,11 @@ impl ManagementCenter {
                                     .to_string(),
                                 );
                             } else {
+                                if this.agent_auth_browser_handoff_operation_id.as_ref()
+                                    == Some(&operation_id_for_callback)
+                                {
+                                    this.clear_agent_auth_browser_bridge();
+                                }
                                 this.agent_auth_terminal_state =
                                     Some(AgentAuthTerminalState::Failed);
                                 this.agent_auth_error = Some(
@@ -4272,6 +4314,11 @@ impl ManagementCenter {
                                 );
                             }
                         } else {
+                            if this.agent_auth_browser_handoff_operation_id.as_ref()
+                                == Some(&operation_id_for_callback)
+                            {
+                                this.clear_agent_auth_browser_bridge();
+                            }
                             this.agent_auth_reauthentication = false;
                             this.notice = Some(
                                 management_locale_text_for(
@@ -4285,6 +4332,11 @@ impl ManagementCenter {
                         }
                     }
                     Ok(Err(error)) if error.code == "agent_authentication_cancelled" => {
+                        if this.agent_auth_browser_handoff_operation_id.as_ref()
+                            == Some(&operation_id_for_callback)
+                        {
+                            this.clear_agent_auth_browser_bridge();
+                        }
                         this.agent_auth_error = None;
                         this.notice = Some(
                             management_locale_text_for(
@@ -4297,9 +4349,19 @@ impl ManagementCenter {
                         );
                     }
                     Ok(Err(error)) => {
+                        if this.agent_auth_browser_handoff_operation_id.as_ref()
+                            == Some(&operation_id_for_callback)
+                        {
+                            this.clear_agent_auth_browser_bridge();
+                        }
                         this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
                     }
                     Err(error) => {
+                        if this.agent_auth_browser_handoff_operation_id.as_ref()
+                            == Some(&operation_id_for_callback)
+                        {
+                            this.clear_agent_auth_browser_bridge();
+                        }
                         this.agent_auth_error = Some(format!(
                             "{}: {error}",
                             management_error_text(
@@ -4451,6 +4513,8 @@ impl ManagementCenter {
                     agent_id: agent_id.clone(),
                     provider_profile_id: provider_profile_id.clone(),
                     method_id: method_id_for_request,
+                    extra_env: Vec::new(),
+                    extra_env_unsets: Vec::new(),
                 }))
                 .await
                 .map_err(crate::app::remote_error_into_vibex)?;
@@ -5206,6 +5270,11 @@ impl ManagementCenter {
     }
 
     fn clear_agent_auth_terminal(&mut self, cx: &mut Context<Self>) {
+        self.clear_agent_auth_browser_bridge();
+        self.clear_agent_auth_terminal_only(cx);
+    }
+
+    fn clear_agent_auth_terminal_only(&mut self, cx: &mut Context<Self>) {
         self.agent_auth_terminal_monitor_task = None;
         self.agent_auth_terminal_surface_task = None;
         self.agent_auth_terminal_surface_pending = None;
@@ -5223,6 +5292,184 @@ impl ManagementCenter {
         self.agent_auth_terminal = None;
         self.agent_auth_terminal_surface = None;
         self.agent_auth_terminal_state = None;
+    }
+
+    fn clear_agent_auth_browser_bridge(&mut self) {
+        self.agent_auth_browser_handoff_task = None;
+        self.agent_auth_browser_handoff = None;
+        self.agent_auth_browser_handoff_operation_id = None;
+        self.agent_auth_callback_bridge = None;
+        self.agent_auth_callback_bridge_error = None;
+        self.agent_auth_callback_submitting = false;
+        self.agent_auth_callback_submit_task = None;
+        self.agent_auth_callback_submit_error = None;
+    }
+
+    fn start_agent_auth_browser_handoff_monitor(
+        &mut self,
+        backend: BackendFacade,
+        scope: (String, Option<String>),
+        generation: u64,
+        operation_id: AgentAuthenticationOperationId,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_auth_browser_handoff_operation_id = Some(operation_id.clone());
+        let mut updates = crate::agent_auth_bridge::spawn_remote_auth_browser_handoff_poller(
+            cx,
+            backend,
+            operation_id.clone(),
+        );
+        let entity = cx.weak_entity();
+        self.agent_auth_browser_handoff_task = Some(cx.spawn(async move |_, cx| {
+            while let Some(update) = updates.recv().await {
+                let mut should_continue = true;
+                let updated = entity.update(cx, |this, cx| {
+                    if !agent_auth_scope_matches(
+                        this.agent_auth_generation,
+                        this.agent_auth_scope.as_ref(),
+                        generation,
+                        &scope,
+                    ) || this.agent_auth_browser_handoff_operation_id.as_ref()
+                        != Some(&operation_id)
+                    {
+                        should_continue = false;
+                        return;
+                    }
+                    match update {
+                        crate::agent_auth_bridge::RemoteAuthBrowserHandoffUpdate::Handoff {
+                            handoff,
+                            bridge,
+                        } => {
+                            if let Some(bridge_result) = bridge {
+                                match bridge_result {
+                                    Ok(active_bridge) => {
+                                        this.agent_auth_callback_bridge = Some(active_bridge);
+                                        this.agent_auth_callback_bridge_error = None;
+                                    }
+                                    Err(error) => {
+                                        this.agent_auth_callback_bridge = None;
+                                        this.agent_auth_callback_bridge_error = Some(error);
+                                    }
+                                }
+                            } else if handoff.callback_port.is_none() {
+                                this.agent_auth_callback_bridge = None;
+                                this.agent_auth_callback_bridge_error = None;
+                            }
+                            let url_to_open = handoff.url.clone();
+                            this.agent_auth_browser_handoff = Some(handoff);
+                            this.open_agent_auth_link(url_to_open, cx);
+                            cx.notify();
+                        }
+                        crate::agent_auth_bridge::RemoteAuthBrowserHandoffUpdate::Finished => {
+                            should_continue = false;
+                        }
+                    }
+                });
+                if updated.is_err() || !should_continue {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn submit_agent_auth_manual_callback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent_auth_callback_submitting {
+            return;
+        }
+        let raw_callback = self
+            .agent_auth_callback_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw_callback.is_empty() {
+            return;
+        }
+        let (Some(backend), Some(operation_id)) = (
+            self.backend.clone(),
+            self.agent_auth_browser_handoff_operation_id.clone(),
+        ) else {
+            return;
+        };
+        let active_locale = locale::current_locale();
+        self.agent_auth_callback_submitting = true;
+        self.agent_auth_callback_submit_error = None;
+        let operation_id_for_check = operation_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .forward_agent_auth_callback(MutationRequest::new(
+                    AgentAuthCallbackForwardRequest {
+                        operation_id,
+                        method: "GET".to_string(),
+                        path_and_query: raw_callback,
+                        headers: Vec::new(),
+                        body_base64: None,
+                    },
+                ))
+                .await
+                .map_err(crate::app::remote_error_into_vibex)
+        });
+        let entity = cx.weak_entity();
+        let window_handle = window.window_handle();
+        self.agent_auth_callback_submit_task = Some(cx.spawn(async move |_, cx| {
+            let outcome = runner.await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    if this.agent_auth_browser_handoff_operation_id.as_ref()
+                        != Some(&operation_id_for_check)
+                    {
+                        return;
+                    }
+                    this.agent_auth_callback_submitting = false;
+                    match outcome {
+                        Ok(Ok(response)) if (200..400).contains(&response.status) => {
+                            this.agent_auth_callback_submit_error = None;
+                            this.agent_auth_callback_url_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.notice = Some(
+                                management_locale_text_for(
+                                    active_locale,
+                                    "Sign-in callback forwarded to remote instance",
+                                    "登录回调已转发到远程实例，等待验证完成",
+                                    "登入回呼已轉發至遠端實例，等待驗證完成",
+                                )
+                                .to_string(),
+                            );
+                        }
+                        Ok(Ok(response)) => {
+                            this.agent_auth_callback_submit_error = Some(format!(
+                                "{}: HTTP {}",
+                                management_locale_text_for(
+                                    active_locale,
+                                    "Remote callback returned an unexpected status",
+                                    "远程回调返回了异常状态",
+                                    "遠端回呼傳回了異常狀態",
+                                ),
+                                response.status
+                            ));
+                        }
+                        Ok(Err(error)) => {
+                            this.agent_auth_callback_submit_error =
+                                Some(format!("{}: {}", error.code, error.message));
+                        }
+                        Err(error) => {
+                            this.agent_auth_callback_submit_error = Some(format!(
+                                "{}: {error}",
+                                management_locale_text_for(
+                                    active_locale,
+                                    "Callback forwarding failed",
+                                    "回调转发失败",
+                                    "回呼轉發失敗",
+                                )
+                            ));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        }));
+        cx.notify();
     }
 
     fn close_agent_auth_terminal(&mut self, cx: &mut Context<Self>) {
@@ -5358,7 +5605,14 @@ impl ManagementCenter {
                     .and_then(|terminal| terminal.terminal_id.as_ref())
                     != Some(&terminal_id)
                 {
+                    if this.agent_auth_browser_handoff_operation_id.as_ref() == Some(&operation_id)
+                    {
+                        this.clear_agent_auth_browser_bridge();
+                    }
                     return;
+                }
+                if this.agent_auth_browser_handoff_operation_id.as_ref() == Some(&operation_id) {
+                    this.clear_agent_auth_browser_bridge();
                 }
                 if this
                     .agent_auth_operations
@@ -27683,6 +27937,208 @@ impl ManagementCenter {
             }
         }
 
+        if let Some(handoff) = self.agent_auth_browser_handoff.clone() {
+            let open_url = handoff.url.clone();
+            let copy_url = handoff.url.clone();
+            let bridge_port = self
+                .agent_auth_callback_bridge
+                .as_ref()
+                .map(|bridge| bridge.port());
+            let bridge_error = self.agent_auth_callback_bridge_error.clone();
+            let submit_error = self.agent_auth_callback_submit_error.clone();
+            let submitting = self.agent_auth_callback_submitting;
+            let status_label = if let Some(port) = bridge_port {
+                format!(
+                    "{} localhost:{port}",
+                    management_locale_text(
+                        "Local callback bridge listening on",
+                        "本地回调桥接已监听",
+                        "本機回呼橋接已監聽",
+                    )
+                )
+            } else if bridge_error.is_some() {
+                management_locale_text(
+                    "Local callback port unavailable — paste callback URL below",
+                    "本地回调端口被占用，请在下方粘贴回调地址",
+                    "本機回呼連接埠已被佔用，請在下方貼上回呼網址",
+                )
+                .to_string()
+            } else {
+                management_locale_text(
+                    "Complete sign-in in your local browser",
+                    "请在本地浏览器中完成登录",
+                    "請在本機瀏覽器中完成登入",
+                )
+                .to_string()
+            };
+
+            let mut handoff_card = v_flex()
+                .w_full()
+                .gap_2()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary.opacity(0.35))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(management_locale_text(
+                                    "Remote browser sign-in",
+                                    "远程浏览器登录",
+                                    "遠端瀏覽器登入",
+                                )),
+                        )
+                        .child(management_status_badge(status_label, cx)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if handoff.callback_port.is_some() {
+                            management_locale_text(
+                                "The remote instance requested a browser sign-in. Complete authorization in your local browser and Vibex will automatically forward the localhost callback to the remote host.",
+                                "远程实例发起了浏览器登录请求。在本地浏览器完成授权后，Vibex 会自动将 localhost 回调转发回远程主机。",
+                                "遠端實例發起了瀏覽器登入請求。在本機瀏覽器完成授權後，Vibex 會自動將 localhost 回呼轉發回遠端主機。",
+                            )
+                        } else {
+                            management_locale_text(
+                                "The remote instance requested a browser sign-in. Follow the verification steps in your local browser.",
+                                "远程实例发起了浏览器登录请求，请按本地浏览器中的提示完成验证。",
+                                "遠端實例發起了瀏覽器登入請求，請依本機瀏覽器中的提示完成驗證。",
+                            )
+                        }),
+                )
+                .when_some(bridge_error, |card, error| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().warning_foreground)
+                            .child(format!(
+                                "{}: {error}",
+                                management_locale_text(
+                                    "Callback bridge warning",
+                                    "回调桥接提示",
+                                    "回呼橋接提示",
+                                )
+                            )),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("agent-auth-browser-handoff-open")
+                                .small()
+                                .primary()
+                                .icon(IconName::ExternalLink)
+                                .label(management_locale_text(
+                                    "Open in browser",
+                                    "在浏览器中打开",
+                                    "在瀏覽器中開啟",
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_agent_auth_link(open_url.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("agent-auth-browser-handoff-copy")
+                                .small()
+                                .outline()
+                                .icon(IconName::Copy)
+                                .label(management_locale_text(
+                                    "Copy sign-in link",
+                                    "复制登录链接",
+                                    "複製登入連結",
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy_url.clone(),
+                                    ));
+                                    this.notice = Some(
+                                        management_locale_text(
+                                            "Sign-in URL copied to clipboard",
+                                            "登录链接已复制到剪贴板",
+                                            "登入連結已複製到剪貼簿",
+                                        )
+                                        .to_string(),
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
+                );
+
+            if handoff.callback_port.is_some() {
+                handoff_card = handoff_card
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(management_locale_text(
+                                "Fallback: if your browser could not reach localhost automatically, paste the final redirected URL here:",
+                                "备用方案：如果浏览器未能自动完成 localhost 回调，请将跳转后的完整地址粘贴到此处：",
+                                "備用方案：如果瀏覽器未能自動完成 localhost 回呼，請將跳轉後的完整網址貼到此處：",
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.agent_auth_callback_url_input).small()),
+                            )
+                            .child(
+                                Button::new("agent-auth-browser-handoff-submit-callback")
+                                    .small()
+                                    .outline()
+                                    .disabled(submitting)
+                                    .label(if submitting {
+                                        management_locale_text(
+                                            "Submitting…",
+                                            "提交中…",
+                                            "提交中…",
+                                        )
+                                    } else {
+                                        management_locale_text(
+                                            "Submit callback",
+                                            "提交回调",
+                                            "提交回呼",
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_agent_auth_manual_callback(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(submit_error, |card, error| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger_foreground)
+                                .child(error),
+                        )
+                    });
+            }
+
+            content = content.child(handoff_card);
+        }
+
         if let Some((_, terminal)) = self.agent_auth_terminal_surface.as_ref() {
             let terminal_status = match self.agent_auth_terminal_state {
                 Some(AgentAuthTerminalState::Running) => {
@@ -49637,6 +50093,7 @@ fn save(cx: &mut Context<Self>) {
             method_id: "opencode-login".to_string(),
             state: vibex_core::AgentAuthenticationOperationState::Succeeded,
             error_code: None,
+            browser_handoff: None,
             created_at_ms: 0,
             updated_at_ms: 1,
         };

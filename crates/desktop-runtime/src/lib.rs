@@ -1,6 +1,7 @@
 //! Shared desktop composition root used by the native GPUI shell.
 
 mod acp_terminal;
+mod agent_auth_browser_bridge;
 mod agent_auth_context;
 mod agent_daemons;
 mod agent_install;
@@ -847,6 +848,13 @@ impl AgentHandle {
         operation_id: &vibex_core::AgentAuthenticationOperationId,
     ) -> VibexResult<vibex_core::AgentAuthenticationOperation> {
         self.auth_contexts.authentication_operation(operation_id)
+    }
+
+    pub async fn forward_agent_auth_callback(
+        &self,
+        request: vibex_core::AgentAuthCallbackForwardRequest,
+    ) -> VibexResult<vibex_core::AgentAuthCallbackForwardResponse> {
+        self.auth_contexts.forward_auth_callback(request).await
     }
 
     pub async fn cancel_context_authentication(

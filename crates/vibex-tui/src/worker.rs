@@ -3136,6 +3136,7 @@ impl Dispatch {
                 auth_context_id: context_id,
                 expected_context_revision: revision,
                 method_id,
+                client_handles_browser: false,
             });
         match self
             .facade

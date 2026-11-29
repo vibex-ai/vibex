@@ -1423,10 +1423,11 @@ pub(crate) fn local_browser_surface_transport(
 /// Browser transport over a paired authority's browser backend.
 pub(crate) fn remote_browser_surface_transport(
     backend: Arc<dyn vibex_backend::BrowserBackend>,
+    runtime: tokio::runtime::Handle,
 ) -> BrowserSurfaceTransport {
     BrowserSurfaceTransport {
         transport: Arc::new(crate::browser_transport::RemoteBrowserTransport::new(
-            backend,
+            backend, runtime,
         )),
     }
 }
@@ -1434,10 +1435,10 @@ pub(crate) fn remote_browser_surface_transport(
 /// Terminal transport over a paired authority's terminal backend.
 pub(crate) fn remote_terminal_surface_transport(
     backend: Arc<dyn vibex_backend::TerminalBackend>,
-    executor: gpui::BackgroundExecutor,
+    runtime: tokio::runtime::Handle,
 ) -> TerminalSurfaceTransport {
     TerminalSurfaceTransport {
-        transport: Arc::new(RemoteTerminalTransport::new(backend, executor)),
+        transport: Arc::new(RemoteTerminalTransport::new(backend, runtime)),
     }
 }
 
@@ -2988,9 +2989,9 @@ impl CodeWorkbench {
     #[allow(clippy::too_many_arguments)]
     pub fn restore_persisted_state(
         &mut self,
-        mut preview: PreviewState,
+        preview: PreviewState,
         state_owner: Option<String>,
-        mut parked_previews: BTreeMap<String, PreviewState>,
+        parked_previews: BTreeMap<String, PreviewState>,
         recovery: EditorRecoverySnapshot,
         workspace_id: Option<String>,
         code_font_family: String,
@@ -3005,6 +3006,75 @@ impl CodeWorkbench {
             self.workspace.is_none(),
             "persisted state must be restored before a runtime workspace is selected"
         );
+        self.apply_persisted_state(
+            preview,
+            state_owner,
+            parked_previews,
+            recovery,
+            workspace_id,
+            code_font_family,
+            code_font_size,
+            editor_soft_wrap,
+            editor_show_whitespaces,
+            editor_autosave,
+            editor_autosave_delay_ms,
+            cx,
+        );
+    }
+
+    /// Reverts persisted preview and editor preferences from a Settings undo
+    /// snapshot while keeping the active workspace attached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_settings_state(
+        &mut self,
+        preview: PreviewState,
+        state_owner: Option<String>,
+        parked_previews: BTreeMap<String, PreviewState>,
+        recovery: EditorRecoverySnapshot,
+        workspace_id: Option<String>,
+        code_font_family: String,
+        code_font_size: u16,
+        editor_soft_wrap: bool,
+        editor_show_whitespaces: bool,
+        editor_autosave: EditorAutosaveMode,
+        editor_autosave_delay_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.presentations.clear();
+        self.markdown_edit_paths.clear();
+        self.close_all_lifecycles();
+        self.apply_persisted_state(
+            preview,
+            state_owner,
+            parked_previews,
+            recovery,
+            workspace_id,
+            code_font_family,
+            code_font_size,
+            editor_soft_wrap,
+            editor_show_whitespaces,
+            editor_autosave,
+            editor_autosave_delay_ms,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_persisted_state(
+        &mut self,
+        mut preview: PreviewState,
+        state_owner: Option<String>,
+        mut parked_previews: BTreeMap<String, PreviewState>,
+        recovery: EditorRecoverySnapshot,
+        workspace_id: Option<String>,
+        code_font_family: String,
+        code_font_size: u16,
+        editor_soft_wrap: bool,
+        editor_show_whitespaces: bool,
+        editor_autosave: EditorAutosaveMode,
+        editor_autosave_delay_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
         preview.normalize();
         preview.fullscreen_tab_id = None;
         let mut editors = EditorBufferRegistry::default();
@@ -3471,12 +3541,39 @@ impl CodeWorkbench {
     }
 
     pub(crate) fn clear_backend(&mut self, cx: &mut Context<Self>) {
+        // Park the outgoing scope's layout before tearing down the workspace so
+        // switching back to a parked runtime recovers its tabs, while detaching
+        // `self.workspace` cleanly so an unbooted local runtime can restore its
+        // persisted UI state and a new authority never queries a foreign
+        // workspace id.
+        self.park_state_layout();
+        self.reset_panel_presentation();
+        self.reset_preview_surface_state();
+        self.preview_layout_generation = self.preview_layout_generation.wrapping_add(1);
+        self.set_preview_panel_fullscreen(false, cx);
+        self.workspace_generation = self.workspace_generation.wrapping_add(1).max(1);
+        self.workspace = None;
+        self.pending_workspace = None;
+        self.restored_workspace_id = None;
+        self.restore_hydration_scheduled = false;
         self.backend = None;
         self.terminal_transport = None;
+        self.terminals.clear();
+        self.reconcile_terminal_selection();
         self.terminal_surfaces.clear();
         self.active_terminal_surface_ids.clear();
         self.set_browser_transport(None, cx);
         self.local_workspace_root = None;
+        self.editors = EditorBufferRegistry::default();
+        self.editor_bindings.clear();
+        self.editor_subscriptions.clear();
+        self.markdown_edit_paths.clear();
+        self.presentations.clear();
+        self.close_all_lifecycles();
+        self.file_tree = FileTreeProjection::default();
+        self.git = GitWorkbenchState::default();
+        self.git_repository_available = true;
+        self.workspace_root_available = true;
         // The watcher describes files on *this* machine. Once the panel is
         // driven by a paired runtime, those reads come from the other side, so
         // a local watch would only produce conflicts with content this client
@@ -3485,12 +3582,39 @@ impl CodeWorkbench {
         self.file_watch_task = None;
         self.file_watch_reads.clear();
         self.pending_editor_refresh.clear();
+        self.file_tasks.clear();
+        self.tree_tasks.clear();
+        self.tree_loading = false;
+        self.tree_refreshing = false;
+        self.tree_refresh_task = None;
+        self.workspace_poll_task = None;
+        self.git_status_poll_task = None;
+        self.status_loading = false;
+        self.status_task = None;
+        self.history_loading = false;
+        self.history_task = None;
+        self.branch_task = None;
+        self.terminal_list_task = None;
+        self.diff_tasks.clear();
+        self.commit_detail_tasks.clear();
+        self.mutation_task = None;
+        self.file_mutation_pending = false;
         self.lifecycle_task = None;
         self.lifecycle_action_task = None;
+        self.lifecycle_snapshot = None;
         self.lifecycle_loading = false;
         self.lifecycle_reload_requested = false;
         self.lifecycle_action_pending = false;
         self.set_lifecycle_confirmation(None);
+        self.recovery_persist_generation = self.recovery_persist_generation.wrapping_add(1);
+        self.recovery_persist_task = None;
+        self.autosave_generation = self.autosave_generation.wrapping_add(1);
+        self.autosave_task = None;
+        self.pending_close_after_save.clear();
+        self.goto_line = None;
+        self.commit_body_expanded.clear();
+        self.preview_tab_drop_target = None;
+        self.preview_pane_drop_target = None;
         cx.notify();
     }
 
@@ -26059,6 +26183,89 @@ mod tests {
             assert!(this.file_tree.is_expanded(""));
             assert!(this.file_tree.selected_paths().contains("README.md"));
             assert!(this.file_tree.visible_row_position("README.md").is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn clear_backend_detaches_workspace_so_persisted_state_can_be_restored(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let initial_generation = workbench.read_with(cx, |this, _| {
+            assert!(this.workspace.is_some());
+            this.workspace_generation
+        });
+
+        workbench.update(cx, |this, cx| {
+            this.clear_backend(cx);
+            assert!(this.workspace.is_none());
+            assert!(this.backend.is_none());
+            assert!(this.pending_workspace.is_none());
+            assert!(this.workspace_generation > initial_generation);
+            this.restore_persisted_state(
+                PreviewState::default(),
+                Some("local-session".to_string()),
+                BTreeMap::new(),
+                EditorRecoverySnapshot::default(),
+                Some("local-ws".to_string()),
+                "JetBrains Mono".to_string(),
+                13,
+                true,
+                false,
+                EditorAutosaveMode::AfterDelay,
+                1_000,
+                cx,
+            );
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert!(this.workspace.is_none());
+            assert_eq!(this.state_owner.as_deref(), Some("local-session"));
+            assert_eq!(this.restored_workspace_id.as_deref(), Some("local-ws"));
+            assert_eq!(this.code_font_size, 13);
+            assert!(this.editor_soft_wrap);
+        });
+    }
+
+    #[gpui::test]
+    fn restore_settings_state_succeeds_while_a_workspace_is_selected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let original_workspace_id = workbench.read_with(cx, |this, _| {
+            this.workspace
+                .as_ref()
+                .expect("fixture workspace")
+                .id
+                .clone()
+        });
+
+        workbench.update(cx, |this, cx| {
+            this.restore_settings_state(
+                PreviewState::default(),
+                None,
+                BTreeMap::new(),
+                EditorRecoverySnapshot::default(),
+                Some(original_workspace_id.as_str().to_string()),
+                "JetBrains Mono".to_string(),
+                15,
+                false,
+                true,
+                EditorAutosaveMode::Manual,
+                1_500,
+                cx,
+            );
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert_eq!(
+                this.workspace.as_ref().map(|ws| ws.id.clone()),
+                Some(original_workspace_id)
+            );
+            assert_eq!(this.code_font_size, 15);
+            assert!(!this.editor_soft_wrap);
+            assert!(this.editor_show_whitespaces);
+            assert_eq!(this.editor_autosave, EditorAutosaveMode::Manual);
         });
     }
 }

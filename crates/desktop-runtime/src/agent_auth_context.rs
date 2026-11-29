@@ -6,7 +6,8 @@ use tokio::sync::broadcast;
 use vibex_agent::AgentManager;
 use vibex_agent_acp::{AcpRuntimeClient, AcpTerminalExitStatus, AcpTerminalHost};
 use vibex_core::{
-    AgentAuthContext, AgentAuthContextAuthenticateRequest, AgentAuthContextAuthenticateResult,
+    AgentAuthCallbackForwardRequest, AgentAuthCallbackForwardResponse, AgentAuthContext,
+    AgentAuthContextAuthenticateRequest, AgentAuthContextAuthenticateResult,
     AgentAuthContextCancelAuthenticationRequest, AgentAuthContextId, AgentAuthContextLogoutPreview,
     AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
     AgentAuthContextRefreshModelsRequest, AgentAuthContextStatus, AgentAuthContextVerifyRequest,
@@ -25,6 +26,7 @@ use vibex_db::{
 use vibex_remote::RemoteAgentAuthContextSource;
 
 use crate::AgentAuthCatalogService;
+use crate::agent_auth_browser_bridge::{BrowserHandoffRegistry, BrowserLaunchInterceptor};
 use vibex_config_switch::ProviderConfigService;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +44,7 @@ pub struct AgentAuthContextService {
     auth_catalog: Arc<AgentAuthCatalogService>,
     provider_config: ProviderConfigService,
     operation_locks: Arc<Mutex<BTreeMap<AgentAuthContextId, Arc<tokio::sync::Mutex<()>>>>>,
+    browser_handoffs: Arc<BrowserHandoffRegistry>,
     changes: broadcast::Sender<AgentAuthContextChanged>,
 }
 
@@ -66,6 +69,7 @@ impl AgentAuthContextService {
             auth_catalog,
             provider_config,
             operation_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            browser_handoffs: Arc::new(BrowserHandoffRegistry::new()),
             changes,
         })
     }
@@ -264,6 +268,13 @@ impl AgentAuthContextService {
         self.operation(operation_id)
     }
 
+    pub async fn forward_auth_callback(
+        &self,
+        request: AgentAuthCallbackForwardRequest,
+    ) -> VibexResult<AgentAuthCallbackForwardResponse> {
+        self.browser_handoffs.forward_callback(request).await
+    }
+
     pub async fn list_auth_methods(
         &self,
         agent_id: vibex_core::AgentId,
@@ -304,6 +315,7 @@ impl AgentAuthContextService {
             error_code: None,
             created_at_ms: now,
             updated_at_ms: now,
+            browser_handoff: None,
         };
         {
             let conn = open_database(&self.db_path)?;
@@ -379,6 +391,31 @@ impl AgentAuthContextService {
                 None,
             )?;
         }
+        let mut browser_interceptor = if request.client_handles_browser {
+            match BrowserLaunchInterceptor::start(
+                request.operation_id.clone(),
+                Arc::clone(&self.browser_handoffs),
+            ) {
+                Ok(interceptor) => Some(interceptor),
+                Err(error) => {
+                    self.fail_operation(
+                        &request.operation_id,
+                        AgentAuthenticationOperationState::Authenticating,
+                        &error.code,
+                    )?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let (extra_env, extra_env_unsets) = match browser_interceptor.as_ref() {
+            Some(interceptor) => (
+                interceptor.extra_env().to_vec(),
+                interceptor.extra_env_unsets().to_vec(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         let result = match self
             .manager
             .authenticate_agent(AgentAuthenticateRequest {
@@ -386,11 +423,14 @@ impl AgentAuthContextService {
                 agent_id: context.agent_id.clone(),
                 provider_profile_id: None,
                 method_id: request.method_id.clone(),
+                extra_env,
+                extra_env_unsets,
             })
             .await
         {
             Ok(result) => result,
             Err(error) => {
+                drop(browser_interceptor);
                 self.fail_operation(
                     &request.operation_id,
                     AgentAuthenticationOperationState::Authenticating,
@@ -423,6 +463,7 @@ impl AgentAuthContextService {
             let terminal_id = match terminal_id {
                 Ok(terminal_id) => terminal_id,
                 Err(error) => {
+                    drop(browser_interceptor);
                     self.fail_operation(
                         &request.operation_id,
                         AgentAuthenticationOperationState::AwaitingUser,
@@ -435,6 +476,7 @@ impl AgentAuthContextService {
                 context.clone(),
                 request.operation_id.clone(),
                 terminal_id,
+                browser_interceptor.take(),
             );
             return Ok(AgentAuthContextAuthenticateResult {
                 context,
@@ -444,6 +486,7 @@ impl AgentAuthContextService {
                 model_catalog: None,
             });
         }
+        drop(browser_interceptor);
 
         {
             let conn = open_database(&self.db_path)?;
@@ -509,6 +552,8 @@ impl AgentAuthContextService {
                 None,
             )?;
         }
+        self.browser_handoffs
+            .remove_operation(&operation.operation_id);
         let cancel_request = AgentAuthenticationCancelRequest {
             operation_id: operation.operation_id.clone(),
             agent_id: context.agent_id.clone(),
@@ -893,10 +938,12 @@ impl AgentAuthContextService {
         context: AgentAuthContext,
         operation_id: vibex_core::AgentAuthenticationOperationId,
         terminal_id: vibex_core::TerminalId,
+        browser_interceptor: Option<BrowserLaunchInterceptor>,
     ) {
         let service = self.clone();
         tokio::spawn(async move {
             let completion = service.terminal_host.wait_for_exit(&terminal_id).await;
+            drop(browser_interceptor);
             let result = match completion {
                 Ok(status) if terminal_auth_succeeded(&status) => service
                     .verify(AgentAuthContextVerifyRequest {
@@ -1061,12 +1108,15 @@ impl AgentAuthContextService {
         operation_id: &vibex_core::AgentAuthenticationOperationId,
     ) -> VibexResult<AgentAuthenticationOperation> {
         let conn = open_database(&self.db_path)?;
-        AgentAuthenticationOperationRepository::get(&conn, operation_id)?.ok_or_else(|| {
-            VibexError::validation(
-                "agent_authentication_operation_not_found",
-                "Agent authentication operation was not found",
-            )
-        })
+        let mut operation = AgentAuthenticationOperationRepository::get(&conn, operation_id)?
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "agent_authentication_operation_not_found",
+                    "Agent authentication operation was not found",
+                )
+            })?;
+        operation.browser_handoff = self.browser_handoffs.latest(operation_id);
+        Ok(operation)
     }
 
     fn ensure_no_active_operation(&self, auth_context_id: &AgentAuthContextId) -> VibexResult<()> {
@@ -1177,6 +1227,13 @@ impl RemoteAgentAuthContextSource for AgentAuthContextService {
         operation_id: vibex_core::AgentAuthenticationOperationId,
     ) -> VibexResult<AgentAuthenticationOperation> {
         self.authentication_operation(&operation_id)
+    }
+
+    async fn forward_auth_callback(
+        &self,
+        request: AgentAuthCallbackForwardRequest,
+    ) -> VibexResult<AgentAuthCallbackForwardResponse> {
+        self.browser_handoffs.forward_callback(request).await
     }
 
     async fn cancel_authentication(

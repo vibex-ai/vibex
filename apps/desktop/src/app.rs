@@ -13132,6 +13132,12 @@ pub struct VibexWorkbench {
     composer_runtime_search: Entity<InputState>,
     runtime_agent_row_scroll: ScrollHandle,
     runtime_agent_row_reveal_pending: bool,
+    new_session_agent_tabs_scroll: ScrollHandle,
+    /// Last `(selected_agent_id, index)` revealed in the new-session Agent bar.
+    /// Cleared whenever the new-session home page leaves the screen, re-opens,
+    /// switches Agents, or re-sorts so returning to the home page scrolls a
+    /// late-positioned selected Agent into view without fighting manual scroll.
+    new_session_agent_tabs_revealed: Option<(AgentId, usize)>,
     runtime_provider_scroll: ScrollHandle,
     runtime_provider_scroll_to_selection: bool,
     runtime_provider_reveal_selection: Option<SessionRuntimeSelection>,
@@ -13313,6 +13319,9 @@ pub struct VibexWorkbench {
     /// failure is retried again, but one failed chain cannot loop.
     agent_catalog_retry_pending: bool,
     runtime_authentication_task: Option<Task<()>>,
+    runtime_authentication_handoff_task: Option<Task<()>>,
+    runtime_authentication_callback_bridge:
+        Option<crate::agent_auth_bridge::LocalOAuthCallbackBridge>,
     agent_overview_generation: u64,
     agent_catalog_generation: u64,
     runtime_authentication_generation: u64,
@@ -13383,6 +13392,20 @@ fn subscribe_composer_input(
                 // The edit is saved under the textarea's own session, so
                 // leaving the session cannot lose it with the view cache.
                 this.remember_composer_draft(cx);
+                // Editing inside `TextareaState` only notifies the textarea
+                // itself. In the full box the textarea fills a fixed-height
+                // band (`h_full`), so deleting or clearing the draft leaves its
+                // `on_prepaint` bounds unchanged; repainting this session's
+                // `ComposerView` lets density, height and the send gate follow
+                // every edit without rebuilding the rest of the workbench.
+                let target_session = session_id
+                    .as_ref()
+                    .or(this.timeline.session_id.as_ref())
+                    .or(this.view_session_id.as_ref());
+                this.notify_composer_view(target_session, cx);
+                if !this.composer_attachments.is_empty() {
+                    cx.notify();
+                }
             }
             InputEvent::PressEnter { secondary, shift } if !shift => {
                 let command_enter =
@@ -14928,6 +14951,8 @@ impl VibexWorkbench {
             runtime_provider_scroll: ScrollHandle::new(),
             runtime_agent_row_scroll: ScrollHandle::new(),
             runtime_agent_row_reveal_pending: false,
+            new_session_agent_tabs_scroll: ScrollHandle::new(),
+            new_session_agent_tabs_revealed: None,
             runtime_provider_scroll_to_selection: false,
             runtime_provider_reveal_selection: None,
             runtime_provider_keyboard_selection: None,
@@ -14997,6 +15022,8 @@ impl VibexWorkbench {
             new_session_agent_download_task: None,
             agent_catalog_retry_pending: false,
             runtime_authentication_task: None,
+            runtime_authentication_handoff_task: None,
+            runtime_authentication_callback_bridge: None,
             agent_overview_generation: 0,
             agent_catalog_generation: 0,
             runtime_authentication_generation: 0,
@@ -16760,23 +16787,37 @@ impl VibexWorkbench {
                                 attachments,
                                 mentions,
                             } => {
-                                if let Ok(session_id) = VibexSessionId::parse(session_id)
-                                    && self.enqueue_queued_send(
-                                        &session_id,
-                                        text,
-                                        attachments,
-                                        mentions,
-                                    )
-                                {
-                                    // A message that is already due — a client
-                                    // asking for it now — is released by the
-                                    // same pass rather than by a clock that may
-                                    // not have been running at all.
-                                    deferred_queue_work.push(QueueWorkDeferred::ArmClock);
-                                    deferred_queue_work.push(QueueWorkDeferred::ReleaseHead {
-                                        session_id,
-                                        behavior: ComposerQueueDispatchBehavior::Automatic,
+                                let accepted =
+                                    VibexSessionId::parse(session_id).ok().is_some_and(|session_id| {
+                                        if self.enqueue_queued_send(
+                                            &session_id,
+                                            text,
+                                            attachments,
+                                            mentions,
+                                        ) {
+                                            // A message that is already due — a client
+                                            // asking for it now — is released by the
+                                            // same pass rather than by a clock that may
+                                            // not have been running at all.
+                                            deferred_queue_work.push(QueueWorkDeferred::ArmClock);
+                                            deferred_queue_work.push(
+                                                QueueWorkDeferred::ReleaseHead {
+                                                    session_id,
+                                                    behavior:
+                                                        ComposerQueueDispatchBehavior::Automatic,
+                                                },
+                                            );
+                                            true
+                                        } else {
+                                            false
+                                        }
                                     });
+                                if !accepted {
+                                    request.respond(Err(vibex_core::VibexError::conflict(
+                                        "composer_queue_runtime_unavailable",
+                                        "the session's runtime selection is not ready to queue a message",
+                                    )));
+                                    return;
                                 }
                             }
                             vibex_core::RemoteSidebarOrganizationMutation::MoveQueuedSend {
@@ -16836,35 +16877,46 @@ impl VibexWorkbench {
                             // other held message waits, and the clock that keeps
                             // it is the same one. A client that asked for an hour
                             // it cannot enforce has asked the holder to.
-                            if let Ok(session_id) = VibexSessionId::parse(session_id)
-                                && let Some(desired_runtime) =
-                                    self.runtime_selection_for_session(&session_id)
-                            {
-                                self.composer_queue_serial =
-                                    self.composer_queue_serial.saturating_add(1).max(1);
-                                self.composer_queue.push(ComposerQueueMessage {
-                                    id: self.composer_queue_serial,
-                                    session_id,
-                                    desired_runtime,
-                                    text: text.clone(),
-                                    attachments: attachments.clone(),
-                                    command_invocation: None,
-                                    scheduled_at_ms: Some(*scheduled_at_ms),
-                                    mentions: mentions.clone(),
-                                    dispatch_key: mint_composer_queue_dispatch_key(),
-                                });
-                                // The clock is the shell's, so the message is
-                                // armed on the window that owns it rather than on
-                                // whichever pass happened to accept the write.
-                                // It goes through the same deferred pass as every
-                                // other queue mutation: this handler already runs
-                                // inside an update of this entity, and reopening
-                                // it from here would take a second lease.
-                                deferred_queue_work.push(QueueWorkDeferred::ArmClock);
-                                self.publish_sidebar_invalidation();
-                                self.composer_queue_changed();
-                                cx.notify();
-                            }
+                            let Some(session_id) = VibexSessionId::parse(session_id).ok() else {
+                                request.respond(Err(vibex_core::VibexError::validation(
+                                    "session_id_invalid",
+                                    "the session id is not a Vibex session id",
+                                )));
+                                return;
+                            };
+                            let Some(desired_runtime) =
+                                self.runtime_selection_for_queued_session(&session_id)
+                            else {
+                                request.respond(Err(vibex_core::VibexError::conflict(
+                                    "composer_queue_runtime_unavailable",
+                                    "the session's runtime selection is not ready to schedule a message",
+                                )));
+                                return;
+                            };
+                            self.composer_queue_serial =
+                                self.composer_queue_serial.saturating_add(1).max(1);
+                            self.composer_queue.push(ComposerQueueMessage {
+                                id: self.composer_queue_serial,
+                                session_id,
+                                desired_runtime,
+                                text: text.clone(),
+                                attachments: attachments.clone(),
+                                command_invocation: None,
+                                scheduled_at_ms: Some(*scheduled_at_ms),
+                                mentions: mentions.clone(),
+                                dispatch_key: mint_composer_queue_dispatch_key(),
+                            });
+                            // The clock is the shell's, so the message is
+                            // armed on the window that owns it rather than on
+                            // whichever pass happened to accept the write.
+                            // It goes through the same deferred pass as every
+                            // other queue mutation: this handler already runs
+                            // inside an update of this entity, and reopening
+                            // it from here would take a second lease.
+                            deferred_queue_work.push(QueueWorkDeferred::ArmClock);
+                            self.publish_sidebar_invalidation();
+                            self.composer_queue_changed();
+                            cx.notify();
                         }
                         if effect.unread
                             && let vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread {
@@ -18425,7 +18477,6 @@ impl VibexWorkbench {
                 self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
                 self.ssh_tunnel_task = None;
             }
-            self.remote_client = None;
             self.runtime_registry.remove(&previous);
             self.runtime_compatibility.remove(&previous);
             self.persist_runtime_registry(cx);
@@ -18434,10 +18485,10 @@ impl VibexWorkbench {
         // The runtime row shows this connection's name while the operator has
         // not renamed the runtime itself. Keep that derived label in step with
         // an edited connection, but never overwrite an explicit rename.
-        if let Some(runtime_id) = runtime_id {
+        if let Some(runtime_id) = runtime_id.as_deref() {
             let derived = self
                 .runtime_registry
-                .remote(&runtime_id)
+                .remote(runtime_id)
                 .is_some_and(|runtime| {
                     runtime
                         .display_name
@@ -18445,7 +18496,7 @@ impl VibexWorkbench {
                         .is_none_or(|current| current == previous_name)
                 });
             if derived {
-                if let Some(runtime) = self.runtime_registry.remote_mut(&runtime_id) {
+                if let Some(runtime) = self.runtime_registry.remote_mut(runtime_id) {
                     runtime.display_name = Some(display_name.clone());
                 }
                 self.persist_runtime_registry(cx);
@@ -18458,7 +18509,14 @@ impl VibexWorkbench {
         });
         self.runtime_edit_pending = None;
         self.runtime_edit_error = None;
-        self.runtime_note = Some(if active {
+        self.runtime_note = Some(if adopted_home_changed && runtime_id.is_some() {
+            locale::text(
+                "Data directory changed. Connect in Settings → Remote instances to re-pair.",
+                "运行时数据目录已更改，请在“设置 → 远程实例”中重新连接配对。",
+                "執行階段資料目錄已變更，請在「設定 → 遠端執行個體」中重新連線配對。",
+            )
+            .to_string()
+        } else if active {
             locale::text(
                 "Reconnect to apply connection changes",
                 "重新连接后生效",
@@ -19486,7 +19544,6 @@ impl VibexWorkbench {
                                     this.persist_runtime_registry(cx);
                                 }
                                 if was_active {
-                                    this.remote_client = None;
                                     this.activate_local_runtime(cx);
                                 }
                             }
@@ -20581,15 +20638,18 @@ impl VibexWorkbench {
         ));
         self.usage_view
             .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        let tokio_runtime = gpui_tokio::Tokio::handle(cx);
         let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
             facade.terminal().clone(),
-            cx.background_executor().clone(),
+            tokio_runtime.clone(),
         );
         // A paired runtime serves browser frames over Remote v2, which is not
         // implemented yet; the transport reports that reason so the panel shows
         // it instead of waiting for frames that never arrive.
-        let remote_browser_transport =
-            crate::code_workbench::remote_browser_surface_transport(facade.browser().clone());
+        let remote_browser_transport = crate::code_workbench::remote_browser_surface_transport(
+            facade.browser().clone(),
+            tokio_runtime,
+        );
         self.new_session_workspace
             .clear(RequestId::new().to_string(), PathBuf::new());
         self.code_workbench.update(cx, |workbench, cx| {
@@ -21783,7 +21843,9 @@ impl VibexWorkbench {
     /// Makes the embedded runtime authoritative again. A parked runtime is
     /// reused as-is; only a shell that never started one pays for a boot.
     fn activate_local_runtime(&mut self, cx: &mut Context<Self>) {
-        if self.remote_client.take().is_some() {
+        let leaving_remote = self.remote_client.take().is_some()
+            || self.ui_state.sidebar.active_authority() != SidebarUiState::LOCAL_AUTHORITY;
+        if leaving_remote {
             self.event_task = None;
             self.agent_poll_task = None;
             self.runtime_heartbeat_task = None;
@@ -21809,6 +21871,30 @@ impl VibexWorkbench {
     /// runtimes never mixes sessions, workspaces, catalogs, or local-only
     /// computer state across authorities.
     fn reset_authority_state(&mut self, cx: &mut Context<Self>) {
+        // Invalidate and cancel every in-flight authority-scoped read before
+        // switching sidebar arrangements: a slow `workspace_context_task` or
+        // `agent_overview_task` from the authority we are leaving must never
+        // overwrite `workspaces` and reconcile the destination authority's
+        // sidebar order and folders against foreign project ids.
+        self.agent_overview_generation = self.agent_overview_generation.wrapping_add(1);
+        self.agent_overview_task = None;
+        self.workspace_context_generation = self.workspace_context_generation.wrapping_add(1);
+        self.workspace_context_task = None;
+        self.agent_catalog_generation = self.agent_catalog_generation.wrapping_add(1);
+        self.agent_catalog_task = None;
+        self.agent_catalog_retry_pending = false;
+        self.agent_catalog_retry_task = None;
+        self.runtime_authentication_generation =
+            self.runtime_authentication_generation.wrapping_add(1);
+        self.runtime_authentication_task = None;
+        self.runtime_authentication_handoff_task = None;
+        self.runtime_authentication_callback_bridge = None;
+        self.delegated_tree_generation = self.delegated_tree_generation.wrapping_add(1);
+        self.delegated_refresh_task = None;
+        self.worktree_assistance_task = None;
+        self.worktree_assistance_operation_id = None;
+        self.session_search_index_task = None;
+        self.new_session_eligibility_task = None;
         self.computer_runtime = None;
         self.computer_tokio = None;
         if let Some(handle) = self.computer_panel_window.take() {
@@ -22034,9 +22120,6 @@ impl VibexWorkbench {
             .as_ref()
             .map(|client| client.runtime_id.as_str())
             == Some(id.as_str());
-        if was_active_remote {
-            self.remote_client = None;
-        }
         // Settings reads the runtime registry from disk when it reloads. The
         // registry has to be on disk first, or the page re-reads the file that
         // still contains the removed runtime and paints its row back until the
@@ -24373,6 +24456,7 @@ impl VibexWorkbench {
         };
         self.agent_overview_generation = self.agent_overview_generation.wrapping_add(1);
         let generation = self.agent_overview_generation;
+        let authority = self.ui_state.sidebar.active_authority().to_string();
         let reconciles_optimistic_session_deletions =
             self.optimistic_session_deletion_reconciliation_pending;
         let reconciles_optimistic_project_deletions =
@@ -24430,7 +24514,9 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.agent_overview_generation != generation {
+                    if this.agent_overview_generation != generation
+                        || this.ui_state.sidebar.active_authority() != authority
+                    {
                         return;
                     }
                     match outcome {
@@ -24756,6 +24842,7 @@ impl VibexWorkbench {
         };
         self.workspace_context_generation = self.workspace_context_generation.wrapping_add(1);
         let generation = self.workspace_context_generation;
+        let authority = self.ui_state.sidebar.active_authority().to_string();
         let capabilities = backend.capabilities();
         let can_read_worktrees = capabilities.git.supports(BackendOperation::GitWorktreeRead);
         let can_read_status = capabilities.git.supports(BackendOperation::GitStatus);
@@ -24807,7 +24894,10 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    if this.workspace_context_generation != generation {
+                    if this.workspace_context_generation != generation
+                        || this.ui_state.sidebar.active_authority() != authority
+                        || !this.sessions_loaded
+                    {
                         return;
                     }
                     this.workspace_context_task = None;
@@ -25109,6 +25199,16 @@ impl VibexWorkbench {
     }
 
     fn reconcile_sidebar_state(&mut self) {
+        // After an authority switch `reset_authority_state` clears `workspaces`
+        // and sets `sessions_loaded = false` until the destination authority's
+        // first `load_agent_overview` returns. A live session event arriving in
+        // that window must not reconcile the restored sidebar arrangement
+        // against an empty workspace list and wipe project order, folders, and
+        // placements.
+        if !self.sessions_loaded && self.workspaces.is_empty() {
+            self.invalidate_sidebar_projection_cache();
+            return;
+        }
         let root_session_ids = self
             .sessions
             .iter()
@@ -31678,6 +31778,7 @@ impl VibexWorkbench {
     fn set_agent_sort_strategy(&mut self, strategy: AgentSortStrategy, cx: &mut Context<Self>) {
         self.ui_state.agent_sort_strategy = strategy;
         self.ui_state.agent_tab_order.clear();
+        self.new_session_agent_tabs_revealed = None;
         self.queue_ui_state();
         self.sync_management_agent_ordering(cx);
         cx.notify();
@@ -33190,6 +33291,32 @@ impl VibexWorkbench {
                     None
                 }
             })
+    }
+
+    /// Resolves the runtime selection for a session that a paired client asked
+    /// this shell to enqueue or schedule a message for.
+    ///
+    /// A session started or active on mobile may never have been opened in a
+    /// desktop pane yet, so `runtime_selection_for_session` has no view cache
+    /// for it. Fall back to the local authority's durable runtime state and
+    /// then the catalog fallback so remote queued sends are not silently dropped.
+    pub(super) fn runtime_selection_for_queued_session(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> Option<SessionRuntimeSelection> {
+        self.runtime_selection_for_session(session_id)
+            .or_else(|| {
+                self.local_authority()
+                    .and_then(|runtime| {
+                        runtime
+                            .agent()
+                            .runtime_selection()
+                            .get_selection_state(session_id)
+                            .ok()
+                    })
+                    .map(|state| state.desired)
+            })
+            .or_else(|| self.fallback_runtime_selection_for(session_id))
     }
 
     fn selected_session_runtime_uninitialized(&self) -> bool {
@@ -38574,11 +38701,12 @@ impl VibexWorkbench {
         };
 
         let runner = match trigger_kind {
-            // The `@` lists are the workspace tree and the collaborator
+            // Locally, the `@` lists are the workspace tree and the collaborator
             // catalogue: no provider is asked, and both are file and database
-            // work. They run on the background executor so the popup cannot be
-            // held behind whatever the async runtime is carrying.
-            AgentCommandTrigger::Mention => {
+            // work, so they run on the background executor to stay off the
+            // async runtime. Against a paired remote authority the same read is
+            // a Remote v2 RPC and must run inside Tokio.
+            AgentCommandTrigger::Mention if self.remote_client.is_none() => {
                 ComposerDiscovery::Background(cx.background_executor().spawn(async move {
                     discover_desktop_composer_commands(backend, request).await
                 }))
@@ -46119,6 +46247,7 @@ impl VibexWorkbench {
         }
         let initialize_draft = !self.new_session_draft_initialized;
         self.new_session_open = true;
+        self.new_session_agent_tabs_revealed = None;
         // The session Composer is leaving the screen, so its schedule editor
         // goes with it; keeping the flag would reopen the panel on return.
         self.message_schedule_open = None;
@@ -47392,6 +47521,7 @@ impl VibexWorkbench {
         });
         self.set_new_session_runtime_selection(selection);
         self.new_session_agent_id = Some(agent_id.clone());
+        self.new_session_agent_tabs_revealed = None;
         self.reconcile_new_session_transport(Some(&agent_id));
         self.begin_new_session_logo_swap(previous.as_ref(), &agent_id, cx);
         self.sync_home_arena_agent(cx);
@@ -49143,16 +49273,87 @@ impl VibexWorkbench {
         self.runtime_authentication_generation =
             self.runtime_authentication_generation.wrapping_add(1);
         let generation = self.runtime_authentication_generation;
+        self.runtime_authentication_handoff_task = None;
+        self.runtime_authentication_callback_bridge = None;
         if let Some(current) = self.runtime_authentication_menu.as_mut() {
             current.pending = true;
             current.error = None;
         }
+        let is_remote = !self.runtime_registry.is_local_active();
         let operation_id = AgentAuthenticationOperationId::new();
+        if is_remote {
+            let mut updates = crate::agent_auth_bridge::spawn_remote_auth_browser_handoff_poller(
+                cx,
+                backend.clone(),
+                operation_id.clone(),
+            );
+            self.runtime_authentication_handoff_task = Some(cx.spawn(
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    while let Some(update) = updates.recv().await {
+                        let mut should_continue = true;
+                        let updated = entity.update(cx, |this, cx| {
+                            if this.runtime_authentication_generation != generation {
+                                should_continue = false;
+                                return;
+                            }
+                            match update {
+                                crate::agent_auth_bridge::RemoteAuthBrowserHandoffUpdate::Handoff {
+                                    handoff,
+                                    bridge,
+                                } => {
+                                    if let Some(bridge_result) = bridge {
+                                        match bridge_result {
+                                            Ok(active_bridge) => {
+                                                this.runtime_authentication_callback_bridge =
+                                                    Some(active_bridge);
+                                            }
+                                            Err(error) => {
+                                                this.runtime_authentication_callback_bridge = None;
+                                                if let Some(state) =
+                                                    this.runtime_authentication_menu.as_mut()
+                                                {
+                                                    state.error = Some(format!(
+                                                        "local_callback_bridge_failed: {error}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    } else if handoff.callback_port.is_none() {
+                                        this.runtime_authentication_callback_bridge = None;
+                                    }
+                                    if let Err(error) = vibex_desktop_runtime::validate_external_open_url(
+                                        &handoff.url,
+                                    )
+                                    .and_then(|validated| {
+                                        crate::platform::open_external_url(&validated.url)
+                                    }) && let Some(state) =
+                                        this.runtime_authentication_menu.as_mut()
+                                    {
+                                        state.error = Some(format!(
+                                            "{}: {}",
+                                            error.code, error.message
+                                        ));
+                                    }
+                                    cx.notify();
+                                }
+                                crate::agent_auth_bridge::RemoteAuthBrowserHandoffUpdate::Finished => {
+                                    should_continue = false;
+                                }
+                            }
+                        });
+                        if updated.is_err() || !should_continue {
+                            break;
+                        }
+                    }
+                },
+            ));
+        }
         let request = AgentAuthContextAuthenticateRequest {
             operation_id,
             auth_context_id: context.id,
             expected_context_revision: context.revision,
             method_id,
+            client_handles_browser: is_remote,
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -49167,6 +49368,8 @@ impl VibexWorkbench {
                     if this.runtime_authentication_generation != generation {
                         return;
                     }
+                    this.runtime_authentication_handoff_task = None;
+                    this.runtime_authentication_callback_bridge = None;
                     let mut authenticated = false;
                     if let Some(state) = this.runtime_authentication_menu.as_mut() {
                         state.pending = false;
@@ -55697,7 +55900,7 @@ impl VibexWorkbench {
         self.right_rail_overlay_open = false;
         self.sidebar_hover_preview_open = false;
         self.code_workbench.update(cx, |workbench, cx| {
-            workbench.restore_persisted_state(
+            workbench.restore_settings_state(
                 preview,
                 preview_owner,
                 parked_previews,
@@ -66958,6 +67161,18 @@ impl VibexWorkbench {
             }
         }
         let selected_agent_id = self.new_session_agent_id.clone();
+        let selected_agent_tab = selected_agent_id.as_ref().and_then(|selected_id| {
+            agent_choices
+                .iter()
+                .position(|agent| &agent.id == selected_id)
+                .map(|index| (selected_id.clone(), index))
+        });
+        reveal_new_session_agent_tab(
+            &mut self.new_session_agent_tabs_revealed,
+            &self.new_session_agent_tabs_scroll,
+            selected_agent_tab,
+            cx.has_active_drag(),
+        );
         let has_agent_choices = !agent_choices.is_empty();
         let creation_pending = self.pending_new_session.is_some();
         let card_color = theme::semantic_color("card", is_dark);
@@ -68343,6 +68558,7 @@ impl VibexWorkbench {
                                             .h_full()
                                             .gap_1()
                                             .overflow_x_scroll()
+                                            .track_scroll(&self.new_session_agent_tabs_scroll)
                                             .children(agent_tabs),
                                     )
                                     .when(has_agent_choices, |this| {
@@ -84129,11 +84345,18 @@ impl VibexWorkbench {
         // reads that view's session. The sidebar selection names the focused
         // pane, which is not necessarily the pane being rendered.
         let selected_runtime = self.view_runtime_selection();
+        let composer_draft = composer_input.read(cx).value();
+        // `composer_attachments` retains deleted markers' metadata so textarea
+        // undo can restore them; only attachments still present in the draft
+        // occupy the surface or enable sending.
+        let composer_attachments_empty = !self
+            .composer_attachments
+            .iter()
+            .any(|attachment| attachment.range_in(composer_draft.as_str()).is_some());
         let can_send = self.view_session_id.is_some()
             && selected_runtime.is_some()
             && !self.agent_action_pending
-            && (!composer_input.read(cx).value().trim().is_empty()
-                || !self.composer_attachments.is_empty());
+            && (!composer_draft.trim().is_empty() || !composer_attachments_empty);
         let session_state = self.live_agent_session_state();
         // Auto-continue is *not* synced here. Syncing can start a completion
         // probe, and a probe is an asynchronous backend round trip whose answer
@@ -84274,7 +84497,6 @@ impl VibexWorkbench {
         // attachment, a queued message, a plan, a goal, a continuation prompt, a
         // failure — asks for the full box, because those rows have nowhere to go
         // on a one-line bar.
-        let composer_draft = composer_input.read(cx).value();
         // Only a draft with no characters at all is the empty case. A draft
         // of newlines is not: it has rows, and those rows ask for the box.
         let composer_draft_is_empty = composer_draft.is_empty();
@@ -84320,7 +84542,7 @@ impl VibexWorkbench {
         let composer_density = composer_density(
             composer_density_rows,
             composer_draft_is_empty,
-            self.composer_attachments.is_empty(),
+            composer_attachments_empty,
             self.composer_expanded,
         );
         let composer_is_slim = composer_density == ComposerDensity::Slim;
@@ -86169,6 +86391,10 @@ impl VibexWorkbench {
         view
     }
 
+    fn composer_view_key(session_id: Option<&VibexSessionId>) -> String {
+        session_id.map_or_else(|| "__none__".to_string(), |id| id.as_str().to_string())
+    }
+
     /// The composer's render boundary for `session_id`, created on first use.
     ///
     /// A pane that is not focused keeps its session's draft but cannot be typed
@@ -86180,7 +86406,7 @@ impl VibexWorkbench {
         pane_focused: bool,
         cx: &mut Context<Self>,
     ) -> Entity<ComposerView> {
-        let key = session_id.map_or_else(|| "__none__".to_string(), |id| id.as_str().to_string());
+        let key = Self::composer_view_key(session_id);
         if let Some(view) = self.composer_views.get(&key) {
             let view = view.clone();
             if view.read(cx).enabled != enabled || view.read(cx).pane_focused != pane_focused {
@@ -86198,6 +86424,18 @@ impl VibexWorkbench {
         });
         self.composer_views.insert(key, view.clone());
         view
+    }
+
+    /// Repaints one session's composer boundary alone.
+    fn notify_composer_view(&self, session_id: Option<&VibexSessionId>, cx: &mut Context<Self>) {
+        let key = Self::composer_view_key(session_id);
+        if let Some(view) = self.composer_views.get(&key) {
+            view.update(cx, |_, cx| cx.notify());
+        } else if session_id.is_some()
+            && let Some(view) = self.composer_views.get("__none__")
+        {
+            view.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// Repaints the surfaces that draw a session's timeline when nothing else
@@ -87191,6 +87429,9 @@ impl VibexWorkbench {
         // the panel is over it.
         let page_in_panel_slot = preview_fullscreen && preview_docked;
         let mut swept_page: Option<AnyElement> = None;
+        if management_open || usage_open || !new_session_open {
+            self.new_session_agent_tabs_revealed = None;
+        }
         let center_content: AnyElement = if management_open {
             div()
                 .id("management-shell")
@@ -94877,6 +95118,32 @@ fn scroll_chip_into_view(handle: &ScrollHandle, chip_bounds: Bounds<Pixels>, win
     let target = point((offset.x + delta_x).clamp(-max_offset.x, px(0.0)), offset.y);
     let handle = handle.clone();
     window.on_next_frame(move |_, _| handle.set_offset(target));
+}
+
+/// Reveals the selected Agent tab in the new-session horizontal bar once per
+/// `(AgentId, index)` arrival.
+///
+/// Using [`ScrollHandle::scroll_to_item`] lets GPUI resolve the offset on the
+/// very first frame from layout bounds (before the strip has ever been painted)
+/// and leaves an already-visible tab untouched. Suppressing the scroll during an
+/// active drag prevents reordering another tab from yanking the viewport away
+/// from the pointer.
+fn reveal_new_session_agent_tab(
+    revealed: &mut Option<(AgentId, usize)>,
+    scroll: &ScrollHandle,
+    selected: Option<(AgentId, usize)>,
+    active_drag: bool,
+) {
+    if let Some(target) = selected {
+        if revealed.as_ref() != Some(&target) {
+            *revealed = Some(target.clone());
+            if !active_drag {
+                scroll.scroll_to_item(target.1);
+            }
+        }
+    } else {
+        *revealed = None;
+    }
 }
 
 /// The words an empty search shows: the query echoed back, and the next step.
@@ -132816,6 +133083,61 @@ mod tests {
         assert!(!source.contains(&trimming));
     }
 
+    /// Clearing or shortening a multiline draft must collapse the box back to
+    /// the one-line bar.
+    ///
+    /// In the full box the textarea fills a fixed-height band (`h_full`), so
+    /// deleting lines leaves its measured bounds unchanged and its `on_prepaint`
+    /// hook never fires a repaint. Notifying the session's `ComposerView` on
+    /// `InputEvent::Change` lets density, height and the send gate follow every
+    /// edit without rebuilding the rest of the workbench.
+    #[test]
+    fn composer_edits_repaint_the_composer_view_so_deleting_text_collapses_back_to_slim() {
+        let source = include_str!("app.rs");
+        let change_branch = source
+            .split_once("fn subscribe_composer_input(")
+            .and_then(|(_, tail)| tail.split_once("InputEvent::Change => {"))
+            .and_then(|(_, tail)| tail.split_once("InputEvent::PressEnter { secondary, shift }"))
+            .map(|(body, _)| body)
+            .expect("composer input Change branch should remain inspectable");
+        assert!(
+            change_branch.contains("this.notify_composer_view(target_session, cx);"),
+            "typing or deleting in the composer must repaint its ComposerView boundary"
+        );
+        let notify_helper = source
+            .split_once("    fn notify_composer_view(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Repaints the surfaces"))
+            .map(|(body, _)| body)
+            .expect("notify_composer_view helper should remain inspectable");
+        assert!(notify_helper.contains("self.composer_views.get(&key)"));
+        assert!(notify_helper.contains("view.update(cx, |_, cx| cx.notify());"));
+    }
+
+    /// Deleting an inline attachment marker must let the composer return to
+    /// the slim bar and disable sending even while the attachment metadata is
+    /// retained in `composer_attachments` for textarea undo.
+    #[test]
+    fn deleted_inline_attachments_retained_for_undo_do_not_pin_the_full_box() {
+        let source = include_str!("app.rs");
+        let composer = source
+            .split_once("    fn render_composer(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_failure("))
+            .map(|(body, _)| body)
+            .expect("composer renderer should remain inspectable");
+        assert!(
+            composer.contains("attachment.range_in(composer_draft.as_str()).is_some()"),
+            "composer must test whether any inline attachment marker still exists in the draft"
+        );
+        assert!(
+            composer.contains("composer_attachments_empty,"),
+            "composer_density must read active inline attachments, not the undo-retained vec length"
+        );
+        assert!(
+            !composer.contains("self.composer_attachments.is_empty()"),
+            "render_composer must not treat undo-retained attachment metadata as active content"
+        );
+    }
+
     /// The line under the surface carries the session's instruments.
     ///
     /// Neither density keeps the clock, the terminal or the usage ring inside
@@ -147812,5 +148134,199 @@ mod route_picker_tests {
         assert!(row.contains(
             "let element = if self.rendering_child_agent_timeline()\n            || matches!("
         ));
+    }
+
+    struct NewSessionAgentBarScrollProbe {
+        agents: Vec<AgentId>,
+        selected: Option<AgentId>,
+        revealed: Option<(AgentId, usize)>,
+        scroll: ScrollHandle,
+        active_drag: bool,
+    }
+
+    impl Render for NewSessionAgentBarScrollProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let selected_agent_tab = self.selected.as_ref().and_then(|selected_id| {
+                self.agents
+                    .iter()
+                    .position(|agent| agent == selected_id)
+                    .map(|index| (selected_id.clone(), index))
+            });
+            reveal_new_session_agent_tab(
+                &mut self.revealed,
+                &self.scroll,
+                selected_agent_tab,
+                self.active_drag,
+            );
+
+            div().w(px(240.0)).h(px(56.0)).child(
+                h_flex()
+                    .id("probe-new-session-agent-tabs")
+                    .w_full()
+                    .h_full()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(self.agents.iter().enumerate().map(|(index, _)| {
+                        div()
+                            .id(("probe-agent-tab", index))
+                            .w(px(90.0))
+                            .h_full()
+                            .flex_shrink_0()
+                    })),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn new_session_agent_bar_scrolls_selected_tab_into_view_without_fighting_manual_scroll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let agents = (0..10)
+            .map(|index| AgentId::parse(format!("agent-{index}")).expect("valid test agent id"))
+            .collect::<Vec<_>>();
+        let scroll = ScrollHandle::new();
+        let (view, cx) = cx.add_window_view({
+            let agents = agents.clone();
+            let scroll = scroll.clone();
+            move |_, _| NewSessionAgentBarScrollProbe {
+                selected: Some(agents[8].clone()),
+                agents,
+                revealed: None,
+                scroll,
+                active_drag: false,
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let viewport = scroll.bounds();
+        let tab8 = scroll
+            .bounds_for_item(8)
+            .expect("the selected tab should have measured bounds");
+        let tab8_visible_left = tab8.left() + scroll.offset().x;
+        let tab8_visible_right = tab8.right() + scroll.offset().x;
+        assert!(
+            scroll.offset().x < px(0.0),
+            "entering with an off-screen right Agent should scroll the strip left"
+        );
+        assert!(
+            tab8_visible_left >= viewport.left() && tab8_visible_right <= viewport.right(),
+            "selected tab 8 visible span ({tab8_visible_left:?}..={tab8_visible_right:?}) should sit inside the viewport ({viewport:?})"
+        );
+
+        // Manually scrolling away must not be overridden on subsequent redraws.
+        scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            scroll.offset().x,
+            px(0.0),
+            "subsequent redraws must respect manual horizontal scroll"
+        );
+
+        // Returning to the new-session view clears the revealed marker and brings
+        // the selected tab back into view.
+        cx.update(|window, cx| {
+            view.update(cx, |probe, _| probe.revealed = None);
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let tab8_after_return = scroll
+            .bounds_for_item(8)
+            .expect("the selected tab should remain measurable after returning");
+        let tab8_return_left = tab8_after_return.left() + scroll.offset().x;
+        let tab8_return_right = tab8_after_return.right() + scroll.offset().x;
+        assert!(
+            scroll.offset().x < px(0.0)
+                && tab8_return_left >= viewport.left()
+                && tab8_return_right <= viewport.right(),
+            "returning to the home screen should reveal the selected tab again"
+        );
+
+        // During a drag reorder, recording the moved index must not yank the scroll offset.
+        let offset_before_drag = scroll.offset().x;
+        cx.update(|window, cx| {
+            view.update(cx, |probe, _| {
+                probe.active_drag = true;
+                probe.agents.swap(0, 8);
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            scroll.offset().x,
+            offset_before_drag,
+            "an active drag must not trigger programmatic scroll"
+        );
+
+        // Switching to a tab off the left edge scrolls back to reveal it.
+        cx.update(|window, cx| {
+            view.update(cx, |probe, _| {
+                probe.active_drag = false;
+                probe.agents.swap(0, 8);
+                probe.selected = Some(probe.agents[0].clone());
+            });
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            scroll.offset().x,
+            px(0.0),
+            "selecting the first tab should scroll back to the left edge"
+        );
+    }
+
+    #[test]
+    fn new_session_agent_bar_tracks_scroll_and_reveals_selected_agent() {
+        let source = include_str!("app.rs");
+
+        let panel = source
+            .split_once("    fn render_new_session_panel(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn show_turn_preview_rail("))
+            .map(|(body, _)| body)
+            .expect("render_new_session_panel should remain inspectable");
+        assert!(
+            panel.contains("reveal_new_session_agent_tab("),
+            "render_new_session_panel should invoke reveal_new_session_agent_tab"
+        );
+        assert!(
+            panel.contains(".track_scroll(&self.new_session_agent_tabs_scroll)"),
+            "new-session-agent-tabs must attach new_session_agent_tabs_scroll"
+        );
+
+        for (label, start, end) in [
+            (
+                "open_new_session",
+                "    fn open_new_session(",
+                "\n    fn clear_submitted_new_session_draft(",
+            ),
+            (
+                "apply_new_session_agent",
+                "    fn apply_new_session_agent(",
+                "\n    fn begin_new_session_logo_swap(",
+            ),
+            (
+                "set_agent_sort_strategy",
+                "    fn set_agent_sort_strategy(",
+                "\n    fn sync_management_agent_ordering(",
+            ),
+        ] {
+            let body = source
+                .split_once(start)
+                .and_then(|(_, tail)| tail.split_once(end))
+                .map(|(body, _)| body)
+                .unwrap_or_else(|| panic!("{label} should remain inspectable"));
+            assert!(
+                body.contains("self.new_session_agent_tabs_revealed = None;"),
+                "{label} should clear new_session_agent_tabs_revealed so the next frame re-reveals the selected tab"
+            );
+        }
     }
 }

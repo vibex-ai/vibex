@@ -1,18 +1,19 @@
 use vibex_core::{
-    AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
-    AgentAuthContextAuthenticateResult, AgentAuthContextCancelAuthenticationRequest,
-    AgentAuthContextId, AgentAuthContextLogoutPreview, AgentAuthContextLogoutRequest,
-    AgentAuthContextMutationResult, AgentAuthContextRefreshModelsRequest,
-    AgentAuthContextVerifyRequest, AgentAuthEnvironmentUpdateRequest, AgentAuthenticateRequest,
-    AgentAuthenticateResult, AgentAuthenticationCancelRequest, AgentAuthenticationOperation,
-    AgentAuthenticationOperationId, AgentCommandDiscoverRequest, AgentCommandDiscovery,
-    AgentCommandExecuteRequest, AgentCommandExecuteResult, AgentId, AgentLogoutRequest,
-    AgentNotificationIntent, AgentRuntimeOptionProbeRequest, AgentRuntimeOptionProbeResult,
-    AgentSession, AgentSessionRuntimeSelectionEvent, AgentSessionRuntimeSelectionState,
-    AgentSubscriptionQuota, AgentSubscriptionQuotaList, AgentTimelineDisplaySettings,
-    AgentTokenUsage, AgentUsageStatistics, AgentUsageStatisticsRequest,
-    CancelAgentSessionRuntimeSwitchRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
-    FetchTimelineItemRequest, FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
+    AgentAuthCallbackForwardRequest, AgentAuthCallbackForwardResponse, AgentAuthCatalog,
+    AgentAuthContext, AgentAuthContextAuthenticateRequest, AgentAuthContextAuthenticateResult,
+    AgentAuthContextCancelAuthenticationRequest, AgentAuthContextId, AgentAuthContextLogoutPreview,
+    AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
+    AgentAuthContextRefreshModelsRequest, AgentAuthContextVerifyRequest,
+    AgentAuthEnvironmentUpdateRequest, AgentAuthenticateRequest, AgentAuthenticateResult,
+    AgentAuthenticationCancelRequest, AgentAuthenticationOperation, AgentAuthenticationOperationId,
+    AgentCommandDiscoverRequest, AgentCommandDiscovery, AgentCommandExecuteRequest,
+    AgentCommandExecuteResult, AgentId, AgentLogoutRequest, AgentNotificationIntent,
+    AgentRuntimeOptionProbeRequest, AgentRuntimeOptionProbeResult, AgentSession,
+    AgentSessionRuntimeSelectionEvent, AgentSessionRuntimeSelectionState, AgentSubscriptionQuota,
+    AgentSubscriptionQuotaList, AgentTimelineDisplaySettings, AgentTokenUsage,
+    AgentUsageStatistics, AgentUsageStatisticsRequest, CancelAgentSessionRuntimeSwitchRequest,
+    ContinueAgentTurnRequest, CreateAgentSessionRequest, FetchTimelineItemRequest,
+    FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
     GetMessageSubmissionRequest, MessageSubmissionLiveEvent, MessageSubmissionState,
     ProviderConfiguredModel, ProviderProfile, RemoteDeepLinkResolution, RenameAgentSessionRequest,
     ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
@@ -701,6 +702,18 @@ pub trait AgentBackend: BackendBound {
             Err(crate::BackendError::unsupported(
                 "agent_account_auth_unavailable",
                 "Agent account authentication is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn forward_agent_auth_callback(
+        &self,
+        _request: MutationRequest<AgentAuthCallbackForwardRequest>,
+    ) -> BackendFuture<'_, AgentAuthCallbackForwardResponse> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "agent_auth_callback_forwarding_unavailable",
+                "Remote Agent authentication callback forwarding is unavailable on this backend",
             ))
         })
     }

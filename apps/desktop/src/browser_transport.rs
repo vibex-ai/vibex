@@ -773,11 +773,21 @@ impl BrowserTransport for LocalBrowserTransport {
 #[derive(Clone)]
 pub struct RemoteBrowserTransport {
     backend: Arc<dyn BrowserBackend>,
+    /// The runtime Remote v2 browser RPCs must be polled inside when called
+    /// from GPUI's executor. See [`runtime_context`].
+    runtime: Handle,
 }
 
 impl RemoteBrowserTransport {
-    pub fn new(backend: Arc<dyn BrowserBackend>) -> Self {
-        Self { backend }
+    pub fn new(backend: Arc<dyn BrowserBackend>, runtime: Handle) -> Self {
+        Self { backend, runtime }
+    }
+
+    fn run<'a, T: 'a>(
+        &'a self,
+        future: impl Future<Output = T> + 'a,
+    ) -> impl Future<Output = T> + 'a {
+        runtime_context(self.runtime.clone(), future)
     }
 
     fn unavailable<T>() -> BrowserTransportResult<T> {
@@ -813,38 +823,33 @@ impl BrowserTransport for RemoteBrowserTransport {
     }
 
     fn list_sessions(&self) -> BrowserTransportFuture<'_, Vec<BrowserSession>> {
-        Box::pin(async move {
-            self.backend
-                .list_browser_sessions()
-                .await
-                .map_err(Into::into)
-        })
+        let backend = self.backend.clone();
+        Box::pin(self.run(async move { backend.list_browser_sessions().await.map_err(Into::into) }))
     }
 
     fn session_snapshot(
         &self,
         session_id: &BrowserSessionId,
     ) -> BrowserTransportFuture<'_, BrowserSessionSnapshot> {
+        let backend = self.backend.clone();
         let session_id = session_id.clone();
-        Box::pin(async move {
-            self.backend
+        Box::pin(self.run(async move {
+            backend
                 .browser_session_snapshot(session_id)
                 .await
                 .map_err(Into::into)
-        })
+        }))
     }
 
     fn ledger(
         &self,
         session_id: &BrowserSessionId,
     ) -> BrowserTransportFuture<'_, Vec<BrowserActionRecord>> {
+        let backend = self.backend.clone();
         let session_id = session_id.clone();
-        Box::pin(async move {
-            self.backend
-                .browser_ledger(session_id)
-                .await
-                .map_err(Into::into)
-        })
+        Box::pin(
+            self.run(async move { backend.browser_ledger(session_id).await.map_err(Into::into) }),
+        )
     }
 
     fn set_downloads_enabled(&self, _enabled: bool) -> BrowserTransportFuture<'_, ()> {
@@ -1625,5 +1630,173 @@ mod tests {
         assert!(BrowserTransportError::new("remote_browser_unavailable", "x").is_unavailable());
         assert!(BrowserTransportError::new("browser_unavailable", "x").is_unavailable());
         assert!(!BrowserTransportError::new("browser_tab_not_found", "x").is_unavailable());
+    }
+
+    struct ReactorRequiringBrowserBackend {
+        session: BrowserSession,
+    }
+
+    impl BrowserBackend for ReactorRequiringBrowserBackend {
+        fn browser_availability(&self) -> vibex_backend::BackendFuture<'_, BrowserAvailability> {
+            Box::pin(async {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(BrowserAvailability::unavailable(
+                    BrowserUnavailableReason::RemoteRuntimeUnsupported,
+                    None,
+                ))
+            })
+        }
+
+        fn list_browser_sessions(&self) -> vibex_backend::BackendFuture<'_, Vec<BrowserSession>> {
+            let session = self.session.clone();
+            Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(vec![session])
+            })
+        }
+
+        fn browser_session_snapshot(
+            &self,
+            _session_id: BrowserSessionId,
+        ) -> vibex_backend::BackendFuture<'_, BrowserSessionSnapshot> {
+            let session = self.session.clone();
+            Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(BrowserSessionSnapshot {
+                    session,
+                    ledger: Vec::new(),
+                    availability: BrowserAvailability::unavailable(
+                        BrowserUnavailableReason::RemoteRuntimeUnsupported,
+                        None,
+                    ),
+                })
+            })
+        }
+
+        fn browser_ledger(
+            &self,
+            _session_id: BrowserSessionId,
+        ) -> vibex_backend::BackendFuture<'_, Vec<BrowserActionRecord>> {
+            Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {}).await;
+                Ok(Vec::new())
+            })
+        }
+
+        fn ensure_browser_session(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_backend::BrowserSessionOpenRequest>,
+        ) -> vibex_backend::BackendFuture<'_, BrowserSessionId> {
+            let id = self.session.session_id.clone();
+            Box::pin(async move { Ok(id) })
+        }
+
+        fn create_browser_tab(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_backend::BrowserTabOpenRequest>,
+        ) -> vibex_backend::BackendFuture<'_, BrowserTab> {
+            Box::pin(async {
+                Err(BackendError::unsupported(
+                    "remote_browser_unavailable",
+                    "unsupported",
+                ))
+            })
+        }
+
+        fn close_browser_tab(
+            &self,
+            _request: vibex_backend::MutationRequest<BrowserTabId>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn select_browser_tab(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_backend::BrowserTabSelection>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_browser_frames(
+            &self,
+            _tab_id: BrowserTabId,
+            _next_sequence: u64,
+        ) -> vibex_backend::BackendResult<Box<dyn vibex_backend::BrowserFrameSubscription>>
+        {
+            Err(BackendError::unsupported(
+                "remote_browser_unavailable",
+                "unsupported",
+            ))
+        }
+
+        fn set_browser_viewport(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_backend::BrowserViewportRequest>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send_browser_input(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_backend::BrowserInputRequest>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn resolve_browser_dialog(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_backend::BrowserDialogResolution>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn stop_browser_screencast(
+            &self,
+            _tab_id: BrowserTabId,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn remote_browser_transport_enters_tokio_runtime_when_polled_from_a_foreign_executor() {
+        let runtime = test_runtime();
+        let session_id = BrowserSessionId::new();
+        let session = BrowserSession {
+            session_id: session_id.clone(),
+            workspace_id: None,
+            tabs: Vec::new(),
+            active_tab_id: None,
+            agent_tab_id: None,
+            execution_source: vibex_core::BrowserExecutionSource::User,
+            user_engaged: false,
+            recording: false,
+            created_at_ms: 1,
+            last_activity_at_ms: 1,
+        };
+        let backend: Arc<dyn BrowserBackend> = Arc::new(ReactorRequiringBrowserBackend { session });
+        let transport = RemoteBrowserTransport::new(backend, runtime.handle().clone());
+
+        drive_outside_tokio(async {
+            let sessions = transport
+                .list_sessions()
+                .await
+                .expect("list_sessions should enter the tokio runtime");
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].session_id, session_id);
+
+            let snapshot = transport
+                .session_snapshot(&session_id)
+                .await
+                .expect("session_snapshot should enter the tokio runtime");
+            assert_eq!(snapshot.session.session_id, session_id);
+
+            let ledger = transport
+                .ledger(&session_id)
+                .await
+                .expect("ledger should enter the tokio runtime");
+            assert!(ledger.is_empty());
+        });
+        runtime.shutdown_background();
     }
 }

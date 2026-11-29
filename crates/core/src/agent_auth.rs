@@ -105,6 +105,40 @@ pub enum AgentAuthExecutionLocation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentAuthBrowserHandoff {
+    pub sequence: u64,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_path: Option<String>,
+    pub captured_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAuthCallbackForwardRequest {
+    pub operation_id: AgentAuthenticationOperationId,
+    pub method: String,
+    pub path_and_query: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAuthCallbackForwardResponse {
+    pub status: u16,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentAuthenticationOperation {
     pub operation_id: AgentAuthenticationOperationId,
     pub auth_context_id: AgentAuthContextId,
@@ -114,6 +148,8 @@ pub struct AgentAuthenticationOperation {
     pub error_code: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_handoff: Option<AgentAuthBrowserHandoff>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +234,11 @@ pub struct AgentAuthContextAuthenticateRequest {
     pub auth_context_id: AgentAuthContextId,
     pub expected_context_revision: i64,
     pub method_id: String,
+    /// When true, the caller is a remote client that owns the user's browser
+    /// and expects the authority host to intercept browser launches and expose
+    /// them as `AgentAuthenticationOperation.browser_handoff`.
+    #[serde(default)]
+    pub client_handles_browser: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +396,12 @@ pub struct AgentAuthenticateRequest {
     pub agent_id: AgentId,
     pub provider_profile_id: Option<ProviderProfileId>,
     pub method_id: String,
+    /// Ephemeral environment overrides injected only into this authentication
+    /// attempt (for example, remote browser-launch interceptor shims).
+    pub extra_env: Vec<(String, String)>,
+    /// Ephemeral environment variable names unset only for this authentication
+    /// attempt.
+    pub extra_env_unsets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -602,5 +649,34 @@ mod tests {
             "grok",
             "xai.api_key"
         ));
+    }
+
+    #[test]
+    fn browser_handoff_and_client_handles_browser_default_for_older_payloads() {
+        let operation_id = AgentAuthenticationOperationId::new();
+        let auth_context_id = AgentAuthContextId::new();
+        let req_json = serde_json::json!({
+            "operationId": operation_id.as_str(),
+            "authContextId": auth_context_id.as_str(),
+            "expectedContextRevision": 1,
+            "methodId": "oauth"
+        });
+        let req: AgentAuthContextAuthenticateRequest =
+            serde_json::from_value(req_json).expect("deserialize authenticate request");
+        assert!(!req.client_handles_browser);
+
+        let op_json = serde_json::json!({
+            "operationId": operation_id.as_str(),
+            "authContextId": auth_context_id.as_str(),
+            "expectedContextRevision": 1,
+            "methodId": "oauth",
+            "state": "authenticating",
+            "errorCode": null,
+            "createdAtMs": 1,
+            "updatedAtMs": 2
+        });
+        let op: AgentAuthenticationOperation =
+            serde_json::from_value(op_json).expect("deserialize operation");
+        assert!(op.browser_handoff.is_none());
     }
 }

@@ -78,6 +78,7 @@ futures-channel.workspace = true
 futures-util = { workspace = true, features = ["io"] }
 smallvec.workspace = true
 tokio.workspace = true
+axum.workspace = true
 tracing.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
@@ -112,7 +113,6 @@ gtk = { version = "0.19" }
 tray-icon = { workspace = true, features = ["ksni"] }
 
 [dev-dependencies]
-axum.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 # Reads the bundled CJK face directly: its advances are the contract the text
 # system cannot check for itself, and a font swap has to fail here rather than

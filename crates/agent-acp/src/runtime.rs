@@ -19650,13 +19650,48 @@ fn agent_authentication_cancelled_error() -> VibexError {
     )
 }
 
+fn merge_auth_extra_env(
+    target: &mut Vec<(String, String)>,
+    extra_env: &[(String, String)],
+    unset_as_empty: &[String],
+) {
+    for key in unset_as_empty {
+        if extra_env.iter().any(|(extra_key, _)| extra_key == key) {
+            continue;
+        }
+        upsert_env_overlay(target, key.clone(), String::new());
+    }
+    for (key, value) in extra_env {
+        if key.eq_ignore_ascii_case("PATH")
+            && let Some((_, existing_path)) = target
+                .iter_mut()
+                .find(|(existing_key, _)| existing_key.eq_ignore_ascii_case("PATH"))
+        {
+            let mut merged = Vec::new();
+            let mut seen = BTreeSet::new();
+            for entry in std::env::split_paths(value).chain(std::env::split_paths(existing_path)) {
+                if seen.insert(entry.clone()) {
+                    merged.push(entry);
+                }
+            }
+            if let Ok(joined) = std::env::join_paths(&merged) {
+                *existing_path = joined.to_string_lossy().into_owned();
+                continue;
+            }
+        }
+        upsert_env_overlay(target, key.clone(), value.clone());
+    }
+}
+
 async fn launch_agent_auth_process(
     client: &AcpRuntimeClient,
     agent_id: &AgentId,
     provider_profile_id: Option<&ProviderProfileId>,
     operation_id: Option<&AgentAuthenticationOperationId>,
+    extra_env: &[(String, String)],
+    extra_env_unsets: &[String],
 ) -> VibexResult<AgentAuthProcess> {
-    let (profile_id, auth_source, auth_source_revision, config, cwd, env_unsets) =
+    let (profile_id, auth_source, auth_source_revision, config, cwd, mut env_unsets) =
         if let Some(profile_id) = provider_profile_id {
             let config = client.profile_config(profile_id)?;
             let profile = client
@@ -19702,6 +19737,13 @@ async fn launch_agent_auth_process(
                 client.agent_account_env_unsets(agent_id),
             )
         };
+    for key in extra_env_unsets {
+        if !extra_env.iter().any(|(extra_key, _)| extra_key == key)
+            && !env_unsets.iter().any(|existing| existing == key)
+        {
+            env_unsets.push(key.clone());
+        }
+    }
     let resources = ProviderRuntimeResources::default();
     let launch = AcpProcessLaunch {
         auth_source: &auth_source,
@@ -19719,7 +19761,8 @@ async fn launch_agent_auth_process(
     let (_, materialization) = client.process_launch_materialization(&launch)?;
     let effective_args = materialization.snapshot.args.clone();
     let process_spawn_fingerprint = materialization.snapshot.process_spawn_fingerprint();
-    let env_overlays = materialization.env_overlays;
+    let mut env_overlays = materialization.env_overlays;
+    merge_auth_extra_env(&mut env_overlays, extra_env, &[]);
     let configured_env_keys = env_overlays
         .iter()
         .map(|(key, _)| key.clone())
@@ -20328,7 +20371,8 @@ impl AcpClient for AcpRuntimeClient {
         agent_id: &AgentId,
         provider_profile_id: Option<&ProviderProfileId>,
     ) -> VibexResult<AgentAuthCatalog> {
-        let auth = launch_agent_auth_process(self, agent_id, provider_profile_id, None).await?;
+        let auth =
+            launch_agent_auth_process(self, agent_id, provider_profile_id, None, &[], &[]).await?;
         let catalog = auth.parsed.catalog;
         auth.process.shutdown().await;
         Ok(catalog)
@@ -20346,6 +20390,8 @@ impl AcpClient for AcpRuntimeClient {
                 &request.agent_id,
                 request.provider_profile_id.as_ref(),
                 Some(&operation_id),
+                &request.extra_env,
+                &request.extra_env_unsets,
             )
             .await?;
             let method = auth
@@ -20366,7 +20412,7 @@ impl AcpClient for AcpRuntimeClient {
             let result = async {
                 match method {
                     Ok(method) if method.kind == AgentAuthMethodKind::Terminal => {
-                        let terminal = auth
+                        let mut terminal = auth
                             .parsed
                             .terminal_methods
                             .get(&request.method_id)
@@ -20377,6 +20423,11 @@ impl AcpClient for AcpRuntimeClient {
                                     "Agent terminal authentication method is incomplete",
                                 )
                             })?;
+                        merge_auth_extra_env(
+                            &mut terminal.env,
+                            &request.extra_env,
+                            &request.extra_env_unsets,
+                        );
                         let descriptor = auth.process.terminal_host.terminal_auth_descriptor(
                             AcpTerminalAuthRequest {
                                 provider_profile_id: auth.profile_id.clone(),
@@ -20499,6 +20550,8 @@ impl AcpClient for AcpRuntimeClient {
             &request.agent_id,
             request.provider_profile_id.as_ref(),
             None,
+            &[],
+            &[],
         )
         .await?;
         let result = if auth.parsed.catalog.supports_logout {
@@ -30729,6 +30782,8 @@ for line in sys.stdin:
                 agent_id,
                 provider_profile_id: Some(fixture.profile_id.clone()),
                 method_id: "opencode-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
             })
             .await
             .unwrap();
@@ -30768,6 +30823,8 @@ for line in sys.stdin:
                 agent_id: agent_id.clone(),
                 provider_profile_id: Some(fixture.profile_id.clone()),
                 method_id: "browser-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
             })
             .await
             .unwrap();
@@ -30778,6 +30835,8 @@ for line in sys.stdin:
                 agent_id: agent_id.clone(),
                 provider_profile_id: Some(fixture.profile_id.clone()),
                 method_id: "api-key".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
             })
             .await
             .unwrap();
@@ -30788,6 +30847,8 @@ for line in sys.stdin:
                 agent_id: agent_id.clone(),
                 provider_profile_id: Some(fixture.profile_id.clone()),
                 method_id: "terminal-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
             })
             .await
             .unwrap();
@@ -30851,6 +30912,8 @@ for line in sys.stdin:
                         agent_id,
                         provider_profile_id: Some(profile_id),
                         method_id: "browser-login".to_string(),
+                        extra_env: Vec::new(),
+                        extra_env_unsets: Vec::new(),
                     })
                     .await
             })
@@ -30920,6 +30983,8 @@ for line in sys.stdin:
                 agent_id,
                 provider_profile_id: Some(fixture.profile_id.clone()),
                 method_id: "browser-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
             })
             .await
             .unwrap();
@@ -30954,6 +31019,8 @@ for line in sys.stdin:
                 agent_id: agent_id.clone(),
                 provider_profile_id: Some(fixture.profile_id.clone()),
                 method_id: "terminal-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
             })
             .await
             .unwrap();
@@ -31001,6 +31068,8 @@ for line in sys.stdin:
                 agent_id: agent_id.clone(),
                 provider_profile_id: Some(fixture.profile_id.clone()),
                 method_id: "terminal-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
             })
             .await
             .unwrap();
@@ -31090,6 +31159,8 @@ for line in sys.stdin:
                     agent_id,
                     provider_profile_id: Some(fixture.profile_id.clone()),
                     method_id: catalog.methods[0].id.clone(),
+                    extra_env: Vec::new(),
+                    extra_env_unsets: Vec::new(),
                 })
                 .await
                 .unwrap();
@@ -32116,6 +32187,7 @@ for line in sys.stdin:
                 error_code: None,
                 created_at_ms: unix_timestamp_ms(),
                 updated_at_ms: unix_timestamp_ms(),
+                browser_handoff: None,
             },
         )
         .unwrap();

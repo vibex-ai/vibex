@@ -1122,6 +1122,136 @@ fn team_root_reconciliation_retains_unloaded_members_and_queued_mentions(cx: &mu
 }
 
 #[gpui::test]
+fn sidebar_authority_round_trip_preserves_order_and_folders_before_overview_loads(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 2);
+    cx.update(|_, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let project_a = workbench.workspaces[0].0.id.to_string();
+            let project_b = ProjectId::parse("project_local_b").unwrap();
+            let workspace_b = WorkspaceId::parse("workspace_local_b").unwrap();
+            workbench.workspaces.push((
+                ProjectRecord {
+                    id: project_b.clone(),
+                    name: "Local B".to_string(),
+                    root_path: "/tmp/local-b".to_string(),
+                    created_at_ms: 2,
+                    updated_at_ms: 2,
+                },
+                WorkspaceRecord {
+                    id: workspace_b,
+                    project_id: project_b.clone(),
+                    root_path: "/tmp/local-b".to_string(),
+                    mode: WorkspaceMode::CurrentCheckout,
+                    created_at_ms: 2,
+                    updated_at_ms: 2,
+                },
+            ));
+            workbench.sessions_loaded = true;
+
+            // Arrange local sidebar with custom project order, a root folder,
+            // and a project-scoped folder holding a session.
+            workbench.ui_state.sidebar.project_order =
+                vec![project_b.to_string(), project_a.clone()];
+            assert!(workbench.ui_state.sidebar.organization.create_folder(
+                "folder_root",
+                "Work",
+                None,
+                None,
+            ));
+            assert!(workbench.ui_state.sidebar.organization.create_folder(
+                "folder_project_a",
+                "Sprint",
+                Some(project_a.clone()),
+                None,
+            ));
+            let session_projects = workbench.sidebar_session_projects();
+            assert!(workbench.ui_state.sidebar.organization.place_into_folder(
+                &SidebarOrganizationItem::Project(project_b.to_string()),
+                "folder_root",
+                &session_projects,
+            ));
+            assert!(workbench.ui_state.sidebar.organization.place_into_folder(
+                &SidebarOrganizationItem::Session(session(0).id.to_string()),
+                "folder_project_a",
+                &session_projects,
+            ));
+            workbench.reconcile_sidebar_state();
+
+            let expected_project_order = workbench.ui_state.sidebar.project_order.clone();
+            let expected_folders = workbench.ui_state.sidebar.organization.folders.clone();
+            let expected_placements = workbench.ui_state.sidebar.organization.placements.clone();
+
+            // Switch to a remote authority and verify generations advance.
+            let overview_gen_before = workbench.agent_overview_generation;
+            let workspace_ctx_gen_before = workbench.workspace_context_generation;
+            workbench.reset_authority_state(cx);
+            assert_ne!(workbench.agent_overview_generation, overview_gen_before);
+            assert_ne!(
+                workbench.workspace_context_generation,
+                workspace_ctx_gen_before
+            );
+            assert!(!workbench.sessions_loaded);
+            assert!(workbench.workspaces.is_empty());
+
+            workbench.activate_sidebar_authority("server:remote-1", cx);
+            let remote_project = ProjectId::parse("project_remote_1").unwrap();
+            let remote_workspace = WorkspaceId::parse("workspace_remote_1").unwrap();
+            workbench.workspaces = vec![(
+                ProjectRecord {
+                    id: remote_project.clone(),
+                    name: "Remote".to_string(),
+                    root_path: "/remote/repo".to_string(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                },
+                WorkspaceRecord {
+                    id: remote_workspace,
+                    project_id: remote_project,
+                    root_path: "/remote/repo".to_string(),
+                    mode: WorkspaceMode::CurrentCheckout,
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                },
+            )];
+            workbench.sessions_loaded = true;
+            workbench.reconcile_sidebar_state();
+
+            // Switch back to local authority: `reset_authority_state` clears
+            // `workspaces` and sets `sessions_loaded = false`.
+            let remote_overview_gen = workbench.agent_overview_generation;
+            let remote_ctx_gen = workbench.workspace_context_generation;
+            workbench.reset_authority_state(cx);
+            assert_ne!(workbench.agent_overview_generation, remote_overview_gen);
+            assert_ne!(workbench.workspace_context_generation, remote_ctx_gen);
+            workbench.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+
+            // Simulate a live local session event arriving BEFORE local
+            // `load_agent_overview` finishes (`workspaces` is still empty).
+            let mut active = session(0);
+            active.updated_at_ms = 999;
+            active.state = AgentSessionState::Running;
+            let _ = workbench.apply_desktop_event(DesktopEvent::SessionUpdated(active), cx);
+            workbench.reconcile_sidebar_state();
+
+            assert_eq!(
+                workbench.ui_state.sidebar.project_order, expected_project_order,
+                "local project order must survive an authority switch before overview loads"
+            );
+            assert_eq!(
+                workbench.ui_state.sidebar.organization.folders, expected_folders,
+                "local root and project-scoped folders must survive an authority switch"
+            );
+            assert_eq!(
+                workbench.ui_state.sidebar.organization.placements, expected_placements,
+                "local sidebar placements must survive early events before overview loads"
+            );
+        })
+    });
+}
+
+#[gpui::test]
 fn team_worker_revision_rearms_its_queue_and_keeps_its_lifecycle_state(cx: &mut TestAppContext) {
     let (workbench, cx, _) = fixture(cx, 2);
     workbench.update(cx, |workbench, cx| {
@@ -4164,6 +4294,65 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
                     .is_none()
             );
             assert!(!workbench.session_turn_pending(&remote_session_id));
+        });
+    });
+}
+
+#[gpui::test]
+fn remote_enqueue_resolves_runtime_for_unopened_running_session(cx: &mut TestAppContext) {
+    let (workbench, visual) = open_workbench(cx);
+    let active_session = session(0);
+    let mut unopened_running = session(1);
+    unopened_running.state = AgentSessionState::Running;
+    let expected_selection = selection("gpt-5.4");
+
+    visual.update(|_window, cx| {
+        workbench.update(cx, |workbench, _| {
+            workbench.sessions = vec![active_session.clone(), unopened_running.clone()];
+            workbench.selected_session_id = Some(active_session.id.clone());
+            workbench.view_session_id = Some(active_session.id.clone());
+            workbench.session_views.clear();
+            workbench.optimistic_runtime_selections.clear();
+            workbench.runtime_selection_uninitialized_sessions.clear();
+            workbench.runtime_catalog = Some(Arc::new(SessionRuntimeOptionCatalog {
+                options: vec![SessionRuntimeOption {
+                    selection: expected_selection.clone(),
+                    display_label: "Codex · gpt-5.4".to_string(),
+                    provider_profile_name: Some("Test".to_string()),
+                    available: true,
+                    unavailable_reason: None,
+                    reasoning_efforts: Vec::new(),
+                    default_reasoning_effort: None,
+                    context_window_tokens: None,
+                }],
+            }));
+
+            // The session has never been opened on desktop, so the view-only
+            // lookup has no entry for it.
+            assert!(
+                workbench
+                    .runtime_selection_for_session(&unopened_running.id)
+                    .is_none()
+            );
+
+            // Remote queueing must still resolve the runtime selection and
+            // accept the message into the authoritative composer queue.
+            assert!(workbench.enqueue_queued_send(
+                &unopened_running.id,
+                "Follow up from mobile",
+                &[],
+                &[],
+            ));
+            assert_eq!(workbench.composer_queue.len(), 1);
+            assert_eq!(workbench.composer_queue[0].session_id, unopened_running.id);
+            assert_eq!(workbench.composer_queue[0].text, "Follow up from mobile");
+            assert_eq!(
+                workbench.composer_queue[0].desired_runtime,
+                expected_selection
+            );
+            let published = workbench.published_queued_sends();
+            assert_eq!(published.len(), 1);
+            assert_eq!(published[0].text, "Follow up from mobile");
         });
     });
 }

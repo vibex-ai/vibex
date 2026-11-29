@@ -1151,7 +1151,7 @@ impl VibexWorkbench {
         attachments: &[MessageAttachment],
         mentions: &[vibex_core::VibexUseMention],
     ) -> bool {
-        let Some(desired_runtime) = self.runtime_selection_for_session(session_id) else {
+        let Some(desired_runtime) = self.runtime_selection_for_queued_session(session_id) else {
             return false;
         };
         self.composer_queue_serial = self.composer_queue_serial.saturating_add(1).max(1);

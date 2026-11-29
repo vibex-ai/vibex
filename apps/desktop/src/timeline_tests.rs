@@ -115,6 +115,149 @@ fn a_timeline_repaint_reuses_the_composer(cx: &mut TestAppContext) {
     );
 }
 
+fn composer_surface_height_for_test(
+    workbench: &Entity<VibexWorkbench>,
+    session_id: &str,
+    cx: &mut VisualTestContext,
+) -> f32 {
+    workbench.read_with(cx, |workbench, _| {
+        workbench
+            .pending_composer_geometries
+            .get(session_id)
+            .and_then(|geometry| geometry.surface_bounds)
+            .or(workbench.composer_geometry.surface_bounds)
+            .map(|bounds| f32::from(bounds.size.height))
+            .expect("the composer surface should have painted its bounds")
+    })
+}
+
+/// Typing enough content moves the session composer from the one-line slim bar
+/// into the full box; deleting all content must move it back to slim without
+/// needing a focus change or unrelated workbench repaint.
+#[gpui::test]
+fn clearing_the_session_composer_returns_it_from_full_to_slim(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse("session_composer_full_to_slim").unwrap();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench.selected_session_id = Some(session_id.clone());
+            workbench.view_session_id = Some(session_id.clone());
+            workbench
+                .timeline
+                .replace_authoritative(session_id.clone(), Vec::new());
+            workbench.rebuild_timeline_sizes();
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        ComposerRetentionProbe { workbench }
+    });
+    // After the fixture: a workbench applies its own appearance settings.
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let workbench = slot
+        .borrow()
+        .clone()
+        .expect("the probe mounted the workbench");
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..4 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    let input = workbench
+        .read_with(cx, |workbench, _| workbench.composer_input.clone())
+        .expect("the composer mounted its textarea");
+
+    let slim_height =
+        composer_surface_height_for_test(&workbench, "session_composer_full_to_slim", cx);
+    assert!(
+        slim_height <= COMPOSER_SLIM_SURFACE_HEIGHT + 1.0
+            && slim_height >= COMPOSER_SLIM_SURFACE_HEIGHT - COMPOSER_SURFACE_HAIRLINE - 1.0,
+        "an empty session composer should start slim, got {slim_height}"
+    );
+
+    // 1) Multiline / long draft grows the composer from slim into full.
+    let long_draft = "a long draft that wraps past the slim bar width and grows into the full box\nsecond line of content";
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace(long_draft, window, cx);
+        });
+    });
+    draw(cx);
+
+    let full_height =
+        composer_surface_height_for_test(&workbench, "session_composer_full_to_slim", cx);
+    assert!(
+        full_height >= COMPOSER_FULL_SURFACE_MIN_HEIGHT - COMPOSER_SURFACE_HAIRLINE - 1.0,
+        "a multi-row draft should switch the composer to full mode, got {full_height}"
+    );
+
+    // 2) Deleting all content through the textarea must immediately switch the
+    //    composer back to slim mode without requiring a focus change.
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            let len = input.value().len();
+            input.set_selected_range(0..len, cx);
+            input.replace("", window, cx);
+        });
+    });
+    draw(cx);
+
+    let cleared_height =
+        composer_surface_height_for_test(&workbench, "session_composer_full_to_slim", cx);
+    assert!(
+        (cleared_height - slim_height).abs() <= 1.0,
+        "deleting all content from a full composer should return it to slim mode ({slim_height}), got {cleared_height}"
+    );
+
+    // 3) Deleting an inline attachment marker keeps undo metadata in
+    //    `composer_attachments`, yet clearing the draft must still return to slim.
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.add_composer_path_to(
+                std::path::Path::new("diagram.png"),
+                Some("diagram.png".to_string()),
+                false,
+                window,
+                cx,
+            );
+        });
+    });
+    draw(cx);
+    let attachment_height =
+        composer_surface_height_for_test(&workbench, "session_composer_full_to_slim", cx);
+    assert!(
+        attachment_height >= COMPOSER_FULL_SURFACE_MIN_HEIGHT - COMPOSER_SURFACE_HAIRLINE - 1.0,
+        "an attachment should switch the composer to full mode, got {attachment_height}"
+    );
+
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            let len = input.value().len();
+            input.set_selected_range(0..len, cx);
+            input.replace("", window, cx);
+        });
+    });
+    draw(cx);
+    let after_attachment_clear_height =
+        composer_surface_height_for_test(&workbench, "session_composer_full_to_slim", cx);
+    assert!(
+        (after_attachment_clear_height - slim_height).abs() <= 1.0,
+        "clearing a draft whose inline attachment was removed should return to slim mode ({slim_height}), got {after_attachment_clear_height}"
+    );
+}
+
 fn live_timeline_item(sequence: i64, payload: TimelinePayload) -> TimelineItem {
     TimelineItem {
         id: TimelineItemId::parse(format!("timeline_layout-{sequence}")).unwrap(),

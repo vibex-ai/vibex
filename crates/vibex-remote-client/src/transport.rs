@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 #[cfg(not(target_family = "wasm"))]
+use std::pin::Pin;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -3599,6 +3603,19 @@ fn websocket_endpoint(base: &Url, path: &str) -> BackendResult<Url> {
 pub(crate) async fn http_json<T: DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> BackendResult<T> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        with_runtime_context(http_json_inner(request)).await
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        http_json_inner(request).await
+    }
+}
+
+async fn http_json_inner<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> BackendResult<T> {
     let response = request
         .timeout(Duration::from_secs(30))
         .send()
@@ -3864,7 +3881,11 @@ where
 {
     #[cfg(not(target_family = "wasm"))]
     {
-        match tokio::time::timeout(duration, reader.next_wire()).await {
+        match with_runtime_context(async move {
+            tokio::time::timeout(duration, reader.next_wire()).await
+        })
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(BackendError::offline(
                 timeout_code,
@@ -4275,10 +4296,13 @@ async fn open_socket(
             None
         }
     };
-    let socket_result = tokio::time::timeout(
-        SOCKET_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector),
-    )
+    let socket_result = with_runtime_context(async move {
+        tokio::time::timeout(
+            SOCKET_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector),
+        )
+        .await
+    })
     .await
     .map_err(|_| {
         BackendError::offline(
@@ -4399,16 +4423,19 @@ async fn open_socket(
 async fn send_socket_text(writer: &mut SocketWriter, text: &str) -> BackendResult<()> {
     #[cfg(not(target_family = "wasm"))]
     {
-        writer
-            .sink
-            .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
-            .await
-            .map_err(|error| {
-                BackendError::offline(
-                    "remote_socket_write_failed",
-                    format!("remote WebSocket write failed: {error}"),
-                )
-            })
+        with_runtime_context(async move {
+            writer
+                .sink
+                .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
+                .await
+        })
+        .await
+        .map_err(|error| {
+            BackendError::offline(
+                "remote_socket_write_failed",
+                format!("remote WebSocket write failed: {error}"),
+            )
+        })
     }
     #[cfg(target_family = "wasm")]
     {
@@ -4424,18 +4451,21 @@ async fn send_socket_text(writer: &mut SocketWriter, text: &str) -> BackendResul
 async fn send_writer_binary(writer: &mut SocketWriter, bytes: Vec<u8>) -> BackendResult<()> {
     #[cfg(not(target_family = "wasm"))]
     {
-        writer
-            .sink
-            .send(tokio_tungstenite::tungstenite::Message::Binary(
-                bytes.into(),
-            ))
-            .await
-            .map_err(|error| {
-                BackendError::offline(
-                    "remote_socket_write_failed",
-                    format!("remote WebSocket write failed: {error}"),
-                )
-            })
+        with_runtime_context(async move {
+            writer
+                .sink
+                .send(tokio_tungstenite::tungstenite::Message::Binary(
+                    bytes.into(),
+                ))
+                .await
+        })
+        .await
+        .map_err(|error| {
+            BackendError::offline(
+                "remote_socket_write_failed",
+                format!("remote WebSocket write failed: {error}"),
+            )
+        })
     }
     #[cfg(target_family = "wasm")]
     {
@@ -4659,7 +4689,10 @@ async fn close_writer(writer: &mut SocketWriter) {
         // A peer that vanished during a network handoff may never complete the
         // WebSocket close handshake. Route selection must not hold its
         // transition lock indefinitely while waiting for that acknowledgement.
-        let _ = tokio::time::timeout(Duration::from_secs(1), writer.sink.close()).await;
+        with_runtime_context(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(1), writer.sink.close()).await;
+        })
+        .await;
     }
     #[cfg(target_family = "wasm")]
     {
@@ -5129,7 +5162,7 @@ fn mark_disconnected(inner: &Shared<TransportInner>) {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn spawn_background<F>(future: F)
+pub(crate) fn spawn_background<F>(future: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
@@ -5142,6 +5175,42 @@ where
     // a connection that had already dropped.
     if let Some(handle) = background_handle() {
         handle.spawn(future);
+    }
+}
+
+/// Polls `future` inside a Tokio runtime context whenever the calling executor
+/// does not already carry one (such as GPUI's foreground/background executors
+/// or a mobile UI thread).
+///
+/// If an ambient Tokio runtime is already active, `future` is polled directly
+/// on it with no extra context switch. Otherwise `background_handle()` is
+/// entered for the duration of `poll` and dropped before returning, so timers
+/// (`tokio::time::timeout` / `sleep`) and I/O never panic with "there is no
+/// reactor running".
+#[cfg(not(target_family = "wasm"))]
+struct WithRuntimeContext<F> {
+    future: Pin<Box<F>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<F: std::future::Future> std::future::Future for WithRuntimeContext<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let future = self.get_mut().future.as_mut();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return future.poll(cx);
+        }
+        let handle = background_handle();
+        let _entered = handle.as_ref().map(tokio::runtime::Handle::enter);
+        future.poll(cx)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn with_runtime_context<F: std::future::Future>(future: F) -> WithRuntimeContext<F> {
+    WithRuntimeContext {
+        future: Box::pin(future),
     }
 }
 
@@ -5200,7 +5269,10 @@ pub fn install_background_runtime(handle: tokio::runtime::Handle) {
 async fn sleep_for(duration: Duration) {
     #[cfg(not(target_family = "wasm"))]
     {
-        tokio::time::sleep(duration).await;
+        with_runtime_context(async move {
+            tokio::time::sleep(duration).await;
+        })
+        .await;
     }
     #[cfg(target_family = "wasm")]
     {
@@ -5231,15 +5303,15 @@ fn timeout_duration(class: RemoteTimeoutClass) -> Duration {
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn timeout_future<F, T>(duration: Duration, future: F) -> Option<T>
+pub(crate) async fn timeout_future<F, T>(duration: Duration, future: F) -> Option<T>
 where
     F: std::future::Future<Output = T> + Send,
 {
-    tokio::time::timeout(duration, future).await.ok()
+    with_runtime_context(async move { tokio::time::timeout(duration, future).await.ok() }).await
 }
 
 #[cfg(target_family = "wasm")]
-async fn timeout_future<F, T>(duration: Duration, future: F) -> Option<T>
+pub(crate) async fn timeout_future<F, T>(duration: Duration, future: F) -> Option<T>
 where
     F: std::future::Future<Output = T> + 'static,
 {
@@ -5251,7 +5323,7 @@ where
 }
 
 #[cfg(target_family = "wasm")]
-fn spawn_background<F>(future: F)
+pub(crate) fn spawn_background<F>(future: F)
 where
     F: std::future::Future<Output = ()> + 'static,
 {
@@ -6564,5 +6636,50 @@ mod tests {
             upgraded.code,
             vibex_core::OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE
         );
+    }
+
+    /// Drives a future on the calling thread, which — like GPUI's foreground
+    /// (`main`) and background executors — has no ambient Tokio runtime.
+    #[cfg(not(target_family = "wasm"))]
+    fn drive_outside_tokio<F: std::future::Future>(future: F) -> F::Output {
+        struct ThreadWaker(std::thread::Thread);
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test must run outside any Tokio runtime"
+        );
+        let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut context = TaskContext::from_waker(&waker);
+        let mut future = Box::pin(future);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn timeout_future_and_sleep_run_when_polled_from_a_foreign_executor() {
+        let ready = drive_outside_tokio(timeout_future(Duration::from_secs(1), async { 42u8 }));
+        assert_eq!(ready, Some(42));
+
+        let expired: Option<()> = drive_outside_tokio(timeout_future(
+            Duration::from_millis(10),
+            std::future::pending(),
+        ));
+        assert_eq!(expired, None);
+
+        drive_outside_tokio(sleep_for(Duration::from_millis(10)));
     }
 }

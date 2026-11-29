@@ -81,6 +81,7 @@ pub use agent::{
     normalize_agent_session_title,
 };
 pub use agent_auth::{
+    AgentAuthBrowserHandoff, AgentAuthCallbackForwardRequest, AgentAuthCallbackForwardResponse,
     AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
     AgentAuthContextAuthenticateResult, AgentAuthContextCancelAuthenticationRequest,
     AgentAuthContextLogoutPreview, AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
@@ -382,7 +383,8 @@ pub use remote::{
     RemoteAgentEnsureDefaultAuthContextResponse, RemoteAgentExecuteCommandRequest,
     RemoteAgentExecuteCommandResponse, RemoteAgentExportSessionCloneBundleRequest,
     RemoteAgentExportSessionCloneBundleResponse, RemoteAgentForkSessionRequest,
-    RemoteAgentForkSessionResponse, RemoteAgentImportSessionCloneBundleRequest,
+    RemoteAgentForkSessionResponse, RemoteAgentForwardAuthCallbackRequest,
+    RemoteAgentForwardAuthCallbackResponse, RemoteAgentImportSessionCloneBundleRequest,
     RemoteAgentImportSessionCloneBundleResponse, RemoteAgentInstallManagedAgentRequest,
     RemoteAgentInstallManagedAgentResponse, RemoteAgentInterruptRequest,
     RemoteAgentInterruptResponse, RemoteAgentListRequest, RemoteAgentListResponse,

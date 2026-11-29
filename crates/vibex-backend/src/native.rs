@@ -3,15 +3,16 @@ use std::time::Duration;
 
 use vibex_core::{
     AcpProviderCatalogListResponse, AcpProviderConfig, AcpProviderProfileUpdateRequest,
-    AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
-    AgentAuthContextAuthenticateResult, AgentAuthContextCancelAuthenticationRequest,
-    AgentAuthContextId, AgentAuthContextLogoutPreview, AgentAuthContextLogoutRequest,
-    AgentAuthContextMutationResult, AgentAuthContextRefreshModelsRequest,
-    AgentAuthContextVerifyRequest, AgentAuthEnvironmentUpdateRequest, AgentAuthenticateRequest,
-    AgentAuthenticateResult, AgentAuthenticationCancelRequest, AgentAuthenticationOperation,
-    AgentAuthenticationOperationId, AgentCatalogListResponse, AgentCommandDiscoverRequest,
-    AgentCommandDiscovery, AgentCommandExecuteRequest, AgentCommandExecuteResult, AgentId,
-    AgentListRequest, AgentListResponse, AgentLogoutRequest, AgentManagedInstallState,
+    AgentAuthCallbackForwardRequest, AgentAuthCallbackForwardResponse, AgentAuthCatalog,
+    AgentAuthContext, AgentAuthContextAuthenticateRequest, AgentAuthContextAuthenticateResult,
+    AgentAuthContextCancelAuthenticationRequest, AgentAuthContextId, AgentAuthContextLogoutPreview,
+    AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
+    AgentAuthContextRefreshModelsRequest, AgentAuthContextVerifyRequest,
+    AgentAuthEnvironmentUpdateRequest, AgentAuthenticateRequest, AgentAuthenticateResult,
+    AgentAuthenticationCancelRequest, AgentAuthenticationOperation, AgentAuthenticationOperationId,
+    AgentCatalogListResponse, AgentCommandDiscoverRequest, AgentCommandDiscovery,
+    AgentCommandExecuteRequest, AgentCommandExecuteResult, AgentId, AgentListRequest,
+    AgentListResponse, AgentLogoutRequest, AgentManagedInstallState,
     AgentModelProviderDisplayOrderListRequest, AgentModelProviderDisplayOrderListResponse,
     AgentModelProviderDisplayOrderSetRequest, AgentModelProviderDisplayOrderSetResponse,
     AgentModelProviderDraftFetchModelsRequest, AgentModelProviderDraftFetchModelsResponse,
@@ -1097,6 +1098,22 @@ impl AgentBackend for NativeBackend {
         })
     }
 
+    fn forward_agent_auth_callback(
+        &self,
+        request: MutationRequest<AgentAuthCallbackForwardRequest>,
+    ) -> BackendFuture<'_, AgentAuthCallbackForwardResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent()
+                .forward_agent_auth_callback(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn cancel_agent_context_authentication(
         &self,
         request: MutationRequest<AgentAuthContextCancelAuthenticationRequest>,
@@ -1477,42 +1494,54 @@ impl SidebarBackend for NativeBackend {
                     attachments,
                     mentions,
                 } => {
-                    // The runtime selection is the one thing a client cannot
-                    // supply, so it comes from the shell's own default. Without
-                    // one there is nothing to send the message with, and a
-                    // half-written entry would fail at dispatch time instead of
-                    // here.
-                    if let Some(desired_runtime) = state.composer.default_runtime_selection.clone()
-                    {
-                        let id = state
-                            .composer
-                            .queue
-                            .iter()
-                            .map(|entry| entry.id)
-                            .max()
-                            .unwrap_or(0)
-                            .saturating_add(1);
-                        state
-                            .composer
-                            .queue
-                            .push(vibex_desktop_model::ComposerQueueEntry {
-                                id,
-                                session_id: session_id.clone(),
-                                desired_runtime,
-                                text: text.clone(),
-                                attachments: attachments.clone(),
-                                mentions: mentions.clone(),
-                                command: None,
-                                scheduled_at_ms: None,
-                                // Minted with the entry, so a hand-back that
-                                // replays this message is the same submission
-                                // instead of a second one.
-                                dispatch_key: Some(format!(
-                                    "queued:{}",
-                                    vibex_core::RequestId::new().as_str()
-                                )),
-                            });
-                    }
+                    // Prefer the session's durable runtime selection over the
+                    // shell default so headless servers can queue messages even
+                    // when no desktop composer default has been saved yet.
+                    let desired_runtime = VibexSessionId::parse(session_id)
+                        .ok()
+                        .and_then(|id| {
+                            runtime
+                                .agent()
+                                .runtime_selection()
+                                .get_selection_state(&id)
+                                .ok()
+                        })
+                        .map(|selection| selection.desired)
+                        .or_else(|| state.composer.default_runtime_selection.clone());
+                    let Some(desired_runtime) = desired_runtime else {
+                        return Err(sidebar_mutation_error(
+                            "composer_queue_runtime_unavailable",
+                            "the session's runtime selection is not ready to queue a message",
+                        ));
+                    };
+                    let id = state
+                        .composer
+                        .queue
+                        .iter()
+                        .map(|entry| entry.id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    state
+                        .composer
+                        .queue
+                        .push(vibex_desktop_model::ComposerQueueEntry {
+                            id,
+                            session_id: session_id.clone(),
+                            desired_runtime,
+                            text: text.clone(),
+                            attachments: attachments.clone(),
+                            mentions: mentions.clone(),
+                            command: None,
+                            scheduled_at_ms: None,
+                            // Minted with the entry, so a hand-back that
+                            // replays this message is the same submission
+                            // instead of a second one.
+                            dispatch_key: Some(format!(
+                                "queued:{}",
+                                vibex_core::RequestId::new().as_str()
+                            )),
+                        });
                 }
                 RemoteSidebarOrganizationMutation::MoveQueuedSend {
                     session_id,
