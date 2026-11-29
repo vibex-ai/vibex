@@ -209,6 +209,35 @@ fn export_bundle_blocking(
     })
 }
 
+fn resolve_target_workspace_dir(raw: &str, home_dir: Option<&Path>) -> VibexResult<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VibexError::validation(
+            "workspace_root_missing",
+            "target workspace directory must not be empty",
+        ));
+    }
+    if let Some(home) = home_dir {
+        if trimmed == "~" {
+            return Ok(home.to_path_buf());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            let mut resolved = home.to_path_buf();
+            for segment in rest
+                .split(['/', '\\'])
+                .filter(|seg| !seg.is_empty() && *seg != ".")
+            {
+                resolved.push(segment);
+            }
+            return Ok(resolved);
+        }
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
 fn import_bundle_blocking(
     db_path: &Path,
     request: SessionCloneImportRequest,
@@ -216,16 +245,28 @@ fn import_bundle_blocking(
     let mut conn = vibex_db::open_database(db_path)?;
     vibex_db::apply_migrations(&mut conn)?;
 
-    let target_dir = PathBuf::from(request.target_workspace_root.trim());
+    let target_dir =
+        resolve_target_workspace_dir(&request.target_workspace_root, dirs::home_dir().as_deref())?;
     if !target_dir.exists() {
         fs::create_dir_all(&target_dir).map_err(|error| {
             VibexError::storage(
                 "session_clone_target_workspace_create_failed",
-                "Failed to create target workspace directory on target instance",
+                format!(
+                    "Failed to create target workspace directory on target instance ({}): {error}",
+                    target_dir.display()
+                ),
             )
+            .with_diagnostic("path", target_dir.display().to_string())
             .with_diagnostic("error", error.to_string())
         })?;
+    } else if !target_dir.is_dir() {
+        return Err(VibexError::validation(
+            "workspace_root_not_directory",
+            "workspace root must be a directory",
+        )
+        .with_diagnostic("path", target_dir.display().to_string()));
     }
+    let target_dir = target_dir.canonicalize().unwrap_or(target_dir);
     let (project, workspace) =
         WorkspaceRepository::ensure(&conn, &target_dir, request.workspace_mode)?;
     let target_workspace_root = workspace.root_path.clone();
@@ -1978,5 +2019,70 @@ mod tests {
         assert!(rewritten_text.contains(new_native_id));
         assert!(!rewritten_text.contains(source_native_id));
         assert!(rewritten_text.contains(&format!("{}/sub", dst_ws.display())));
+    }
+
+    #[tokio::test]
+    async fn import_session_clone_bundle_creates_missing_target_directory_and_rejects_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("target.db");
+        let manager = AgentManager::new(&db_path).unwrap();
+        let missing_nested_ws = dir.path().join("nested").join("new-workspace");
+        assert!(!missing_nested_ws.exists());
+
+        let exported_session = ExportedCloneSession {
+            source_session_id: VibexSessionId::parse("session_src_missing_ws").unwrap(),
+            title: "Auto Create Target Workspace".to_string(),
+            agent_id: AgentId::parse("codex").unwrap(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_message_at_ms: 200,
+            archived_at_ms: None,
+            runtime_selection: None,
+            provider_hint: None,
+            timeline_items: Vec::new(),
+            native_artifact: None,
+            native_artifact_omitted: false,
+        };
+
+        let result = manager
+            .import_session_clone_bundle(SessionCloneImportRequest {
+                source_workspace_root: "/source/missing-on-target".to_string(),
+                target_workspace_root: missing_nested_ws.to_string_lossy().into_owned(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                sessions: vec![ImportCloneSessionEntry {
+                    session: exported_session.clone(),
+                    mapped_runtime_selection: None,
+                }],
+            })
+            .await
+            .expect("import should auto-create missing target workspace directory");
+
+        assert!(
+            missing_nested_ws.is_dir(),
+            "missing target workspace directory should be created automatically"
+        );
+        assert_eq!(
+            PathBuf::from(&result.target_workspace_root),
+            missing_nested_ws.canonicalize().unwrap()
+        );
+        assert_eq!(result.imported_sessions.len(), 1);
+
+        let file_target = dir.path().join("not-a-directory");
+        fs::write(&file_target, b"plain file").unwrap();
+        let err = manager
+            .import_session_clone_bundle(SessionCloneImportRequest {
+                source_workspace_root: "/source/missing-on-target".to_string(),
+                target_workspace_root: file_target.to_string_lossy().into_owned(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                sessions: vec![ImportCloneSessionEntry {
+                    session: exported_session,
+                    mapped_runtime_selection: None,
+                }],
+            })
+            .await
+            .expect_err("existing regular file must be rejected as workspace root");
+        assert_eq!(err.code, "workspace_root_not_directory");
     }
 }

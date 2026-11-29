@@ -106,6 +106,12 @@ impl DirectoryBrowseTarget {
     /// Lists `target`, or the authority's first browse root when it is `None`.
     /// Runs on the tokio runtime; keep it free of GPUI state.
     ///
+    /// When `fallback_to_default` is true (used for the picker's initial open,
+    /// where the caller may have seeded a path from another machine or a
+    /// removed folder), a missing or out-of-root path falls back to the
+    /// authority's default browse root instead of stranding the dialog on an
+    /// error screen with empty quick locations.
+    ///
     /// `include_files` only reaches a local listing: the authority's wire
     /// answer is the directories a paired client may browse, so a file picker
     /// never runs against one.
@@ -113,6 +119,7 @@ impl DirectoryBrowseTarget {
         &self,
         target: Option<PathBuf>,
         include_files: bool,
+        fallback_to_default: bool,
     ) -> Result<DirectoryListing, String> {
         match self {
             Self::Local => {
@@ -127,11 +134,27 @@ impl DirectoryBrowseTarget {
             }
             Self::Authority(backend) => {
                 let requested = target.map(|path| path.to_string_lossy().into_owned());
-                let listing = backend
+                let listing = match backend
                     .workspace()
-                    .browse_authority_directories(requested)
+                    .browse_authority_directories(requested.clone())
                     .await
-                    .map_err(|error| format!("{}: {}", error.code, error.message))?;
+                {
+                    Ok(listing) => listing,
+                    Err(error)
+                        if fallback_to_default
+                            && requested.is_some()
+                            && is_authority_browse_path_fallback_error(&error.code) =>
+                    {
+                        backend
+                            .workspace()
+                            .browse_authority_directories(None)
+                            .await
+                            .map_err(|fallback_error| {
+                                format!("{}: {}", fallback_error.code, fallback_error.message)
+                            })?
+                    }
+                    Err(error) => return Err(format!("{}: {}", error.code, error.message)),
+                };
                 Ok(DirectoryListing {
                     path: PathBuf::from(listing.path),
                     parent: listing.parent.map(PathBuf::from),
@@ -149,6 +172,35 @@ impl DirectoryBrowseTarget {
             }
         }
     }
+}
+
+fn is_authority_browse_path_fallback_error(code: &str) -> bool {
+    matches!(
+        code,
+        "remote_directory_unavailable"
+            | "remote_directory_not_directory"
+            | "remote_directory_outside_roots"
+    )
+}
+
+/// Resolves a local initial directory suggestion to a concrete existing folder.
+///
+/// If the suggested path exists as a directory, it is used directly. Otherwise
+/// it walks up to the nearest existing non-root ancestor (so a cross-OS path
+/// such as `/Users/alice/repo` on Linux does not drop to `/`), falling back to
+/// `default_root`.
+fn resolve_local_initial_directory(requested: Option<PathBuf>, default_root: PathBuf) -> PathBuf {
+    let Some(path) = requested else {
+        return default_root;
+    };
+    if path.is_dir() {
+        return path;
+    }
+    path.ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.parent().is_some() && ancestor.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or(default_root)
 }
 
 #[derive(Clone, Copy)]
@@ -626,7 +678,7 @@ impl DirectoryPickerDialog {
             on_favorites_change,
             _search_events: search_events,
         };
-        dialog.browse(initial_dir, cx);
+        dialog.browse_with_fallback(initial_dir, true, cx);
         if local {
             dialog.load_drives(cx);
         }
@@ -671,7 +723,19 @@ impl DirectoryPickerDialog {
     /// directory; an authority browse lets the runtime answer with its first
     /// browse root when the caller has none to suggest.
     fn browse(&mut self, target: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.browse_with_fallback(target, false, cx);
+    }
+
+    fn browse_with_fallback(
+        &mut self,
+        target: Option<PathBuf>,
+        fallback_to_default: bool,
+        cx: &mut Context<Self>,
+    ) {
         let target = match &self.source {
+            DirectoryBrowseTarget::Local if fallback_to_default => {
+                Some(resolve_local_initial_directory(target, self.default_root()))
+            }
             DirectoryBrowseTarget::Local => Some(target.unwrap_or_else(|| self.default_root())),
             DirectoryBrowseTarget::Authority(_) => target,
         };
@@ -684,7 +748,9 @@ impl DirectoryPickerDialog {
             let include_files = self.picking_files();
             let browse_target = target;
             let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                source.list(browse_target, include_files).await
+                source
+                    .list(browse_target, include_files, fallback_to_default)
+                    .await
             });
             cx.spawn(async move |this, cx| {
                 let listing = runner.await.unwrap_or_else(|error| Err(error.to_string()));
@@ -898,6 +964,7 @@ impl DirectoryPickerDialog {
             None if self.phase == BrowsePhase::Ready && self.picking_files() => {
                 strings.choose_file.to_string()
             }
+            None if matches!(self.phase, BrowsePhase::Error(_)) => String::new(),
             None => strings.loading.to_string(),
         };
         let footer_icon = if self.picking_files() && self.selected.is_some() {
@@ -2007,5 +2074,194 @@ mod tests {
             )))
         );
         assert!(!favorites.contains(&PathBuf::from("/home/ada/0")));
+    }
+
+    struct FakeBrowseWorkspaceBackend {
+        requested_paths: std::sync::Mutex<Vec<Option<String>>>,
+        fail_requested_code: Option<&'static str>,
+    }
+
+    impl vibex_backend::WorkspaceBackend for FakeBrowseWorkspaceBackend {
+        fn list_workspaces(
+            &self,
+        ) -> vibex_backend::BackendFuture<'_, Vec<vibex_backend::WorkspaceSummary>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn open_workspace(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::OpenWorkspaceRequest>,
+        ) -> vibex_backend::BackendFuture<'_, vibex_backend::WorkspaceSummary> {
+            Box::pin(async {
+                Err(vibex_backend::BackendError::unsupported(
+                    "unused",
+                    "unused in directory picker test",
+                ))
+            })
+        }
+
+        fn get_workspace(
+            &self,
+            _workspace_id: vibex_core::WorkspaceId,
+        ) -> vibex_backend::BackendFuture<'_, vibex_backend::WorkspaceSummary> {
+            Box::pin(async {
+                Err(vibex_backend::BackendError::unsupported(
+                    "unused",
+                    "unused in directory picker test",
+                ))
+            })
+        }
+
+        fn delete_workspace(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::WorkspaceId>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_project(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::ProjectId>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn browse_authority_directories(
+            &self,
+            path: Option<String>,
+        ) -> vibex_backend::BackendFuture<'_, vibex_core::RemoteWorkspaceDirectoryListing> {
+            self.requested_paths.lock().unwrap().push(path.clone());
+            let fail_code = self.fail_requested_code;
+            Box::pin(async move {
+                if path.is_some()
+                    && let Some(code) = fail_code
+                {
+                    return Err(vibex_backend::BackendError::failed(
+                        code,
+                        "the requested directory does not exist on the authority host",
+                    ));
+                }
+                Ok(vibex_core::RemoteWorkspaceDirectoryListing {
+                    roots: vec!["/home/remote".to_string()],
+                    path: "/home/remote".to_string(),
+                    parent: Some("/home".to_string()),
+                    entries: vec![vibex_core::RemoteWorkspaceDirectoryEntry {
+                        name: "projects".to_string(),
+                        path: "/home/remote/projects".to_string(),
+                    }],
+                })
+            })
+        }
+    }
+
+    fn facade_with_workspace(workspace: Arc<dyn vibex_backend::WorkspaceBackend>) -> BackendFacade {
+        let disconnected = Arc::new(vibex_backend::DisconnectedBackend);
+        BackendFacade::new(
+            vibex_backend::BackendCapabilitySnapshot::disconnected_v1(),
+            disconnected.clone(),
+            workspace,
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected,
+        )
+    }
+
+    #[test]
+    fn authority_initial_browse_falls_back_to_default_root_when_initial_path_is_missing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test tokio runtime");
+        let workspace = Arc::new(FakeBrowseWorkspaceBackend {
+            requested_paths: std::sync::Mutex::new(Vec::new()),
+            fail_requested_code: Some("remote_directory_unavailable"),
+        });
+        let target = DirectoryBrowseTarget::Authority(facade_with_workspace(workspace.clone()));
+
+        let listing = runtime
+            .block_on(target.list(
+                Some(PathBuf::from("/home/source-only/missing")),
+                false,
+                true,
+            ))
+            .expect("initial browse should fall back to authority default root");
+
+        assert_eq!(listing.path, PathBuf::from("/home/remote"));
+        assert_eq!(listing.roots, vec![PathBuf::from("/home/remote")]);
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(
+            *workspace.requested_paths.lock().unwrap(),
+            vec![Some("/home/source-only/missing".to_string()), None]
+        );
+    }
+
+    #[test]
+    fn authority_explicit_browse_reports_missing_directory_without_falling_back() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test tokio runtime");
+        let workspace = Arc::new(FakeBrowseWorkspaceBackend {
+            requested_paths: std::sync::Mutex::new(Vec::new()),
+            fail_requested_code: Some("remote_directory_unavailable"),
+        });
+        let target = DirectoryBrowseTarget::Authority(facade_with_workspace(workspace.clone()));
+
+        let error = runtime
+            .block_on(target.list(Some(PathBuf::from("/does/not/exist")), false, false))
+            .err()
+            .expect("explicit navigation must surface missing directory error");
+
+        assert!(error.contains("remote_directory_unavailable"));
+        assert_eq!(
+            *workspace.requested_paths.lock().unwrap(),
+            vec![Some("/does/not/exist".to_string())]
+        );
+    }
+
+    #[test]
+    fn authority_initial_browse_does_not_swallow_non_path_errors() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test tokio runtime");
+        let workspace = Arc::new(FakeBrowseWorkspaceBackend {
+            requested_paths: std::sync::Mutex::new(Vec::new()),
+            fail_requested_code: Some("transport_disconnected"),
+        });
+        let target = DirectoryBrowseTarget::Authority(facade_with_workspace(workspace.clone()));
+
+        let error = runtime
+            .block_on(target.list(Some(PathBuf::from("/any/path")), false, true))
+            .err()
+            .expect("transport error must not trigger a fallback RPC");
+
+        assert!(error.contains("transport_disconnected"));
+        assert_eq!(
+            *workspace.requested_paths.lock().unwrap(),
+            vec![Some("/any/path".to_string())]
+        );
+    }
+
+    #[test]
+    fn resolve_local_initial_directory_walks_to_nearest_existing_ancestor_or_default() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let existing_parent = dir.path().join("workspace");
+        std::fs::create_dir(&existing_parent).expect("create parent");
+        let fallback_home = dir.path().join("fallback-home");
+        std::fs::create_dir(&fallback_home).expect("create fallback home");
+
+        let missing_child = existing_parent.join("new-a").join("new-b");
+        assert_eq!(
+            resolve_local_initial_directory(Some(missing_child), fallback_home.clone()),
+            existing_parent
+        );
+
+        let unrelated_missing = PathBuf::from("/vibex-definitely-nonexistent-root/sub/dir");
+        assert_eq!(
+            resolve_local_initial_directory(Some(unrelated_missing), fallback_home.clone()),
+            fallback_home
+        );
     }
 }

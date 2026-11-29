@@ -6,7 +6,7 @@
 //! authority without starting ACP subprocesses on the target instance.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -172,6 +172,7 @@ pub(super) struct TargetAgentWarning {
 
 struct LoadedSourceCloneData {
     source_workspace_root: String,
+    source_home_root: Option<String>,
     exported_sessions: Vec<ExportedCloneSession>,
     source_model_providers: Vec<ModelProviderProfile>,
     source_bindings: Vec<AgentModelProviderBinding>,
@@ -202,6 +203,8 @@ struct ConnectedTargetState {
     /// Keeps any ephemeral remote WebSocket + SSH tunnel alive while the dialog
     /// or an active clone task uses this target, and cleans them up on drop.
     ephemeral_lease: Option<Arc<EphemeralTargetLease>>,
+    default_browse_root: Option<String>,
+    browse_roots: Vec<String>,
     workspaces: Vec<WorkspaceSummary>,
     agents: Vec<AgentSnapshotEntry>,
     model_providers: Vec<ModelProviderProfile>,
@@ -1338,6 +1341,52 @@ fn allow_unsupported_or_permission<T>(
     }
 }
 
+/// Lists bindings for all non-deleted model providers by passing the required
+/// `model_provider_profile_id` filter on each request.
+///
+/// The backend deliberately rejects an unfiltered `(None, None)` request with
+/// `agent_model_provider_binding_filter_missing`, so cloning queries each
+/// active provider profile and deduplicates by binding id.
+async fn list_bindings_for_model_providers(
+    backend: &BackendFacade,
+    model_providers: &[ModelProviderProfile],
+    tolerate_unsupported_or_permission: bool,
+) -> Result<Vec<AgentModelProviderBinding>, String> {
+    let mut seen_ids = BTreeSet::new();
+    let mut bindings = Vec::new();
+    for profile in model_providers
+        .iter()
+        .filter(|profile| profile.deleted_at_ms.is_none())
+    {
+        let result = backend
+            .management()
+            .list_agent_model_provider_bindings(AgentModelProviderBindingListRequest {
+                agent_id: None,
+                model_provider_profile_id: Some(profile.id.clone()),
+            })
+            .await;
+        let page = match result {
+            Ok(items) => items,
+            Err(err)
+                if tolerate_unsupported_or_permission
+                    && matches!(
+                        err.kind,
+                        BackendErrorKind::Unsupported | BackendErrorKind::Permission
+                    ) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(format!("{}: {}", err.code, err.message)),
+        };
+        for binding in page {
+            if seen_ids.insert(binding.id.clone()) {
+                bindings.push(binding);
+            }
+        }
+    }
+    Ok(bindings)
+}
+
 async fn connect_target_instance(
     instance: CloneTargetInstance,
 ) -> Result<ConnectedTargetState, String> {
@@ -1450,6 +1499,50 @@ async fn connect_target_instance(
         .list_workspaces()
         .await
         .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let (default_browse_root, browse_roots) = match &instance.kind {
+        CloneTargetKind::Local { .. } => {
+            let home = local_user_home_dir();
+            let roots = home.iter().cloned().collect();
+            (home, roots)
+        }
+        CloneTargetKind::Remote { ssh_profile, .. } => {
+            match backend.workspace().browse_authority_directories(None).await {
+                Ok(listing) => {
+                    let default_root = (!listing.path.trim().is_empty())
+                        .then_some(listing.path)
+                        .or_else(|| listing.roots.first().cloned())
+                        .or_else(|| {
+                            ssh_profile
+                                .as_ref()
+                                .map(|p| p.remote_home.trim().to_string())
+                                .filter(|h| !h.is_empty())
+                        });
+                    let roots = if !listing.roots.is_empty() {
+                        listing.roots
+                    } else {
+                        default_root.iter().cloned().collect()
+                    };
+                    (default_root, roots)
+                }
+                Err(_) => {
+                    let default_root = ssh_profile
+                        .as_ref()
+                        .map(|p| p.remote_home.trim().to_string())
+                        .filter(|h| !h.is_empty());
+                    let mut roots = ssh_profile
+                        .as_ref()
+                        .map(|p| p.workspace_roots.clone())
+                        .unwrap_or_default();
+                    if roots.is_empty()
+                        && let Some(root) = default_root.clone()
+                    {
+                        roots.push(root);
+                    }
+                    (default_root, roots)
+                }
+            }
+        }
+    };
     let agents = allow_unsupported_or_permission(
         backend
             .management()
@@ -1464,16 +1557,7 @@ async fn connect_target_instance(
         backend.management().list_model_provider_profiles().await,
         Vec::new(),
     )?;
-    let bindings = allow_unsupported_or_permission(
-        backend
-            .management()
-            .list_agent_model_provider_bindings(AgentModelProviderBindingListRequest {
-                agent_id: None,
-                model_provider_profile_id: None,
-            })
-            .await,
-        Vec::new(),
-    )?;
+    let bindings = list_bindings_for_model_providers(&backend, &model_providers, true).await?;
     let legacy_profiles =
         allow_unsupported_or_permission(backend.management().list_profiles().await, Vec::new())?;
 
@@ -1481,6 +1565,8 @@ async fn connect_target_instance(
         instance,
         backend,
         ephemeral_lease,
+        default_browse_root,
+        browse_roots,
         workspaces,
         agents,
         model_providers,
@@ -1492,6 +1578,7 @@ async fn connect_target_instance(
 async fn load_source_clone_data(
     source_backend: BackendFacade,
     scope: CollectedCloneScope,
+    source_is_local: bool,
 ) -> Result<LoadedSourceCloneData, String> {
     let mut exported_sessions = Vec::with_capacity(scope.session_ids.len());
     let mut source_workspace_root = scope.source_workspace_root.clone();
@@ -1510,6 +1597,21 @@ async fn load_source_clone_data(
         exported_sessions.extend(bundle.sessions);
     }
 
+    let source_home_root = if source_is_local {
+        local_user_home_dir()
+    } else {
+        source_backend
+            .workspace()
+            .browse_authority_directories(None)
+            .await
+            .ok()
+            .and_then(|listing| {
+                (!listing.path.trim().is_empty())
+                    .then_some(listing.path)
+                    .or_else(|| listing.roots.into_iter().next())
+            })
+    };
+
     let source_model_providers = allow_unsupported_or_permission(
         source_backend
             .management()
@@ -1517,16 +1619,8 @@ async fn load_source_clone_data(
             .await,
         Vec::new(),
     )?;
-    let source_bindings = allow_unsupported_or_permission(
-        source_backend
-            .management()
-            .list_agent_model_provider_bindings(AgentModelProviderBindingListRequest {
-                agent_id: None,
-                model_provider_profile_id: None,
-            })
-            .await,
-        Vec::new(),
-    )?;
+    let source_bindings =
+        list_bindings_for_model_providers(&source_backend, &source_model_providers, true).await?;
     let source_legacy_profiles = allow_unsupported_or_permission(
         source_backend.management().list_profiles().await,
         Vec::new(),
@@ -1534,6 +1628,7 @@ async fn load_source_clone_data(
 
     Ok(LoadedSourceCloneData {
         source_workspace_root,
+        source_home_root,
         exported_sessions,
         source_model_providers,
         source_bindings,
@@ -1775,14 +1870,9 @@ async fn map_and_sync_providers_for_clone(
                 .list_model_provider_profiles()
                 .await
                 .map_err(|err| format!("{}: {}", err.code, err.message))?;
-            target_bindings = target_backend
-                .management()
-                .list_agent_model_provider_bindings(AgentModelProviderBindingListRequest {
-                    agent_id: None,
-                    model_provider_profile_id: None,
-                })
-                .await
-                .map_err(|err| format!("{}: {}", err.code, err.message))?;
+            target_bindings =
+                list_bindings_for_model_providers(target_backend, &target_model_providers, false)
+                    .await?;
         }
     }
 
@@ -1897,15 +1987,293 @@ fn map_session_runtime_selection_for_target(
     }
 }
 
+fn local_user_home_dir() -> Option<String> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(|value| PathBuf::from(value).to_string_lossy().into_owned())
+}
+
+fn is_windows_style_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.starts_with("\\\\")
+}
+
+fn is_bare_filesystem_root(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "\\" {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && trimmed[2..].chars().all(|c| c == '/' || c == '\\')
+}
+
+fn trim_trailing_path_separators(path: &str) -> &str {
+    let trimmed = path.trim();
+    if is_bare_filesystem_root(trimmed) {
+        return trimmed;
+    }
+    trimmed.trim_end_matches(['/', '\\'])
+}
+
+fn path_is_within_non_fs_root(path: &str, root: &str) -> bool {
+    let path = trim_trailing_path_separators(path);
+    let root = trim_trailing_path_separators(root);
+    if path.is_empty() || root.is_empty() || is_bare_filesystem_root(root) {
+        return false;
+    }
+    let case_insensitive = is_windows_style_path(root);
+    let matches_prefix = |candidate: &str, prefix: &str| {
+        if case_insensitive {
+            candidate
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        } else {
+            candidate.starts_with(prefix)
+        }
+    };
+    if !matches_prefix(path, root) {
+        return false;
+    }
+    match path.as_bytes().get(root.len()) {
+        None => true,
+        Some(b'/') | Some(b'\\') => true,
+        Some(_) => false,
+    }
+}
+
+fn strip_prefix_dir<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let path = path.trim();
+    let prefix = trim_trailing_path_separators(prefix);
+    if prefix.is_empty()
+        || is_bare_filesystem_root(prefix)
+        || !path_is_within_non_fs_root(path, prefix)
+    {
+        return None;
+    }
+    let rest = &path[prefix.len()..];
+    Some(rest.trim_start_matches(['/', '\\']))
+}
+
+fn strip_user_home_relative<'a>(path: &'a str, source_home: Option<&str>) -> Option<&'a str> {
+    let trimmed = path.trim();
+    if let Some(home) = source_home
+        && let Some(rel) = strip_prefix_dir(trimmed, home)
+    {
+        return Some(rel);
+    }
+
+    // Fallback for common user-home layouts when the source home wasn't queried
+    // or differs from the path's owner (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`).
+    for prefix in ["/home/", "/Users/"] {
+        if let Some(after_prefix) = trimmed.strip_prefix(prefix) {
+            let after_prefix = after_prefix.trim_start_matches('/');
+            if after_prefix.is_empty() {
+                return None;
+            }
+            return match after_prefix.find(['/', '\\']) {
+                Some(idx) => Some(after_prefix[idx..].trim_start_matches(['/', '\\'])),
+                None => Some(""),
+            };
+        }
+    }
+
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 9 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let after_drive = trimmed[2..].trim_start_matches(['/', '\\']);
+        if after_drive.len() >= 6 && after_drive[..5].eq_ignore_ascii_case("users") {
+            let sep = after_drive.as_bytes()[5];
+            if sep == b'/' || sep == b'\\' {
+                let after_users = after_drive[6..].trim_start_matches(['/', '\\']);
+                if !after_users.is_empty() {
+                    return match after_users.find(['/', '\\']) {
+                        Some(idx) => Some(after_users[idx..].trim_start_matches(['/', '\\'])),
+                        None => Some(""),
+                    };
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn join_target_path(base: &str, relative: &str) -> String {
+    let base = base.trim();
+    let sep = if is_windows_style_path(base) {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut out = if is_bare_filesystem_root(base) {
+        base.to_string()
+    } else {
+        base.trim_end_matches(['/', '\\']).to_string()
+    };
+    for segment in relative
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+    {
+        if !out.ends_with('/') && !out.ends_with('\\') {
+            out.push(sep);
+        }
+        out.push_str(segment);
+    }
+    out
+}
+
+/// Suggests a writable default workspace path on the target instance when no
+/// existing target workspace matched the source project.
+///
+/// Copying `/home/alice/code/repo` verbatim to a host whose user is `bob`
+/// (`HOME=/home/bob`) fails with permission denied because non-root users
+/// cannot create `/home/alice`. Remapping the source home prefix onto the
+/// target host's default browse root produces `/home/bob/code/repo`, which
+/// preserves the user's directory layout and can be auto-created cleanly.
+fn suggest_target_workspace_root(
+    source_root: &str,
+    source_home: Option<&str>,
+    source_project_name: &str,
+    target_default_root: Option<&str>,
+    target_browse_roots: &[String],
+) -> String {
+    let source_root = source_root.trim();
+    let target_base = target_default_root
+        .map(str::trim)
+        .filter(|root| !root.is_empty());
+
+    if source_root.is_empty() {
+        return match target_base {
+            Some(base) if !source_project_name.trim().is_empty() => {
+                join_target_path(base, source_project_name.trim())
+            }
+            Some(base) => base.to_string(),
+            None => String::new(),
+        };
+    }
+
+    let Some(target_base) = target_base else {
+        return source_root.to_string();
+    };
+
+    if path_is_within_non_fs_root(source_root, target_base)
+        || target_browse_roots
+            .iter()
+            .any(|root| path_is_within_non_fs_root(source_root, root))
+    {
+        return source_root.to_string();
+    }
+
+    if let Some(rel) = strip_user_home_relative(source_root, source_home) {
+        return join_target_path(target_base, rel);
+    }
+
+    let leaf = source_root
+        .split(['/', '\\'])
+        .rev()
+        .find(|seg| !seg.is_empty() && !seg.ends_with(':'))
+        .unwrap_or_else(|| source_project_name.trim());
+    join_target_path(target_base, leaf)
+}
+
+fn expand_target_workspace_directory(raw: &str, target_default_root: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    let Some(home) = target_default_root
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+    else {
+        return trimmed.to_string();
+    };
+    if trimmed == "~" {
+        return home.to_string();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return join_target_path(home, rest);
+    }
+    trimmed.to_string()
+}
+
+fn format_clone_import_error(
+    code: &str,
+    message: &str,
+    target_root: &str,
+    target_default_root: Option<&str>,
+) -> String {
+    if code == "session_clone_target_workspace_create_failed" && !message.contains(target_root) {
+        if let Some(default_root) = target_default_root
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+        {
+            let hint = locale::text(
+                "Check directory permissions on the target host or choose a path under {root}.",
+                "请检查目标主机上的目录权限，或改为 {root} 下的路径后重试。",
+                "請檢查目標主機上的目錄權限，或改為 {root} 下的路徑後重試。",
+            )
+            .replace("{root}", default_root);
+            return format!("{code}: {message} ({target_root}). {hint}");
+        }
+        return format!("{code}: {message} ({target_root})");
+    }
+    format!("{code}: {message}")
+}
+
+/// Resolves the target workspace path before cloning sessions into it.
+///
+/// If the target path already exists, opening it validates that it is a
+/// directory and returns the target host's canonical path. If the directory
+/// does not exist yet (`workspace_root_missing` on remote hosts, or a missing
+/// local path), creation is deferred to `import_session_clone_bundle`, which
+/// automatically creates the directory tree (`fs::create_dir_all`) and
+/// registers the project/workspace together with the cloned sessions.
+async fn resolve_target_workspace_root_for_clone(
+    target_backend: &BackendFacade,
+    target_root: String,
+    target_mode: WorkspaceMode,
+    open_new_directory: bool,
+    target_is_remote: bool,
+    attempt_id: &str,
+) -> Result<String, String> {
+    if !open_new_directory {
+        return Ok(target_root);
+    }
+    if !target_is_remote && !Path::new(&target_root).exists() {
+        return Ok(target_root);
+    }
+    match target_backend
+        .workspace()
+        .open_workspace(
+            MutationRequest::new(OpenWorkspaceRequest {
+                root_path: target_root.clone(),
+                mode: Some(target_mode),
+            })
+            .with_idempotency_key(format!("clone-{attempt_id}-open")),
+        )
+        .await
+    {
+        Ok(opened) => Ok(opened.workspace.root_path),
+        Err(err) if err.code == "workspace_root_missing" => Ok(target_root),
+        Err(err) => Err(format!("{}: {}", err.code, err.message)),
+    }
+}
+
 pub(super) struct SessionCloneDialog {
     workbench: WeakEntity<VibexWorkbench>,
     locale_mode: LocaleMode,
     source_backend: BackendFacade,
+    source_is_local: bool,
     source_label: String,
     scope: CollectedCloneScope,
     targets: Vec<CloneTargetInstance>,
     selected_target_index: usize,
     phase: CloneDialogPhase,
+    clone_error: Option<String>,
     source_data: Option<Arc<LoadedSourceCloneData>>,
     connected_target: Option<ConnectedTargetState>,
     workspace_choice: TargetWorkspaceChoice,
@@ -1923,6 +2291,7 @@ pub(super) struct SessionCloneDialogInit {
     pub workbench: WeakEntity<VibexWorkbench>,
     pub locale_mode: LocaleMode,
     pub source_backend: BackendFacade,
+    pub source_is_local: bool,
     pub source_label: String,
     pub scope: CollectedCloneScope,
     pub targets: Vec<CloneTargetInstance>,
@@ -1938,6 +2307,7 @@ impl SessionCloneDialog {
             workbench,
             locale_mode,
             source_backend,
+            source_is_local,
             source_label,
             scope,
             targets,
@@ -1952,19 +2322,26 @@ impl SessionCloneDialog {
             input.set_value(initial_dir, window, cx);
             input
         });
-        let sub = cx.subscribe_in(&directory_input, window, |_, _, _: &InputEvent, _, cx| {
-            cx.notify();
-        });
+        let sub = cx.subscribe_in(
+            &directory_input,
+            window,
+            |this, _, _: &InputEvent, _, cx| {
+                this.clone_error = None;
+                cx.notify();
+            },
+        );
 
         let mut dialog = Self {
             workbench,
             locale_mode,
             source_backend,
+            source_is_local,
             source_label,
             scope,
             targets,
             selected_target_index: 0,
             phase: CloneDialogPhase::LoadingSource,
+            clone_error: None,
             source_data: None,
             connected_target: None,
             workspace_choice: TargetWorkspaceChoice::Directory,
@@ -1983,12 +2360,15 @@ impl SessionCloneDialog {
 
     fn start_initial_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let source_backend = self.source_backend.clone();
+        let source_is_local = self.source_is_local;
         let scope = self.scope.clone();
         let first_target = self.targets.first().cloned();
         self.phase = CloneDialogPhase::LoadingSource;
+        self.clone_error = None;
 
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let source_data = Arc::new(load_source_clone_data(source_backend, scope).await?);
+            let source_data =
+                Arc::new(load_source_clone_data(source_backend, scope, source_is_local).await?);
             let target_state = match first_target {
                 Some(target) => Some(connect_target_instance(target).await?),
                 None => None,
@@ -2047,6 +2427,7 @@ impl SessionCloneDialog {
         }
         self.selected_target_index = index;
         self.connected_target = None;
+        self.clone_error = None;
         self.missing_provider_actions.clear();
         self.agent_warnings.clear();
         self.phase = CloneDialogPhase::ConnectingTarget;
@@ -2088,12 +2469,28 @@ impl SessionCloneDialog {
             .as_ref()
             .map(|d| d.source_workspace_root.as_str())
             .unwrap_or(self.scope.source_workspace_root.as_str());
+        let source_home = self
+            .source_data
+            .as_ref()
+            .and_then(|d| d.source_home_root.as_deref());
         let source_name = self.scope.source_project_name.trim();
+        let suggested_root = suggest_target_workspace_root(
+            source_root,
+            source_home,
+            source_name,
+            target.default_browse_root.as_deref(),
+            &target.browse_roots,
+        );
 
         let matched_workspace = target
             .workspaces
             .iter()
             .find(|summary| !source_root.is_empty() && summary.workspace.root_path == source_root)
+            .or_else(|| {
+                target.workspaces.iter().find(|summary| {
+                    !suggested_root.is_empty() && summary.workspace.root_path == suggested_root
+                })
+            })
             .or_else(|| {
                 target.workspaces.iter().find(|summary| {
                     !source_name.is_empty()
@@ -2119,6 +2516,11 @@ impl SessionCloneDialog {
             });
         } else {
             self.workspace_choice = TargetWorkspaceChoice::Directory;
+            if !suggested_root.is_empty() {
+                self.directory_input.update(cx, |input, cx| {
+                    input.set_value(suggested_root, window, cx);
+                });
+            }
         }
 
         if let Some(source_data) = self.source_data.as_ref() {
@@ -2135,6 +2537,7 @@ impl SessionCloneDialog {
                 compute_target_agent_warnings(&source_data.exported_sessions, &target.agents);
         }
 
+        self.clone_error = None;
         self.clone_missing_providers = !self.missing_provider_actions.is_empty();
         self.connected_target = Some(target);
         self.phase = CloneDialogPhase::Ready;
@@ -2150,9 +2553,12 @@ impl SessionCloneDialog {
             }
             TargetWorkspaceChoice::Directory => {
                 let value = self.directory_input.read(cx).value();
-                let trimmed = value.trim();
-                (!trimmed.is_empty())
-                    .then(|| (trimmed.to_string(), self.scope.source_workspace_mode))
+                let target_default_root = self
+                    .connected_target
+                    .as_ref()
+                    .and_then(|target| target.default_browse_root.as_deref());
+                let expanded = expand_target_workspace_directory(&value, target_default_root);
+                (!expanded.is_empty()).then_some((expanded, self.scope.source_workspace_mode))
             }
         }
     }
@@ -2167,13 +2573,17 @@ impl SessionCloneDialog {
                 DirectoryBrowseTarget::Authority(connected.backend.clone())
             }
         };
-        let current_val = self.directory_input.read(cx).value().trim().to_string();
+        let current_val = expand_target_workspace_directory(
+            &self.directory_input.read(cx).value(),
+            connected.default_browse_root.as_deref(),
+        );
         let initial_dir = (!current_val.is_empty()).then(|| PathBuf::from(current_val));
         let locale_mode = self.locale_mode;
         let dialog_weak = cx.weak_entity();
         let on_pick: DirectoryPickHandler = Arc::new(move |picked: String, window, cx| {
             dialog_weak
                 .update(cx, |this, cx| {
+                    this.clone_error = None;
                     this.workspace_choice = TargetWorkspaceChoice::Directory;
                     this.directory_input.update(cx, |input, cx| {
                         input.set_value(picked, window, cx);
@@ -2255,18 +2665,22 @@ impl SessionCloneDialog {
             instance: connected.instance.clone(),
             backend: connected.backend.clone(),
             ephemeral_lease: connected.ephemeral_lease.clone(),
+            default_browse_root: connected.default_browse_root.clone(),
+            browse_roots: connected.browse_roots.clone(),
             workspaces: connected.workspaces.clone(),
             agents: connected.agents.clone(),
             model_providers: connected.model_providers.clone(),
             bindings: connected.bindings.clone(),
             legacy_profiles: connected.legacy_profiles.clone(),
         };
+        let target_default_root = connected.default_browse_root.clone();
         let clone_missing_providers =
             self.clone_missing_providers && !self.missing_provider_actions.is_empty();
         let scope = self.scope.clone();
         let agent_warnings = self.agent_warnings.clone();
         let workbench = self.workbench.clone();
 
+        self.clone_error = None;
         self.phase = CloneDialogPhase::Cloning;
         cx.notify();
 
@@ -2275,22 +2689,15 @@ impl SessionCloneDialog {
         let attempt_id = vibex_core::RequestId::new().to_string();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let _ephemeral_lease = target_snapshot.ephemeral_lease.clone();
-            let confirmed_root = if open_new_directory {
-                let opened = target_backend
-                    .workspace()
-                    .open_workspace(
-                        MutationRequest::new(OpenWorkspaceRequest {
-                            root_path: target_root.clone(),
-                            mode: Some(target_mode),
-                        })
-                        .with_idempotency_key(format!("clone-{attempt_id}-open")),
-                    )
-                    .await
-                    .map_err(|err| format!("{}: {}", err.code, err.message))?;
-                opened.workspace.root_path
-            } else {
-                target_root
-            };
+            let mut confirmed_root = resolve_target_workspace_root_for_clone(
+                &target_backend,
+                target_root,
+                target_mode,
+                open_new_directory,
+                target_is_remote,
+                &attempt_id,
+            )
+            .await?;
 
             let (provider_id_map, cloned_provider_count) = map_and_sync_providers_for_clone(
                 &source_backend,
@@ -2335,7 +2742,17 @@ impl SessionCloneDialog {
                         .with_idempotency_key(format!("clone-{attempt_id}-chunk-{chunk_idx}")),
                     )
                     .await
-                    .map_err(|err| format!("{}: {}", err.code, err.message))?;
+                    .map_err(|err| {
+                        format_clone_import_error(
+                            &err.code,
+                            &err.message,
+                            &confirmed_root,
+                            target_default_root.as_deref(),
+                        )
+                    })?;
+                if !result.target_workspace_root.trim().is_empty() {
+                    confirmed_root = result.target_workspace_root;
+                }
                 target_project_id = Some(result.target_project_id);
                 target_workspace_id = Some(result.target_workspace_id);
                 for mapping in result.imported_sessions {
@@ -2423,10 +2840,11 @@ impl SessionCloneDialog {
                                 first_target_session_id,
                                 agent_warnings,
                             });
+                            this.clone_error = None;
                             this.phase = CloneDialogPhase::Completed;
                         }
                         Ok(Ok(_)) => {
-                            this.phase = CloneDialogPhase::Error(
+                            this.clone_error = Some(
                                 locale::text(
                                     "Clone completed without returning a target workspace.",
                                     "克隆未返回有效的目标工作区。",
@@ -2434,12 +2852,15 @@ impl SessionCloneDialog {
                                 )
                                 .to_string(),
                             );
+                            this.phase = CloneDialogPhase::Ready;
                         }
                         Ok(Err(error)) => {
-                            this.phase = CloneDialogPhase::Error(error);
+                            this.clone_error = Some(error);
+                            this.phase = CloneDialogPhase::Ready;
                         }
                         Err(error) => {
-                            this.phase = CloneDialogPhase::Error(error.to_string());
+                            this.clone_error = Some(error.to_string());
+                            this.phase = CloneDialogPhase::Ready;
                         }
                     }
                     cx.notify();
@@ -3236,6 +3657,7 @@ impl gpui::Render for SessionCloneDialog {
                 CloneDialogPhase::Ready | CloneDialogPhase::Cloning => {
                     let provider_section = self.render_provider_diff_section(cx);
                     let agent_section = self.render_agent_warnings_section(cx);
+                    let clone_error = self.clone_error.clone();
                     v_flex()
                         .w_full()
                         .gap_3()
@@ -3244,6 +3666,12 @@ impl gpui::Render for SessionCloneDialog {
                         .child(self.render_workspace_confirmation(cx))
                         .when_some(provider_section, |col, el| col.child(el))
                         .when_some(agent_section, |col, el| col.child(el))
+                        .when_some(clone_error, |col, message| {
+                            col.child(
+                                Alert::error("session-clone-inline-error-alert", message)
+                                    .title(locale::text("Clone Failed", "克隆失败", "複製失敗")),
+                            )
+                        })
                         .into_any_element()
                 }
             };
@@ -3470,6 +3898,7 @@ impl VibexWorkbench {
         if targets.is_empty() {
             return;
         }
+        let source_is_local = self.runtime_registry.is_local_active();
         let source_label = self.active_instance_display_label();
         let locale_mode = self.ui_state.appearance.locale;
         let workbench = cx.weak_entity();
@@ -3479,6 +3908,7 @@ impl VibexWorkbench {
                     workbench,
                     locale_mode,
                     source_backend,
+                    source_is_local,
                     source_label,
                     scope,
                     targets,
@@ -4194,5 +4624,313 @@ mod tests {
             cloned_group.member_session_ids,
             vec!["session_target_1".to_string()]
         );
+    }
+
+    #[test]
+    fn clone_never_requests_unfiltered_agent_model_provider_bindings() {
+        let source = include_str!("session_clone.rs");
+        let (production_source, _) = source
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .expect("session_clone.rs should contain a test module");
+        assert!(
+            !production_source.contains("model_provider_profile_id: None,"),
+            "session_clone.rs must always pass a model_provider_profile_id filter \
+             because the backend rejects unfiltered binding queries"
+        );
+        assert!(
+            production_source.contains("list_bindings_for_model_providers("),
+            "session_clone.rs should funnel binding lookups through list_bindings_for_model_providers"
+        );
+    }
+
+    #[test]
+    fn list_bindings_for_model_providers_skips_rpc_when_no_active_providers() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test tokio runtime");
+        let backend = vibex_backend::DisconnectedBackend::facade();
+        let bindings = runtime
+            .block_on(list_bindings_for_model_providers(&backend, &[], false))
+            .expect("empty provider list should not call backend");
+        assert!(bindings.is_empty());
+    }
+
+    struct FakeCloneWorkspaceBackend {
+        open_result: std::sync::Mutex<Option<vibex_backend::BackendResult<WorkspaceSummary>>>,
+        open_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl vibex_backend::WorkspaceBackend for FakeCloneWorkspaceBackend {
+        fn list_workspaces(&self) -> vibex_backend::BackendFuture<'_, Vec<WorkspaceSummary>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn open_workspace(
+            &self,
+            _request: MutationRequest<OpenWorkspaceRequest>,
+        ) -> vibex_backend::BackendFuture<'_, WorkspaceSummary> {
+            self.open_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let result = self.open_result.lock().unwrap().take().unwrap_or_else(|| {
+                Err(vibex_backend::BackendError::failed(
+                    "unexpected_call",
+                    "unexpected open_workspace call",
+                ))
+            });
+            Box::pin(async move { result })
+        }
+
+        fn get_workspace(
+            &self,
+            _workspace_id: WorkspaceId,
+        ) -> vibex_backend::BackendFuture<'_, WorkspaceSummary> {
+            Box::pin(async { Err(vibex_backend::BackendError::unsupported("unused", "unused")) })
+        }
+
+        fn delete_workspace(
+            &self,
+            _request: MutationRequest<WorkspaceId>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_project(
+            &self,
+            _request: MutationRequest<ProjectId>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn clone_test_facade(workspace: Arc<dyn vibex_backend::WorkspaceBackend>) -> BackendFacade {
+        let disconnected = Arc::new(vibex_backend::DisconnectedBackend);
+        BackendFacade::new(
+            vibex_backend::BackendCapabilitySnapshot::disconnected_v1(),
+            disconnected.clone(),
+            workspace,
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected,
+        )
+    }
+
+    #[test]
+    fn resolve_target_workspace_root_allows_missing_remote_directory_for_auto_creation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test tokio runtime");
+        let workspace = Arc::new(FakeCloneWorkspaceBackend {
+            open_result: std::sync::Mutex::new(Some(Err(vibex_backend::BackendError::failed(
+                "workspace_root_missing",
+                "workspace root does not exist",
+            )))),
+            open_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend = clone_test_facade(workspace.clone());
+
+        let resolved = runtime
+            .block_on(resolve_target_workspace_root_for_clone(
+                &backend,
+                "/home/remote/new-project".to_string(),
+                WorkspaceMode::CurrentCheckout,
+                true,
+                true,
+                "attempt-1",
+            ))
+            .expect("workspace_root_missing should defer creation to import_session_clone_bundle");
+
+        assert_eq!(resolved, "/home/remote/new-project");
+        assert_eq!(
+            workspace
+                .open_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[test]
+    fn resolve_target_workspace_root_propagates_non_directory_errors() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test tokio runtime");
+        let workspace = Arc::new(FakeCloneWorkspaceBackend {
+            open_result: std::sync::Mutex::new(Some(Err(vibex_backend::BackendError::failed(
+                "workspace_root_not_directory",
+                "workspace root must be a directory",
+            )))),
+            open_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend = clone_test_facade(workspace);
+
+        let error = runtime
+            .block_on(resolve_target_workspace_root_for_clone(
+                &backend,
+                "/home/remote/some-file".to_string(),
+                WorkspaceMode::CurrentCheckout,
+                true,
+                true,
+                "attempt-2",
+            ))
+            .expect_err("non-directory target must still fail fast");
+
+        assert!(error.contains("workspace_root_not_directory"));
+    }
+
+    #[test]
+    fn resolve_target_workspace_root_skips_pre_open_for_missing_local_directory() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test tokio runtime");
+        let workspace = Arc::new(FakeCloneWorkspaceBackend {
+            open_result: std::sync::Mutex::new(None),
+            open_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend = clone_test_facade(workspace.clone());
+        let missing = std::env::temp_dir()
+            .join(format!(
+                "vibex-clone-missing-{}",
+                vibex_core::RequestId::new()
+            ))
+            .to_string_lossy()
+            .into_owned();
+
+        let resolved = runtime
+            .block_on(resolve_target_workspace_root_for_clone(
+                &backend,
+                missing.clone(),
+                WorkspaceMode::CurrentCheckout,
+                true,
+                false,
+                "attempt-3",
+            ))
+            .expect("missing local directory should defer creation to import_session_clone_bundle");
+
+        assert_eq!(resolved, missing);
+        assert_eq!(
+            workspace
+                .open_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[test]
+    fn suggest_target_workspace_root_remaps_source_home_onto_target_home() {
+        assert_eq!(
+            suggest_target_workspace_root(
+                "/home/peatboy/code/peatboy/vibex-dev/vibex",
+                Some("/home/peatboy"),
+                "vibex",
+                Some("/home/ubuntu"),
+                &["/home/ubuntu".to_string()],
+            ),
+            "/home/ubuntu/code/peatboy/vibex-dev/vibex"
+        );
+
+        assert_eq!(
+            suggest_target_workspace_root(
+                "/home/peatboy/code/vibex",
+                Some("/home/peatboy"),
+                "vibex",
+                Some("/Users/hyperman"),
+                &["/Users/hyperman".to_string()],
+            ),
+            "/Users/hyperman/code/vibex"
+        );
+
+        assert_eq!(
+            suggest_target_workspace_root(
+                r"C:\Users\alice\work\vibex",
+                None,
+                "vibex",
+                Some("/home/ubuntu"),
+                &["/".to_string(), "/home/ubuntu".to_string()],
+            ),
+            "/home/ubuntu/work/vibex"
+        );
+
+        assert_eq!(
+            suggest_target_workspace_root(
+                "/Users/hyperman/work/vibex",
+                Some("/Users/hyperman"),
+                "vibex",
+                Some(r"C:\Users\bob"),
+                &[r"C:\Users\bob".to_string()],
+            ),
+            r"C:\Users\bob\work\vibex"
+        );
+    }
+
+    #[test]
+    fn suggest_target_workspace_root_keeps_paths_within_target_roots_and_remaps_outside_paths() {
+        assert_eq!(
+            suggest_target_workspace_root(
+                "/home/ubuntu/code/vibex",
+                Some("/home/ubuntu"),
+                "vibex",
+                Some("/home/ubuntu"),
+                &["/home/ubuntu".to_string()],
+            ),
+            "/home/ubuntu/code/vibex"
+        );
+
+        assert_eq!(
+            suggest_target_workspace_root(
+                "/data/shared/vibex",
+                Some("/home/peatboy"),
+                "vibex",
+                Some("/home/ubuntu"),
+                &["/home/ubuntu".to_string(), "/data".to_string()],
+            ),
+            "/data/shared/vibex"
+        );
+
+        assert_eq!(
+            suggest_target_workspace_root(
+                "/opt/custom/vibex",
+                Some("/home/peatboy"),
+                "vibex",
+                Some("/home/ubuntu"),
+                &["/".to_string(), "/home/ubuntu".to_string()],
+            ),
+            "/home/ubuntu/vibex"
+        );
+    }
+
+    #[test]
+    fn expand_target_workspace_directory_expands_tilde_against_target_home() {
+        assert_eq!(
+            expand_target_workspace_directory("~/code/vibex", Some("/home/ubuntu")),
+            "/home/ubuntu/code/vibex"
+        );
+        assert_eq!(
+            expand_target_workspace_directory("~", Some("/home/ubuntu")),
+            "/home/ubuntu"
+        );
+        assert_eq!(
+            expand_target_workspace_directory("/home/ubuntu/vibex", Some("/home/ubuntu")),
+            "/home/ubuntu/vibex"
+        );
+    }
+
+    #[test]
+    fn format_clone_import_error_appends_path_and_guidance_for_legacy_create_failures() {
+        let err = vibex_core::VibexError::storage(
+            "session_clone_target_workspace_create_failed",
+            "Failed to create target workspace directory on target instance",
+        );
+        let formatted = format_clone_import_error(
+            &err.code,
+            &err.message,
+            "/home/peatboy/code/vibex",
+            Some("/home/ubuntu"),
+        );
+        assert!(formatted.contains("session_clone_target_workspace_create_failed"));
+        assert!(formatted.contains("/home/peatboy/code/vibex"));
+        assert!(formatted.contains("/home/ubuntu"));
     }
 }
