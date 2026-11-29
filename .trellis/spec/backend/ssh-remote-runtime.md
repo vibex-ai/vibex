@@ -513,11 +513,11 @@ VibexWorkbench::discard_ssh_provisioning_preparing(cx)      // failure/cancel, r
 // apps/desktop/src/ssh_connection/dev_artifact.rs
 pub const ARTIFACT_ENV: &str = "VIBEX_DEV_SERVER_ARTIFACT";
 pub const VERSION_ENV: &str = "VIBEX_DEV_SERVER_VERSION";
-from_environment(arch, fallback_version) -> Result<Option<LocalArtifact>, DevArtifactError>
-from_path(path, version, fallback_version, arch) -> Result<LocalArtifact, DevArtifactError>
+from_environment(os, arch, fallback_version) -> Result<Option<LocalArtifact>, DevArtifactError>
+from_path(path, version, fallback_version, os, arch) -> Result<LocalArtifact, DevArtifactError>
 
 // apps/desktop/src/app.rs
-development_server_artifact(arch) -> Result<Option<ResolvedServerArtifact>, String>
+development_server_artifact(os, arch) -> Result<Option<ResolvedServerArtifact>, String>
 release_server_artifact(runtime, artifact_os, arch, cache_dir, on_stage) -> Result<ResolvedServerArtifact, String>
 
 // apps/desktop/src/ssh_connection/upgrade.rs
@@ -544,6 +544,12 @@ validate_reinstall(current, target, channel) -> Result<(), String>
   `VIBEX_UPDATE_PUBLIC_KEY` compile `ALLOW_LOCAL_ARTIFACT_OVERRIDE` to `false`,
   so `from_environment` always answers `Ok(None)` and the signed manifest stays
   the sole authority.
+- `VIBEX_DEV_SERVER_ARTIFACT` accepts either a single tarball file or a
+  directory containing per-target tarballs (`vibex-server-<version>-<os>-<arch>.tar.gz`,
+  recognizing both `arm64` and `aarch64`, and `macos`/`darwin`). Target OS and
+  architecture are validated before upload (`ssh_dev_artifact_target_mismatch`),
+  preventing a Linux binary from ever being pushed onto a macOS host (or vice
+  versa) and failing only at launch with `cannot execute binary file`.
 - The artifact's size and SHA-256 are computed from the file, so the host
   verifies the same digest a release artifact carries. Nothing is signed,
   because the file never leaves the developer's machine.
@@ -563,10 +569,11 @@ validate_reinstall(current, target, channel) -> Result<(), String>
 | Condition | Behaviour |
 | --- | --- |
 | no variable set, debug or unsigned preview build | signed manifest, as before |
-| variable set, debug or unsigned preview build | installs local tarball after verifying digest |
+| variable set, debug or unsigned preview build | installs matching local tarball after verifying digest |
 | RC, Stable, or signed release build (`VIBEX_UPDATE_PUBLIC_KEY` embedded) | signed manifest; the override is compiled out |
 | file missing or unreadable | `ssh_dev_artifact_unreadable`, naming the variable |
 | file empty | `ssh_dev_artifact_empty` |
+| file or directory has no matching OS/arch tarball | `ssh_dev_artifact_target_mismatch`, before any upload |
 | version not a safe directory name | `ssh_dev_artifact_version_invalid`, before any upload |
 | development artifact equal to the installed version | replaced (reinstall) |
 | development artifact older than the installed version | `ssh_upgrade_incompatible` |
@@ -586,7 +593,8 @@ validate_reinstall(current, target, channel) -> Result<(), String>
 ### 6. Tests Required
 
 - `ssh_connection::dev_artifact::tests::*` — digest and size describe the bytes,
-  version precedence, a safe-name rejection, the variable names, and the
+  version precedence, a safe-name rejection, target OS/arch mismatch rejection,
+  directory-based target selection, the variable names, and the
   debug/unsigned-preview vs RC/Stable/signed policy matrix.
 - `ssh_connection::upgrade::tests::a_development_reinstall_accepts_the_installed_version_but_not_an_older_one`
   — equal installs, older does not, and the channel boundary still applies.

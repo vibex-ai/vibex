@@ -12162,10 +12162,11 @@ struct ResolvedServerArtifact {
 /// key, so without this they answer every provisioning attempt with
 /// `app_update_verification_key_unavailable`.
 fn development_server_artifact(
+    os: &str,
     arch: crate::ssh_connection::environment::RemoteArch,
 ) -> Result<Option<ResolvedServerArtifact>, String> {
     let local =
-        crate::ssh_connection::dev_artifact::from_environment(arch, env!("CARGO_PKG_VERSION"))
+        crate::ssh_connection::dev_artifact::from_environment(os, arch, env!("CARGO_PKG_VERSION"))
             .map_err(|error| error.to_string())?;
     Ok(local.map(|local| ResolvedServerArtifact {
         local,
@@ -18161,7 +18162,7 @@ impl VibexWorkbench {
             let environment = provisioner
                 .probe()
                 .map_err(|error| format!("{}: {}", error.code, error.message))?;
-            let resolved = match development_server_artifact(environment.arch)? {
+            let resolved = match development_server_artifact("linux", environment.arch)? {
                 Some(resolved) => resolved,
                 None => {
                     release_server_artifact(
@@ -18577,7 +18578,7 @@ impl VibexWorkbench {
             let environment = probe(&command, profile.remote_port, MIN_FREE_KB)
                 .map_err(|error| format!("{}: {}", error.code(), error.message()))?;
             let artifact_os = normalized_server_os(&environment.os);
-            let resolved = match development_server_artifact(environment.arch)? {
+            let resolved = match development_server_artifact(artifact_os, environment.arch)? {
                 Some(resolved) => resolved,
                 None => {
                     release_server_artifact(
@@ -19078,7 +19079,7 @@ impl VibexWorkbench {
             let environment = probe(&command, profile.remote_port, MIN_FREE_KB)
                 .map_err(|error| format!("{}: {}", error.code(), error.message()))?;
             let artifact_os = normalized_server_os(&environment.os);
-            let resolved = match development_server_artifact(environment.arch)? {
+            let resolved = match development_server_artifact(artifact_os, environment.arch)? {
                 Some(resolved) => resolved,
                 None => {
                     release_server_artifact(

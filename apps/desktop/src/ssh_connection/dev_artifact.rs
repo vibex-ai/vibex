@@ -24,15 +24,18 @@
 //! this override out: `from_environment` always answers `None` there, so a
 //! signed or official release desktop can only ever follow the signed manifest.
 
+use std::cmp::Ordering;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use semver::Version;
 use sha2::{Digest as _, Sha256};
 
-use super::artifact::LocalArtifact;
+use super::artifact::{LocalArtifact, normalized_server_os};
 use super::environment::RemoteArch;
 
-/// Path to a locally built `vibex-server` tarball.
+/// Path to a locally built `vibex-server` tarball, or a directory containing
+/// per-target tarballs (`vibex-server-<version>-<os>-<arch>.tar.gz`).
 pub const ARTIFACT_ENV: &str = "VIBEX_DEV_SERVER_ARTIFACT";
 /// Version to install this tarball as, when the file name does not carry one.
 pub const VERSION_ENV: &str = "VIBEX_DEV_SERVER_VERSION";
@@ -146,11 +149,13 @@ impl std::error::Error for DevArtifactError {}
 /// The artifact a debug or unsigned preview build should install, when one was
 /// requested.
 ///
-/// `fallback_version` is the desktop's own version, used when neither the
-/// environment nor the file name names one. RC, Stable, and signed builds
-/// carrying `VIBEX_UPDATE_PUBLIC_KEY` never read the override and always
-/// answer `Ok(None)`.
+/// `os` is the remote host's OS (`linux`, `macos`, or `Darwin`); `arch` is the
+/// remote CPU architecture. `fallback_version` is the desktop's own version,
+/// used when neither the environment nor the file name names one. RC, Stable,
+/// and signed builds carrying `VIBEX_UPDATE_PUBLIC_KEY` never read the override
+/// and always answer `Ok(None)`.
 pub fn from_environment(
+    os: &str,
     arch: RemoteArch,
     fallback_version: &str,
 ) -> Result<Option<LocalArtifact>, DevArtifactError> {
@@ -171,6 +176,7 @@ pub fn from_environment(
         environment_value(LEGACY_ARTIFACT_ENV),
         environment_value(LEGACY_VERSION_ENV),
         fallback_version,
+        os,
         arch,
     )
 }
@@ -186,16 +192,26 @@ fn resolve(
     legacy_artifact: Option<String>,
     legacy_version: Option<String>,
     fallback_version: &str,
+    os: &str,
     arch: RemoteArch,
 ) -> Result<Option<LocalArtifact>, DevArtifactError> {
     let Some(path) = artifact.or(legacy_artifact) else {
         return Ok(None);
     };
     let version = version.or(legacy_version);
-    from_path(Path::new(&path), version.as_deref(), fallback_version, arch).map(Some)
+    from_path(
+        Path::new(&path),
+        version.as_deref(),
+        fallback_version,
+        os,
+        arch,
+    )
+    .map(Some)
 }
 
-/// Builds a [`LocalArtifact`] from a file on disk, computing its digest.
+/// Builds a [`LocalArtifact`] from a tarball file or directory on disk,
+/// validating that the target OS and architecture match the remote host before
+/// computing its digest.
 ///
 /// Split from [`from_environment`] so the resolution rules are testable
 /// without touching the process environment.
@@ -203,8 +219,34 @@ pub fn from_path(
     path: &Path,
     version: Option<&str>,
     fallback_version: &str,
+    os: &str,
     arch: RemoteArch,
 ) -> Result<LocalArtifact, DevArtifactError> {
+    let target_os = normalized_server_os(os);
+    let metadata = fs::metadata(path).map_err(|error| {
+        DevArtifactError::new(
+            "ssh_dev_artifact_unreadable",
+            format!(
+                "{ARTIFACT_ENV} could not be read at {}: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    if metadata.is_dir() {
+        let selected = select_from_directory(path, version, target_os, arch)?;
+        return from_file(&selected, version, fallback_version, target_os, arch);
+    }
+    from_file(path, version, fallback_version, target_os, arch)
+}
+
+fn from_file(
+    path: &Path,
+    version: Option<&str>,
+    fallback_version: &str,
+    target_os: &'static str,
+    arch: RemoteArch,
+) -> Result<LocalArtifact, DevArtifactError> {
+    validate_file_target(path, target_os, arch)?;
     let bytes = fs::read(path).map_err(|error| {
         DevArtifactError::new(
             "ssh_dev_artifact_unreadable",
@@ -230,6 +272,135 @@ pub fn from_path(
     })
 }
 
+fn validate_file_target(
+    path: &Path,
+    target_os: &'static str,
+    target_arch: RemoteArch,
+) -> Result<(), DevArtifactError> {
+    let Some(parsed) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_file_name)
+    else {
+        return Ok(());
+    };
+    let os_mismatch = parsed.os.is_some_and(|file_os| file_os != target_os);
+    let arch_mismatch = parsed.arch != target_arch;
+    if !os_mismatch && !arch_mismatch {
+        return Ok(());
+    }
+    let found_target = match parsed.os {
+        Some(file_os) => format_target(file_os, parsed.arch),
+        None => parsed.arch.as_str().to_string(),
+    };
+    let expected_target = format_target(target_os, target_arch);
+    Err(DevArtifactError::new(
+        "ssh_dev_artifact_target_mismatch",
+        format!(
+            "{ARTIFACT_ENV} points to a {found_target} tarball ({}), but the remote host requires {expected_target}; provide a matching tarball or point {ARTIFACT_ENV} to a directory containing per-target tarballs",
+            path.display(),
+        ),
+    ))
+}
+
+fn select_from_directory(
+    dir: &Path,
+    explicit_version: Option<&str>,
+    target_os: &'static str,
+    target_arch: RemoteArch,
+) -> Result<PathBuf, DevArtifactError> {
+    let wanted_version = explicit_version
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let entries = fs::read_dir(dir).map_err(|error| {
+        DevArtifactError::new(
+            "ssh_dev_artifact_unreadable",
+            format!(
+                "{ARTIFACT_ENV} directory could not be read at {}: {error}",
+                dir.display()
+            ),
+        )
+    })?;
+    let mut candidates: Vec<(bool, ParsedFileName, String, PathBuf)> = Vec::new();
+    let mut found_names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(parsed) = parse_file_name(&name) else {
+            continue;
+        };
+        found_names.push(name.clone());
+        if parsed.arch != target_arch {
+            continue;
+        }
+        let exact_os = match parsed.os {
+            Some(file_os) if file_os == target_os => true,
+            None if target_os == "linux" => false,
+            _ => continue,
+        };
+        if let Some(wanted) = wanted_version
+            && parsed.version != wanted
+        {
+            continue;
+        }
+        candidates.push((exact_os, parsed, name, path));
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| compare_versions(&right.1.version, &left.1.version))
+            .then_with(|| right.2.cmp(&left.2))
+    });
+    if let Some((_, _, _, path)) = candidates.into_iter().next() {
+        return Ok(path);
+    }
+    found_names.sort();
+    let expected_target = format_target(target_os, target_arch);
+    let version_suffix = wanted_version
+        .map(|value| format!(" version {value}"))
+        .unwrap_or_default();
+    let found_summary = if found_names.is_empty() {
+        "no vibex-server tarballs found".to_string()
+    } else {
+        format!("found: {}", found_names.join(", "))
+    };
+    Err(DevArtifactError::new(
+        "ssh_dev_artifact_target_mismatch",
+        format!(
+            "{ARTIFACT_ENV} directory {} has no server tarball for {expected_target}{version_suffix} ({found_summary})",
+            dir.display(),
+        ),
+    ))
+}
+
+fn compare_versions(left: &str, right: &str) -> Ordering {
+    match (Version::parse(left), Version::parse(right)) {
+        (Ok(left), Ok(right)) => left.cmp(&right),
+        (Ok(_), Err(_)) => Ordering::Greater,
+        (Err(_), Ok(_)) => Ordering::Less,
+        (Err(_), Err(_)) => left.cmp(right),
+    }
+}
+
+fn format_target(os: &str, arch: RemoteArch) -> String {
+    let arch_name = match (os, arch) {
+        ("macos", RemoteArch::Aarch64) => "arm64",
+        (_, RemoteArch::Aarch64) => "aarch64",
+        (_, RemoteArch::X86_64) => "x86_64",
+    };
+    format!("{os}/{arch_name}")
+}
+
 /// Precedence: explicit override, then the file name, then the build version.
 ///
 /// The file name is the packaged shape (`vibex-server-<version>-linux-<arch>.tar.gz`
@@ -247,7 +418,8 @@ fn resolve_version(
         .or_else(|| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .and_then(version_from_file_name)
+                .and_then(parse_file_name)
+                .map(|parsed| parsed.version)
         })
         .unwrap_or_else(|| fallback_version.to_string());
     if !is_safe_version(&candidate) {
@@ -259,20 +431,57 @@ fn resolve_version(
     Ok(candidate)
 }
 
-/// `vibex-server-<version>-linux-<arch>.tar.gz` and
-/// `vibex-server-<version>-<arch>.tar.gz` both name their version in the
-/// middle; the release tarball and the WSL cache file are the two shapes.
-fn version_from_file_name(name: &str) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedFileName {
+    version: String,
+    os: Option<&'static str>,
+    arch: RemoteArch,
+}
+
+/// `vibex-server-<version>-<os>-<arch>.tar.gz` and
+/// `vibex-server-<version>-<arch>.tar.gz` both name their version and target in
+/// the file name; the release tarball and the WSL cache file are the two shapes.
+fn parse_file_name(name: &str) -> Option<ParsedFileName> {
     let rest = name.strip_prefix(TARBALL_PREFIX)?;
     let rest = rest
         .strip_suffix(".tar.gz")
         .or_else(|| rest.strip_suffix(".tgz"))?;
-    let (version, _) = rest.rsplit_once('-')?;
-    let version = version
-        .strip_suffix("-linux")
-        .or_else(|| version.strip_suffix("-macos"))
-        .unwrap_or(version);
-    Some(version.to_string())
+    let (before_arch, arch_token) = rest.rsplit_once('-')?;
+    let arch = parse_arch_token(arch_token)?;
+    let (version, os) =
+        if let Some(stripped) = strip_suffix_ignore_ascii_case(before_arch, "-linux") {
+            (stripped, Some("linux"))
+        } else if let Some(stripped) = strip_suffix_ignore_ascii_case(before_arch, "-macos")
+            .or_else(|| strip_suffix_ignore_ascii_case(before_arch, "-darwin"))
+        {
+            (stripped, Some("macos"))
+        } else {
+            (before_arch, None)
+        };
+    if version.is_empty() {
+        return None;
+    }
+    Some(ParsedFileName {
+        version: version.to_string(),
+        os,
+        arch,
+    })
+}
+
+fn parse_arch_token(token: &str) -> Option<RemoteArch> {
+    if token.eq_ignore_ascii_case("x86_64") || token.eq_ignore_ascii_case("amd64") {
+        Some(RemoteArch::X86_64)
+    } else if token.eq_ignore_ascii_case("aarch64") || token.eq_ignore_ascii_case("arm64") {
+        Some(RemoteArch::Aarch64)
+    } else {
+        None
+    }
+}
+
+fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    let prefix_len = value.len().checked_sub(suffix.len())?;
+    let (prefix, tail) = value.split_at_checked(prefix_len)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(prefix)
 }
 
 fn is_safe_version(value: &str) -> bool {
@@ -309,7 +518,7 @@ mod tests {
             b"tarball",
         );
 
-        let artifact = from_path(&path, None, "0.1.9", RemoteArch::X86_64).unwrap();
+        let artifact = from_path(&path, None, "0.1.9", "linux", RemoteArch::X86_64).unwrap();
 
         assert_eq!(artifact.path, path);
         assert_eq!(artifact.version, "0.1.9");
@@ -325,14 +534,40 @@ mod tests {
     #[test]
     fn the_version_comes_from_the_file_name_when_nothing_overrides_it() {
         let dir = tempfile::tempdir().unwrap();
-        for (name, expected) in [
-            ("vibex-server-0.2.0-linux-aarch64.tar.gz", "0.2.0"),
-            ("vibex-server-0.1.0-rc.8-linux-x86_64.tar.gz", "0.1.0-rc.8"),
-            ("vibex-server-0.1.0-rc.8-x86_64.tar.gz", "0.1.0-rc.8"),
-            ("vibex-server-0.1.9-macos-arm64.tar.gz", "0.1.9"),
+        for (name, os, arch, expected) in [
+            (
+                "vibex-server-0.2.0-linux-aarch64.tar.gz",
+                "linux",
+                RemoteArch::Aarch64,
+                "0.2.0",
+            ),
+            (
+                "vibex-server-0.1.0-rc.8-linux-x86_64.tar.gz",
+                "linux",
+                RemoteArch::X86_64,
+                "0.1.0-rc.8",
+            ),
+            (
+                "vibex-server-0.1.0-rc.8-x86_64.tar.gz",
+                "linux",
+                RemoteArch::X86_64,
+                "0.1.0-rc.8",
+            ),
+            (
+                "vibex-server-0.1.9-macos-arm64.tar.gz",
+                "macos",
+                RemoteArch::Aarch64,
+                "0.1.9",
+            ),
+            (
+                "vibex-server-0.1.10-macos-aarch64.tar.gz",
+                "Darwin",
+                RemoteArch::Aarch64,
+                "0.1.10",
+            ),
         ] {
             let path = write_artifact(dir.path(), name, b"tarball");
-            let artifact = from_path(&path, None, "9.9.9", RemoteArch::Aarch64).unwrap();
+            let artifact = from_path(&path, None, "9.9.9", os, arch).unwrap();
             assert_eq!(artifact.version, expected, "{name} should name {expected}");
         }
     }
@@ -346,7 +581,8 @@ mod tests {
             b"tarball",
         );
 
-        let artifact = from_path(&path, Some("0.2.0"), "0.1.9", RemoteArch::X86_64).unwrap();
+        let artifact =
+            from_path(&path, Some("0.2.0"), "0.1.9", "linux", RemoteArch::X86_64).unwrap();
 
         assert_eq!(artifact.version, "0.2.0");
     }
@@ -356,7 +592,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_artifact(dir.path(), "vibex-server.tar.gz", b"tarball");
 
-        let artifact = from_path(&path, None, "0.1.9", RemoteArch::X86_64).unwrap();
+        let artifact = from_path(&path, None, "0.1.9", "linux", RemoteArch::X86_64).unwrap();
 
         assert_eq!(artifact.version, "0.1.9");
     }
@@ -370,7 +606,14 @@ mod tests {
             b"tarball",
         );
 
-        let error = from_path(&path, Some("../escape"), "0.1.9", RemoteArch::X86_64).unwrap_err();
+        let error = from_path(
+            &path,
+            Some("../escape"),
+            "0.1.9",
+            "linux",
+            RemoteArch::X86_64,
+        )
+        .unwrap_err();
 
         assert_eq!(error.code, "ssh_dev_artifact_version_invalid");
     }
@@ -380,7 +623,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent.tar.gz");
 
-        let error = from_path(&path, None, "0.1.9", RemoteArch::X86_64).unwrap_err();
+        let error = from_path(&path, None, "0.1.9", "linux", RemoteArch::X86_64).unwrap_err();
 
         assert_eq!(error.code, "ssh_dev_artifact_unreadable");
         assert!(
@@ -395,9 +638,102 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_artifact(dir.path(), "vibex-server-0.1.9-linux-x86_64.tar.gz", b"");
 
-        let error = from_path(&path, None, "0.1.9", RemoteArch::X86_64).unwrap_err();
+        let error = from_path(&path, None, "0.1.9", "linux", RemoteArch::X86_64).unwrap_err();
 
         assert_eq!(error.code, "ssh_dev_artifact_empty");
+    }
+
+    #[test]
+    fn a_tarball_for_the_wrong_os_or_arch_is_refused_before_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let linux_x86 = write_artifact(
+            dir.path(),
+            "vibex-server-0.1.10-linux-x86_64.tar.gz",
+            b"tarball",
+        );
+
+        let mac_error =
+            from_path(&linux_x86, None, "0.1.10", "Darwin", RemoteArch::Aarch64).unwrap_err();
+        assert_eq!(mac_error.code, "ssh_dev_artifact_target_mismatch");
+        assert!(
+            mac_error.message.contains("linux/x86_64") && mac_error.message.contains("macos/arm64"),
+            "the mismatch error should name both the tarball and remote targets: {}",
+            mac_error.message
+        );
+
+        let arch_error =
+            from_path(&linux_x86, None, "0.1.10", "linux", RemoteArch::Aarch64).unwrap_err();
+        assert_eq!(arch_error.code, "ssh_dev_artifact_target_mismatch");
+        assert!(
+            arch_error.message.contains("linux/x86_64")
+                && arch_error.message.contains("linux/aarch64"),
+            "{}",
+            arch_error.message
+        );
+
+        let mac_arm = write_artifact(
+            dir.path(),
+            "vibex-server-0.1.10-macos-arm64.tar.gz",
+            b"tarball",
+        );
+        let linux_error =
+            from_path(&mac_arm, None, "0.1.10", "linux", RemoteArch::Aarch64).unwrap_err();
+        assert_eq!(linux_error.code, "ssh_dev_artifact_target_mismatch");
+        assert!(
+            linux_error.message.contains("macos/arm64")
+                && linux_error.message.contains("linux/aarch64"),
+            "{}",
+            linux_error.message
+        );
+    }
+
+    #[test]
+    fn a_directory_selects_the_matching_target_and_highest_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let linux_x86 = write_artifact(
+            dir.path(),
+            "vibex-server-0.1.10-linux-x86_64.tar.gz",
+            b"linux-new",
+        );
+        write_artifact(
+            dir.path(),
+            "vibex-server-0.1.9-linux-x86_64.tar.gz",
+            b"linux-old",
+        );
+        let mac_arm = write_artifact(
+            dir.path(),
+            "vibex-server-0.1.10-macos-arm64.tar.gz",
+            b"mac-arm",
+        );
+
+        let selected_linux =
+            from_path(dir.path(), None, "0.1.10", "linux", RemoteArch::X86_64).unwrap();
+        assert_eq!(selected_linux.path, linux_x86);
+        assert_eq!(selected_linux.version, "0.1.10");
+
+        let selected_mac =
+            from_path(dir.path(), None, "0.1.10", "Darwin", RemoteArch::Aarch64).unwrap();
+        assert_eq!(selected_mac.path, mac_arm);
+        assert_eq!(selected_mac.version, "0.1.10");
+
+        let selected_pinned = from_path(
+            dir.path(),
+            Some("0.1.9"),
+            "0.1.10",
+            "linux",
+            RemoteArch::X86_64,
+        )
+        .unwrap();
+        assert_eq!(selected_pinned.version, "0.1.9");
+
+        let missing =
+            from_path(dir.path(), None, "0.1.10", "macos", RemoteArch::X86_64).unwrap_err();
+        assert_eq!(missing.code, "ssh_dev_artifact_target_mismatch");
+        assert!(
+            missing.message.contains("macos/x86_64"),
+            "{}",
+            missing.message
+        );
     }
 
     #[test]
@@ -408,7 +744,8 @@ mod tests {
 
     #[test]
     fn no_variable_set_means_the_signed_manifest() {
-        let resolved = resolve(None, None, None, None, "0.1.9", RemoteArch::X86_64).unwrap();
+        let resolved =
+            resolve(None, None, None, None, "0.1.9", "linux", RemoteArch::X86_64).unwrap();
 
         assert!(
             resolved.is_none(),
@@ -431,6 +768,7 @@ mod tests {
             Some(path.display().to_string()),
             Some("0.1.0-rc.8".to_string()),
             "0.1.9",
+            "linux",
             RemoteArch::X86_64,
         )
         .unwrap()
@@ -457,6 +795,7 @@ mod tests {
             Some(legacy.display().to_string()),
             None,
             "0.1.9",
+            "linux",
             RemoteArch::X86_64,
         )
         .unwrap()

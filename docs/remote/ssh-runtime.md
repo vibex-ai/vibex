@@ -326,7 +326,7 @@ host exactly as a release artifact is.
 
 | Variable | Meaning |
 | --- | --- |
-| `VIBEX_DEV_SERVER_ARTIFACT` | Path to the tarball. Unset means "use the signed manifest", which is what RC, Stable, and signed release builds do. |
+| `VIBEX_DEV_SERVER_ARTIFACT` | Path to a single tarball, or a directory containing per-target tarballs (e.g. `target/dev-server-artifacts` with both `linux-x86_64` and `macos-arm64`). Target OS and architecture are validated before upload so a mismatched binary is never pushed to the host. Unset means "use the signed manifest", which is what RC, Stable, and signed release builds do. |
 | `VIBEX_DEV_SERVER_VERSION` | Version to install it as. Defaults to the version in the file name (`vibex-server-0.1.9-linux-x86_64.tar.gz` → `0.1.9`), then to this desktop's own version. |
 
 Notes:

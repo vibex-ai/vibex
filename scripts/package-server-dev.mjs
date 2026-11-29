@@ -93,7 +93,13 @@ if (!arch) fail(`unsupported target ${target ?? `${process.platform}/${process.a
 if (process.platform !== "linux" && process.platform !== "darwin") {
   fail("the headless runtime only builds for linux and macOS");
 }
-const system = process.platform === "darwin" ? "macos" : "linux";
+const system = target
+  ? target.includes("apple-darwin")
+    ? "macos"
+    : "linux"
+  : process.platform === "darwin"
+    ? "macos"
+    : "linux";
 
 const cargoArgs = [
   "build",
@@ -151,5 +157,7 @@ console.log(`  version ${version}  ${system}/${arch}  ${statSync(tarball).size} 
 console.log("");
 console.log("point the debug or preview desktop at it before launching:");
 console.log(`  export VIBEX_DEV_SERVER_ARTIFACT=${tarball}`);
+console.log("or point at the directory when connecting to multiple OS/arch hosts (e.g. Linux + macOS):");
+console.log(`  export VIBEX_DEV_SERVER_ARTIFACT=${OUTPUT}`);
 console.log("");
 console.log("this override works in debug and unsigned preview builds; RC, Stable, and signed release builds keep using the signed manifest.");
