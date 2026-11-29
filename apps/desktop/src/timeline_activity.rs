@@ -205,10 +205,6 @@ fn disclosure_chevron(progress: f32) -> Icon {
 /// `live_labels_animate` is the owner's frame-gate answer for this frame. It is
 /// passed in rather than read here because the gate belongs to the view that
 /// draws, and a row does not know which view that is.
-///
-/// `thumbnail` replaces the file-type mark when the row's read named a picture:
-/// the caller resolves the picture and builds the card, so a header never reads
-/// the workspace by itself.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn header(
     id: String,
@@ -217,7 +213,6 @@ pub(super) fn header(
     disclosure: Option<(bool, f32)>,
     highlighted_target: Option<AnyElement>,
     statistics: Option<AnyElement>,
-    thumbnail: Option<AnyElement>,
     live_labels_animate: bool,
     cx: &App,
 ) -> Button {
@@ -248,28 +243,23 @@ pub(super) fn header(
         .text_color(color)
         .group_hover(HOVER_GROUP, |style| style.text_color(hover_color))
         .when(activity.path().is_some(), |this| {
-            let mark = thumbnail.unwrap_or_else(|| {
-                let kind = vibex_desktop_model::file_icon_descriptor(
-                    activity.target(),
-                    vibex_core::FileEntryKind::File,
-                )
-                .kind;
-                div()
-                    .id("file-icon")
-                    .flex_none()
-                    .opacity(0.75)
-                    .group_hover(HOVER_GROUP, |style| style.opacity(1.0))
-                    .child(crate::assets::file_icon(kind, cx).size_3p5())
-                    .into_any_element()
-            });
-            // The chip keeps its plate behind either mark, so a picture and a
-            // file-type icon occupy the same slot and the target never shifts
-            // between rows.
+            let kind = vibex_desktop_model::file_icon_descriptor(
+                activity.target(),
+                vibex_core::FileEntryKind::File,
+            )
+            .kind;
             this.rounded(cx.theme().radius * 0.5)
                 .bg(cx.theme().muted.opacity(0.35))
                 .px_1p5()
                 .py_0p5()
-                .child(mark)
+                .child(
+                    div()
+                        .id("file-icon")
+                        .flex_none()
+                        .opacity(0.75)
+                        .group_hover(HOVER_GROUP, |style| style.opacity(1.0))
+                        .child(crate::assets::file_icon(kind, cx).size_3p5()),
+                )
         })
         .child(div().min_w_0().truncate().child(target));
     Button::new(id.clone())
@@ -342,6 +332,85 @@ pub(super) fn header(
                             .child(disclosure_chevron(progress).size_3()),
                     )
                 }),
+        )
+}
+
+/// Compact disclosure header for an image read (`Viewed 1 image ⌄`).
+///
+/// Shares the exact row height, typography, hover emphasis and disclosure
+/// chevron with [`header`], keeping the label quiet so the expanded image
+/// preview beneath it carries the visual weight.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn viewed_image_header(
+    id: String,
+    label: String,
+    accessibility_label: String,
+    running: bool,
+    open: bool,
+    progress: f32,
+    highlighted_target: Option<AnyElement>,
+    live_labels_animate: bool,
+    cx: &App,
+) -> Button {
+    let color = resting_color(cx);
+    let hover_color = cx.theme().foreground;
+    Button::new(id.clone())
+        .small()
+        .custom(ButtonCustomVariant::new(cx).foreground(color))
+        .compact()
+        .w_full()
+        .min_w_0()
+        .h(gpui::rems(ROW_HEIGHT_REM))
+        .px_0()
+        .justify_start()
+        .text_color(color)
+        .accessibility_label(status_label(accessibility_label, running, false))
+        .toggled(open)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .text_xs()
+                .font_normal()
+                .child(
+                    div()
+                        .id("action")
+                        .debug_selector(|| format!("activity-viewed-image-label:{id}"))
+                        .flex_none()
+                        .text_color(color)
+                        .group_hover(HOVER_GROUP, |style| style.text_color(hover_color))
+                        .child(activity_text(
+                            "action-shimmer",
+                            &label,
+                            running,
+                            live_labels_animate,
+                        )),
+                )
+                .when_some(highlighted_target, |this, target| {
+                    this.child(
+                        div()
+                            .id("target")
+                            .debug_selector(|| format!("activity-target:{id}"))
+                            .min_w_0()
+                            .truncate()
+                            .text_color(color)
+                            .group_hover(HOVER_GROUP, |style| style.text_color(hover_color))
+                            .child(target),
+                    )
+                })
+                .child(
+                    div()
+                        .id("disclosure")
+                        .debug_selector(|| format!("activity-disclosure:{id}"))
+                        .flex_none()
+                        .text_color(color)
+                        .opacity(if open { 1.0 } else { 0.7 })
+                        .group_hover(HOVER_GROUP, |style| {
+                            style.text_color(hover_color).opacity(1.0)
+                        })
+                        .child(disclosure_chevron(progress).size_3()),
+                ),
         )
 }
 
@@ -449,7 +518,23 @@ pub(super) fn row(
     detail: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
+    row_with_detail_rail(id, icon, failed, continues, None, header, detail, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn row_with_detail_rail(
+    id: &str,
+    icon: ProcessActivityIcon,
+    failed: bool,
+    continues: Option<bool>,
+    detail_rail_progress: Option<f32>,
+    header: AnyElement,
+    detail: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
     let icon_top = (ROW_HEIGHT_REM - ICON_SIZE_REM) * 0.5;
+    let detail_rail = detail_rail_progress
+        .filter(|progress| *progress > 0.0 && detail.is_some() && continues != Some(true));
     let rail = div()
         .relative()
         .w_7()
@@ -468,6 +553,14 @@ pub(super) fn row(
                     .debug_selector(|| format!("activity-rail-after:{id}"))
                     .top(gpui::rems(icon_top + ICON_SIZE_REM + RAIL_ICON_GAP_REM))
                     .bottom_0(),
+            )
+        })
+        .when_some(detail_rail, |this, progress| {
+            this.child(
+                rail_line(cx)
+                    .debug_selector(|| format!("activity-rail-detail:{id}"))
+                    .top(gpui::rems(ROW_HEIGHT_REM))
+                    .bottom(gpui::rems(0.5 * progress.clamp(0.0, 1.0))),
             )
         })
         .child(

@@ -432,7 +432,7 @@ fn thumbnail_size(
 /// about to hand to the renderer. Formats whose size lives in the payload
 /// (an SVG without a viewBox) and unreadable files return `None`, and the
 /// thumbnail falls back to its default shape.
-fn intrinsic_image_size(path: &Path) -> Option<(u32, u32)> {
+pub(super) fn intrinsic_image_size(path: &Path) -> Option<(u32, u32)> {
     use image::ImageDecoder as _;
 
     let mut decoder = image::ImageReader::open(path)

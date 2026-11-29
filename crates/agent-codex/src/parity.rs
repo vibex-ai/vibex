@@ -167,6 +167,24 @@ pub fn map_wire_item(item: &serde_json::Value) -> Vec<ProviderEvent> {
                 raw_extension: None,
             },
         ))],
+        Some("imageView") => {
+            let path = text("path");
+            if path.is_empty() {
+                Vec::new()
+            } else {
+                vec![ProviderEvent::agent(TimelinePayload::FileOperation(
+                    FileOperationPayload {
+                        operation: FileOperationKind::Read,
+                        summary: format!("Read {path}"),
+                        path,
+                        old_text: None,
+                        new_text: None,
+                        patch: None,
+                        raw_extension: None,
+                    },
+                ))]
+            }
+        }
         Some("error") => vec![ProviderEvent::provider(TimelinePayload::Error(
             TimelineErrorPayload {
                 code: "codex_item_error".to_string(),
@@ -263,5 +281,36 @@ fn truncate_summary(value: String) -> Option<String> {
         Some(format!("{}...(truncated)", &value[..4_000]))
     } else {
         Some(value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn image_view_wire_item_maps_to_file_read_operation() {
+        let events = map_wire_item(&json!({
+            "type": "imageView",
+            "id": "img-1",
+            "path": "/work/shots/preview.png"
+        }));
+        assert_eq!(events.len(), 1);
+        match &events[0].payload {
+            TimelinePayload::FileOperation(operation) => {
+                assert_eq!(operation.operation, FileOperationKind::Read);
+                assert_eq!(operation.path, "/work/shots/preview.png");
+                assert_eq!(operation.summary, "Read /work/shots/preview.png");
+            }
+            other => panic!("expected FileOperation, got {other:?}"),
+        }
+
+        let empty = map_wire_item(&json!({
+            "type": "imageView",
+            "id": "img-2",
+            "path": ""
+        }));
+        assert!(empty.is_empty());
     }
 }

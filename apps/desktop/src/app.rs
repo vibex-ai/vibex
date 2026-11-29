@@ -7185,6 +7185,7 @@ pub struct SessionView {
     timeline_reasoning_summaries: BTreeMap<String, (i64, TimelineReasoningSummarySnapshot)>,
     timeline_tool_card_projections: BTreeMap<String, (i64, Rc<ToolCardProjection>)>,
     timeline_activity_projections: BTreeMap<String, (i64, CachedActivityProjection)>,
+    timeline_image_dimensions: HashMap<PathBuf, Option<(u32, u32)>>,
     timeline_file_diff_previews: BTreeMap<String, (i64, Rc<AgentFileDiffPreview>)>,
     timeline_file_diff_scrolls: BTreeMap<String, gpui::ScrollHandle>,
     timeline_turn_file_changes: BTreeMap<String, (i64, Rc<TurnFileChangesSummary>)>,
@@ -7392,6 +7393,7 @@ impl SessionView {
             timeline_reasoning_summaries: BTreeMap::new(),
             timeline_tool_card_projections: BTreeMap::new(),
             timeline_activity_projections: BTreeMap::new(),
+            timeline_image_dimensions: HashMap::new(),
             timeline_file_diff_previews: BTreeMap::new(),
             timeline_file_diff_scrolls: BTreeMap::new(),
             timeline_turn_file_changes: BTreeMap::new(),
@@ -7549,6 +7551,7 @@ impl SessionView {
         self.timeline_reasoning_summaries.clear();
         self.timeline_tool_card_projections.clear();
         self.timeline_activity_projections.clear();
+        self.timeline_image_dimensions.clear();
         self.timeline_file_diff_previews.clear();
         self.timeline_file_diff_scrolls.clear();
         self.timeline_turn_file_changes.clear();
@@ -36842,6 +36845,7 @@ impl VibexWorkbench {
         self.timeline_reasoning_summaries.clear();
         self.timeline_tool_card_projections.clear();
         self.timeline_activity_projections.clear();
+        self.timeline_image_dimensions.clear();
         self.timeline_file_diff_previews.clear();
         self.timeline_file_diff_scrolls.clear();
         self.timeline_turn_file_changes.clear();
@@ -76203,11 +76207,15 @@ impl VibexWorkbench {
                     );
             }
             TimelineRowKind::FileOperation => {
+                let viewed_image_activity = timeline_activity::project(&row, payload.as_ref());
+                let viewed_image_path =
+                    self.timeline_viewed_image_path(&row, &viewed_image_activity);
+                let is_viewed_image = viewed_image_path.is_some();
                 let open = self
                     .timeline_command_expansion
                     .get(&row.id)
                     .copied()
-                    .unwrap_or(false);
+                    .unwrap_or(is_viewed_image);
                 let file_path = payload.as_ref().and_then(|payload| match payload {
                     TimelinePayload::FileOperation(operation) => Some(operation.path.clone()),
                     _ => None,
@@ -76226,6 +76234,8 @@ impl VibexWorkbench {
                             if operation.canonical_patch().is_some()
                     )
                 });
+                let preview_label = viewed_image_activity.target().to_string();
+                let preview_entity = entity.clone();
                 let toggle_entity = entity.clone();
                 let toggle_row_id = row.id.clone();
                 let toggle_turn_id = row.turn_id.clone();
@@ -76233,7 +76243,32 @@ impl VibexWorkbench {
                 let reveal_entity = entity.clone();
                 let reveal_path = open_path.clone();
                 menu = menu
-                    .when_some(open_path.clone(), |menu, path| {
+                    .when_some(viewed_image_path, |menu, image_path| {
+                        let label = if preview_label.trim().is_empty() {
+                            image_path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| image_path.display().to_string())
+                        } else {
+                            preview_label.clone()
+                        };
+                        menu.item(
+                            PopupMenuItem::new(locale::text(
+                                "Preview image",
+                                "预览图片",
+                                "預覽圖片",
+                            ))
+                            .icon(IconName::Eye)
+                            .on_click(move |_, window, cx| {
+                                let path = image_path.clone();
+                                let label = label.clone();
+                                let _ = preview_entity.update(cx, |this, cx| {
+                                    this.open_session_image_preview(path, label, window, cx);
+                                });
+                            }),
+                        )
+                    })
+                    .when_some(open_path.filter(|_| !is_viewed_image), |menu, path| {
                         let open_path = path.clone();
                         menu.item(
                             PopupMenuItem::new(locale::text(
@@ -76280,14 +76315,19 @@ impl VibexWorkbench {
                             ActivityCopyMode::Diff,
                         ))
                     })
-                    .when(has_details, |menu| {
-                        menu.separator().item(
-                            PopupMenuItem::new(if open {
+                    .when(has_details || is_viewed_image, |menu| {
+                        let toggle_label = match (is_viewed_image, open) {
+                            (true, true) => locale::text("Hide Image", "隐藏图片", "隱藏圖片"),
+                            (true, false) => locale::text("Show Image", "显示图片", "顯示圖片"),
+                            (false, true) => {
                                 locale::text("Hide Details", "隐藏详情", "隱藏詳細資料")
-                            } else {
+                            }
+                            (false, false) => {
                                 locale::text("Show Details", "显示详情", "顯示詳細資料")
-                            })
-                            .on_click({
+                            }
+                        };
+                        menu.separator()
+                            .item(PopupMenuItem::new(toggle_label).on_click({
                                 let toggle_entity = toggle_entity.clone();
                                 let row_id = toggle_row_id.clone();
                                 let turn_id = toggle_turn_id.clone();
@@ -76303,60 +76343,153 @@ impl VibexWorkbench {
                                         cx.notify();
                                     });
                                 }
-                            }),
-                        )
+                            }))
                     });
             }
             TimelineRowKind::ToolCall
             | TimelineRowKind::WebSearch
             | TimelineRowKind::Collaboration => {
-                let open = self
-                    .timeline_command_expansion
-                    .get(&row.id)
-                    .copied()
-                    .unwrap_or(false);
-                let toggle_entity = entity.clone();
-                let toggle_row_id = row.id.clone();
-                let toggle_turn_id = row.turn_id.clone();
-                menu = menu
-                    .when(has_input, |menu| {
-                        menu.item(Self::activity_copy_item(
-                            entity.clone(),
-                            &row.id,
-                            locale::text("Copy Input", "复制输入", "複製輸入"),
-                            ActivityCopyMode::Input,
-                        ))
-                    })
-                    .when(has_output, |menu| {
-                        menu.item(Self::activity_copy_item(
-                            entity.clone(),
-                            &row.id,
-                            locale::text("Copy Output", "复制输出", "複製輸出"),
-                            ActivityCopyMode::Output,
-                        ))
-                    })
-                    .item(Self::activity_copy_item(
-                        entity.clone(),
-                        &row.id,
-                        locale::text("Copy Details", "复制详情", "複製詳細資料"),
-                        ActivityCopyMode::Details,
-                    ))
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(if open {
-                            locale::text("Hide Details", "隐藏详情", "隱藏詳細資料")
-                        } else {
-                            locale::text("Show Details", "显示详情", "顯示詳細資料")
-                        })
-                        .on_click(move |_, _, cx| {
-                            let row_id = toggle_row_id.clone();
-                            let turn_id = toggle_turn_id.clone();
-                            let _ = toggle_entity.update(cx, |this, cx| {
-                                this.set_timeline_disclosure(row_id, turn_id.as_deref(), !open);
-                                cx.notify();
-                            });
-                        }),
+                let viewed_image_activity = (row.kind == TimelineRowKind::ToolCall)
+                    .then(|| timeline_activity::project(&row, payload.as_ref()));
+                let viewed_image_path = viewed_image_activity
+                    .as_ref()
+                    .and_then(|activity| self.timeline_viewed_image_path(&row, activity));
+                if let Some(image_path) = viewed_image_path {
+                    let open = self
+                        .timeline_command_expansion
+                        .get(&row.id)
+                        .copied()
+                        .unwrap_or(true);
+                    let workspace_root = self
+                        .view_session()
+                        .map(|session| session.workspace_root.clone())
+                        .unwrap_or_default();
+                    let reveal_path = agent_file_operation_preview_path(
+                        &image_path.to_string_lossy(),
+                        Some(workspace_root.as_str()),
                     );
+                    let preview_label = viewed_image_activity
+                        .as_ref()
+                        .map(|activity| activity.target().trim().to_string())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or_else(|| {
+                            image_path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| image_path.display().to_string())
+                        });
+                    let copy_path = image_path.to_string_lossy().into_owned();
+                    let preview_entity = entity.clone();
+                    let reveal_entity = entity.clone();
+                    let toggle_entity = entity.clone();
+                    let toggle_row_id = row.id.clone();
+                    let toggle_turn_id = row.turn_id.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new(locale::text(
+                                "Preview image",
+                                "预览图片",
+                                "預覽圖片",
+                            ))
+                            .icon(IconName::Eye)
+                            .on_click(move |_, window, cx| {
+                                let path = image_path.clone();
+                                let label = preview_label.clone();
+                                let _ = preview_entity.update(cx, |this, cx| {
+                                    this.open_session_image_preview(path, label, window, cx);
+                                });
+                            }),
+                        )
+                        .when_some(reveal_path, |menu, path| {
+                            let reveal_path = path.clone();
+                            menu.item(
+                                PopupMenuItem::new(locale::text(
+                                    "Reveal in Files",
+                                    "在文件树中显示",
+                                    "在檔案樹中顯示",
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    let path = reveal_path.clone();
+                                    let _ = reveal_entity.update(cx, |this, cx| {
+                                        this.reveal_session_image_in_files(&path, window, cx);
+                                    });
+                                }),
+                            )
+                        })
+                        .item(
+                            PopupMenuItem::new(locale::text("Copy Path", "复制路径", "複製路徑"))
+                                .icon(IconName::Copy)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_path.clone(),
+                                    ));
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(if open {
+                                locale::text("Hide Image", "隐藏图片", "隱藏圖片")
+                            } else {
+                                locale::text("Show Image", "显示图片", "顯示圖片")
+                            })
+                            .on_click(move |_, _, cx| {
+                                let row_id = toggle_row_id.clone();
+                                let turn_id = toggle_turn_id.clone();
+                                let _ = toggle_entity.update(cx, |this, cx| {
+                                    this.set_timeline_disclosure(row_id, turn_id.as_deref(), !open);
+                                    cx.notify();
+                                });
+                            }),
+                        );
+                } else {
+                    let open = self
+                        .timeline_command_expansion
+                        .get(&row.id)
+                        .copied()
+                        .unwrap_or(false);
+                    let toggle_entity = entity.clone();
+                    let toggle_row_id = row.id.clone();
+                    let toggle_turn_id = row.turn_id.clone();
+                    menu = menu
+                        .when(has_input, |menu| {
+                            menu.item(Self::activity_copy_item(
+                                entity.clone(),
+                                &row.id,
+                                locale::text("Copy Input", "复制输入", "複製輸入"),
+                                ActivityCopyMode::Input,
+                            ))
+                        })
+                        .when(has_output, |menu| {
+                            menu.item(Self::activity_copy_item(
+                                entity.clone(),
+                                &row.id,
+                                locale::text("Copy Output", "复制输出", "複製輸出"),
+                                ActivityCopyMode::Output,
+                            ))
+                        })
+                        .item(Self::activity_copy_item(
+                            entity.clone(),
+                            &row.id,
+                            locale::text("Copy Details", "复制详情", "複製詳細資料"),
+                            ActivityCopyMode::Details,
+                        ))
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(if open {
+                                locale::text("Hide Details", "隐藏详情", "隱藏詳細資料")
+                            } else {
+                                locale::text("Show Details", "显示详情", "顯示詳細資料")
+                            })
+                            .on_click(move |_, _, cx| {
+                                let row_id = toggle_row_id.clone();
+                                let turn_id = toggle_turn_id.clone();
+                                let _ = toggle_entity.update(cx, |this, cx| {
+                                    this.set_timeline_disclosure(row_id, turn_id.as_deref(), !open);
+                                    cx.notify();
+                                });
+                            }),
+                        );
+                }
             }
             TimelineRowKind::Error => {
                 menu = menu
@@ -77093,6 +77226,29 @@ impl VibexWorkbench {
         // the row body they belong to.
         let detail_chars_per_line = chars_per_line.saturating_sub(8).max(24);
         let payload = self.timeline_row_latest_item(row).map(|item| &item.payload);
+        if matches!(
+            row.kind,
+            TimelineRowKind::FileOperation | TimelineRowKind::ToolCall
+        ) && let Some(image_path) = self.timeline_viewed_image_path_for_row(row, payload)
+        {
+            let expanded = self
+                .timeline_command_expansion
+                .get(&row.id)
+                .copied()
+                .unwrap_or(true);
+            return if expanded {
+                let available_width =
+                    (self.estimated_timeline_content_width() - 2.0 * rem_size).max(0.0);
+                activity_row_height
+                    + timeline_image::estimated_preview_body_height(
+                        self.cached_timeline_image_intrinsic_size(&image_path),
+                        available_width,
+                        rem_size,
+                    )
+            } else {
+                activity_row_height
+            };
+        }
         match row.kind {
             TimelineRowKind::UserMessage => {
                 let lines = estimated_wrapped_lines(&row.body, bubble_chars_per_line) as f32;
@@ -79422,6 +79578,28 @@ impl VibexWorkbench {
             .cloned()
     }
 
+    fn timeline_group_row_expanded(&mut self, row: &TimelineRow) -> bool {
+        if matches!(
+            row.kind,
+            TimelineRowKind::FileOperation | TimelineRowKind::ToolCall
+        ) {
+            let activity = self.activity_projection_cached(row);
+            if self.timeline_viewed_image_path(row, &activity).is_some() {
+                return self
+                    .timeline_command_expansion
+                    .get(&row.id)
+                    .copied()
+                    .unwrap_or(true);
+            }
+        }
+        self.ui_state.session.enhanced_command_execution_display
+            && self
+                .timeline_command_expansion
+                .get(&row.id)
+                .copied()
+                .unwrap_or(false)
+    }
+
     /// The height one row of an expanded group is placed at this frame.
     ///
     /// A measurement beats the estimator, and the estimate stands until the row
@@ -79430,12 +79608,7 @@ impl VibexWorkbench {
     /// reserves the total, so following a dip would pull every row below it up
     /// and the outer list with them.
     fn timeline_group_row_height(&mut self, row: &TimelineRow, width: Option<f32>) -> f32 {
-        let expanded = self.ui_state.session.enhanced_command_execution_display
-            && self
-                .timeline_command_expansion
-                .get(&row.id)
-                .copied()
-                .unwrap_or(false);
+        let expanded = self.timeline_group_row_expanded(row);
         if let Some(current) = self.timeline_group_row_heights.get(&row.id)
             && current.last_sequence == row.last_sequence
             && current.expanded == expanded
@@ -79481,7 +79654,6 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let width = self.timeline_layout_width;
-        let enhanced = self.ui_state.session.enhanced_command_execution_display;
         let mut changed = false;
         for (index, measured) in measurements {
             let Some(row) = rows.get(*index) else {
@@ -79491,12 +79663,7 @@ impl VibexWorkbench {
                 continue;
             }
             let measured = measured.ceil().max(1.0);
-            let expanded = enhanced
-                && self
-                    .timeline_command_expansion
-                    .get(&row.id)
-                    .copied()
-                    .unwrap_or(false);
+            let expanded = self.timeline_group_row_expanded(row);
             let current = self.timeline_group_row_heights.get(&row.id).copied();
             let height = match current {
                 Some(current) if row.streaming => current.height.max(measured),
@@ -79519,29 +79686,38 @@ impl VibexWorkbench {
         }
     }
 
-    /// The picture a read activity points at, drawn as its row's mark.
-    ///
-    /// Resolving here keeps the workspace root in the one place that already
-    /// knows it, and lets the card's click open the same full-window preview a
-    /// transcript image uses. Every other read row — a text file, a path
-    /// outside the workspace, a write or an edit — gets `None` and keeps its
-    /// file-type mark.
-    fn timeline_read_image_thumbnail(
+    /// Cached header dimensions for a timeline viewed image, read once per path.
+    fn timeline_image_intrinsic_size(&mut self, path: &Path) -> Option<(u32, u32)> {
+        if let Some(size) = self.timeline_image_dimensions.get(path) {
+            return *size;
+        }
+        let size = session_images::intrinsic_image_size(path);
+        if self.timeline_image_dimensions.len() >= 256 {
+            self.timeline_image_dimensions.clear();
+        }
+        self.timeline_image_dimensions
+            .insert(path.to_path_buf(), size);
+        size
+    }
+
+    fn cached_timeline_image_intrinsic_size(&self, path: &Path) -> Option<(u32, u32)> {
+        self.timeline_image_dimensions.get(path).copied().flatten()
+    }
+
+    /// The local picture an image-read activity points at, if any.
+    fn timeline_viewed_image_path(
         &self,
         row: &TimelineRow,
         activity: &timeline_activity::Activity,
-        entity: WeakEntity<Self>,
-        cx: &App,
-    ) -> Option<AnyElement> {
-        let workspace_root = self.view_session()?.workspace_root.clone();
-        let path = timeline_image::image_read_path(activity, Some(workspace_root.as_str()))?;
-        Some(timeline_image::thumbnail(
-            &row.id,
-            &path,
-            activity.target(),
-            entity,
-            cx,
-        ))
+    ) -> Option<PathBuf> {
+        if row.failed {
+            return None;
+        }
+        let payload = self.timeline_row_latest_item(row).map(|item| &item.payload);
+        let workspace_root = self
+            .view_session()
+            .map(|session| session.workspace_root.as_str());
+        timeline_image::image_read_path_for_payload(activity, payload, workspace_root)
     }
 
     fn render_process_activity_line(
@@ -79554,6 +79730,131 @@ impl VibexWorkbench {
         self.render_process_activity_entry(row, None, turn_live, window, cx)
     }
 
+    fn timeline_viewed_image_path_for_row(
+        &self,
+        row: &TimelineRow,
+        payload: Option<&TimelinePayload>,
+    ) -> Option<PathBuf> {
+        if row.failed {
+            return None;
+        }
+        let locale = locale::current_locale();
+        let workspace_root = self
+            .view_session()
+            .map(|session| session.workspace_root.as_str());
+        if let Some((sequence, cached)) = self.timeline_activity_projections.get(&row.id)
+            && *sequence == row.last_sequence
+            && cached.locale == locale
+        {
+            return timeline_image::image_read_path_for_payload(
+                &cached.activity,
+                payload,
+                workspace_root,
+            );
+        }
+        let activity = timeline_activity::project(row, payload);
+        timeline_image::image_read_path_for_payload(&activity, payload, workspace_root)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_viewed_image_activity_entry(
+        &mut self,
+        row: &TimelineRow,
+        activity: &timeline_activity::Activity,
+        image_path: &Path,
+        continues: Option<bool>,
+        turn_live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self
+            .timeline_command_expansion
+            .get(&row.id)
+            .copied()
+            .unwrap_or(true);
+        let progress = self.timeline_disclosure_progress(&row.id, expanded, window, cx);
+        let running = timeline_activity::is_running(row, turn_live);
+        let label = timeline_image::viewed_image_label(1, running);
+        let target_name = timeline_activity::target(activity);
+        let accessibility_label = if target_name.trim().is_empty() {
+            label.clone()
+        } else {
+            format!("{label} ({target_name})")
+        };
+        let highlighted_target = self
+            .session_search_highlight_for_rows(std::slice::from_ref(row))
+            .map(|highlight| {
+                session_search_highlighted_text(
+                    target_name.to_string(),
+                    &highlight.query,
+                    session_search_keyword_highlight(highlight.active, cx),
+                )
+                .into_any_element()
+            });
+        let toggle_id = row.id.clone();
+        let turn_id = row.turn_id.clone();
+        let header = timeline_activity::viewed_image_header(
+            format!("activity:{}", row.id),
+            label,
+            accessibility_label,
+            running,
+            expanded,
+            progress,
+            highlighted_target,
+            self.live_label_frame_gate.animating(),
+            cx,
+        )
+        .tab_stop(true)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), !expanded);
+            cx.notify();
+        }));
+        let detail = if progress > 0.0 {
+            let rem_size = f32::from(window.rem_size());
+            let available_width =
+                (self.estimated_timeline_content_width() - 2.0 * rem_size).max(0.0);
+            let intrinsic_size = self.timeline_image_intrinsic_size(image_path);
+            let workspace_root = self
+                .view_session()
+                .map(|session| session.workspace_root.as_str());
+            let reveal_path =
+                agent_file_operation_preview_path(&image_path.to_string_lossy(), workspace_root);
+            let card = timeline_image::preview_card(
+                &row.id,
+                image_path,
+                target_name,
+                intrinsic_size,
+                available_width,
+                rem_size,
+                reveal_path,
+                cx.weak_entity(),
+                cx,
+            );
+            Some(timeline_disclosure_body(
+                format!("activity-detail:{}", row.id),
+                progress,
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pb_2()
+                    .child(card)
+                    .into_any_element(),
+            ))
+        } else {
+            None
+        };
+        timeline_activity::row_with_detail_rail(
+            &row.id,
+            ProcessActivityIcon::Image,
+            false,
+            continues,
+            detail.is_some().then_some(progress),
+            header.into_any_element(),
+            detail,
+            cx,
+        )
+    }
+
     fn render_process_activity_entry(
         &mut self,
         row: &TimelineRow,
@@ -79563,6 +79864,17 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let projection = self.tool_card_projection_cached(row);
+        if let Some(image_path) = self.timeline_viewed_image_path(row, &projection.activity) {
+            return self.render_viewed_image_activity_entry(
+                row,
+                &projection.activity,
+                &image_path,
+                continues,
+                turn_live,
+                window,
+                cx,
+            );
+        }
         if projection.file_operation.is_some() {
             return self.render_file_operation_entry(row, continues, turn_live, window, cx);
         }
@@ -79592,8 +79904,6 @@ impl VibexWorkbench {
             &self.active_timeline().items,
             cx,
         );
-        let thumbnail =
-            self.timeline_read_image_thumbnail(row, &projection.activity, cx.weak_entity(), cx);
         let header = timeline_activity::header(
             format!("activity:{}", row.id),
             &projection.activity,
@@ -79601,7 +79911,6 @@ impl VibexWorkbench {
             has_details.then_some((expanded, progress)),
             target,
             duration,
-            thumbnail,
             self.live_label_frame_gate.animating(),
             cx,
         )
@@ -79837,6 +80146,17 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let projection = self.tool_card_projection_cached(row);
+        if let Some(image_path) = self.timeline_viewed_image_path(row, &projection.activity) {
+            return self.render_viewed_image_activity_entry(
+                row,
+                &projection.activity,
+                &image_path,
+                continues,
+                turn_live,
+                window,
+                cx,
+            );
+        }
         let Some(operation) = self
             .timeline_row_latest_item(row)
             .and_then(|item| match &item.payload {
@@ -79893,8 +80213,6 @@ impl VibexWorkbench {
                 )
                 .into_any_element()
             });
-        let thumbnail =
-            self.timeline_read_image_thumbnail(row, &projection.activity, cx.weak_entity(), cx);
         let header = timeline_activity::header(
             format!("file-card-header:{}", row.id),
             &projection.activity,
@@ -79902,7 +80220,6 @@ impl VibexWorkbench {
             Some((expanded, progress)),
             target,
             statistics,
-            thumbnail,
             self.live_label_frame_gate.animating(),
             cx,
         )
