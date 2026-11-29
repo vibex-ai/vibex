@@ -282,6 +282,7 @@ const CODEX_STREAM_RECONNECTING_CODE: &str = "codex_stream_reconnecting";
 const CODEX_STREAM_RECONNECT_EXHAUSTED_CODE: &str = "codex_stream_reconnect_exhausted";
 const CODEX_HTTP_STATUS_ERROR_CODE: &str = "codex_http_status_error";
 const CODEX_UNATTRIBUTED_ERROR_CODE: &str = "codex_unattributed_agent_error";
+const ANTIGRAVITY_EXECUTION_ERROR_CODE: &str = "antigravity_agent_execution_error";
 const CODEX_RECONNECT_PROGRESS_PREFIX: &str = "Reconnecting... ";
 const ACP_RETRY_EXHAUSTED_ERROR_CODE: &str = "acp_retry_exhausted";
 const ACP_SESSION_FAILURE_ERROR_CODE: &str = "acp_session_failure";
@@ -1509,6 +1510,21 @@ enum TurnSink {
     Buffer(Vec<AcpEvent>),
 }
 
+/// An Antigravity `agent_message_chunk` that matches a terminal error emitted
+/// by `agy_acp_server`'s prompt exception handlers.
+///
+/// Staged rather than emitted immediately: if the adapter settles the turn
+/// with `end_turn` and no further model progress arrives, the chunk becomes a
+/// `Provider` turn failure so the session enters `Error` and auto-continue can
+/// resume it. If more model output, thinking, or a new tool call arrives
+/// afterward, the chunk was ordinary prose and is flushed as an `AssistantDelta`.
+struct PendingAntigravityErrorChunk {
+    text: String,
+    phase: Option<AgentMessagePhase>,
+    message_id: Option<String>,
+    error: VibexError,
+}
+
 struct ActiveTurn {
     sink: TurnSink,
     history_replay: bool,
@@ -1522,6 +1538,7 @@ struct ActiveTurn {
     chunk_index: u32,
     codex_reconnect: Option<CodexReconnectState>,
     codex_terminal_error: Option<VibexError>,
+    antigravity_terminal_error: Option<PendingAntigravityErrorChunk>,
     provider_terminal_error: Option<VibexError>,
     opencode_stream_error_count: u8,
     opencode_stream_error_epoch: u64,
@@ -2395,6 +2412,106 @@ fn codex_unattributed_advisory(text: &str) -> Option<(SystemNoticeLevel, String)
     .iter()
     .any(|prefix| trimmed.starts_with(prefix))
     .then(|| (SystemNoticeLevel::Info, bounded_session_content(trimmed)))
+}
+
+/// Antigravity (`agy_acp_server`) catches SDK execution, connection,
+/// validation, quota, MCP-load, browser-launch, and websocket errors inside
+/// `session/prompt`, forwards the rendered failure as an unattributed
+/// `agent_message_chunk`, and still answers `PromptResponse` with `end_turn`.
+///
+/// Recognize those error envelopes so the runtime surfaces them as `Provider`
+/// turn failures rather than promoting them into completed final Agent replies
+/// (which hides the error state and suppresses auto-continue).
+fn antigravity_terminal_error_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("Agent execution error:")
+        || trimmed.starts_with("Agent connection was lost and could not be re-established:")
+        || trimmed.starts_with(
+            "Usage Limit Reached\n\nYou have reached your current quota for this period.",
+        )
+        || trimmed.starts_with(
+            "Browser automation could not start (the chrome-devtools-mcp tool provider failed to launch), so this request could not be completed.",
+        )
+        || (trimmed.starts_with("The MCP server '")
+            && trimmed.contains("' failed to initialize")
+            && trimmed.ends_with(
+                "Fix the MCP server, or remove it from your configuration and start a new session, to continue.",
+            ))
+    {
+        return true;
+    }
+    if antigravity_has_google_account_action_link(trimmed) {
+        return true;
+    }
+    if trimmed.contains("```") || trimmed.starts_with('#') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "the model is overloaded",
+        "this model is currently experiencing high demand",
+        "model is overloaded",
+        "model is currently overloaded",
+        "internal error encountered",
+        "an internal error has occurred",
+        "resource has been exhausted",
+        "you exceeded your current quota",
+        "quota exceeded for quota metric",
+        "api key not valid",
+        "api key expired",
+        "service is currently unavailable",
+        "the service is currently unavailable",
+        "deadline expired before operation could complete",
+        "request payload size exceeds the limit",
+        "the input token count exceeds the maximum number of tokens",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn antigravity_has_google_account_action_link(trimmed: &str) -> bool {
+    let Some((_, tail)) = trimmed.rsplit_once("\n\n") else {
+        return false;
+    };
+    let tail = tail.trim();
+    let Some(url) = tail
+        .strip_prefix("Verify your account: ")
+        .or_else(|| tail.strip_prefix("Submit Appeal: "))
+    else {
+        return false;
+    };
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    host == "google.com" || host.ends_with(".google.com")
+}
+
+fn antigravity_terminal_error(text: &str) -> Option<VibexError> {
+    if !antigravity_terminal_error_text(text) {
+        return None;
+    }
+    Some(
+        VibexError::provider(
+            ANTIGRAVITY_EXECUTION_ERROR_CODE,
+            bounded_session_content(text.trim()),
+        )
+        .with_recovery_hint("Continue the session to retry from the failed turn"),
+    )
+}
+
+/// Matches the trailing `Sources:` citation block `agy_acp_server` drains
+/// after a turn ends (including after a caught prompt exception) so it does
+/// not clear a staged terminal error chunk.
+fn antigravity_citation_notice(text: &str) -> bool {
+    text.starts_with("\nSources:\n- [") || text.starts_with("\n\nSources:\n- [")
 }
 
 fn acp_authentication_required_text(text: &str) -> bool {
@@ -3440,6 +3557,7 @@ impl AcpSessionAttachment {
             chunk_index: 0,
             codex_reconnect: None,
             codex_terminal_error: None,
+            antigravity_terminal_error: None,
             provider_terminal_error: None,
             opencode_stream_error_count: 0,
             opencode_stream_error_epoch: 0,
@@ -3482,6 +3600,7 @@ impl AcpSessionAttachment {
             chunk_index: 0,
             codex_reconnect: None,
             codex_terminal_error: None,
+            antigravity_terminal_error: None,
             provider_terminal_error: None,
             opencode_stream_error_count: 0,
             opencode_stream_error_epoch: 0,
@@ -4263,6 +4382,63 @@ impl AcpSessionAttachment {
         true
     }
 
+    fn has_pending_antigravity_terminal_error(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| {
+                state
+                    .active_turn
+                    .as_ref()
+                    .map(|turn| turn.antigravity_terminal_error.is_some())
+            })
+            .unwrap_or(false)
+    }
+
+    fn stage_antigravity_terminal_error(
+        &self,
+        text: String,
+        phase: Option<AgentMessagePhase>,
+        message_id: Option<String>,
+        error: VibexError,
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(turn) = state.active_turn.as_mut() else {
+            return false;
+        };
+        turn.antigravity_terminal_error = Some(PendingAntigravityErrorChunk {
+            text,
+            phase,
+            message_id,
+            error,
+        });
+        true
+    }
+
+    fn flush_pending_antigravity_error_chunk(&self) {
+        let pending = self.state.lock().ok().and_then(|mut state| {
+            state
+                .active_turn
+                .as_mut()
+                .and_then(|turn| turn.antigravity_terminal_error.take())
+        });
+        let Some(pending) = pending else {
+            return;
+        };
+        self.recover_active_retries();
+        self.record_opencode_stream_progress();
+        self.append_assistant_text(&pending.text, pending.phase);
+        let chunk_index = self.next_chunk_index();
+        self.emit_turn_event(AcpEvent::AssistantDelta {
+            text_delta: pending.text,
+            chunk_index,
+            phase: pending.phase,
+            message_id: pending.message_id,
+        });
+    }
+
     fn terminal_turn_error(&self) -> Option<VibexError> {
         let state = self.state.lock().ok()?;
         let turn = state.active_turn.as_ref()?;
@@ -4295,6 +4471,11 @@ impl AcpSessionAttachment {
                     .map(retry_exhausted_error)
             })
             .or_else(|| turn.codex_terminal_error.clone())
+            .or_else(|| {
+                turn.antigravity_terminal_error
+                    .as_ref()
+                    .map(|pending| pending.error.clone())
+            })
             .or_else(|| turn.provider_terminal_error.clone())
     }
 
@@ -5278,7 +5459,13 @@ impl AcpSessionAttachment {
                 // dropped either way. Emitting the event still beats the silence
                 // this used to be: the row names what arrived and its media type
                 // instead of the chunk disappearing into an empty text read.
+                let process = self.process();
+                let is_antigravity = process.event_enricher == AgentEventEnricherKind::Antigravity
+                    || process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID;
                 if let Some(mime_type) = content_block_image_mime(update.get("content")) {
+                    if is_antigravity {
+                        self.flush_pending_antigravity_error_chunk();
+                    }
                     if let Some(event) = self.generated_image_event(update, mime_type) {
                         self.emit_turn_event(event);
                     }
@@ -5286,7 +5473,6 @@ impl AcpSessionAttachment {
                 }
                 let text = content_block_text(update.get("content"));
                 if !text.is_empty() {
-                    let process = self.process();
                     let is_codex = process.event_enricher == AgentEventEnricherKind::Codex;
                     let is_pi = process.agent_id.as_str() == PI_AGENT_ID;
                     if is_pi {
@@ -5315,6 +5501,27 @@ impl AcpSessionAttachment {
                     }
                     let phase = agent_message_phase(update);
                     let is_unattributed = update.get("messageId").and_then(Value::as_str).is_none();
+                    if is_antigravity && !self.history_replay_active() {
+                        if antigravity_citation_notice(&text)
+                            && self.has_pending_antigravity_terminal_error()
+                        {
+                            return;
+                        }
+                        self.flush_pending_antigravity_error_chunk();
+                        if subagent.is_none()
+                            && phase.is_none()
+                            && is_unattributed
+                            && let Some(error) = antigravity_terminal_error(&text)
+                        {
+                            self.stage_antigravity_terminal_error(
+                                text,
+                                phase,
+                                acp_message_id(update, subagent.as_ref()),
+                                error,
+                            );
+                            return;
+                        }
+                    }
                     // codex-acp forwards most Codex errors as unattributed text and
                     // still returns end_turn, so recover the retry boundary here.
                     if is_codex && is_unattributed {
@@ -5384,8 +5591,14 @@ impl AcpSessionAttachment {
             "agent_thought_chunk" => {
                 let text = content_block_text(update.get("content"));
                 if !text.is_empty() {
-                    if self.process().event_enricher == AgentEventEnricherKind::Codex {
+                    let process = self.process();
+                    if process.event_enricher == AgentEventEnricherKind::Codex {
                         self.clear_codex_reconnect();
+                    }
+                    if process.event_enricher == AgentEventEnricherKind::Antigravity
+                        || process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+                    {
+                        self.flush_pending_antigravity_error_chunk();
                     }
                     self.recover_active_retries();
                     self.record_opencode_stream_progress();
@@ -5404,8 +5617,14 @@ impl AcpSessionAttachment {
             }
             "tool_call" | "tool_call_update" => {
                 if kind == "tool_call" {
-                    if self.process().event_enricher == AgentEventEnricherKind::Codex {
+                    let process = self.process();
+                    if process.event_enricher == AgentEventEnricherKind::Codex {
                         self.clear_codex_reconnect();
+                    }
+                    if process.event_enricher == AgentEventEnricherKind::Antigravity
+                        || process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+                    {
+                        self.flush_pending_antigravity_error_chunk();
                     }
                     self.record_opencode_stream_progress();
                 }
@@ -5417,8 +5636,14 @@ impl AcpSessionAttachment {
             "plan" => {
                 let steps = plan_steps(update.get("entries"));
                 if !steps.is_empty() {
-                    if self.process().event_enricher == AgentEventEnricherKind::Codex {
+                    let process = self.process();
+                    if process.event_enricher == AgentEventEnricherKind::Codex {
                         self.clear_codex_reconnect();
+                    }
+                    if process.event_enricher == AgentEventEnricherKind::Antigravity
+                        || process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+                    {
+                        self.flush_pending_antigravity_error_chunk();
                     }
                     self.recover_active_retries();
                     self.emit_turn_event(AcpEvent::Plan {
@@ -23654,6 +23879,37 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_terminal_error_text_matches_adapter_error_envelopes_only() {
+        for text in [
+            "Agent execution error: iterateResponseStream: invalid stream chunk: HTTP/1.0 502 Bad Gateway\r\nServer: BaseHTTP/0.6 Python/3.14.8",
+            "Agent execution error: Harness process exited unexpectedly (WS close code 1011).",
+            "Agent connection was lost and could not be re-established: connection closed",
+            "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 2 hours.",
+            "The MCP server 'broken' failed to initialize: EOF. Fix the MCP server, or remove it from your configuration and start a new session, to continue.",
+            "Browser automation could not start (the chrome-devtools-mcp tool provider failed to launch), so this request could not be completed.",
+            "The model is overloaded. Please try again later.",
+            "This model is currently experiencing high demand. Please try again later.",
+            "Internal error encountered.",
+            "Resource has been exhausted (e.g. check quota).",
+            "API key not valid. Please pass a valid API key.",
+            "Account verification is required.\n\nVerify your account: https://accounts.google.com/verify",
+            "Your access was suspended.\n\nSubmit Appeal: https://support.google.com/appeal",
+        ] {
+            assert!(antigravity_terminal_error_text(text), "{text}");
+        }
+        for prose in [
+            "I checked the logs and found the 502 Bad Gateway cause.",
+            "Error handling in Antigravity uses a dedicated helper.",
+            "# Agent execution error analysis",
+            "```\nAgent execution error: example\n```",
+            "Please verify your account.\n\nVerify your account: https://example.com/verify",
+            "model stream recovered",
+        ] {
+            assert!(!antigravity_terminal_error_text(prose), "{prose}");
+        }
+    }
+
+    #[test]
     fn grok_internal_error_preserves_upstream_capacity_failure() {
         let grok = AgentId::parse(GROK_AGENT_ID).unwrap();
         assert!(grok_upstream_capacity_failure(
@@ -29104,6 +29360,111 @@ for line in sys.stdin:
                         "content": {
                             "type": "text",
                             "text": "the actual reply",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode == "antigravity_execution_error":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "Working on the mobile build now.",
+                        },
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "agy-exec-1",
+                        "title": "Running run_command",
+                        "kind": "execute",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "Agent execution error: iterateResponseStream: invalid stream chunk: HTTP/1.0 502 Bad Gateway",
+                        },
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "agy-exec-1",
+                        "status": "failed",
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode == "antigravity_error_like_prose":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "Agent execution error: example",
+                        },
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": " is the prefix agy_acp_server prints.",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode == "antigravity_api_overloaded_error":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "The model is overloaded. Please try again later.",
                         },
                     },
                 },
@@ -38179,6 +38540,233 @@ for line in sys.stdin:
                 .iter()
                 .any(|event| matches!(event, AcpEvent::Error { .. }))
         );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_execution_error_fails_turn_and_allows_continuation() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-execution-error",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_execution_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger an Antigravity 502 stream error".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: Some(event_tx),
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert!(
+            error.message.contains("502 Bad Gateway"),
+            "unexpected error message: {}",
+            error.message
+        );
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        // Earlier streamed progress before the crash is preserved, while the
+        // adapter's error chunk is never appended as assistant prose or
+        // promoted into a final Agent reply.
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta { text_delta, .. }
+                if text_delta == "Working on the mobile build now."
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta { text_delta, .. }
+                if text_delta.contains("Agent execution error:")
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AcpEvent::AssistantMessage { .. }))
+        );
+
+        // A continuation turn on the same session succeeds cleanly.
+        fixture.set_prompt_mode("default");
+        let followup = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "continue".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(followup.completed);
+        assert_eq!(followup.stop_reason.as_deref(), Some("end_turn"));
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_error_like_prose_followed_by_more_output_flushes_normally() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-error-like-prose",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_error_like_prose");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let turn = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "explain Antigravity error prefixes".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: Some(event_tx),
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(turn.completed);
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantMessage { text, is_final: true }
+                if text == "Agent execution error: example is the prefix agy_acp_server prints."
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AcpEvent::Error { .. }))
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_sanitized_api_error_fails_turn() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-api-overloaded-error",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_api_overloaded_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger an overloaded model error".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: Some(event_tx),
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert_eq!(
+            error.message,
+            "The model is overloaded. Please try again later."
+        );
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta { .. } | AcpEvent::AssistantMessage { .. }
+        )));
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
