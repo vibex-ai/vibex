@@ -79690,7 +79690,11 @@ impl VibexWorkbench {
             .is_some_and(|(row, request)| permission_request_is_pending(row, request));
         let toggle_id = row.id.clone();
         let turn_id = row.turn_id.clone();
-        let title = if command.command.trim().is_empty() {
+        let description = vibex_ui::timeline::command_description(&command);
+        let has_description = description.is_some();
+        let title = if let Some(description) = description {
+            description
+        } else if command.command.trim().is_empty() {
             locale::text("Command", "命令", "命令").to_string()
         } else {
             timeline_activity::display_command(&command.command).to_string()
@@ -79716,8 +79720,11 @@ impl VibexWorkbench {
                     .min_w_0()
                     .flex_1()
                     .truncate()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(cx.theme().mono_font_size)
+                    .when(!has_description, |this| {
+                        this.font_family(cx.theme().mono_font_family.clone())
+                            .text_size(cx.theme().mono_font_size)
+                    })
+                    .when(has_description, |this| this.text_sm())
                     .child(title.clone()),
             )
             .children(duration)

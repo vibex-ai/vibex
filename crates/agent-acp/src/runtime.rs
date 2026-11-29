@@ -115,7 +115,7 @@ use vibex_db::{
 use crate::antigravity::{
     ANTIGRAVITY_AGENT_ID, AntigravityOrphanedTaskSettlement, AntigravityTurnBaseline,
     antigravity_gemini_home, detect_antigravity_orphaned_task_completion,
-    snapshot_antigravity_turn_baseline,
+    lookup_antigravity_step_description, snapshot_antigravity_turn_baseline,
 };
 use crate::auth::{append_known_terminal_auth_fallback, parse_initialize_auth_catalog};
 use crate::claude::{claude_config_home, find_claude_transcript};
@@ -5783,21 +5783,21 @@ impl AcpSessionAttachment {
     ) -> Vec<AcpEvent> {
         // A forwarded child transcript shares the root's tool-call namespace,
         // so the id is scoped before it becomes the state key.
-        let Some(tool_call_id) = update
+        let Some(raw_tool_call_id) = update
             .get("toolCallId")
             .or_else(|| update.get("id"))
             .and_then(Value::as_str)
-            .map(|id| subagent_scoped_id(subagent, id))
         else {
             return Vec::new();
         };
+        let tool_call_id = subagent_scoped_id(subagent, raw_tool_call_id);
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
         let snapshot = state.tool_calls.entry(tool_call_id.clone()).or_default();
         let (status, raw_output) = merge_tool_call_snapshot(snapshot, kind, update);
         let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
-        let snapshot = snapshot.clone();
+        let mut snapshot = snapshot.clone();
         if completed {
             state.tool_calls.remove(&tool_call_id);
         }
@@ -5810,6 +5810,30 @@ impl AcpSessionAttachment {
         }
         drop(state);
         let process = self.process();
+        if (process.event_enricher == AgentEventEnricherKind::Antigravity
+            || process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID)
+            && let Some(gemini_home) = process.antigravity_home.as_deref()
+            && antigravity_snapshot_needs_description(&snapshot)
+        {
+            let command_hint = antigravity_snapshot_command_hint(&snapshot);
+            if let Some(description) = lookup_antigravity_step_description(
+                gemini_home,
+                &self.native_session_id,
+                raw_tool_call_id,
+                command_hint.as_deref(),
+            ) {
+                let bounded = bounded_session_content(&description);
+                snapshot
+                    .meta
+                    .insert("description".to_string(), bounded.clone());
+                if !completed
+                    && let Ok(mut state) = self.state.lock()
+                    && let Some(cached) = state.tool_calls.get_mut(&tool_call_id)
+                {
+                    cached.meta.insert("description".to_string(), bounded);
+                }
+            }
+        }
         let events = normalize_tool_call_snapshot(
             process.event_enricher,
             &process.compatibility_identity,
@@ -5850,6 +5874,74 @@ impl AcpSessionAttachment {
         }
         events
     }
+}
+
+fn antigravity_snapshot_needs_description(snapshot: &ToolCallSnapshot) -> bool {
+    if snapshot.meta.contains_key("description") || snapshot.meta.contains_key("prompt") {
+        return false;
+    }
+    if antigravity_raw_input_has_description(snapshot.raw_input.as_ref()) {
+        return false;
+    }
+    let kind = snapshot.kind.trim().to_ascii_lowercase();
+    let title = snapshot.title.trim().to_ascii_lowercase();
+    kind == "execute"
+        || kind == "run_command"
+        || kind == "shell"
+        || title == "running run_command"
+        || title == "running shell"
+        || snapshot.meta.contains_key("mcp_tool")
+}
+
+fn antigravity_raw_input_has_description(raw_input: Option<&Value>) -> bool {
+    let Some(raw_input) = raw_input else {
+        return false;
+    };
+    let parsed_owned;
+    let object = match raw_input {
+        Value::Object(map) => map,
+        Value::String(text) if text.trim_start().starts_with('{') => {
+            let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else {
+                return false;
+            };
+            parsed_owned = map;
+            &parsed_owned
+        }
+        _ => return false,
+    };
+    [
+        "description",
+        "Description",
+        "toolSummary",
+        "tool_summary",
+        "toolAction",
+        "tool_action",
+    ]
+    .iter()
+    .any(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+fn antigravity_snapshot_command_hint(snapshot: &ToolCallSnapshot) -> Option<String> {
+    if let Some(Value::Object(map)) = snapshot.raw_input.as_ref() {
+        for key in ["CommandLine", "command_line", "command"] {
+            if let Some(cmd) = map
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(cmd.to_string());
+            }
+        }
+    }
+    let kind = snapshot.kind.trim().to_ascii_lowercase();
+    let title = snapshot.title.trim();
+    (kind == "execute" && !title.is_empty()).then(|| title.to_string())
 }
 
 fn merge_tool_call_snapshot(

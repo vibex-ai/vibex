@@ -229,7 +229,7 @@ impl AgentEventEnricher for CodexEventEnricher {
             return vec![collaboration_event(input)];
         }
         if matches!(kind.as_str(), "image_generation" | "generate_image")
-            || contains_image_block(input.content.as_ref())
+            || (!is_read_tool_kind(&kind) && contains_image_block(input.content.as_ref()))
         {
             return vec![image_event(input)];
         }
@@ -484,6 +484,7 @@ impl AgentEventEnricher for AntigravityEventEnricher {
             if let Some(prompt) = normalized
                 .meta
                 .get("prompt")
+                .or_else(|| normalized.meta.get("description"))
                 .map(String::as_str)
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
@@ -549,7 +550,7 @@ impl AgentEventEnricher for AntigravityEventEnricher {
         }
 
         if matches!(kind.as_str(), "generate_image" | "image_generation")
-            || contains_image_block(normalized.content.as_ref())
+            || (!is_read_tool_kind(&kind) && contains_image_block(normalized.content.as_ref()))
         {
             return vec![image_event(&normalized)];
         }
@@ -1056,6 +1057,7 @@ fn allowed_meta_key(key: &str) -> bool {
             | "mcp_server"
             | "mcp_tool"
             | "prompt"
+            | "description"
     )
 }
 
@@ -1525,6 +1527,13 @@ fn is_command_kind(kind: &str) -> bool {
     matches!(
         kind,
         "command" | "command_execution" | "execute" | "shell" | "shell_command" | "terminal"
+    )
+}
+
+fn is_read_tool_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "read" | "read_file" | "view_file" | "client_view_file" | "view_image" | "open_file"
     )
 }
 
@@ -2414,6 +2423,43 @@ mod tests {
     }
 
     #[test]
+    fn read_tools_returning_image_blocks_stay_tool_calls_not_image_generation() {
+        let mut antigravity_view = input(
+            "read",
+            json!({
+                "AbsolutePath": "/work/shots/ui.png"
+            }),
+        );
+        antigravity_view.title = "Running view_file".to_string();
+        antigravity_view.content = Some(json!([
+            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}
+        ]));
+        let antigravity_events =
+            normalize_agent_event(AgentEventEnricherKind::Antigravity, &antigravity_view);
+        assert!(matches!(
+            &antigravity_events[0].event,
+            CanonicalAgentEvent::ToolCall(call) if call.tool_name == "view_file"
+        ));
+
+        let mut codex_view = input(
+            "view_image",
+            json!({
+                "image_path": "/work/shots/ui.png"
+            }),
+        );
+        codex_view.tool_name = "view_image".to_string();
+        codex_view.title = "view_image".to_string();
+        codex_view.content = Some(json!([
+            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}
+        ]));
+        let codex_events = normalize_agent_event(AgentEventEnricherKind::Codex, &codex_view);
+        assert!(matches!(
+            &codex_events[0].event,
+            CanonicalAgentEvent::ToolCall(call) if call.tool_name == "view_image"
+        ));
+    }
+
+    #[test]
     fn antigravity_enricher_normalizes_native_create_and_edit_file_payloads() {
         let mut create = input(
             "edit",
@@ -2481,5 +2527,61 @@ mod tests {
             &view_events[0].event,
             CanonicalAgentEvent::ToolCall(call) if call.tool_name == "view_file"
         ));
+    }
+
+    #[test]
+    fn antigravity_enricher_preserves_description_meta_on_commands_and_mcp_calls() {
+        let mut command = input(
+            "execute",
+            json!({
+                "command_line": "git status --short",
+                "working_dir": "/work"
+            }),
+        );
+        command.title = "git status --short".to_string();
+        command.meta.insert(
+            "description".to_string(),
+            "Check repo status before pull".to_string(),
+        );
+        let command_events = normalize_agent_event(AgentEventEnricherKind::Antigravity, &command);
+        match &command_events[0].event {
+            CanonicalAgentEvent::CommandExecution(payload) => {
+                assert_eq!(payload.command, "git status --short");
+                assert_eq!(
+                    payload
+                        .raw_extension
+                        .as_ref()
+                        .and_then(|ext| ext.meta.get("description"))
+                        .map(String::as_str),
+                    Some("Check repo status before pull")
+                );
+            }
+            other => panic!("expected CommandExecution, got {other:?}"),
+        }
+
+        let mut mcp = input(
+            "other",
+            json!({
+                "emoji": "ok",
+                "arguments": {"emoji": "ok"}
+            }),
+        );
+        mcp.title = "Agent-delegation_vibex_react".to_string();
+        mcp.meta
+            .insert("mcp_server".to_string(), "Agent-delegation".to_string());
+        mcp.meta
+            .insert("mcp_tool".to_string(), "vibex_react".to_string());
+        mcp.meta.insert(
+            "description".to_string(),
+            "Attach emoji reaction to user message".to_string(),
+        );
+        let mcp_events = normalize_agent_event(AgentEventEnricherKind::Antigravity, &mcp);
+        match &mcp_events[0].event {
+            CanonicalAgentEvent::ToolCall(call) => {
+                assert_eq!(call.tool_name, "mcp__Agent-delegation__vibex_react");
+                assert_eq!(call.summary, "Attach emoji reaction to user message");
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
     }
 }

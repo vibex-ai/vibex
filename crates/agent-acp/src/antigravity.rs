@@ -190,6 +190,291 @@ pub(crate) fn detect_antigravity_orphaned_task_completion(
     })
 }
 
+/// Recent trajectory rows scanned when a live Antigravity `toolCallId` is a
+/// reconciled permission UUID or `ChatToolCall.id` rather than `<traj>:<idx>`.
+const RECENT_METADATA_SCAN_LIMIT: usize = 16;
+
+/// Extracts the human-readable description (`tool_summary`, falling back to
+/// `tool_action` or JSON arguments) for an Antigravity tool call from its
+/// native SQLite trajectory database.
+///
+/// On live `run_command` and MCP streams, `agy_acp_server` omits `toolSummary`
+/// and `toolAction` from the ACP frame even though `localharness_external` has
+/// already persisted `CortexStepMetadata` into `steps.metadata`.
+pub(crate) fn lookup_antigravity_step_description(
+    gemini_home: &Path,
+    native_session_id: &str,
+    raw_tool_call_id: &str,
+    command_hint: Option<&str>,
+) -> Option<String> {
+    if let Some((trajectory_id, step_idx)) = parse_step_call_id(raw_tool_call_id)
+        && let Some(db_path) = trajectory_db_path(gemini_home, trajectory_id)
+        && let Ok(conn) = open_trajectory_readonly(&db_path)
+        && let Ok(Some(metadata)) = conn
+            .query_row(
+                "SELECT metadata FROM steps WHERE idx = ?1",
+                rusqlite::params![step_idx],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .map(Option::flatten)
+        && let Some(description) = decode_step_metadata(&metadata).description()
+    {
+        return Some(description);
+    }
+
+    let db_path = trajectory_db_path(gemini_home, native_session_id)?;
+    let conn = open_trajectory_readonly(&db_path).ok()?;
+    let mut stmt = conn
+        .prepare("SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx DESC LIMIT ?1")
+        .ok()?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![RECENT_METADATA_SCAN_LIMIT as i64],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .ok()?;
+
+    let normalized_command = command_hint.map(str::trim).filter(|cmd| !cmd.is_empty());
+    let mut command_fallback = None;
+    for metadata in rows.flatten() {
+        let parsed = decode_step_metadata(&metadata);
+        let Some(description) = parsed.description() else {
+            continue;
+        };
+        if parsed.tool_call_id.as_deref() == Some(raw_tool_call_id) {
+            return Some(description);
+        }
+        if command_fallback.is_none()
+            && let Some(expected_command) = normalized_command
+            && parsed.matches_command(expected_command)
+        {
+            command_fallback = Some(description);
+        }
+    }
+    command_fallback
+}
+
+fn parse_step_call_id(raw_tool_call_id: &str) -> Option<(&str, i64)> {
+    let (trajectory_id, step_index) = raw_tool_call_id.rsplit_once(':')?;
+    if !is_safe_session_id(trajectory_id) {
+        return None;
+    }
+    let idx = step_index.parse::<i64>().ok()?;
+    (idx >= 0).then_some((trajectory_id, idx))
+}
+
+#[derive(Debug, Default)]
+struct DecodedStepMetadata {
+    tool_summary: Option<String>,
+    tool_action: Option<String>,
+    tool_call_id: Option<String>,
+    arguments_json: Option<String>,
+}
+
+impl DecodedStepMetadata {
+    fn description(&self) -> Option<String> {
+        if let Some(summary) = self
+            .tool_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(summary.to_string());
+        }
+        if let Some(action) = self
+            .tool_action
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(action.to_string());
+        }
+        let args_json = self.arguments_json.as_deref()?;
+        let parsed = serde_json::from_str::<Value>(args_json).ok()?;
+        let object = parsed.as_object()?;
+        for key in [
+            "description",
+            "Description",
+            "toolSummary",
+            "tool_summary",
+            "toolAction",
+            "tool_action",
+        ] {
+            if let Some(value) = object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(value.to_string());
+            }
+        }
+        None
+    }
+
+    fn matches_command(&self, expected_command: &str) -> bool {
+        let Some(args_json) = self.arguments_json.as_deref() else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(args_json) else {
+            return false;
+        };
+        let Some(object) = parsed.as_object() else {
+            return false;
+        };
+        ["CommandLine", "command_line", "command"]
+            .iter()
+            .filter_map(|key| object.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .any(|candidate| candidate == expected_command)
+    }
+}
+
+/// Decodes the fields of `cortex.CortexStepMetadata` relevant to tool call
+/// descriptions:
+/// - field 4: `tool_call` (`ChatToolCall`: field 1 `id`, field 3 `arguments_json`)
+/// - field 30: `tool_summary` (string)
+/// - field 31: `tool_action` (string)
+fn decode_step_metadata(bytes: &[u8]) -> DecodedStepMetadata {
+    let mut parsed = DecodedStepMetadata::default();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let Some(tag) = read_proto_varint(bytes, &mut cursor) else {
+            break;
+        };
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x07;
+        match wire_type {
+            0 => {
+                if read_proto_varint(bytes, &mut cursor).is_none() {
+                    break;
+                }
+            }
+            1 => {
+                if cursor.saturating_add(8) > bytes.len() {
+                    break;
+                }
+                cursor += 8;
+            }
+            2 => {
+                let Some(slice) = read_proto_bytes(bytes, &mut cursor) else {
+                    break;
+                };
+                match field_number {
+                    4 => decode_chat_tool_call(slice, &mut parsed),
+                    30 => {
+                        if let Ok(text) = std::str::from_utf8(slice) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                parsed.tool_summary = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                    31 => {
+                        if let Ok(text) = std::str::from_utf8(slice) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                parsed.tool_action = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            5 => {
+                if cursor.saturating_add(4) > bytes.len() {
+                    break;
+                }
+                cursor += 4;
+            }
+            _ => break,
+        }
+    }
+    parsed
+}
+
+fn decode_chat_tool_call(bytes: &[u8], parsed: &mut DecodedStepMetadata) {
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let Some(tag) = read_proto_varint(bytes, &mut cursor) else {
+            break;
+        };
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x07;
+        match wire_type {
+            0 => {
+                if read_proto_varint(bytes, &mut cursor).is_none() {
+                    break;
+                }
+            }
+            1 => {
+                if cursor.saturating_add(8) > bytes.len() {
+                    break;
+                }
+                cursor += 8;
+            }
+            2 => {
+                let Some(slice) = read_proto_bytes(bytes, &mut cursor) else {
+                    break;
+                };
+                match field_number {
+                    1 => {
+                        if let Ok(text) = std::str::from_utf8(slice) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                parsed.tool_call_id = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                    3 => {
+                        if let Ok(text) = std::str::from_utf8(slice) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                parsed.arguments_json = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            5 => {
+                if cursor.saturating_add(4) > bytes.len() {
+                    break;
+                }
+                cursor += 4;
+            }
+            _ => break,
+        }
+    }
+}
+
+fn read_proto_varint(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    while *cursor < bytes.len() && shift < 64 {
+        let byte = bytes[*cursor];
+        *cursor += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn read_proto_bytes<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(read_proto_varint(bytes, cursor)?).ok()?;
+    let end = cursor.checked_add(len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let slice = &bytes[*cursor..end];
+    *cursor = end;
+    Some(slice)
+}
+
 fn trajectory_db_path(gemini_home: &Path, native_session_id: &str) -> Option<PathBuf> {
     if !is_safe_session_id(native_session_id) {
         return None;
@@ -582,6 +867,157 @@ mod tests {
                 latest_step_idx: 500,
                 orphaned_running_step_count: 1,
             })
+        );
+    }
+
+    fn encode_proto_varint(buf: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            buf.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_proto_bytes_field(buf: &mut Vec<u8>, field_number: u64, payload: &[u8]) {
+        encode_proto_varint(buf, (field_number << 3) | 2);
+        encode_proto_varint(buf, payload.len() as u64);
+        buf.extend_from_slice(payload);
+    }
+
+    fn encode_step_metadata(
+        tool_call_id: Option<&str>,
+        arguments_json: Option<&str>,
+        tool_summary: Option<&str>,
+        tool_action: Option<&str>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        if tool_call_id.is_some() || arguments_json.is_some() {
+            let mut tc = Vec::new();
+            if let Some(id) = tool_call_id {
+                encode_proto_bytes_field(&mut tc, 1, id.as_bytes());
+            }
+            if let Some(args) = arguments_json {
+                encode_proto_bytes_field(&mut tc, 3, args.as_bytes());
+            }
+            encode_proto_bytes_field(&mut buf, 4, &tc);
+        }
+        if let Some(summary) = tool_summary {
+            encode_proto_bytes_field(&mut buf, 30, summary.as_bytes());
+        }
+        if let Some(action) = tool_action {
+            encode_proto_bytes_field(&mut buf, 31, action.as_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn lookup_step_description_reads_step_index_tool_call_id_and_command_fallback() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "96b7449b-4c6c-426d-9771-04b3f163888a";
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0,
+                 status INTEGER NOT NULL DEFAULT 0,
+                 metadata BLOB
+             );",
+        )
+        .unwrap();
+
+        let meta_summary = encode_step_metadata(
+            Some("call_100"),
+            Some(r#"{"CommandLine":"git status --short","toolSummary":"Check repo status"}"#),
+            Some("Check repo status before pull"),
+            Some("Checking repository status before pull"),
+        );
+        let meta_action_only = encode_step_metadata(
+            Some("call_101"),
+            Some(r#"{"CommandLine":"git fetch origin"}"#),
+            None,
+            Some("Fetching origin commits"),
+        );
+        let meta_json_only = encode_step_metadata(
+            Some("call_102"),
+            Some(r#"{"CommandLine":"cargo test","toolSummary":"Run workspace tests"}"#),
+            None,
+            None,
+        );
+        for (idx, meta) in [
+            (42i64, meta_summary),
+            (43i64, meta_action_only),
+            (44i64, meta_json_only),
+        ] {
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?1, 21, 2, ?2)",
+                rusqlite::params![idx, meta],
+            )
+            .unwrap();
+        }
+
+        // Direct `<trajectory>:<step_index>` lookup prefers `tool_summary`.
+        assert_eq!(
+            lookup_antigravity_step_description(
+                dir.path(),
+                session_id,
+                &format!("{session_id}:42"),
+                None,
+            )
+            .as_deref(),
+            Some("Check repo status before pull")
+        );
+        // Falls back to `tool_action` when `tool_summary` is empty.
+        assert_eq!(
+            lookup_antigravity_step_description(
+                dir.path(),
+                session_id,
+                &format!("{session_id}:43"),
+                None,
+            )
+            .as_deref(),
+            Some("Fetching origin commits")
+        );
+        // Falls back to `arguments_json` when protobuf summary/action fields are absent.
+        assert_eq!(
+            lookup_antigravity_step_description(
+                dir.path(),
+                session_id,
+                &format!("{session_id}:44"),
+                None,
+            )
+            .as_deref(),
+            Some("Run workspace tests")
+        );
+        // Matches by `ChatToolCall.id` when ACP sent the raw call id.
+        assert_eq!(
+            lookup_antigravity_step_description(dir.path(), session_id, "call_100", None)
+                .as_deref(),
+            Some("Check repo status before pull")
+        );
+        // Matches by `command_hint` when ACP sent a reconciled permission UUID.
+        assert_eq!(
+            lookup_antigravity_step_description(
+                dir.path(),
+                session_id,
+                "permission-uuid-deadbeef",
+                Some("git fetch origin"),
+            )
+            .as_deref(),
+            Some("Fetching origin commits")
+        );
+        // Malformed protobuf bytes fail closed without panicking.
+        assert_eq!(
+            decode_step_metadata(&[0xff, 0xff, 0xff]).description(),
+            None
         );
     }
 }

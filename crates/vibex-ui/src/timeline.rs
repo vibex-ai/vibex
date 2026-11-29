@@ -7,7 +7,8 @@
 use crate::locale::Locale;
 use std::collections::BTreeSet;
 use vibex_core::{
-    FileOperationKind, PlanStepStatus, TimelineItem, TimelinePayload, ToolCallPayload,
+    AgentEventRawExtension, CommandPayload, FileOperationKind, PlanStepStatus, TimelineItem,
+    TimelinePayload, ToolCallPayload,
 };
 use vibex_desktop_model::{
     TimelineConversationTurn, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
@@ -102,9 +103,14 @@ impl Activity {
                 // A command's own description says what it is for; the command
                 // itself stays one disclosure away.
                 let described = (icon == Icon::Command)
-                    .then(|| tool_input_string(tool, &["description"]))
+                    .then(|| {
+                        description_from_extension(
+                            tool.raw_extension.as_ref(),
+                            tool.input_summary.as_deref(),
+                        )
+                    })
                     .flatten();
-                let input_target = described.or_else(|| {
+                let input_target = described.clone().or_else(|| {
                     (summary_is_uninformative(&tool.summary, &tool.tool_name)
                         && mcp_tool_name(&tool.tool_name).is_none())
                     .then(|| tool_input_target(tool, icon))
@@ -141,21 +147,30 @@ impl Activity {
                     .as_deref()
                     .or(input_target.as_deref())
                     .unwrap_or_else(|| activity_target(summary, icon));
+                let target = if icon == Icon::Command && described.is_none() {
+                    display_command(target).to_string()
+                } else {
+                    target.to_string()
+                };
                 (
                     icon,
                     action_label(icon, locale),
-                    target.to_string(),
+                    target,
                     path,
                     tool.status == vibex_core::ToolCallStatus::Failed,
                 )
             }
-            Some(TimelinePayload::Command(command)) => (
-                Icon::Command,
-                action_label(Icon::Command, locale),
-                command.command.clone(),
-                None,
-                command.status == vibex_core::CommandStatus::Failed,
-            ),
+            Some(TimelinePayload::Command(command)) => {
+                let target = command_description(command)
+                    .unwrap_or_else(|| display_command(&command.command).to_string());
+                (
+                    Icon::Command,
+                    action_label(Icon::Command, locale),
+                    target,
+                    None,
+                    command.status == vibex_core::CommandStatus::Failed,
+                )
+            }
             Some(TimelinePayload::FileOperation(file)) => {
                 let (icon, action) = match file.operation {
                     FileOperationKind::Read => {
@@ -250,20 +265,21 @@ impl Activity {
                     TimelineRowKind::Retry => Icon::Retry,
                     _ => generic_activity_kind(&row.title, ""),
                 };
+                let target = if icon == Icon::Command {
+                    display_command(&row.title).to_string()
+                } else {
+                    row.title.clone()
+                };
                 (
                     icon,
                     action_label(icon, locale),
-                    row.title.clone(),
+                    target,
                     row.file_path.clone(),
                     row.failed,
                 )
             }
         };
         let error = failed.then(|| failure_line(payload, locale)).flatten();
-        let target = match icon {
-            Icon::Command => display_command(&target).to_string(),
-            _ => target,
-        };
         Self {
             locale,
             action,
@@ -329,6 +345,9 @@ pub(crate) const FILE_PATH_KEYS: &[&str] = &[
     "TargetFile",
     "targetFile",
     "file",
+    "image_path",
+    "ImagePath",
+    "imagePath",
 ];
 
 pub(crate) fn input_keys(kind: ActivityKind) -> &'static [&'static str] {
@@ -549,14 +568,57 @@ fn humanize_tool_name(name: &str) -> String {
     })
 }
 
-/// One string argument of a tool call, by the first of `keys` it carries.
-fn tool_input_string(tool: &ToolCallPayload, keys: &[&str]) -> Option<String> {
-    let source = tool
-        .raw_extension
-        .as_ref()
+const DESCRIPTION_INPUT_KEYS: &[&str] = &[
+    "description",
+    "Description",
+    "toolSummary",
+    "tool_summary",
+    "toolAction",
+    "tool_action",
+];
+
+const DESCRIPTION_META_KEYS: &[&str] = &["description", "tool_summary", "tool_action", "prompt"];
+
+/// Human-readable intent description carried alongside a command execution, if any.
+///
+/// Agents attach a short intent summary either inside `raw_input` (e.g.
+/// Claude/DeepSeek `description`, Antigravity `toolSummary`/`toolAction`) or in
+/// `raw_extension.meta` (`description`/`prompt`).
+pub fn command_description(command: &CommandPayload) -> Option<String> {
+    description_from_extension(command.raw_extension.as_ref(), None)
+        .map(|description| single_line(&description))
+        .filter(|description| !description.is_empty())
+}
+
+fn description_from_extension(
+    raw_extension: Option<&AgentEventRawExtension>,
+    fallback_input: Option<&str>,
+) -> Option<String> {
+    if let Some(description) =
+        input_json_string(raw_extension, fallback_input, DESCRIPTION_INPUT_KEYS)
+    {
+        return Some(description);
+    }
+    let meta = &raw_extension?.meta;
+    DESCRIPTION_META_KEYS.iter().find_map(|key| {
+        meta.get(*key)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// One string argument from a tool call's raw JSON input, by the first of `keys` it carries.
+fn input_json_string(
+    raw_extension: Option<&AgentEventRawExtension>,
+    fallback_input: Option<&str>,
+    keys: &[&str],
+) -> Option<String> {
+    let source = raw_extension
         .and_then(|extension| extension.raw_input.as_deref())
         .filter(|source| !source.trim().is_empty())
-        .or(tool.input_summary.as_deref())?;
+        .or(fallback_input)?;
     let value = serde_json::from_str::<serde_json::Value>(source).ok()?;
     keys.iter().find_map(|key| {
         value
@@ -1037,4 +1099,114 @@ pub fn file_display_name(path: &str) -> String {
         .find(|name| !name.is_empty())
         .unwrap_or(path)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use vibex_core::{CommandStatus, ToolCallStatus};
+
+    fn row_for(payload: &TimelinePayload) -> TimelineRow {
+        use vibex_core::{
+            TimelineItem, TimelineItemId, TimelineRedactionState, TimelineSource, VibexSessionId,
+        };
+        vibex_desktop_model::timeline_rows(&[TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 1,
+            source: TimelineSource::Agent,
+            kind: payload.kind(),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: payload.clone(),
+        }])
+        .remove(0)
+    }
+
+    #[test]
+    fn command_activity_prefers_meta_and_raw_input_descriptions_over_raw_shell() {
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            "description".to_string(),
+            "Check repo status before pull".to_string(),
+        );
+        let live_antigravity_cmd = TimelinePayload::Command(CommandPayload {
+            command: "git status --short --branch".to_string(),
+            cwd: Some("/workspace".to_string()),
+            status: CommandStatus::Completed,
+            exit_code: Some(0),
+            output_summary: None,
+            raw_extension: Some(AgentEventRawExtension::new(
+                Vec::new(),
+                Some(r#"{"command_line":"git status --short --branch"}"#.to_string()),
+                None,
+                Vec::new(),
+                meta,
+                false,
+            )),
+        });
+        let row = row_for(&live_antigravity_cmd);
+        let activity = Activity::project(&row, Some(&live_antigravity_cmd), Locale::ZhCn);
+        assert_eq!(activity.action(), "运行");
+        assert_eq!(activity.target(), "Check repo status before pull");
+
+        let replayed_antigravity_cmd = TimelinePayload::Command(CommandPayload {
+            command: "cargo clippy --locked".to_string(),
+            cwd: None,
+            status: CommandStatus::Completed,
+            exit_code: Some(0),
+            output_summary: None,
+            raw_extension: Some(AgentEventRawExtension::new(
+                Vec::new(),
+                Some(
+                    r#"{"CommandLine":"cargo clippy --locked","toolSummary":"Run clippy checks","toolAction":"Running clippy checks"}"#
+                        .to_string(),
+                ),
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                false,
+            )),
+        });
+        let row = row_for(&replayed_antigravity_cmd);
+        let activity = Activity::project(&row, Some(&replayed_antigravity_cmd), Locale::ZhCn);
+        assert_eq!(activity.target(), "Run clippy checks");
+
+        let undescribed_cmd = TimelinePayload::Command(CommandPayload {
+            command: "cd /workspace && git status".to_string(),
+            cwd: None,
+            status: CommandStatus::Completed,
+            exit_code: Some(0),
+            output_summary: None,
+            raw_extension: None,
+        });
+        let row = row_for(&undescribed_cmd);
+        let activity = Activity::project(&row, Some(&undescribed_cmd), Locale::En);
+        assert_eq!(activity.target(), "git status");
+    }
+
+    #[test]
+    fn command_tool_call_activity_accepts_antigravity_tool_summary_and_action() {
+        let payload = TimelinePayload::ToolCall(ToolCallPayload {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "run_command".to_string(),
+            status: ToolCallStatus::Completed,
+            summary: "git fetch origin".to_string(),
+            input_summary: Some(
+                r#"{"CommandLine":"git fetch origin","toolAction":"Fetch origin and show incoming commits"}"#
+                    .to_string(),
+            ),
+            output_summary: None,
+            raw_extension: None,
+        });
+        let row = row_for(&payload);
+        let activity = Activity::project(&row, Some(&payload), Locale::ZhCn);
+        assert_eq!(activity.action(), "运行");
+        assert_eq!(activity.target(), "Fetch origin and show incoming commits");
+    }
 }
