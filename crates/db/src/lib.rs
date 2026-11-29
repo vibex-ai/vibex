@@ -9731,9 +9731,7 @@ impl TimelineRepository {
             // for such a turn so the page stays deliverable; the reader lands
             // mid-turn and the remaining rows come from the next older page.
             if let Some(budget) = budget {
-                let hard_max = budget
-                    .saturating_mul(2)
-                    .min(TIMELINE_TURN_ALIGNED_PAGE_HARD_MAX_BYTES);
+                let hard_max = budget.min(TIMELINE_TURN_ALIGNED_PAGE_HARD_MAX_BYTES);
                 let mut spent = 0_usize;
                 let mut kept = 0_usize;
                 for item in &items {
@@ -18205,6 +18203,10 @@ const TIMELINE_TURN_WINDOW_ITEM_CEILING: i64 = 20_000;
 /// the read that opens on it finishes it the same way.
 /// How much a page may spend beyond its own byte budget to finish the turn it
 /// opens in.
+/// The JSON scaffolding around one timeline row: its id, session id, sequence,
+/// timestamp, source, kind, correlation ids and payload depth.
+const TIMELINE_ITEM_ENVELOPE_BYTES: usize = 576;
+
 const TIMELINE_TURN_ALIGNED_PAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The largest page a turn-aligned read may ever return, whatever its budget.
@@ -18230,9 +18232,25 @@ const TIMELINE_IN_FLIGHT_TAIL_MAX_BYTES: usize = 256 * 1024;
 /// stripped file snapshot does not spend the whole page on detail it never
 /// carries.
 fn page_payload_cost(item: &TimelineItem) -> usize {
-    item.payload.approximate_bytes()
-        - item.payload.stripped_tool_detail_bytes()
-        - item.payload.stripped_inline_attachment_bytes()
+    // The budget is spent in bytes that actually go on the wire, so measure the
+    // serialized row rather than estimating it. `approximate_bytes` counts
+    // payload text only and missed both the row's own JSON fields and the
+    // fields of nested payloads: a 512 KiB budget produced a 1626 KiB page,
+    // which the Relay's base64 envelope turned into a 2.2 MiB frame that the
+    // device could not read before opening the session timed out.
+    //
+    // A page is bounded by turns and by rows, and this runs once per candidate
+    // row while cutting it, so the serialization is paid once per row on the
+    // page rather than per read of the session.
+    serde_json::to_vec(item).map_or_else(
+        |_| {
+            item.payload.approximate_bytes()
+                - item.payload.stripped_tool_detail_bytes()
+                - item.payload.stripped_inline_attachment_bytes()
+                + TIMELINE_ITEM_ENVELOPE_BYTES
+        },
+        |encoded| encoded.len(),
+    )
 }
 
 /// Whether a page's oldest row begins a conversational turn.
@@ -18541,11 +18559,7 @@ fn align_backward_page_to_turn_start(
     // `relay_queue_limit`. Add the allowance instead of replacing the budget,
     // and never let a page exceed the hard maximum on its own.
     let ceiling = budget
-        .map(|budget| {
-            budget
-                .saturating_mul(2)
-                .min(TIMELINE_TURN_ALIGNED_PAGE_HARD_MAX_BYTES)
-        })
+        .map(|budget| budget.min(TIMELINE_TURN_ALIGNED_PAGE_HARD_MAX_BYTES))
         .unwrap_or(TIMELINE_TURN_ALIGNED_PAGE_MAX_BYTES);
     Ok(
         match aligned_backward_page_cut(items, cut, &starts, ceiling) {
@@ -18816,6 +18830,20 @@ fn in_flight_turn_window(
     };
     if band.len() > 1 {
         cut = align_backward_page_to_turn_start(conn, session_id, &band, cut, Some(budget))?;
+        // Alignment prefers a turn boundary, but a page still has to be
+        // deliverable: re-cut by the budget so finishing a huge turn cannot
+        // return a page several times what the reader asked for.
+        let mut spent = 0_usize;
+        let mut kept = 0_usize;
+        for item in &band {
+            let cost = page_payload_cost(item);
+            if kept > 0 && spent.saturating_add(cost) > budget {
+                break;
+            }
+            spent = spent.saturating_add(cost);
+            kept += 1;
+        }
+        cut = cut.min(kept.max(1));
     }
     band.truncate(cut.max(1).min(band.len()));
     band.reverse();
@@ -18860,8 +18888,15 @@ fn in_flight_turn_window(
     }
     // What carrying the whole live turn would spend, so a cap that would leave a
     // hole can be widened past it while that stays inside the allowance.
+    //
+    // The allowance is the page budget, not the turn-alignment ceiling: a live
+    // turn of thousands of rows could otherwise be carried whole because it fit
+    // under 4 MiB, and the page it produced (1499 rows, 1.06 MiB of JSON, a
+    // 1.4 MiB frame) was more than the reader asked for and more than the Relay
+    // could hand over before the open timed out. When the whole turn does not
+    // fit, the tail stays capped and the page reports the gap.
     let whole_turn_cost = skipped_cost.last().copied().unwrap_or(0);
-    let widened = if whole_turn_cost <= TIMELINE_TURN_ALIGNED_PAGE_MAX_BYTES {
+    let widened = if whole_turn_cost <= budget {
         newest.len()
     } else {
         keep
@@ -23970,6 +24005,100 @@ mod tests {
     /// session onto the tail of a turn: the work and the conclusion are there
     /// but the question that produced them is above the cut.
     #[test]
+    #[test]
+    fn a_live_turn_is_not_carried_whole_past_the_byte_budget() {
+        let temp = temp_db_path("live-turn-budget");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (_project, workspace) = WorkspaceRepository::ensure(
+            &conn,
+            "/tmp/vibex-db-live-turn-budget",
+            WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let now = unix_timestamp_ms();
+        let session = AgentSession {
+            id: VibexSessionId::new(),
+            title: "Live turn".to_string(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: AgentSessionState::Initializing,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        SessionRepository::insert(&conn, &session).unwrap();
+        // A live turn: the session is Running, so the read takes the in-flight
+        // path that carries the turn being written.
+        SessionRepository::update_state(&conn, &session.id, AgentSessionState::Running).unwrap();
+
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "a turn that is still running".to_string(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        let filler = "z".repeat(2 * 1024);
+        for row in 0..900 {
+            TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                TimelineSource::Agent,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: format!("{row}{filler}"),
+                    chunk_index: row,
+                    phase: None,
+                }),
+                None,
+                Some("live-turn"),
+                TimelineRedactionState::None,
+            )
+            .unwrap();
+        }
+
+        let budget: u32 = 512 * 1024;
+        let page = TimelineRepository::fetch_window(
+            &conn,
+            &session.id,
+            None,
+            None,
+            200,
+            Some(8),
+            Some(budget),
+            TimelinePayloadDepth::Summary,
+        )
+        .unwrap();
+        let bytes = page
+            .items
+            .iter()
+            .map(page_payload_cost)
+            .fold(0_usize, usize::saturating_add);
+        // Carrying the whole live turn because it fits the 4 MiB alignment
+        // ceiling produced a page far past what the reader asked for. The page
+        // has to stay near its budget and report the gap instead.
+        assert!(
+            bytes <= budget as usize * 2,
+            "a live turn must not be carried whole past the budget, got {bytes} bytes for a {budget} byte budget"
+        );
+    }
+
     #[test]
     fn a_turn_window_respects_the_byte_budget_on_a_huge_turn() {
         let temp = temp_db_path("turn-window-huge-turn-budget");

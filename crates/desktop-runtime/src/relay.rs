@@ -698,7 +698,14 @@ impl RelayClientRuntime {
                     }
                 };
                 if frame.kind == RelayFrameKind::PairRequest {
-                    if session.remote_context.is_some() {
+                    // A claim is refused only once this session has actually
+                    // authenticated as a paired device. Testing
+                    // `remote_context` instead was wrong: `handle_pair` sets it
+                    // whenever the Hello names a device the desktop already
+                    // knows, which is exactly the re-pairing case, so a phone
+                    // could pair once and never again — every later claim came
+                    // back as `relay_invalid_frame`.
+                    if session.remote_auth.is_some() {
                         return bridge_error(
                             &bridge,
                             RelayErrorCode::InvalidFrame,
@@ -1820,6 +1827,207 @@ mod tests {
         assert!(!frame_debug.contains(prompt));
 
         cleanup_db(db_path);
+    }
+
+    /// A device the desktop already knows must still be able to claim a fresh
+    /// pairing offer over the Relay.
+    ///
+    /// `handle_pair` resolves a Remote handshake context as soon as the Hello
+    /// names a device the PC has paired before, so the encrypted PairRequest
+    /// that follows arrives on a session whose `remote_context` is already
+    /// set. The claim path used to reject exactly that case as "only valid
+    /// before Remote authentication", so a phone could pair once and never
+    /// again: every later claim came back as `relay_invalid_frame`, which the
+    /// phone reported as "unable to reach the runtime". Deleting the pairing
+    /// on the phone does not help, because the device identity survives and
+    /// the desktop still recognizes it.
+    #[tokio::test]
+    async fn a_known_device_can_claim_a_pairing_offer_over_relay() {
+        use base64::Engine as _;
+        use vibex_core::{
+            RemoteClaimPairingOfferRequest, RemoteClaimPairingOfferResponse,
+            RemoteCreatePairingOfferRequest, RemotePairingCandidate, RemotePairingTransport,
+            RemoteRpcResponseV2,
+        };
+        use vibex_remote::{RemoteGateway, RemoteGatewayConfig, RemoteGatewayPairingRoutes};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("vibex.db");
+        let dispatcher = RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled());
+        let mut config = RemoteGatewayConfig::default();
+        config.pairing_routes = RemoteGatewayPairingRoutes {
+            direct_candidates: Vec::new(),
+            relay_candidate: Some(RemotePairingCandidate {
+                transport: RemotePairingTransport::SelfHostedRelay,
+                url: "https://relay.example".to_string(),
+                relay_room_id: Some(RelayRoomId::new()),
+                relay_pc_peer_id: Some(RelayPeerId::new()),
+                relay_pc_public_key: Some("pc-relay-public-key".to_string()),
+            }),
+        };
+        let gateway = RemoteGateway::new(
+            config,
+            dispatcher.clone(),
+            db_path.clone(),
+            directory.path().join("relay/desktop-identity.json"),
+        );
+
+        // The phone's long-lived identity. The Relay transport key and the
+        // Remote device identity are the same key here because the test only
+        // needs the two sides to agree; the alphabets differ on the wire.
+        let device_relay = RelayKeypair::from_private_key_bytes([21_u8; 32]);
+        let identity_public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(device_relay.public_key_bytes());
+        let mut conn = open_database(&db_path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let created = RemoteTrustService::create_pairing_code(
+            &conn,
+            RemoteCreatePairingCodeRequest {
+                permission_level: RemoteDevicePermissionLevel::FullControl,
+                ttl_ms: Some(60_000),
+            },
+        )
+        .unwrap();
+        let known = RemoteTrustService::claim_pairing_code(
+            &conn,
+            RemoteClaimPairingCodeRequest {
+                pairing_code: created.pairing_code,
+                display_name: "Phone".to_string(),
+                public_key: Some(identity_public_key.clone()),
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let offer = gateway
+            .create_pairing_offer(RemoteCreatePairingOfferRequest {
+                permission_level: RemoteDevicePermissionLevel::FullControl,
+                ttl_ms: Some(60_000),
+                direct_candidates: Vec::new(),
+                relay_candidate: None,
+            })
+            .unwrap();
+
+        let runtime = RelayClientRuntime::with_remote_gateway(dispatcher, gateway).unwrap();
+        let settings = runtime.get_settings().await;
+        let room_id = settings.room_id.clone();
+        let pc_peer_id = settings.pc_peer_id.clone();
+        let pc_public_key = runtime.inner.keypair.public_key_base64();
+        let endpoint = "https://relay.example".to_string();
+        let mobile_peer_id = RelayPeerId::new();
+        let mobile_ephemeral = RelayKeypair::generate();
+        let device_relay_public_key = device_relay.public_key_base64();
+
+        let mut hello = RelayHandshakeHello::new(
+            room_id.clone(),
+            mobile_peer_id.clone(),
+            device_relay_public_key.clone(),
+        );
+        hello.role = RelayPeerRole::Device;
+        hello.endpoint = Some(endpoint.clone());
+        hello.crypto_suite = Some(RELAY_CRYPTO_SUITE_V2.to_string());
+        hello.remote_device_id = Some(known.device.device_id.clone());
+        hello.remote_device_identity_public_key = Some(identity_public_key.clone());
+        hello.ephemeral_public_key = Some(mobile_ephemeral.public_key_base64());
+        let hello_transcript = relay_handshake_transcript(
+            hello.protocol_version,
+            &endpoint,
+            &room_id,
+            None,
+            &mobile_peer_id,
+            &device_relay_public_key,
+            &mobile_ephemeral.public_key_base64(),
+            &pc_peer_id,
+            &pc_public_key,
+            "",
+            None,
+            RelayCryptoSuite::DirectionalV2,
+        )
+        .unwrap();
+        hello.ephemeral_proof = Some(
+            relay_handshake_authentication_tag(&device_relay, &pc_public_key, &hello_transcript)
+                .unwrap(),
+        );
+
+        let mut pc_sessions = HashMap::new();
+        let ready_bridge = runtime
+            .handle_bridge_message(
+                RelayBridgeMessage {
+                    correlation_id: CorrelationId::new(),
+                    room_id: room_id.clone(),
+                    message: RelayControlMessage::Hello(hello),
+                },
+                &mut pc_sessions,
+            )
+            .await;
+        let RelayControlMessage::Ready(ready) = ready_bridge.message else {
+            panic!("a known device must still receive a Relay Ready");
+        };
+        assert!(
+            ready.permission_context_hash.is_some(),
+            "the PC resolves a permission context for a device it already knows"
+        );
+
+        let mut mobile_session = RelaySession::establish_with_ephemeral(
+            &mobile_ephemeral,
+            ready.ephemeral_public_key.as_deref().unwrap(),
+            RelaySessionConfig {
+                room_id: room_id.clone(),
+                session_id: ready.session_id,
+                local_peer_id: mobile_peer_id,
+                remote_peer_id: pc_peer_id,
+            },
+            Some(&endpoint),
+            &device_relay_public_key,
+            &pc_public_key,
+        )
+        .unwrap();
+
+        let correlation_id = CorrelationId::new();
+        let claim_frame = mobile_session
+            .seal_json(
+                RelayFrameKind::PairRequest,
+                Some(correlation_id.clone()),
+                serde_json::to_value(RemoteClaimPairingOfferRequest {
+                    offer_id: offer.offer.summary.offer_id.clone(),
+                    one_time_challenge: offer.offer.one_time_challenge.clone(),
+                    expected_server_id: offer.offer.summary.server_id.clone(),
+                    expected_server_identity_public_key: offer
+                        .offer
+                        .summary
+                        .server_identity_public_key
+                        .clone(),
+                    display_name: "Phone".to_string(),
+                    device_identity_public_key: identity_public_key.clone(),
+                    claim_nonce: "claim-nonce-0123456789".to_string(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let claim_bridge = runtime
+            .handle_bridge_message(
+                RelayBridgeMessage {
+                    correlation_id: correlation_id.clone(),
+                    room_id: room_id.clone(),
+                    message: RelayControlMessage::Encrypted(claim_frame),
+                },
+                &mut pc_sessions,
+            )
+            .await;
+        let RelayControlMessage::Encrypted(response_frame) = claim_bridge.message else {
+            panic!("a known device's pairing claim was refused instead of answered");
+        };
+        let opened = mobile_session.open_json(&response_frame).unwrap();
+        let response: RemoteRpcResponseV2 =
+            serde_json::from_value(opened.business_payload_json).unwrap();
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let granted: RemoteClaimPairingOfferResponse =
+            serde_json::from_value(response.payload.unwrap()).unwrap();
+        assert_eq!(granted.device.device_id, known.device.device_id);
+        assert!(
+            granted.device.grant_revision > known.device.grant_revision,
+            "a re-pair must replace the old grant"
+        );
     }
 
     async fn pair_mobile(
