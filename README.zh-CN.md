@@ -33,7 +33,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/showcase/cover-zh.webp" alt="Vibex 桌面工作台：Agent 会话、编辑器、终端与内嵌浏览器" width="960" />
+  <img src="docs/assets/showcase/cover-zh.webp" alt="Vibex 桌面工作台：Agent 会话、编辑器、终端、内嵌浏览器与配对移动端" width="960" />
 </p>
 
 Vibex 将 Agent 会话、源代码、Git、终端、内嵌浏览器、电脑操作和供应商配置整合到一个专注的工作台中。桌面运行时统一管理 Agent 进程、会话历史、工作区文件、Git、PTY、供应商和权限。原生移动端和终端客户端可以远程监控并操控相同的会话，可选的自托管 Relay 只承载加密帧。
@@ -70,6 +70,21 @@ Vibex 将 Agent 会话、源代码、Git、终端、内嵌浏览器、电脑操�
 </td>
 <td width="50%">
   <img src="docs/assets/features/agent-teams-zh.webp" alt="Task Team 会话：子 Agent、工具调用与并行 worktree 面板" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### 手机，同一个会话
+
+将 Android 或 iOS 客户端（未上架商店）与桌面或远程实例配对。查看同一条时间线、处理审批与提问、发送后续消息、浏览文件和差异，并使用终端——随时随地 Vibe coding。
+
+[文档 →](https://vibex.peatboy.com/docs/remote-mobile)
+
+</td>
+<td width="50%">
+  <img src="docs/assets/features/mobile-pair-zh.webp" alt="Android 客户端配对界面：支持扫码、查找和链接连接桌面端" width="32%" /> <img src="docs/assets/features/mobile-sessions-zh.webp" alt="Android 客户端列出项目与跨 Agent 的桌面会话列表" width="32%" /> <img src="docs/assets/features/mobile-session-zh.webp" alt="Android 客户端渲染会话时间线，含 Markdown 表格、计划进度与输入框" width="32%" /><br />
+  <img src="docs/assets/features/mobile-files-zh.webp" alt="Android 客户端浏览工作区文件与 Git 状态标记" width="32%" /> <img src="docs/assets/features/mobile-changes-zh.webp" alt="Android 客户端查看 Git 变更、暂存文件并提交" width="32%" /> <img src="docs/assets/features/mobile-session-terminal-zh.webp" alt="Android 客户端运行 Claude Code 终端会话与移动端快捷键栏" width="32%" />
 </td>
 </tr>
 <tr>
@@ -118,20 +133,6 @@ Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅�
 <tr>
 <td width="50%" valign="middle">
 
-### 手机，同一个会话
-
-将 Android 或 iOS 客户端（未上架商店）与桌面或远程实例配对。查看同一条时间线、处理审批与提问、发送后续消息、浏览文件和差异，并使用终端——随时随地 Vibe coding。
-
-[文档 →](https://vibex.peatboy.com/docs/remote-mobile)
-
-</td>
-<td width="50%">
-  <img src="docs/assets/features/mobile-sessions-zh.webp" alt="Android 客户端列出同一项目的桌面会话" width="32%" /> <img src="docs/assets/features/mobile-session-zh.webp" alt="Android 客户端流式渲染同一条会话时间线，含审批卡片与输入框" width="32%" /> <img src="docs/assets/features/mobile-files-zh.webp" alt="Android 客户端浏览工作区文件、变更与终端" width="32%" />
-</td>
-</tr>
-<tr>
-<td width="50%" valign="middle">
-
 ### Vibex TUI
 
 把整个工作台装进终端：会话、流式 Markdown、审批、队列、设置与配对。它随每个桌面安装包一起发布，支持 SSH 和 tmux，也能附着到本机正在运行的桌面运行时。
@@ -147,9 +148,9 @@ Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅�
 <tr>
 <td width="50%" valign="middle">
 
-### 远程运行时，由你决定
+### 远程实例与多机互联
 
-通过 SSH 或 WSL2 在另一台机器上运行 Vibex 远程实例，或把 `vibex-server` 自托管在 HTTPS、Tailnet 或自己的 Relay 后面。桌面端、手机和 TUI 始终是客户端；远程实例服务一切。
+在一个工作台里连接多台开发机：通过 SSH 自动部署并驱动 Linux 或 macOS 主机、接入本机 WSL2，或通过配对链接、HTTPS、Tailnet 与自托管 Relay 连接另一台桌面端或 `vibex-server`。从标题栏即可在本地与多个远程实例之间随时切换，并支持跨实例克隆会话——桌面端、手机和 TUI 始终是客户端，由对应机器上的运行时服务一切。
 
 [文档 →](https://vibex.peatboy.com/docs/ssh-runtime)
 
@@ -176,6 +177,7 @@ Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅�
 
 **另外还内置了：**
 
+- **[会话克隆](https://vibex.peatboy.com/docs/sessions)** —— 支持将单个会话、批量会话、会话组、文件夹或整个项目跨实例克隆到目标机器，完整保留会话历史与原生上下文（复用 Prompt 缓存），并可按需同步缺失的供应商与模型配置。
 - **[全局搜索与命令面板](https://vibex.peatboy.com/docs/reference/shortcuts#搜索入口一览)** —— 一次搜索会话、设置和快捷操作。
 - **[用量统计](https://vibex.peatboy.com/docs/usage)** —— 按 Agent、项目、供应商、模型和时间范围查看 token 与成本。
 - **[通知与未读状态](https://vibex.peatboy.com/docs/sessions#通知与未读)** —— Agent 完成、失败或需要输入时及时知道。

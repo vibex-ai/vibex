@@ -33,7 +33,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/showcase/cover-en.webp" alt="Vibex desktop workbench with Agent sessions, the editor, a terminal, and an embedded browser" width="960" />
+  <img src="docs/assets/showcase/cover-en.webp" alt="Vibex desktop workbench with Agent sessions, the editor, a terminal, an embedded browser, and the paired mobile client" width="960" />
 </p>
 
 Vibex brings Agent sessions, source code, Git, terminals, an embedded browser, desktop automation, and provider configuration into one focused workbench. The desktop runtime stays in control of Agent processes, session history, workspace files, Git, PTYs, providers, and permissions. A native mobile client and a terminal client let you monitor and steer those same sessions remotely, while an optional self-hosted Relay carries only encrypted frames.
@@ -70,6 +70,21 @@ The main Agent can delegate work to child Agents on its own, or hand a task to a
 </td>
 <td width="50%">
   <img src="docs/assets/features/agent-teams-en.webp" alt="A Task Team session with a child Agent, its tool calls, and a parallel worktree pane" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Your phone, same session
+
+Pair an Android or iOS client (neither is on the app stores yet) with the desktop or a remote instance. Read the same timeline, answer approvals and questions, send follow-ups, browse files and diffs, and use the terminal — vibe coding from anywhere.
+
+[Docs →](https://vibex.peatboy.com/docs/remote-mobile)
+
+</td>
+<td width="50%">
+  <img src="docs/assets/features/mobile-pair-en.webp" alt="Android client pairing screen with Scan, Find, and Link options" width="32%" /> <img src="docs/assets/features/mobile-sessions-en.webp" alt="Android client listing projects and desktop sessions across Agents" width="32%" /> <img src="docs/assets/features/mobile-session-en.webp" alt="Android client rendering a session timeline with Markdown tables, plan status, and composer" width="32%" /><br />
+  <img src="docs/assets/features/mobile-files-en.webp" alt="Android client browsing workspace files with Git status markers" width="32%" /> <img src="docs/assets/features/mobile-changes-en.webp" alt="Android client reviewing Git changes, staging files, and committing" width="32%" /> <img src="docs/assets/features/mobile-session-terminal-en.webp" alt="Android client running a Claude Code terminal session with mobile shortcut keys" width="32%" />
 </td>
 </tr>
 <tr>
@@ -118,20 +133,6 @@ The Vibex editor can hold files, the terminal, and the browser at once for readi
 <tr>
 <td width="50%" valign="middle">
 
-### Your phone, same session
-
-Pair an Android or iOS client (neither is on the app stores yet) with the desktop or a remote instance. Read the same timeline, answer approvals and questions, send follow-ups, browse files and diffs, and use the terminal — vibe coding from anywhere.
-
-[Docs →](https://vibex.peatboy.com/docs/remote-mobile)
-
-</td>
-<td width="50%">
-  <img src="docs/assets/features/mobile-sessions-en.webp" alt="Android client listing the desktop sessions of one project" width="32%" /> <img src="docs/assets/features/mobile-session-en.webp" alt="Android client streaming the same session timeline with an approval card and the composer" width="32%" /> <img src="docs/assets/features/mobile-files-en.webp" alt="Android client browsing workspace files, changes, and the terminal" width="32%" />
-</td>
-</tr>
-<tr>
-<td width="50%" valign="middle">
-
 ### Vibex TUI
 
 The whole workbench in a terminal: sessions, streaming Markdown, approvals, the queue, settings, and pairing. It ships inside every desktop package, works over SSH and tmux, and can attach to the desktop runtime already running on your machine.
@@ -147,9 +148,9 @@ The whole workbench in a terminal: sessions, streaming Markdown, approvals, the 
 <tr>
 <td width="50%" valign="middle">
 
-### Remote runtimes, your rules
+### Remote instances and multi-machine networking
 
-Run Vibex as a remote instance on another machine over SSH or inside WSL2, or self-host `vibex-server` behind HTTPS, a Tailnet, or your own Relay. The desktop, phone, and TUI stay clients; the remote instance serves everything.
+Connect one workbench across multiple machines: provision and drive Linux or macOS hosts over SSH, attach to local WSL2 distros, or pair with another desktop or self-hosted `vibex-server` via a pairing link, HTTPS, Tailnet, or your own Relay. Switch between local and remote instances from the title bar, and clone sessions across them — desktop, phone, and TUI stay clients while each runtime serves its own machine.
 
 [Docs →](https://vibex.peatboy.com/docs/ssh-runtime)
 
@@ -176,6 +177,7 @@ Install MCP servers and Skills from in-app markets, write reusable Prompts, and 
 
 **Also in the box:**
 
+- **[Session cloning](https://vibex.peatboy.com/docs/sessions)** — clone a session, batch selection, session group, folder, or entire project across connected instances, preserving full timeline history and native Agent context (reusing prompt cache) with optional missing Provider and model sync.
 - **[Global search and command palette](https://vibex.peatboy.com/docs/reference/shortcuts#search-entry-points)** — one search across sessions, settings, and quick actions.
 - **[Usage statistics](https://vibex.peatboy.com/docs/usage)** — tokens and cost by Agent, project, provider, model, and time range.
 - **[Notifications and unread state](https://vibex.peatboy.com/docs/sessions#notifications-and-unread-state)** — know when an Agent finishes, fails, or needs input.
