@@ -116,22 +116,38 @@ launch::LaunchConfig::new(remote_home, remote_install_root, workspace_roots, por
   Never interpolate a host, path, user, or key into the script text.
 - The runtime binds `127.0.0.1:<port>` (`VIBEX_BIND_ADDR`); the tunnel is
   `-L 127.0.0.1:<local>:127.0.0.1:<remote>` with `ExitOnForwardFailure=yes`.
-- **One home owns one runtime, and the port is part of the profile contract.**
-  `status --json` is authoritative for the port a runtime actually bound, so a
-  healthy status is only usable when `status.port == profile.remote_port`
-  (`ServerStatus::is_healthy_on`). A healthy runtime on another port is
-  restarted, never adopted: the profile, `runtime.env`, the tunnel and the
-  pairing endpoint all follow `remote_port`, so adopting the old port leaves
-  pairing dialing a closed loopback port (`remote_http_unreachable`).
-  The launcher (`START_SCRIPT`) enforces the same rule and reports
-  `launch=port_conflict` instead of `already_running`.
+- **One home owns one runtime, and both port and `runtime_home` are part of the
+  profile contract.** `status --json` is authoritative for the port and data
+  directory a runtime actually serves, so `ensure_started` only reuses a running
+  runtime when `status.is_healthy_for(profile.remote_port, &profile.runtime_home)`
+  (`pid.is_some()`, matching port, matching canonical home). A running server on
+  a different port or a different `runtime_home` is stopped *before* rewriting
+  `runtime.env`, never adopted: adopting an old-home server leaves `pairing-code`
+  emitting the new home's pinned TLS certificate while the tunnel dials the old
+  home's listener (`remote_http_unreachable`). When a directory's
+  `.vibex-runtime.lock` is held without a live `server-state.json`,
+  `vibex-server status --json` inspects the lock owner: if a live
+  `vibex-server serve` matching `config.application_id` holds it (during the
+  brief startup window before `ServerStateGuard` writes `server-state.json`),
+  it reports `health: "starting"` with that PID so callers keep polling;
+  otherwise (for example the host's own Vibex desktop app), it reports
+  `health: "locked"` with `pid: null, port: 0` instead of probing the configured
+  port, and `ensure_started` / `START_SCRIPT` fail fast with
+  `ssh_runtime_home_locked` (with a short startup grace window right after
+  spawning a fresh server to stay compatible with older server binaries).
 - The environment probe reports `port=own_runtime` when the listener on the
-  probed port is this home's live runtime, and that state is not "busy":
-  re-adding a host must keep the port the runtime already bound.
+  probed port is this home's live runtime (never `health=locked` / `pid=null`),
+  or when `runtime.pid` holds a live `vibex-server` verified by `lsof`/`ss` to
+  be listening on that port (allowing self-healing if `runtime.env` already
+  moved to a new home). That state is not "busy": re-adding a host or switching
+  `runtime_home` can reuse the port.
 - Every `serve` launch (nohup, LaunchAgent plist, WSL foreground) passes
   `--no-pairing`; the pairing code is fetched only via `pairing-code --json`
   and claimed with the certificate from the same payload.
-- Artifacts come only from a `VerifiedManifest`; the host re-checks SHA-256.
+- Artifacts come only from a `VerifiedManifest` (or dev override); the host
+  re-checks SHA-256 and records it in `<install_root>/<version>/.artifact.sha256`.
+  `install_artifact` checks whether `current` already points at `<version>` with
+  a matching `.artifact.sha256` and skips re-uploading when identical.
 - On-host layout: install root `~/.local/share/vibex/server/{<version>,current,previous,home,backups}`,
   state `~/.local/state/vibex/server/{runtime.env (0600),server.log,runtime.pid}`.
   Uninstall refuses any root outside the remote home.
@@ -140,13 +156,21 @@ launch::LaunchConfig::new(remote_home, remote_install_root, workspace_roots, por
   `{install_root}/home`, read through `runtime_home_path()`) lets a connection
   adopt a directory that already exists on the host — usually the host's own
   desktop data under `~/.vibex/desktop-<channel>`. `ssh_connection::homes`
-  scans for those candidates with a fixed script and reports each one's
-  database and lock state; a directory whose `.vibex-runtime.lock` is held is
-  never adoptable. Because `runtime_identity` lives in that database, a
-  different home is a different server: saving a change drops the profile's
-  `registered_runtime_id` so the next connect provisions and pairs again.
-  Uninstall still removes only the install root, so an adopted directory
-  survives a remove-everything uninstall.
+  scans for those candidates with a fixed script (probing `.vibex-runtime.lock`
+  via `flock`, falling back to `perl` `Fcntl::flock` and `python3` `fcntl.flock`
+  on macOS where `flock` CLI is absent) and reports each one's database and lock
+  state; a directory whose `.vibex-runtime.lock` is held is never adoptable.
+  Because `runtime_identity`, TLS certificate, and trusted devices live in that
+  directory's database/relay files, a different home is a different server:
+  saving a change drops the profile's `registered_runtime_id` so the next
+  connect restarts the server on the new directory and pairs again. When a
+  headless `vibex-server` adopts a desktop data directory,
+  `RemoteConnectivityController` leaves `<home>/remote-access.json` untouched
+  on disk — it neither binds the desktop local-client/LAN port (`1429`) nor
+  reconciles desktop Tailscale/Direct/LAN/Relay routes that would stop or
+  rebind the headless `VIBEX_BIND_ADDR` listener. Uninstall still removes only
+  the install root, so an adopted directory survives a remove-everything
+  uninstall.
 
 ### 4. Validation & Error Matrix
 
@@ -154,6 +178,7 @@ launch::LaunchConfig::new(remote_home, remote_install_root, workspace_roots, por
 | --- | --- |
 | host key unknown / changed | `ssh_host_key_unknown` / `ssh_host_key_changed` |
 | script > limit / NUL | `ssh_script_too_large` / `ssh_script_invalid` |
+| target `runtime_home` locked by another app | `ssh_runtime_home_locked` |
 | uninstall root outside home | `ssh_uninstall_root_invalid` |
 | bootstrap user / key shape | `bootstrap_user_invalid` / `bootstrap_key_invalid` |
 
@@ -172,7 +197,13 @@ launch::LaunchConfig::new(remote_home, remote_install_root, workspace_roots, por
 - `launch::tests::start_script_requires_the_running_port_to_match_the_env_port`
   and `supervisor::tests::ensure_started_restarts_a_runtime_bound_to_another_port`
   pin the port-ownership rule; `ensure_started_keeps_a_runtime_on_the_requested_port`
-  pins the no-restart path, and
+  pins the no-restart path;
+  `supervisor::tests::ensure_started_stops_previous_home_before_starting_adopted_home`,
+  `supervisor::tests::ensure_started_fails_fast_when_target_home_is_locked_by_another_app`,
+  and `vibex_server::tests::a_locked_home_without_a_live_server_state_reports_locked_not_ok`
+  pin home switching and lock detection;
+  `install::tests::skips_upload_when_matching_version_and_digest_are_already_installed`
+  pins the digest-checked upload skip; and
   `environment::tests::a_port_served_by_this_homes_runtime_is_not_busy` pins the
   probe's `own_runtime` classification.
 - Docker E2E `provisioning_reaches_ready_over_sshd` asserts the real

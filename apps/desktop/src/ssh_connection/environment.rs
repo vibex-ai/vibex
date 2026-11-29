@@ -317,7 +317,28 @@ if [ "$port" = busy ] && [ -x "$HOME/{RUNTIME_CURRENT_PATH}" ]; then
     own_port=$(printf '%s' "$own" | sed -n 's/.*"port":\([0-9][0-9]*\).*/\1/p')
     if [ "$own_port" = "{remote_port}" ]; then
       case "$own" in
+        *'"health":"locked"'*) ;;
+        *'"running":true'*'"pid":null'*|*'"pid":null'*'"running":true'*) ;;
         *'"running":true'*) port=own_runtime ;;
+      esac
+    fi
+  fi
+fi
+# If runtime.env was already moved to another home while a previous managed
+# vibex-server (still recorded in runtime.pid) holds `{remote_port}`, classify
+# that listener as `own_runtime` so `ensure_started` can stop and replace it
+# instead of stranding the host on `ssh_environment_port_busy`.
+if [ "$port" = busy ]; then
+  pidfile="$HOME/.local/state/vibex/server/runtime.pid"
+  if [ -f "$pidfile" ]; then
+    pid=$(cat "$pidfile" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      cmd=$(ps -p "$pid" -o args= 2>/dev/null || ps -p "$pid" -o comm= 2>/dev/null || true)
+      case "$cmd" in
+        *vibex-server*)
+          if command -v lsof >/dev/null 2>&1 && lsof -nP -a -p "$pid" -iTCP:{remote_port} -sTCP:LISTEN >/dev/null 2>&1; then port=own_runtime; fi
+          if [ "$port" = busy ] && command -v ss >/dev/null 2>&1 && ss -ltnp "sport = :{remote_port}" 2>/dev/null | grep -q "pid=$pid,"; then port=own_runtime; fi
+          ;;
       esac
     fi
   fi

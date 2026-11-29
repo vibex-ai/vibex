@@ -1802,7 +1802,26 @@ impl RemoteConnectivityController {
         adapters: PublicationAdapters,
     ) -> VibexResult<Self> {
         let store = RemoteConnectivityStore::for_home(home);
-        let loaded = store.load_or_default(vibex_core::unix_timestamp_ms())?;
+        let is_headless =
+            gateway.current_config().server_kind == vibex_core::RemoteServerKind::Headless;
+        let loaded = if is_headless {
+            // A headless server (`vibex-server`) owns its listener and routes
+            // through explicit `VIBEX_*` deployment configuration rather than
+            // the desktop Remote Access page. When adopting an existing desktop
+            // home directory (for example `~/.vibex/desktop-rc` over SSH),
+            // leave the desktop's `remote-access.json` untouched on disk.
+            RemoteConnectivityLoad {
+                settings: RemoteConnectivitySettingsV1 {
+                    local_clients_enabled: false,
+                    updated_at_ms: vibex_core::unix_timestamp_ms(),
+                    ..RemoteConnectivitySettingsV1::default()
+                },
+                recovered_corrupt_state: false,
+                corrupt_backup_path: None,
+            }
+        } else {
+            store.load_or_default(vibex_core::unix_timestamp_ms())?
+        };
         let mut methods = BTreeMap::new();
         for method in RemoteConnectivityMethod::ALL {
             methods.insert(method, MethodRuntime::disabled());
@@ -1838,6 +1857,10 @@ impl RemoteConnectivityController {
                 }),
             }),
         })
+    }
+
+    fn is_headless(&self) -> bool {
+        self.inner.gateway.current_config().server_kind == vibex_core::RemoteServerKind::Headless
     }
 
     pub fn store(&self) -> RemoteConnectivityStore {
@@ -2398,6 +2421,22 @@ impl RemoteConnectivityController {
 
     pub async fn reconcile_on_startup(&self) -> VibexResult<RemoteConnectivitySnapshot> {
         let _lifecycle = self.inner.lifecycle_operation.write().await;
+        if self.is_headless() {
+            // Headless runtimes (`vibex-server`) own their listener, bind
+            // address (`VIBEX_BIND_ADDR`), TLS policy, and pairing routes
+            // (`VIBEX_PUBLIC_HOST`) directly through `RemoteGatewayConfig`.
+            // Do not bind the desktop local-client/LAN port or let an adopted
+            // desktop `remote-access.json` reconfigure or stop the headless
+            // gateway.
+            let mut state = self.inner.state.lock().await;
+            for runtime in state.methods.values_mut() {
+                *runtime = MethodRuntime::disabled();
+            }
+            let configured = self.inner.gateway.configured_pairing_routes();
+            self.inner.gateway.set_pairing_routes(configured)?;
+            drop(state);
+            return Ok(self.snapshot().await);
+        }
         // Reconciled before the master switch is consulted: same-machine client
         // access is not remote reachability, and a desktop with every remote
         // method switched off still has to serve the TUI on this machine. That
@@ -2410,9 +2449,8 @@ impl RemoteConnectivityController {
                 *runtime = MethodRuntime::disabled();
             }
             // Restore the routes the gateway was configured with rather than an
-            // empty default: a headless deployment derives its public direct
-            // candidate from `VIBEX_PUBLIC_HOST`, and no connectivity method is
-            // enabled there, so an empty default would discard it on every boot.
+            // empty default: a deployment may preconfigure pairing routes on
+            // the gateway with no desktop connectivity method switched on.
             let configured = self.inner.gateway.configured_pairing_routes();
             self.inner.gateway.set_pairing_routes(configured)?;
             drop(state);
@@ -5656,6 +5694,153 @@ mod tests {
             calls
                 .iter()
                 .all(|(_, args)| !args.iter().any(|arg| arg == "off"))
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_reconcile_on_startup_preserves_gateway_when_adopting_desktop_remote_access() {
+        let _guard = CONTROLLER_TEST_LOCK.lock().await;
+        let directory = tempdir().unwrap();
+
+        // Persist a desktop `remote-access.json` with Tailscale desired and
+        // local clients enabled — the exact shape a headless SSH server sees
+        // when adopting an existing desktop home such as `~/.vibex/desktop-rc`.
+        let desktop_settings = RemoteConnectivitySettingsV1 {
+            desired_enabled: true,
+            local_network_enabled: false,
+            local_clients_enabled: true,
+            generation: 5,
+            tailscale: TailscaleSettings {
+                desired_enabled: true,
+                origin: None,
+                https_port: None,
+                loopback_target: DIRECT_LOOPBACK_TARGET.to_string(),
+                ownership: RemoteRouteOwnership::None,
+                transition: None,
+            },
+            ..RemoteConnectivitySettingsV1::default()
+        };
+        let store = RemoteConnectivityStore::for_home(directory.path());
+        store.save(&desktop_settings).unwrap();
+        let raw_before = fs::read_to_string(store.path()).unwrap();
+
+        let dispatcher = vibex_remote::RemoteDispatcher::new(
+            vibex_remote::RemoteServiceConfig::loopback_disabled(),
+        );
+        let mut gateway_config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:0");
+        gateway_config.server_kind = vibex_core::RemoteServerKind::Headless;
+        gateway_config.tls_policy = RemoteGatewayTlsPolicy::PinnedCertificate;
+        gateway_config
+            .pairing_routes
+            .direct_candidates
+            .push(RemotePairingCandidate {
+                transport: RemotePairingTransport::Direct,
+                url: "https://headless.example:8765".to_string(),
+                relay_room_id: None,
+                relay_pc_peer_id: None,
+                relay_pc_public_key: None,
+            });
+        let gateway = RemoteGateway::new(
+            gateway_config,
+            dispatcher.clone(),
+            directory.path().join("vibex.db"),
+            directory.path().join("relay/desktop-identity.json"),
+        );
+        let bound_before = gateway
+            .start()
+            .await
+            .unwrap()
+            .expect("headless gateway must bind");
+        let relay = RelayClientRuntime::with_remote_gateway(dispatcher, gateway.clone()).unwrap();
+        let controller = RemoteConnectivityController::with_publication_adapters(
+            directory.path(),
+            gateway.clone(),
+            relay,
+            Arc::new(FakeTailscale::default()),
+            Arc::new(FakeDirectProbe::default()),
+            Arc::new(FakeRelayProbe::default()),
+        )
+        .unwrap();
+
+        let snapshot = controller.reconcile_on_startup().await.unwrap();
+
+        let status = gateway.status();
+        assert!(
+            status.running,
+            "headless gateway must stay running after reconcile_on_startup"
+        );
+        assert_eq!(
+            status.bound_addr,
+            Some(bound_before),
+            "headless gateway bind address must not be stopped or rebound to desktop port 1428"
+        );
+        assert_eq!(
+            gateway.current_config().tls_policy,
+            RemoteGatewayTlsPolicy::PinnedCertificate,
+            "headless TLS policy must remain intact"
+        );
+        assert!(
+            gateway.local_lan_gateway_info().is_none(),
+            "headless runtime must not bind the desktop port 1429 local-client listener"
+        );
+        assert_eq!(
+            gateway
+                .current_config()
+                .pairing_routes
+                .direct_candidates
+                .len(),
+            1,
+            "configured headless pairing routes must survive reconcile_on_startup"
+        );
+        assert!(snapshot.gateway_running);
+        assert_eq!(snapshot.gateway_bound_addr, Some(bound_before));
+        assert!(!snapshot.local_clients.enabled);
+        assert!(!snapshot.local_clients.listening);
+        assert_eq!(
+            fs::read_to_string(store.path()).unwrap(),
+            raw_before,
+            "headless startup must leave the desktop remote-access.json file untouched"
+        );
+
+        gateway.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn headless_startup_leaves_future_desktop_remote_access_file_untouched() {
+        let _guard = CONTROLLER_TEST_LOCK.lock().await;
+        let directory = tempdir().unwrap();
+        let settings_path = directory.path().join(REMOTE_ACCESS_SETTINGS_FILE);
+        let future_json = r#"{"schemaVersion":99,"desiredEnabled":true}"#;
+        fs::write(&settings_path, future_json).unwrap();
+
+        let dispatcher = vibex_remote::RemoteDispatcher::new(
+            vibex_remote::RemoteServiceConfig::loopback_disabled(),
+        );
+        let mut gateway_config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:0");
+        gateway_config.server_kind = vibex_core::RemoteServerKind::Headless;
+        let gateway = RemoteGateway::new(
+            gateway_config,
+            dispatcher.clone(),
+            directory.path().join("vibex.db"),
+            directory.path().join("relay/desktop-identity.json"),
+        );
+        let relay = RelayClientRuntime::with_remote_gateway(dispatcher, gateway.clone()).unwrap();
+        let controller = RemoteConnectivityController::with_publication_adapters(
+            directory.path(),
+            gateway.clone(),
+            relay,
+            Arc::new(FakeTailscale::default()),
+            Arc::new(FakeDirectProbe::default()),
+            Arc::new(FakeRelayProbe::default()),
+        )
+        .unwrap();
+
+        controller.reconcile_on_startup().await.unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            future_json,
+            "headless startup must not quarantine or modify desktop remote-access.json"
         );
     }
 }

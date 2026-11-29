@@ -153,6 +153,29 @@ lock_state() {
     printf 'free'
   elif command -v flock >/dev/null 2>&1; then
     if flock -n "$lock" true 2>/dev/null; then printf 'free'; else printf 'busy'; fi
+  elif command -v perl >/dev/null 2>&1; then
+    if perl -MFcntl=:flock -e 'open(my $f, "+<", $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)' "$lock" 2>/dev/null; then
+      printf 'free'
+    else
+      rc=$?
+      if [ "$rc" -eq 1 ]; then printf 'busy'; else printf 'unknown'; fi
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    if python3 -c 'import fcntl, sys
+try:
+ f = open(sys.argv[1], "r+")
+except OSError:
+ sys.exit(2)
+try:
+ fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+ sys.exit(1)
+' "$lock" 2>/dev/null; then
+      printf 'free'
+    else
+      rc=$?
+      if [ "$rc" -eq 1 ]; then printf 'busy'; else printf 'unknown'; fi
+    fi
   else
     printf 'unknown'
   fi
@@ -363,6 +386,8 @@ home=/home/dev/.vibex/desktop-stable\tkind=desktop_stable\tdb=yes\tlock=free\tmt
         }
         assert!(script.contains("echo scan=ok"));
         assert!(script.contains("flock -n"));
+        assert!(script.contains("Fcntl=:flock"));
+        assert!(script.contains("fcntl.flock"));
         // The install root arrives as an argument, never interpolated.
         assert!(script.contains("root=$1"));
     }

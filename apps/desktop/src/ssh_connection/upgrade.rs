@@ -599,6 +599,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         fs::write(&state, b"1").unwrap();
+        let root = dir.path().join("server-root");
+        fs::create_dir(&root).unwrap();
+        let home = root.join("home");
         let ssh = dir.path().join("fake-ssh");
         fs::write(
             &ssh,
@@ -622,9 +625,9 @@ case "$script" in
     ;;
   *"status --json"*)
     if [ "$(cat "$state")" = 1 ]; then
-      printf '{{"schemaVersion":"vibex-server-status.v1","running":true,"pid":123,"port":8765,"version":"0.1.0-rc.8","home":"/home/dev","health":"ok"}}\n'
+      printf '{{"schemaVersion":"vibex-server-status.v1","running":true,"pid":123,"port":8765,"version":"0.1.0-rc.8","home":"{home}","health":"ok"}}\n'
     else
-      printf '{{"schemaVersion":"vibex-server-status.v1","running":false,"pid":null,"port":8765,"version":"0.1.0-rc.8","home":"/home/dev","health":"stopped"}}\n'
+      printf '{{"schemaVersion":"vibex-server-status.v1","running":false,"pid":null,"port":8765,"version":"0.1.0-rc.8","home":"{home}","health":"stopped"}}\n'
     fi
     ;;
   *" stop"*) echo 0 > "$state"; echo stopped=true;;
@@ -636,7 +639,8 @@ case "$script" in
 esac
 "#,
                 state = state.display(),
-                fail = dir.path().join("fail-start").display()
+                fail = dir.path().join("fail-start").display(),
+                home = home.display()
             ),
         )
         .unwrap();
@@ -663,8 +667,6 @@ esac
             size: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(&bytes)),
         };
-        let root = dir.path().join("server-root");
-        fs::create_dir(&root).unwrap();
         let launch = LaunchConfig::new(
             "/home/dev",
             root.to_str().unwrap(),

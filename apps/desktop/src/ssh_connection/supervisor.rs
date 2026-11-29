@@ -11,11 +11,14 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::command::SshCommand;
-use super::launch::{LaunchConfig, LaunchError, LaunchState, run_script, start, write_env};
+use super::launch::{
+    LaunchConfig, LaunchError, LaunchState, run_script, start, stop_pid, write_env,
+};
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const START_DEADLINE: Duration = Duration::from_secs(10);
+const LOCK_STARTUP_GRACE: Duration = Duration::from_secs(3);
 const STOP_DEADLINE: Duration = Duration::from_secs(10);
 const STATUS_POLL: Duration = Duration::from_millis(100);
 const MAX_PORT_ATTEMPTS: u16 = 10;
@@ -35,7 +38,13 @@ pub struct ServerStatus {
 
 impl ServerStatus {
     pub fn is_healthy(&self) -> bool {
-        self.running && self.health == "ok"
+        self.running && self.health == "ok" && self.pid.is_some()
+    }
+
+    /// Another process (such as a local Vibex desktop app) holds the home lock
+    /// without a headless server state file.
+    pub fn is_home_locked(&self) -> bool {
+        self.health == "locked" || (self.running && self.pid.is_none())
     }
 
     /// Healthy *and* bound to the port this connection uses.
@@ -49,6 +58,34 @@ impl ServerStatus {
     pub fn is_healthy_on(&self, port: u16) -> bool {
         self.is_healthy() && self.port == port
     }
+
+    /// Healthy, bound to `port`, *and* serving `runtime_home`.
+    ///
+    /// When a profile switches to another data directory, the host's
+    /// `runtime.env` still points at the previous home until `write_env` runs.
+    /// Checking `home` prevents adopting a live runtime for the old directory
+    /// (which has a different server identity and TLS certificate).
+    pub fn is_healthy_for(&self, port: u16, runtime_home: &str) -> bool {
+        self.is_healthy_on(port) && homes_equal(&self.home, runtime_home)
+    }
+}
+
+pub(crate) fn homes_equal(left: &str, right: &str) -> bool {
+    fn normalize(value: &str) -> &str {
+        let trimmed = value.trim();
+        if trimmed == "/" {
+            "/"
+        } else {
+            trimmed.trim_end_matches('/')
+        }
+    }
+    normalize(left) == normalize(right)
+}
+
+pub(crate) fn home_locked_message(runtime_home: &str) -> String {
+    format!(
+        "the runtime data directory ({runtime_home}) is currently in use by another Vibex process on the remote host; quit the remote Vibex app or choose another data directory"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,26 +235,49 @@ pub fn select_free_port(
 }
 
 /// Writes env, starts the runtime, and waits for `running=true, health=ok` on
-/// `config.remote_port`.
+/// `config.remote_port` for `config.runtime_home`.
 ///
-/// A healthy runtime that is bound to a different port is not usable: the
-/// tunnel, the pairing endpoint and the env file all follow `remote_port`. It
-/// is stopped and restarted instead of being reported as already started,
-/// because otherwise pairing dials a closed loopback port and fails as
-/// `remote_http_unreachable`.
+/// A healthy runtime bound to a different port or serving a different data
+/// directory is not usable: the tunnel, the pairing endpoint, the TLS
+/// certificate and the env file all follow `config.remote_port` and
+/// `config.runtime_home`. It is stopped through the previous env file before
+/// `write_env` overwrites it, then restarted on the requested home and port.
+/// A home whose lock is held by another process (such as a local Vibex desktop
+/// app) fails immediately with `ssh_runtime_home_locked`.
 pub fn ensure_started(
     command: &SshCommand,
     config: &LaunchConfig,
 ) -> Result<ServerStatus, SupervisorError> {
-    if let Ok(current) = status(command, config)
-        && current.is_healthy_on(config.remote_port)
-    {
-        // Refresh the env so the next start (manual or after a reboot) uses
-        // this profile's roots, but leave the running process alone.
-        write_env(command, config)?;
-        return Ok(current);
+    if let Ok(current) = status(command, config) {
+        if current.is_healthy_for(config.remote_port, &config.runtime_home) {
+            // Refresh the env so the next start (manual or after a reboot) uses
+            // this profile's roots, but leave the running process alone.
+            write_env(command, config)?;
+            return Ok(current);
+        }
+        if homes_equal(&current.home, &config.runtime_home) && current.is_home_locked() {
+            return Err(SupervisorError::new(
+                "ssh_runtime_home_locked",
+                home_locked_message(&config.runtime_home),
+            ));
+        }
+        if !homes_equal(&current.home, &config.runtime_home)
+            && current.running
+            && current.pid.is_some()
+        {
+            // The host is still running a managed runtime for the previous data
+            // directory. Stop it while `runtime.env` still names that directory
+            // so it releases the port and `runtime.pid` cleanly.
+            ensure_stopped(command, config)?;
+        }
     }
     let mut outcome = start(command, config)?;
+    if outcome.state == LaunchState::HomeLocked {
+        return Err(SupervisorError::new(
+            "ssh_runtime_home_locked",
+            home_locked_message(&config.runtime_home),
+        ));
+    }
     if outcome.state == LaunchState::PortConflict {
         // The runtime that owns this home predates the profile and still holds
         // the old port. `start` reads its own state file, so the env rewrite
@@ -225,6 +285,12 @@ pub fn ensure_started(
         // again on the port this connection uses.
         ensure_stopped(command, config)?;
         outcome = start(command, config)?;
+        if outcome.state == LaunchState::HomeLocked {
+            return Err(SupervisorError::new(
+                "ssh_runtime_home_locked",
+                home_locked_message(&config.runtime_home),
+            ));
+        }
         if outcome.state == LaunchState::PortConflict {
             return Err(SupervisorError::retryable(
                 "ssh_runtime_port_conflict",
@@ -232,11 +298,43 @@ pub fn ensure_started(
             ));
         }
     }
-    let deadline = Instant::now() + START_DEADLINE;
+    if outcome.state == LaunchState::PidAlive {
+        let current = status(command, config)?;
+        if current.is_home_locked() {
+            return Err(SupervisorError::new(
+                "ssh_runtime_home_locked",
+                home_locked_message(&config.runtime_home),
+            ));
+        }
+        if !current.running {
+            // `runtime.pid` still points at a `vibex-server` from an earlier
+            // data directory after `runtime.env` already moved. Stop that stale
+            // process so the requested home can bind `config.remote_port`.
+            stop_pid(command, config)?;
+            outcome = start(command, config)?;
+            if outcome.state == LaunchState::HomeLocked {
+                return Err(SupervisorError::new(
+                    "ssh_runtime_home_locked",
+                    home_locked_message(&config.runtime_home),
+                ));
+            }
+        }
+    }
+    let started_at = Instant::now();
+    let deadline = started_at + START_DEADLINE;
+    let lock_grace_deadline = started_at + LOCK_STARTUP_GRACE;
     loop {
         let current = status(command, config)?;
-        if current.is_healthy_on(config.remote_port) {
+        if current.is_healthy_for(config.remote_port, &config.runtime_home) {
             return Ok(current);
+        }
+        if current.is_home_locked()
+            && (outcome.state != LaunchState::Started || Instant::now() >= lock_grace_deadline)
+        {
+            return Err(SupervisorError::new(
+                "ssh_runtime_home_locked",
+                home_locked_message(&config.runtime_home),
+            ));
         }
         if !current.running
             && matches!(
@@ -429,7 +527,7 @@ mod tests {
              case \"$script\" in\n\
                *'env=ok'*) echo 'env=ok';;\n\
                *'launch=started'*) echo 'launch=started pid=7';;\n\
-               *'status --json'*) echo '{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":7,\"port\":8765,\"version\":\"0.1.0\",\"home\":\"/home/dev\",\"health\":\"ok\"}';;\n\
+               *'status --json'*) echo '{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":7,\"port\":8765,\"version\":\"0.1.0\",\"home\":\"/home/dev/.local/share/vibex/server/home\",\"health\":\"ok\"}';;\n\
                *) echo 'ok';;\n\
              esac",
         );
@@ -445,7 +543,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ssh = fake_ssh(
             dir.path(),
-            "cat >/dev/null\necho '{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":false,\"pid\":null,\"port\":8765,\"version\":\"0.1.0\",\"home\":\"/home/dev\",\"health\":\"stopped\"}'",
+            "cat >/dev/null\necho '{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":false,\"pid\":null,\"port\":8765,\"version\":\"0.1.0\",\"home\":\"/home/dev/.local/share/vibex/server/home\",\"health\":\"stopped\"}'",
         );
         let command = SshCommand::new(&ssh);
         let outcome = ensure_stopped(&command, &config()).unwrap();
@@ -460,14 +558,36 @@ mod tests {
     }
 
     #[test]
-    fn healthy_status_on_another_port_is_not_this_connection() {
+    fn healthy_status_on_another_port_or_home_is_not_this_connection() {
         let status = parse_status(
-            r#"{"schemaVersion":"vibex-server-status.v1","running":true,"pid":42,"port":8766,"version":"0.1.0","home":"/home/dev","health":"ok"}"#,
+            r#"{"schemaVersion":"vibex-server-status.v1","running":true,"pid":42,"port":8766,"version":"0.1.0","home":"/home/dev/.vibex/a","health":"ok"}"#,
         )
         .unwrap();
         assert!(status.is_healthy());
         assert!(!status.is_healthy_on(8767));
         assert!(status.is_healthy_on(8766));
+        assert!(status.is_healthy_for(8766, "/home/dev/.vibex/a/"));
+        assert!(!status.is_healthy_for(8766, "/home/dev/.vibex/b"));
+    }
+
+    #[test]
+    fn locked_home_status_is_never_treated_as_healthy() {
+        let current_locked = parse_status(
+            r#"{"schemaVersion":"vibex-server-status.v1","running":true,"pid":null,"port":0,"version":"0.1.10","home":"/Users/dev/.vibex/desktop-rc","health":"locked"}"#,
+        )
+        .unwrap();
+        assert!(!current_locked.is_healthy());
+        assert!(current_locked.is_home_locked());
+
+        // Older servers probed configured_port even when only a desktop lock
+        // was held, reporting running=true, pid=null, health="ok".
+        let legacy_locked = parse_status(
+            r#"{"schemaVersion":"vibex-server-status.v1","running":true,"pid":null,"port":8766,"version":"0.1.10","home":"/Users/dev/.vibex/desktop-rc","health":"ok"}"#,
+        )
+        .unwrap();
+        assert!(!legacy_locked.is_healthy());
+        assert!(!legacy_locked.is_healthy_for(8766, "/Users/dev/.vibex/desktop-rc"));
+        assert!(legacy_locked.is_home_locked());
     }
 
     /// The production failure: a runtime left over from an earlier profile keeps
@@ -508,9 +628,9 @@ mod tests {
                    *'status --json'*)\n\
                      current=$(cat {running} 2>/dev/null || true)\n\
                      if [ -n \"$current\" ]; then\n\
-                       echo \"{{\\\"schemaVersion\\\":\\\"vibex-server-status.v1\\\",\\\"running\\\":true,\\\"pid\\\":7,\\\"port\\\":$current,\\\"version\\\":\\\"0.1.0\\\",\\\"home\\\":\\\"/home/dev\\\",\\\"health\\\":\\\"ok\\\"}}\"\n\
+                       echo \"{{\\\"schemaVersion\\\":\\\"vibex-server-status.v1\\\",\\\"running\\\":true,\\\"pid\\\":7,\\\"port\\\":$current,\\\"version\\\":\\\"0.1.0\\\",\\\"home\\\":\\\"/home/dev/.local/share/vibex/server/home\\\",\\\"health\\\":\\\"ok\\\"}}\"\n\
                      else\n\
-                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":false,\"pid\":null,\"port\":8767,\"version\":\"0.1.0\",\"home\":\"/home/dev\",\"health\":\"stopped\"}}'\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":false,\"pid\":null,\"port\":8767,\"version\":\"0.1.0\",\"home\":\"/home/dev/.local/share/vibex/server/home\",\"health\":\"stopped\"}}'\n\
                      fi ;;\n\
                    *) echo 'ok';;\n\
                  esac",
@@ -527,7 +647,7 @@ mod tests {
         )
         .unwrap();
         let status = ensure_started(&command, &launch).unwrap();
-        assert!(status.is_healthy_on(8767));
+        assert!(status.is_healthy_for(8767, &launch.runtime_home));
         assert_eq!(status.pid, Some(7));
         // The stale runtime was stopped before the replacement started.
         let log = std::fs::read_to_string(&calls).unwrap();
@@ -538,8 +658,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&running).unwrap().trim(), "8767");
     }
 
-    /// A healthy runtime already bound to the requested port is adopted as-is:
-    /// connecting to a host twice must not restart it.
+    /// A healthy runtime already bound to the requested port and home is
+    /// adopted as-is: connecting to a host twice must not restart it.
     #[cfg(unix)]
     #[test]
     fn ensure_started_keeps_a_runtime_on_the_requested_port() {
@@ -555,7 +675,7 @@ mod tests {
                  esac\n\
                  case \"$script\" in\n\
                    *'env=ok'*) echo 'env=ok' ;;\n\
-                   *'status --json'*) echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":9,\"port\":8767,\"version\":\"0.1.0\",\"home\":\"/home/dev\",\"health\":\"ok\"}}' ;;\n\
+                   *'status --json'*) echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":9,\"port\":8767,\"version\":\"0.1.0\",\"home\":\"/home/dev/.local/share/vibex/server/home\",\"health\":\"ok\"}}' ;;\n\
                    *) echo 'ok' ;;\n\
                  esac",
                 calls = calls.display(),
@@ -572,5 +692,139 @@ mod tests {
         let status = ensure_started(&command, &launch).unwrap();
         assert_eq!(status.pid, Some(9));
         assert!(!calls.exists(), "a healthy runtime must not be restarted");
+    }
+
+    /// Switching a profile to a different runtime data directory must stop the
+    /// live server serving the previous home before rewriting `runtime.env` and
+    /// starting the new home; otherwise pairing mints a certificate for the new
+    /// home while the tunnel reaches the old server and fails TLS pinning.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_started_stops_previous_home_before_starting_adopted_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let active_home = dir.path().join("active-home");
+        let events = dir.path().join("events");
+        std::fs::write(&active_home, "/home/dev/.local/share/vibex/server/home").unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "script=$(cat)\n\
+                 case \"$script\" in\n\
+                   *'\"$binary\" stop'*)\n\
+                     cur=$(cat {active_home} 2>/dev/null || true)\n\
+                     echo \"stop:$cur\" >> {events}\n\
+                     rm -f {active_home}\n\
+                     echo 'stopped=true' ;;\n\
+                   *env=ok*)\n\
+                     echo 'env' >> {events}\n\
+                     echo 'env=ok' ;;\n\
+                   *launch=already_running*)\n\
+                     echo '/home/dev/.vibex/desktop-stable' > {active_home}\n\
+                     echo 'start:/home/dev/.vibex/desktop-stable' >> {events}\n\
+                     echo 'launch=started pid=42' ;;\n\
+                   *'status --json'*)\n\
+                     cur=$(cat {active_home} 2>/dev/null || true)\n\
+                     if [ -n \"$cur\" ]; then\n\
+                       echo \"{{\\\"schemaVersion\\\":\\\"vibex-server-status.v1\\\",\\\"running\\\":true,\\\"pid\\\":42,\\\"port\\\":8766,\\\"version\\\":\\\"0.1.10\\\",\\\"home\\\":\\\"$cur\\\",\\\"health\\\":\\\"ok\\\"}}\"\n\
+                     else\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":false,\"pid\":null,\"port\":8766,\"version\":\"0.1.10\",\"home\":\"/home/dev/.vibex/desktop-stable\",\"health\":\"stopped\"}}'\n\
+                     fi ;;\n\
+                   *) echo 'ok' ;;\n\
+                 esac",
+                active_home = active_home.display(),
+                events = events.display(),
+            ),
+        );
+        let command = SshCommand::new(&ssh);
+        let launch = LaunchConfig::new(
+            "/home/dev",
+            "/home/dev/.local/share/vibex/server",
+            &["/home/dev".to_string()],
+            8766,
+        )
+        .unwrap()
+        .with_runtime_home("/home/dev/.vibex/desktop-stable");
+        let status = ensure_started(&command, &launch).unwrap();
+        assert!(status.is_healthy_for(8766, "/home/dev/.vibex/desktop-stable"));
+        let log = std::fs::read_to_string(&events).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "stop:/home/dev/.local/share/vibex/server/home",
+                "env",
+                "start:/home/dev/.vibex/desktop-stable",
+            ],
+            "the previous home must be stopped before env rewrite and new start: {log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_started_fails_fast_when_target_home_is_locked_by_another_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            "script=$(cat)\n\
+             case \"$script\" in\n\
+               *'status --json'*) echo '{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":null,\"port\":8766,\"version\":\"0.1.10\",\"home\":\"/Users/dev/.vibex/desktop-rc\",\"health\":\"ok\"}' ;;\n\
+               *) echo 'unexpected' ;;\n\
+             esac",
+        );
+        let command = SshCommand::new(&ssh);
+        let launch = LaunchConfig::new(
+            "/Users/dev",
+            "/Users/dev/.local/share/vibex/server",
+            &["/Users/dev".to_string()],
+            8766,
+        )
+        .unwrap()
+        .with_runtime_home("/Users/dev/.vibex/desktop-rc");
+        let error = ensure_started(&command, &launch).unwrap_err();
+        assert_eq!(error.code, "ssh_runtime_home_locked");
+        assert!(!error.retryable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_started_waits_through_starting_and_transient_lock_before_server_state_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let polls = dir.path().join("polls");
+        std::fs::write(&polls, "0").unwrap();
+        let ssh = fake_ssh(
+            dir.path(),
+            &format!(
+                "script=$(cat)\n\
+                 case \"$script\" in\n\
+                   *'launch=started'*) echo 'launch=started pid=12492' ;;\n\
+                   *'status --json'*)\n\
+                     n=$(cat {polls})\n\
+                     n=$((n + 1))\n\
+                     echo \"$n\" > {polls}\n\
+                     if [ \"$n\" -eq 1 ]; then\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":false,\"pid\":null,\"port\":8765,\"version\":\"0.1.10\",\"home\":\"/Users/dev/.local/share/vibex/server/home\",\"health\":\"stopped\"}}'\n\
+                     elif [ \"$n\" -eq 2 ]; then\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":null,\"port\":0,\"version\":\"0.1.10\",\"home\":\"/Users/dev/.local/share/vibex/server/home\",\"health\":\"locked\"}}'\n\
+                     elif [ \"$n\" -eq 3 ]; then\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":12492,\"port\":8765,\"version\":\"0.1.10\",\"home\":\"/Users/dev/.local/share/vibex/server/home\",\"health\":\"starting\"}}'\n\
+                     else\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":12492,\"port\":8765,\"version\":\"0.1.10\",\"home\":\"/Users/dev/.local/share/vibex/server/home\",\"health\":\"ok\"}}'\n\
+                     fi ;;\n\
+                   *) echo 'ok' ;;\n\
+                 esac",
+                polls = polls.display()
+            ),
+        );
+        let command = SshCommand::new(&ssh);
+        let launch = LaunchConfig::new(
+            "/Users/dev",
+            "/Users/dev/.local/share/vibex/server",
+            &["/Users/dev".to_string()],
+            8765,
+        )
+        .unwrap();
+        let status = ensure_started(&command, &launch).unwrap();
+        assert!(status.is_healthy_for(8765, "/Users/dev/.local/share/vibex/server/home"));
+        assert_eq!(status.pid, Some(12492));
     }
 }

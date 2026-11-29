@@ -14,7 +14,8 @@ use vibex_core::{
 };
 use vibex_db::{apply_migrations, open_database};
 use vibex_desktop_runtime::{
-    DesktopHomeLock, DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade,
+    DESKTOP_RUNTIME_LOCK_FILE, DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade,
+    home_lock_is_free,
 };
 use vibex_remote::{RemoteIdentity, RemoteIdentityStore, RemoteTrustService};
 
@@ -353,6 +354,14 @@ async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
     config_check(&config)?;
     let runtime = DesktopRuntime::start(config.clone()).await?;
     let status = runtime.remote().gateway().status();
+    if config.remote_gateway.service.enabled && (!status.running || status.bound_addr.is_none()) {
+        let _ = runtime.shutdown().await;
+        return Err(VibexError::process(
+            "server_gateway_not_listening",
+            "headless runtime started without an active remote gateway listener",
+        )
+        .into());
+    }
     let port = status
         .bound_addr
         .map(|address| address.port())
@@ -674,23 +683,18 @@ fn status(json: bool) -> Result<(), VibexError> {
         .as_ref()
         .is_some_and(|state| process_matches(state.pid));
     let lock_held = home_lock_held(&config)?;
-    let running = state_alive || lock_held;
-    let pid = if state_alive {
-        state.as_ref().map(|state| state.pid)
+    let starting_server_pid = if !state_alive && lock_held {
+        read_starting_server_pid(&config)
     } else {
         None
     };
-    let port = if state_alive {
-        state.as_ref().map(|state| state.port)
-    } else {
-        None
-    }
-    .unwrap_or_else(|| configured_port(&config));
-    let health = if running {
-        probe_health(&config, port)
-    } else {
-        "stopped"
-    };
+    let (running, pid, port, health) = classify_status(
+        state.as_ref(),
+        state_alive,
+        lock_held,
+        starting_server_pid,
+        &config,
+    );
 
     if json {
         let payload = StatusJson {
@@ -726,6 +730,45 @@ fn status(json: bool) -> Result<(), VibexError> {
         );
     }
     Ok(())
+}
+
+/// Derives `(running, pid, port, health)` from the server state file and home
+/// lock.
+///
+/// While `vibex-server serve` is still starting up, it already holds
+/// `.vibex-runtime.lock` (with `applicationId == config.application_id` and its
+/// live `processId`), before `ServerStateGuard` writes `server-state.json`;
+/// report that window as `health = "starting"` with the live PID so callers
+/// keep polling instead of mistaking startup for a lock conflict.
+///
+/// When `.vibex-runtime.lock` is held by another application (typically the
+/// host's own Vibex desktop app), probing `configured_port` can accidentally
+/// hit a different `vibex-server` bound to that port for another home and
+/// report `health = "ok"` for the wrong directory, so report `port = 0` and
+/// `health = "locked"` instead.
+fn classify_status(
+    state: Option<&ServerState>,
+    state_alive: bool,
+    lock_held: bool,
+    starting_server_pid: Option<u32>,
+    config: &DesktopRuntimeConfig,
+) -> (bool, Option<u32>, u16, &'static str) {
+    if state_alive {
+        let pid = state.map(|state| state.pid);
+        let port = state
+            .map(|state| state.port)
+            .unwrap_or_else(|| configured_port(config));
+        let health = probe_health(config, port);
+        (true, pid, port, health)
+    } else if lock_held {
+        if let Some(pid) = starting_server_pid {
+            (true, Some(pid), configured_port(config), "starting")
+        } else {
+            (true, None, 0, "locked")
+        }
+    } else {
+        (false, None, configured_port(config), "stopped")
+    }
 }
 
 fn stop() -> Result<(), VibexError> {
@@ -926,17 +969,29 @@ fn read_server_state(config: &DesktopRuntimeConfig) -> Result<Option<ServerState
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeLockOwner {
+    application_id: String,
+    process_id: u32,
+}
+
 fn home_lock_held(config: &DesktopRuntimeConfig) -> Result<bool, VibexError> {
     if !config.acquire_home_lock {
         return Ok(false);
     }
-    match DesktopHomeLock::acquire(&config.home_dir, &config.application_id) {
-        Ok(lock) => {
-            drop(lock);
-            Ok(false)
-        }
-        Err(error) if error.code == "desktop_runtime_home_locked" => Ok(true),
-        Err(error) => Err(error),
+    Ok(!home_lock_is_free(&config.home_dir))
+}
+
+/// Returns the PID recorded in `.vibex-runtime.lock` when the lock is held by a
+/// live `vibex-server serve` instance for this runtime's application id.
+fn read_starting_server_pid(config: &DesktopRuntimeConfig) -> Option<u32> {
+    let raw = fs::read(config.home_dir.join(DESKTOP_RUNTIME_LOCK_FILE)).ok()?;
+    let owner: HomeLockOwner = serde_json::from_slice(&raw).ok()?;
+    if owner.application_id == config.application_id && process_matches(owner.process_id) {
+        Some(owner.process_id)
+    } else {
+        None
     }
 }
 
@@ -1137,6 +1192,30 @@ mod tests {
             b"/opt/vibex-server".as_slice(),
             b"--help".as_slice()
         ]));
+    }
+
+    #[test]
+    fn a_locked_home_without_a_live_server_state_reports_locked_not_ok() {
+        let config = DesktopRuntimeConfig::isolated_preview(
+            std::env::temp_dir().join("vibex-server-status-test"),
+        );
+        let (running, pid, port, health) = classify_status(None, false, true, None, &config);
+        assert!(running);
+        assert_eq!(pid, None);
+        assert_eq!(port, 0);
+        assert_eq!(health, "locked");
+
+        let (running, pid, port, health) = classify_status(None, false, true, Some(4242), &config);
+        assert!(running);
+        assert_eq!(pid, Some(4242));
+        assert_eq!(port, configured_port(&config));
+        assert_eq!(health, "starting");
+
+        let (running, pid, port, health) = classify_status(None, false, false, None, &config);
+        assert!(!running);
+        assert_eq!(pid, None);
+        assert_eq!(port, configured_port(&config));
+        assert_eq!(health, "stopped");
     }
 
     #[test]

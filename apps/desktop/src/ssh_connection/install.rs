@@ -61,11 +61,15 @@ impl fmt::Display for InstallError {
 impl std::error::Error for InstallError {}
 
 /// Uploads `artifact` and installs it under `remote_root`.
+///
+/// If `$remote_root/current` already points at `artifact.version` and its
+/// recorded `.artifact.sha256` matches `artifact.sha256`, the binary on the
+/// host is byte-for-byte identical and the upload is skipped.
 pub fn install_artifact(
     command: &SshCommand,
     artifact: &LocalArtifact,
     remote_root: &str,
-    progress: impl FnMut(u64, u64) + Send + 'static,
+    mut progress: impl FnMut(u64, u64) + Send + 'static,
 ) -> Result<InstallOutcome, InstallError> {
     validate_remote_root(remote_root)?;
     validate_version(&artifact.version)?;
@@ -87,6 +91,15 @@ pub fn install_artifact(
             "ssh_install_artifact_size_mismatch",
             "the downloaded server artifact size changed before upload",
         ));
+    }
+
+    if is_artifact_already_installed(command, remote_root, &artifact.version, &artifact.sha256) {
+        progress(artifact.size, artifact.size);
+        return Ok(InstallOutcome {
+            binary_path: format!("{remote_root}/{}/vibex-server", artifact.version),
+            version: artifact.version.clone(),
+            uploaded_bytes: 0,
+        });
     }
 
     let incoming = incoming_path(remote_root, &artifact.version);
@@ -126,6 +139,44 @@ pub fn install_artifact(
     })
 }
 
+fn is_artifact_already_installed(
+    command: &SshCommand,
+    remote_root: &str,
+    version: &str,
+    sha256: &str,
+) -> bool {
+    let mut check = command.clone();
+    if check.remote_script(INSTALLED_CHECK_SCRIPT).is_err() {
+        return false;
+    }
+    check
+        .args
+        .extend([remote_root.into(), version.into(), sha256.into()]);
+    let Ok(output) = check.run_with_timeout(Duration::from_secs(15)) else {
+        return false;
+    };
+    output.status.success()
+        && output
+            .stdout_lossy()
+            .lines()
+            .any(|line| line.trim().starts_with("install=present"))
+}
+
+pub const INSTALLED_CHECK_SCRIPT: &str = r#"set -eu
+root=$1
+version=$2
+expected=$3
+if [ -x "$root/$version/vibex-server" ] \
+  && [ -L "$root/current" ] \
+  && [ "$(readlink "$root/current" 2>/dev/null || true)" = "$version" ] \
+  && [ -f "$root/$version/.artifact.sha256" ] \
+  && [ "$(cat "$root/$version/.artifact.sha256" 2>/dev/null || true)" = "$expected" ]; then
+  echo "install=present version=$version"
+else
+  echo "install=missing"
+fi
+"#;
+
 /// The fixed remote install script. All values arrive as positional arguments;
 /// none are interpolated into the script text.
 pub const INSTALL_SCRIPT: &str = r#"set -eu
@@ -161,6 +212,7 @@ test -f "$work/vibex-server"
 chmod 755 "$work/vibex-server"
 mkdir -p "$root/$version"
 mv -f "$work/vibex-server" "$root/$version/vibex-server"
+printf '%s\n' "$expected" > "$root/$version/.artifact.sha256"
 rm -rf "$work" "$incoming"
 old=""
 if [ -L "$root/current" ]; then
@@ -372,6 +424,43 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|(done, total)| *done == *total)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_upload_when_matching_version_and_digest_are_already_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("upload.bin");
+        let ssh = crate::ssh_connection::test_support::unique_path(dir.path(), "fake-ssh-present");
+        crate::ssh_connection::test_support::write_executable(
+            &ssh,
+            &format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"-c\" ]; then\n\
+                     cat > \"{}\"\n\
+                     exit 1\n\
+                   fi\n\
+                 done\n\
+                 cat >/dev/null\n\
+                 echo 'install=present version=0.1.0-rc.8'\n",
+                capture.display()
+            ),
+        );
+        let command = SshCommand::for_destination(&ssh, &destination(), None).unwrap();
+        let artifact = local_artifact(dir.path(), b"tarball bytes");
+        let outcome = install_artifact(
+            &command,
+            &artifact,
+            "/home/dev/.local/share/vibex/server",
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.uploaded_bytes, 0);
+        assert!(
+            !capture.exists(),
+            "must not upload an already-installed artifact"
         );
     }
 

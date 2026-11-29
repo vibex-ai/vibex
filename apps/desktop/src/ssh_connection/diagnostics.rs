@@ -224,6 +224,11 @@ pub fn diagnose_with_platform(
             "释放运行时端口，或重试以自动选择下一个空闲端口。",
             "釋放執行階段連接埠，或重試以自動選擇下一個空閒連接埠。",
         )),
+        SshDiagnosticKind::Start if code == "ssh_runtime_home_locked" => Some(locale::text(
+            "The selected runtime data directory is currently locked by another Vibex process on the remote host (for example, the remote Vibex desktop app). Quit Vibex on the remote host, or edit this connection to use another data directory, then retry.",
+            "所选的运行时数据目录正被远端主机上的另一个 Vibex 进程（例如远端桌面端）占用。请先退出远端主机上的 Vibex，或在连接设置中改用其他数据目录后重试。",
+            "所選的執行階段資料目錄正被遠端主機上的另一個 Vibex 處理程序（例如遠端桌面端）佔用。請先結束遠端主機上的 Vibex，或在連線設定中改用其他資料目錄後重試。",
+        )),
         SshDiagnosticKind::Glibc => Some(locale::text(
             "The remote host's glibc is too old or missing for this server binary. Upgrade the remote OS/glibc or install a compatible Vibex server build.",
             "远端主机的 glibc 版本过低或缺失，无法运行当前服务端二进制。请升级远端系统/glibc，或使用兼容的 Vibex 服务端构建。",
@@ -316,6 +321,7 @@ pub fn classify(code: &str) -> SshDiagnosticKind {
         | "ssh_runtime_start_failed"
         | "ssh_runtime_health_timeout"
         | "ssh_runtime_port_conflict"
+        | "ssh_runtime_home_locked"
         | "ssh_runtime_still_running" => SshDiagnosticKind::Start,
         "ssh_upgrade_incompatible" | "ssh_environment_arch_unsupported" => {
             SshDiagnosticKind::Version
@@ -592,5 +598,19 @@ New key fingerprint is SHA256:newNewNewNewNew.\n";
         let cmd = card.log_command.expect("wsl log command should be built");
         assert!(cmd.starts_with("wsl.exe -d Ubuntu-24.04 -- tail -n 200 "));
         assert!(!cmd.starts_with("ssh "));
+    }
+
+    #[test]
+    fn home_locked_diagnostic_classifies_as_start_with_guidance() {
+        let card = diagnose(
+            "ssh_runtime_home_locked",
+            "the selected remote runtime data directory is already in use",
+            "",
+            Some("mac"),
+            Some("/Users/dev/.local/state/vibex/server/server.log"),
+        );
+        assert_eq!(card.kind, SshDiagnosticKind::Start);
+        assert!(card.guidance.as_deref().is_some_and(|g| !g.is_empty()));
+        assert!(card.actions.contains(&SshDiagnosticAction::Retry));
     }
 }

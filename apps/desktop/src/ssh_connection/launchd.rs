@@ -14,6 +14,7 @@ use super::supervisor::{self, ServerStatus, SupervisorError};
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 const START_DEADLINE: Duration = Duration::from_secs(20);
+const LOCK_STARTUP_GRACE: Duration = Duration::from_secs(3);
 const STATUS_POLL: Duration = Duration::from_millis(400);
 const MAX_LABEL_CHARS: usize = 96;
 
@@ -98,18 +99,37 @@ pub fn ensure_started(
     label: &str,
 ) -> Result<ServerStatus, LaunchdError> {
     validate_label(label)?;
-    if let Ok(current) = supervisor::status(command, config)
-        && current.is_healthy()
-    {
-        if current.is_healthy_on(config.remote_port) {
+    if let Ok(current) = supervisor::status(command, config) {
+        if current.is_healthy_for(config.remote_port, &config.runtime_home) {
             return Ok(current);
         }
-        // `KeepAlive` is false, so the reload below would boot the old agent
-        // out without its process necessarily exiting; stop the runtime
-        // explicitly so the replacement binds `config.remote_port`.
-        supervisor::ensure_stopped(command, config)?;
+        if supervisor::homes_equal(&current.home, &config.runtime_home) && current.is_home_locked()
+        {
+            return Err(LaunchdError::new(
+                "ssh_runtime_home_locked",
+                supervisor::home_locked_message(&config.runtime_home),
+            ));
+        }
+        if current.running && current.pid.is_some() {
+            // `KeepAlive` is false, so the reload below would boot the old agent
+            // out without its process necessarily exiting; stop the runtime
+            // through the existing env before overwriting it so the replacement
+            // starts on `config.runtime_home` and `config.remote_port`.
+            supervisor::ensure_stopped(command, config)?;
+        }
     }
     write_env(command, config)?;
+    if let Ok(current) = supervisor::status(command, config) {
+        if current.is_healthy_for(config.remote_port, &config.runtime_home) {
+            return Ok(current);
+        }
+        if current.is_home_locked() {
+            return Err(LaunchdError::new(
+                "ssh_runtime_home_locked",
+                supervisor::home_locked_message(&config.runtime_home),
+            ));
+        }
+    }
     let plist = plist_content(config, label);
     let path = plist_path(config, label);
     upload_plist(command, &path, &plist)?;
@@ -138,11 +158,19 @@ pub fn ensure_started(
         ));
     }
 
-    let deadline = Instant::now() + START_DEADLINE;
+    let started_at = Instant::now();
+    let deadline = started_at + START_DEADLINE;
+    let lock_grace_deadline = started_at + LOCK_STARTUP_GRACE;
     loop {
         let current = supervisor::status(command, config)?;
-        if current.is_healthy_on(config.remote_port) {
+        if current.is_healthy_for(config.remote_port, &config.runtime_home) {
             return Ok(current);
+        }
+        if current.is_home_locked() && Instant::now() >= lock_grace_deadline {
+            return Err(LaunchdError::new(
+                "ssh_runtime_home_locked",
+                supervisor::home_locked_message(&config.runtime_home),
+            ));
         }
         if Instant::now() >= deadline {
             return Err(LaunchdError::retryable(

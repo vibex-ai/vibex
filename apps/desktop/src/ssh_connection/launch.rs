@@ -152,6 +152,9 @@ pub enum LaunchState {
     /// A runtime owns this home but is bound to another port. Nothing was
     /// started; the caller must restart it on the requested port.
     PortConflict,
+    /// Another process (such as a local Vibex desktop app) holds the home lock
+    /// without a headless server state file.
+    HomeLocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +225,19 @@ pub fn start(command: &SshCommand, config: &LaunchConfig) -> Result<StartOutcome
     parse_start_output(&output.stdout_lossy())
 }
 
+/// Terminates a stale `vibex-server` recorded in `config.pid_file` and removes
+/// the pid file. Used when `runtime.env` moved to a new data directory while an
+/// earlier `vibex-server` process from the old home is still alive.
+pub(crate) fn stop_pid(command: &SshCommand, config: &LaunchConfig) -> Result<(), LaunchError> {
+    run_script(
+        command,
+        STOP_PID_SCRIPT,
+        std::slice::from_ref(&config.pid_file),
+        START_TIMEOUT,
+    )
+    .map(|_| ())
+}
+
 pub(crate) fn run_script(
     command: &SshCommand,
     script: &str,
@@ -285,6 +301,22 @@ set +a
 # match the one this env file asks for.
 wanted_port=${VIBEX_BIND_ADDR##*:}
 status=$("$binary" status --json 2>/dev/null || true)
+# Another process (for example the host's own Vibex desktop app) holding this
+# home's lock produces `health=locked` on current daemons and
+# `running=true, pid=null` on older daemons. Never mistake that for a healthy
+# headless runtime on `wanted_port`.
+case "$status" in
+  *'"health":"locked"'*)
+    echo "launch=home_locked"
+    exit 0
+    ;;
+esac
+case "$status" in
+  *'"running":true'*'"pid":null'*|*'"pid":null'*'"running":true'*)
+    echo "launch=home_locked"
+    exit 0
+    ;;
+esac
 case "$status" in
   *'"running":true'*) running=true ;;
   *) running=false ;;
@@ -323,6 +355,33 @@ echo "$pid" > "$pidfile"
 echo "launch=started pid=$pid"
 "#;
 
+pub const STOP_PID_SCRIPT: &str = r#"set -eu
+pidfile=$1
+if [ ! -f "$pidfile" ]; then
+  echo "stopped=already"
+  exit 0
+fi
+pid=$(cat "$pidfile" 2>/dev/null || true)
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  cmd=$(ps -p "$pid" -o args= 2>/dev/null || ps -p "$pid" -o comm= 2>/dev/null || true)
+  case "$cmd" in
+    *vibex-server*)
+      kill "$pid" 2>/dev/null || true
+      i=0
+      while [ "$i" -lt 50 ] && kill -0 "$pid" 2>/dev/null; do
+        sleep 0.1
+        i=$((i + 1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+      ;;
+  esac
+fi
+rm -f "$pidfile"
+echo "stopped=ok"
+"#;
+
 fn parse_start_output(stdout: &str) -> Result<StartOutcome, LaunchError> {
     for line in stdout.lines() {
         let Some((key, value)) = line.trim().split_once('=') else {
@@ -340,6 +399,7 @@ fn parse_start_output(stdout: &str) -> Result<StartOutcome, LaunchError> {
             // and starts it instead of reporting success for a port nothing
             // listens on.
             Some("port_conflict") => LaunchState::PortConflict,
+            Some("home_locked") => LaunchState::HomeLocked,
             _ => continue,
         };
         let pid = parts
@@ -632,6 +692,10 @@ mod tests {
             LaunchState::PortConflict
         );
         assert_eq!(
+            parse_start_output("launch=home_locked\n").unwrap().state,
+            LaunchState::HomeLocked
+        );
+        assert_eq!(
             parse_start_output("noise\n").unwrap_err().code,
             "ssh_launch_unexpected"
         );
@@ -646,6 +710,9 @@ mod tests {
         assert!(START_SCRIPT.contains("wanted_port=${VIBEX_BIND_ADDR##*:}"));
         assert!(START_SCRIPT.contains("running_port=$(printf '%s' \"$status\""));
         assert!(START_SCRIPT.contains("launch=port_conflict"));
+        assert!(START_SCRIPT.contains("launch=home_locked"));
+        assert!(START_SCRIPT.contains("\"health\":\"locked\""));
+        assert!(START_SCRIPT.contains("\"pid\":null"));
         assert!(!START_SCRIPT.contains("grep -q '\"running\":true'"));
     }
 
