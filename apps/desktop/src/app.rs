@@ -12514,11 +12514,13 @@ pub struct VibexWorkbench {
     runtime_manager_detail_scroll: ScrollHandle,
     runtime_rename_input: Entity<InputState>,
     runtime_rename_active: bool,
+    runtime_detail_tech_expanded: bool,
     runtime_edit_pending: Option<String>,
+    runtime_edit_advanced_expanded: bool,
     runtime_edit_name_input: Entity<InputState>,
     runtime_edit_client_input: Entity<InputState>,
     runtime_edit_config_input: Entity<InputState>,
-    runtime_edit_workspaces_input: Entity<InputState>,
+    runtime_edit_workspaces_input: Entity<TextareaState>,
     runtime_edit_local_port_input: Entity<InputState>,
     runtime_edit_error: Option<String>,
     /// The data directory the remote runtime opens, typed or adopted from the
@@ -14038,11 +14040,13 @@ impl VibexWorkbench {
             ))
         });
         let runtime_edit_workspaces_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(locale::text(
-                "Workspace roots, one per line",
-                "工作区根目录，每行一个",
-                "工作區根目錄，每行一個",
-            ))
+            TextareaState::new(window, cx)
+                .auto_grow(2, 4)
+                .placeholder(locale::text(
+                    "Workspace roots, one per line",
+                    "工作区根目录，每行一个",
+                    "工作區根目錄，每行一個",
+                ))
         });
         let runtime_edit_local_port_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text(
@@ -14662,7 +14666,9 @@ impl VibexWorkbench {
             runtime_manager_detail_scroll: ScrollHandle::new(),
             runtime_rename_input,
             runtime_rename_active: false,
+            runtime_detail_tech_expanded: false,
             runtime_edit_pending: None,
+            runtime_edit_advanced_expanded: false,
             runtime_edit_name_input,
             runtime_edit_client_input,
             runtime_edit_config_input,
@@ -17445,6 +17451,7 @@ impl VibexWorkbench {
         self.runtime_upgrade_pending = None;
         self.runtime_uninstall_pending = None;
         self.runtime_edit_pending = None;
+        self.runtime_edit_advanced_expanded = false;
         self.runtime_edit_error = None;
         self.runtime_edit_homes.clear();
         self.runtime_edit_homes_error = None;
@@ -17458,6 +17465,7 @@ impl VibexWorkbench {
         self.runtime_manager_open = false;
         self.runtime_manager_stage = RuntimeManagerStage::List;
         self.runtime_manager_target = None;
+        self.runtime_detail_tech_expanded = false;
         self.clear_runtime_detail_modes();
         self.runtime_manager_list_scroll
             .set_offset(point(px(0.0), px(0.0)));
@@ -17468,6 +17476,7 @@ impl VibexWorkbench {
 
     fn open_runtime_detail(&mut self, id: String, cx: &mut Context<Self>) {
         self.runtime_manager_stage = RuntimeManagerStage::Detail;
+        self.runtime_detail_tech_expanded = false;
         self.clear_runtime_detail_modes();
         self.runtime_manager_target = Some(id);
         // A detail always opens at its top; the previous runtime's offset would
@@ -17498,6 +17507,7 @@ impl VibexWorkbench {
         } else if self.runtime_manager_stage != RuntimeManagerStage::List {
             self.runtime_manager_stage = RuntimeManagerStage::List;
             self.runtime_manager_target = None;
+            self.runtime_detail_tech_expanded = false;
             self.clear_runtime_detail_modes();
         } else {
             self.runtime_manager_open = false;
@@ -17536,6 +17546,8 @@ impl VibexWorkbench {
     ) {
         self.clear_runtime_detail_modes();
         self.runtime_edit_pending = Some(profile.id.clone());
+        self.runtime_edit_advanced_expanded =
+            profile.ssh_client_path.is_some() || profile.ssh_config_path.is_some();
         let values = [
             (&self.runtime_edit_name_input, profile.display_name.clone()),
             (
@@ -17555,10 +17567,6 @@ impl VibexWorkbench {
                     .unwrap_or_default(),
             ),
             (
-                &self.runtime_edit_workspaces_input,
-                profile.workspace_roots.join("\n"),
-            ),
-            (
                 &self.runtime_edit_local_port_input,
                 profile.local_tunnel_port.to_string(),
             ),
@@ -17570,9 +17578,601 @@ impl VibexWorkbench {
         for (input, value) in values {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
+        let workspace_roots = profile.workspace_roots.join("\n");
+        self.runtime_edit_workspaces_input
+            .update(cx, |input, cx| input.set_value(workspace_roots, window, cx));
         self.runtime_edit_name_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    /// Opens the unified modal dialog for editing an SSH connection profile.
+    ///
+    /// Shared by both the top runtime switcher popover and the Connections page
+    /// in Settings so multi-field editing always gets a spacious, structured
+    /// modal instead of cramming six inputs into the 360px switcher popover.
+    fn open_ssh_profile_edit_dialog(
+        &mut self,
+        profile: &SshConnectionProfile,
+        settings_view: Option<WeakEntity<FoundationSettings>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Dismiss the popover before opening the dialog so overlays never stack.
+        self.runtime_manager_open = false;
+        self.runtime_manager_stage = RuntimeManagerStage::List;
+        self.runtime_manager_target = None;
+        self.runtime_detail_tech_expanded = false;
+        self.open_ssh_profile_edit(profile, window, cx);
+
+        let name = self.runtime_edit_name_input.clone();
+        let client = self.runtime_edit_client_input.clone();
+        let config = self.runtime_edit_config_input.clone();
+        let workspaces = self.runtime_edit_workspaces_input.clone();
+        let local_port = self.runtime_edit_local_port_input.clone();
+        let home = self.runtime_edit_home_input.clone();
+        let endpoint = ssh_profile_endpoint_label(profile, None);
+        let is_bound = profile.registered_runtime_id.is_some();
+        let current_port = profile.local_tunnel_port;
+        let workbench = cx.weak_entity();
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let workbench_for_scan = workbench.clone();
+            let workbench_for_toggle = workbench.clone();
+            let workbench_for_save = workbench.clone();
+            let workbench_for_close = workbench.clone();
+            let settings_for_save = settings_view.clone();
+
+            let (error, homes, scanning, homes_error, advanced_expanded) = workbench
+                .read_with(cx, |this, _| {
+                    (
+                        this.runtime_edit_error.clone(),
+                        this.runtime_edit_homes.clone(),
+                        this.runtime_edit_homes_scanning,
+                        this.runtime_edit_homes_error.clone(),
+                        this.runtime_edit_advanced_expanded,
+                    )
+                })
+                .unwrap_or((None, Vec::new(), false, None, false));
+
+            let current_home = home.read(cx).value().trim().to_string();
+            let clear_home = home.clone();
+            let mono_font = cx.theme().mono_font_family.clone();
+
+            let host_pill = h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary.opacity(0.55))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.60))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().border.opacity(0.70))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child("SSH"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono_font.clone())
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(endpoint.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full_style(cx)
+                                .bg(if is_bound {
+                                    cx.theme().success
+                                } else {
+                                    cx.theme().muted_foreground
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if is_bound {
+                                    locale::text("Paired", "已配对", "已配對")
+                                } else {
+                                    locale::text("Not paired", "未配对", "未配對")
+                                }),
+                        ),
+                );
+
+            let mut data_section = v_flex()
+                .w_full()
+                .gap_2()
+                .p_3()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary.opacity(0.32))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.60))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(locale::text(
+                                    "Runtime data directory",
+                                    "运行时数据目录",
+                                    "執行階段資料目錄",
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("runtime-edit-home-scan")
+                                        .xsmall()
+                                        .outline()
+                                        .label(if scanning {
+                                            locale::text("Scanning…", "正在检测…", "正在偵測…")
+                                        } else {
+                                            locale::text(
+                                                "Detect existing data",
+                                                "检测已有数据",
+                                                "偵測現有資料",
+                                            )
+                                        })
+                                        .disabled(scanning)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = workbench_for_scan
+                                                .update(cx, |this, cx| this.scan_ssh_profile_homes(cx));
+                                        }),
+                                )
+                                .child(
+                                    Button::new("runtime-edit-home-clear")
+                                        .xsmall()
+                                        .outline()
+                                        .label(locale::text(
+                                            "Independent data",
+                                            "使用独立数据",
+                                            "使用獨立資料",
+                                        ))
+                                        .disabled(current_home.is_empty())
+                                        .on_click(move |_, window, cx| {
+                                            clear_home.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            window.refresh();
+                                        }),
+                                ),
+                        ),
+                )
+                .child(Input::new(&home).small())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .whitespace_normal()
+                        .child(locale::text(
+                            "Leave empty to use an isolated directory. Choosing an existing host directory reuses its sessions and Agents, and re-pairs on next connect.",
+                            "留空则使用此连接的独立目录。选用主机已有目录可复用其中的会话与 Agent，保存后需重新配对。",
+                            "留空則使用此連線的獨立目錄。選用主機現有目錄可沿用其中的工作階段與 Agent，儲存後需重新配對。",
+                        )),
+                );
+
+            if !homes.is_empty() {
+                let candidate_rows = homes.into_iter().enumerate().map(|(index, candidate)| {
+                    let (english, chinese, traditional) = runtime_home_kind_labels(candidate.kind);
+                    let is_selected = current_home == candidate.path;
+                    let adoptable = candidate.adoptable();
+                    let status_label = if is_selected {
+                        locale::text("Selected", "已选择", "已選擇")
+                    } else if adoptable {
+                        locale::text("Use", "选用", "選用")
+                    } else if candidate.has_database {
+                        locale::text("In use", "正在使用", "使用中")
+                    } else {
+                        locale::text("No data", "无数据", "無資料")
+                    };
+                    let status_color = if is_selected {
+                        cx.theme().foreground
+                    } else if adoptable {
+                        cx.theme().success
+                    } else {
+                        cx.theme().muted_foreground
+                    };
+                    let candidate_surface = ButtonCustomVariant::new(cx)
+                        .color(if is_selected {
+                            cx.theme().secondary_active
+                        } else {
+                            cx.theme().background.opacity(0.75)
+                        })
+                        .foreground(cx.theme().foreground)
+                        .hover(cx.theme().list_hover)
+                        .active(cx.theme().secondary_active);
+                    let path_for_click = candidate.path.clone();
+                    let path_for_tooltip = candidate.path.clone();
+                    let home_input = home.clone();
+
+                    Button::new(SharedString::from(format!("runtime-edit-home-{index}")))
+                        .w_full()
+                        .h_auto()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(if is_selected {
+                            cx.theme().foreground.opacity(0.35)
+                        } else {
+                            cx.theme().border.opacity(0.65)
+                        })
+                        .custom(candidate_surface)
+                        .disabled(!adoptable)
+                        .tooltip(path_for_tooltip)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(if adoptable || is_selected {
+                                                    cx.theme().foreground
+                                                } else {
+                                                    cx.theme().muted_foreground
+                                                })
+                                                .child(locale::text(english, chinese, traditional)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(cx.theme().secondary)
+                                                .text_xs()
+                                                .text_color(status_color)
+                                                .child(status_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono_font.clone())
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(candidate.path),
+                                ),
+                        )
+                        .on_click(move |_, window, cx| {
+                            home_input.update(cx, |input, cx| {
+                                input.set_value(path_for_click.clone(), window, cx)
+                            });
+                            window.refresh();
+                        })
+                        .into_any_element()
+                });
+                data_section = data_section.child(
+                    v_flex()
+                        .id("runtime-edit-homes-list")
+                        .w_full()
+                        .gap_1p5()
+                        .max_h(px(164.0))
+                        .overflow_y_scroll()
+                        .children(candidate_rows),
+                );
+            }
+
+            if let Some(scan_error) = homes_error {
+                data_section = data_section.child(
+                    div()
+                        .text_xs()
+                        .whitespace_normal()
+                        .text_color(cx.theme().danger)
+                        .child(scan_error),
+                );
+            }
+
+            let advanced_summary = format!(
+                "{} :{current_port}",
+                locale::text("Local port", "本地端口", "本機連接埠")
+            );
+            let advanced_toggle = Button::new("runtime-edit-advanced-toggle")
+                .w_full()
+                .small()
+                .ghost()
+                .px_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(if advanced_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(px(13.0))
+                                    .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(locale::text(
+                                            "Advanced SSH options",
+                                            "高级 SSH 选项",
+                                            "進階 SSH 選項",
+                                        )),
+                                ),
+                        )
+                        .when(!advanced_expanded, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono_font.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(advanced_summary),
+                            )
+                        }),
+                )
+                .on_click(move |_, window, cx| {
+                    let _ = workbench_for_toggle.update(cx, |this, cx| {
+                        this.runtime_edit_advanced_expanded = !this.runtime_edit_advanced_expanded;
+                        cx.notify();
+                    });
+                    window.refresh();
+                });
+
+            let mut advanced_section = v_flex().w_full().gap_1p5().child(advanced_toggle);
+            if advanced_expanded {
+                advanced_section = advanced_section.child(
+                    v_flex()
+                        .w_full()
+                        .gap_2p5()
+                        .p_3()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary.opacity(0.24))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.55))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2p5()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(locale::text(
+                                                    "SSH client path",
+                                                    "SSH 客户端路径",
+                                                    "SSH 用戶端路徑",
+                                                )),
+                                        )
+                                        .child(Input::new(&client).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(locale::text(
+                                                    "SSH config path",
+                                                    "SSH 配置路径",
+                                                    "SSH 設定路徑",
+                                                )),
+                                        )
+                                        .child(Input::new(&config).small()),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(locale::text(
+                                            "Local tunnel port",
+                                            "本地隧道端口",
+                                            "本機通道連接埠",
+                                        )),
+                                )
+                                .child(Input::new(&local_port).small().disabled(is_bound))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .whitespace_normal()
+                                        .child(if is_bound {
+                                            locale::text(
+                                                "Port is locked while this connection is paired. Remove and re-add the instance to change it.",
+                                                "当前连接已配对运行时，端口不可修改；如需变更请移除后重新添加。",
+                                                "目前連線已配對執行階段，連接埠無法修改；如需變更請移除後重新新增。",
+                                            )
+                                        } else {
+                                            locale::text(
+                                                "Local TCP port forwarded to the remote runtime (1–65535).",
+                                                "转发到远端运行时的本地端口（1–65535）。",
+                                                "轉發至遠端執行階段的本機連接埠（1–65535）。",
+                                            )
+                                        }),
+                                ),
+                        ),
+                );
+            }
+
+            let body = v_flex()
+                .w_full()
+                .gap_3()
+                .child(host_pill)
+                .when_some(error, |this, error| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(cx.theme().danger.opacity(0.45))
+                            .bg(cx.theme().danger.opacity(0.08))
+                            .text_xs()
+                            .whitespace_normal()
+                            .text_color(cx.theme().danger)
+                            .child(error),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(locale::text("Display name", "显示名称", "顯示名稱")),
+                        )
+                        .child(Input::new(&name).small()),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(locale::text(
+                                    "Workspace roots",
+                                    "工作区根目录",
+                                    "工作區根目錄",
+                                )),
+                        )
+                        .child(Textarea::new(&workspaces).small().w_full().h(px(68.0)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text(
+                                    "One remote directory path per line.",
+                                    "每行填写一个远端工作区绝对路径。",
+                                    "每行填寫一個遠端工作區絕對路徑。",
+                                )),
+                        ),
+                )
+                .child(data_section)
+                .child(advanced_section);
+
+            dialog
+                .title(locale::text(
+                    "Edit SSH connection",
+                    "编辑 SSH 连接",
+                    "編輯 SSH 連線",
+                ))
+                .w(px(520.0))
+                .child(body)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("runtime-edit-cancel")
+                                    .outline()
+                                    .label(locale::text("Cancel", "取消", "取消")),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("runtime-edit-save")
+                                    .primary()
+                                    .label(locale::text("Save", "保存", "儲存")),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, window, cx| {
+                    let saved = workbench_for_save
+                        .update(cx, |workbench, cx| {
+                            workbench.save_ssh_profile_edit(cx);
+                            workbench.runtime_edit_pending.is_none()
+                        })
+                        .unwrap_or(false);
+                    if saved
+                        && let Some(settings) = settings_for_save.as_ref()
+                    {
+                        let _ = settings.update(cx, |this, cx| {
+                            this.reload_connections_profiles();
+                            cx.notify();
+                        });
+                    }
+                    if !saved {
+                        window.refresh();
+                    }
+                    saved
+                })
+                .on_close(move |_, _, cx| {
+                    let _ = workbench_for_close.update(cx, |workbench, cx| {
+                        workbench.clear_runtime_detail_modes();
+                        cx.notify();
+                    });
+                })
+        });
     }
 
     /// Lists the Vibex data directories that already exist on the host.
@@ -17713,24 +18313,49 @@ impl VibexWorkbench {
         let runtime_home = (!runtime_home.is_empty()).then_some(runtime_home);
         let adopted_home_changed = runtime_home != profile.runtime_home;
         if display_name.is_empty() {
-            self.runtime_edit_error = Some("the display name must not be empty".to_string());
+            self.runtime_edit_error = Some(
+                locale::text(
+                    "Display name cannot be empty.",
+                    "显示名称不能为空。",
+                    "顯示名稱不能為空。",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         }
         if workspaces.is_empty() {
-            self.runtime_edit_error = Some("at least one workspace root is required".to_string());
+            self.runtime_edit_error = Some(
+                locale::text(
+                    "At least one workspace root is required.",
+                    "请至少填写一个工作区根目录。",
+                    "請至少填寫一個工作區根目錄。",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         }
         if port == 0 {
-            self.runtime_edit_error = Some("the local tunnel port is invalid".to_string());
+            self.runtime_edit_error = Some(
+                locale::text(
+                    "Enter a valid local tunnel port between 1 and 65535.",
+                    "请输入 1 到 65535 之间的有效本地隧道端口。",
+                    "請輸入 1 到 65535 之間的有效本機通道連接埠。",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         }
         if port != profile.local_tunnel_port && profile.registered_runtime_id.is_some() {
             self.runtime_edit_error = Some(
-                "the local tunnel port cannot change while this connection is bound; remove and re-add it"
-                    .to_string(),
+                locale::text(
+                    "The local tunnel port cannot change while this connection is paired; remove and re-add it.",
+                    "当前连接已配对运行时，本地隧道端口不可修改；如需变更请移除后重新添加。",
+                    "目前連線已配對執行階段，本機通道連接埠無法修改；如需變更請移除後重新新增。",
+                )
+                .to_string(),
             );
             cx.notify();
             return;
@@ -20934,14 +21559,7 @@ impl VibexWorkbench {
     /// which is why it neither starts nor stops the runtime itself.
     fn install_local_runtime(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
         self.runtime_status = RuntimeStatus::Ready;
-        self.runtime_note = Some(
-            locale::text(
-                "Driving this device's runtime",
-                "正在驱动本机运行时",
-                "正在驅動本機執行階段",
-            )
-            .to_string(),
-        );
+        self.runtime_note = None;
         self.runtime = Some(runtime.clone());
         self.sync_timeline_display_settings_to_runtime();
         self.start_sidebar_organization_bridge(&runtime, cx);
@@ -21684,7 +22302,7 @@ impl VibexWorkbench {
         let active_id = self.runtime_registry.active_runtime_id().to_string();
         let remotes = self.runtime_registry.runtimes.clone();
         let switching = self.runtime_switch_pending.clone();
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(remotes.len() + 1);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(remotes.len() + 3);
 
         rows.push(self.render_runtime_row(
             LOCAL_RUNTIME_ID,
@@ -21705,8 +22323,11 @@ impl VibexWorkbench {
             rows.push(
                 div()
                     .w_full()
-                    .px_2()
-                    .pt_2()
+                    .mt_1()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().secondary.opacity(0.65))
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .whitespace_normal()
@@ -21720,6 +22341,29 @@ impl VibexWorkbench {
         // names it in words.
         if !remotes.is_empty() {
             rows.push(divider_lane(cx).into_any_element());
+            rows.push(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .pt_0p5()
+                    .pb_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground.opacity(0.85))
+                            .child(locale::text("Remote", "远程", "遠端")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground.opacity(0.70))
+                            .child(remotes.len().to_string()),
+                    )
+                    .into_any_element(),
+            );
             for runtime in remotes {
                 let id = runtime.id.clone();
                 let is_active = active_id == id;
@@ -21753,6 +22397,7 @@ impl VibexWorkbench {
             .relative()
             .w_full()
             .min_h_0()
+            .gap_0p5()
             // The rows end in a details chevron flush with this region's
             // trailing edge; the bar keeps a lane of its own so the thumb
             // never covers it.
@@ -21768,11 +22413,11 @@ impl VibexWorkbench {
             .w_full()
             .min_h_0()
             .child(
-                // The panel names itself once, at a title's size, and carries
-                // one header action: the help glyph that opens the self-hosted
-                // runtime documentation. Adding an instance is still the
-                // panel's own footer button, where it can say what it does in
-                // words instead of hiding behind a plus.
+                // The panel names itself once, at a crisp popover title size,
+                // and carries one header action: the help glyph that opens the
+                // self-hosted runtime documentation. Adding an instance is
+                // still the panel's own footer button, where it can say what it
+                // does in words instead of hiding behind a plus.
                 h_flex()
                     .w_full()
                     .flex_none()
@@ -21787,8 +22432,8 @@ impl VibexWorkbench {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_lg()
-                            .font_medium()
+                            .text_sm()
+                            .font_semibold()
                             .child(locale::text("Remote instances", "远程实例", "遠端執行個體")),
                     )
                     .child(docs_help_button(
@@ -21802,10 +22447,13 @@ impl VibexWorkbench {
                     )),
             )
             .child(body)
+            .child(divider_lane(cx))
             .child(
-                div().w_full().flex_none().pt_3().child(
+                div().w_full().flex_none().pt_1().child(
                     Button::new("runtime-manager-add")
                         .w_full()
+                        .small()
+                        .outline()
                         // The component's own icon + label pair, so the mark is
                         // sized by the button's frame and the label doubles as
                         // the accessible name.
@@ -21847,6 +22495,10 @@ impl VibexWorkbench {
         let row_surface = ButtonCustomVariant::new(cx)
             .foreground(cx.theme().secondary_foreground)
             .active(cx.theme().secondary_active);
+        let detail_surface = ButtonCustomVariant::new(cx)
+            .foreground(cx.theme().muted_foreground)
+            .hover(cx.theme().list_hover)
+            .active(cx.theme().secondary_active);
         let row = Button::new(SharedString::from(format!("runtime-row-{id}")))
             .small()
             .custom(row_surface)
@@ -21860,6 +22512,7 @@ impl VibexWorkbench {
                 h_flex()
                     .w_full()
                     .min_w_0()
+                    .items_center()
                     .gap_2()
                     .child(
                         div()
@@ -21919,7 +22572,8 @@ impl VibexWorkbench {
         h_flex()
             .w_full()
             .min_w_0()
-            .gap_1()
+            .items_center()
+            .gap_0p5()
             .rounded(cx.theme().radius)
             .when(!selected, |this| {
                 this.hover(|this| this.bg(cx.theme().list_hover))
@@ -21933,10 +22587,12 @@ impl VibexWorkbench {
                 this.child(
                     Button::new(SharedString::from(format!("runtime-detail-{id}")))
                         .small()
-                        .custom(row_surface)
+                        .custom(detail_surface)
                         .compact()
                         .size(px(RUNTIME_MANAGER_DETAIL_LANE_WIDTH))
                         .px_0()
+                        .mr_1()
+                        .rounded(cx.theme().radius)
                         .flex_none()
                         .tooltip(locale::text("Details", "详情", "詳細資料"))
                         .accessibility_label(locale::text("Details", "详情", "詳細資料"))
@@ -21970,134 +22626,118 @@ impl VibexWorkbench {
         });
         let is_active = self.runtime_registry.active_runtime_id() == id;
         let switching = self.runtime_switch_pending.is_some();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(runtime_detail_row(
-            locale::text("Type", "类型", "類型"),
-            match (
-                is_local,
-                runtime.as_ref().map(RegisteredRuntime::server_kind),
-            ) {
-                (true, _) => locale::text("This device", "本机", "本機").to_string(),
-                (false, Some(vibex_core::RemoteServerKind::Desktop)) => {
-                    locale::text("Desktop", "桌面端", "桌面版").to_string()
-                }
-                (false, Some(vibex_core::RemoteServerKind::Headless)) => {
-                    locale::text("Headless server", "无头服务器", "無頭伺服器").to_string()
-                }
-                // A peer that never said what it is keeps the generic label
-                // rather than being guessed at.
-                (false, _) => {
-                    locale::text("Remote runtime", "远程运行时", "遠端執行階段").to_string()
-                }
-            },
-            cx,
-        ));
-        rows.push(runtime_detail_row(
-            locale::text("Status", "状态", "狀態"),
-            runtime_state_label(state).to_string(),
-            cx,
-        ));
         let upgrade_profile = if is_local {
             None
         } else {
             self.ssh_profile_for_runtime(&id)
         };
         let compatibility = self.runtime_compatibility.get(id.as_str()).cloned();
+        let ssh_busy = self.ssh_upgrade_running || self.ssh_uninstall_running;
+
+        let mut summary_rows: Vec<AnyElement> = Vec::new();
+        let base_kind = match (
+            is_local,
+            runtime.as_ref().map(RegisteredRuntime::server_kind),
+        ) {
+            (true, _) => locale::text("This device", "本机", "本機"),
+            (false, Some(vibex_core::RemoteServerKind::Desktop)) => {
+                locale::text("Desktop", "桌面端", "桌面版")
+            }
+            (false, Some(vibex_core::RemoteServerKind::Headless)) => {
+                locale::text("Headless server", "无头服务器", "無頭伺服器")
+            }
+            // A peer that never said what it is keeps the generic label
+            // rather than being guessed at.
+            (false, _) => locale::text("Remote runtime", "远程运行时", "遠端執行階段"),
+        };
+        let type_value = if let Some(profile) = upgrade_profile.as_ref() {
+            match profile
+                .runtime_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|version| !version.is_empty())
+            {
+                Some(version) => format!("SSH · {base_kind} · v{version}"),
+                None => format!("SSH · {base_kind}"),
+            }
+        } else if let Some(distro) = self.wsl_runtime_labels.get(id.as_str()) {
+            format!("WSL · {distro}")
+        } else {
+            base_kind.to_string()
+        };
+        summary_rows.push(runtime_detail_row(
+            locale::text("Type", "类型", "類型"),
+            type_value,
+            cx,
+        ));
+
+        if let Some(profile) = upgrade_profile.as_ref() {
+            summary_rows.push(runtime_detail_row(
+                locale::text("Host", "主机", "主機"),
+                ssh_profile_endpoint_label(profile, Some(&label)),
+                cx,
+            ));
+        } else if let Some(runtime) = runtime.as_ref() {
+            summary_rows.push(runtime_detail_row(
+                locale::text("Address", "地址", "位址"),
+                runtime.credential.record.server_url.clone(),
+                cx,
+            ));
+        }
+
         if let Some(report) = compatibility.as_ref() {
             let mut detail = runtime_compatibility_label(report.state).to_string();
             if !report.reasons.is_empty() {
                 detail.push_str(&format!(" ({})", report.reasons.join(", ")));
             }
-            rows.push(runtime_detail_row(
+            let compat_color = match report.state {
+                crate::ssh_connection::compat::RuntimeCompatibility::Compatible => {
+                    cx.theme().foreground
+                }
+                crate::ssh_connection::compat::RuntimeCompatibility::UpdateRecommended => {
+                    cx.theme().warning
+                }
+                crate::ssh_connection::compat::RuntimeCompatibility::UpdateRequired
+                | crate::ssh_connection::compat::RuntimeCompatibility::DesktopUpdateRequired
+                | crate::ssh_connection::compat::RuntimeCompatibility::Incompatible => {
+                    cx.theme().danger
+                }
+            };
+            summary_rows.push(runtime_detail_row_tinted(
                 locale::text("Compatibility", "兼容性", "相容性"),
                 detail,
+                compat_color,
                 cx,
             ));
             if !report.missing_capabilities.is_empty() {
-                rows.push(runtime_detail_row(
-                    locale::text("Missing capabilities", "缺少能力", "缺少能力"),
+                summary_rows.push(runtime_detail_row(
+                    locale::text("Missing", "缺少能力", "缺少能力"),
                     report.missing_capabilities.join(", "),
                     cx,
                 ));
             }
         }
-        if let Some(profile) = upgrade_profile.as_ref() {
-            rows.push(self.render_runtime_upgrade_policy(profile, cx));
-            if profile.remote_os.as_deref().is_some_and(|os| {
-                matches!(
-                    os.trim().to_ascii_lowercase().as_str(),
-                    "macos" | "mac" | "osx" | "darwin"
-                )
-            }) {
-                rows.push(self.render_macos_lifecycle(profile, cx));
-            }
-        }
-        if self
-            .runtime_upgrade_pending
-            .as_deref()
-            .zip(upgrade_profile.as_ref())
-            .is_some_and(|(pending, profile)| pending == profile.id)
-        {
-            rows.push(self.render_runtime_upgrade_confirmation(
-                upgrade_profile.as_ref().expect("profile checked above"),
-                cx,
-            ));
-        }
-        if self
-            .runtime_uninstall_pending
-            .as_deref()
-            .zip(upgrade_profile.as_ref())
-            .is_some_and(|(pending, profile)| pending == profile.id)
-        {
-            rows.push(self.render_runtime_uninstall_confirmation(
-                upgrade_profile.as_ref().expect("profile checked above"),
-                cx,
-            ));
-        }
-        if self
-            .runtime_edit_pending
-            .as_deref()
-            .zip(upgrade_profile.as_ref())
-            .is_some_and(|(pending, profile)| pending == profile.id)
-        {
-            rows.push(self.render_ssh_profile_edit(
-                upgrade_profile.as_ref().expect("profile checked above"),
-                cx,
-            ));
-        }
+
         if let Some(runtime) = runtime.as_ref() {
-            rows.push(runtime_detail_row(
-                locale::text("Address", "地址", "位址"),
-                runtime.credential.record.server_url.clone(),
-                cx,
-            ));
-            rows.push(runtime_detail_row(
-                locale::text("Server ID", "服务器 ID", "伺服器 ID"),
-                runtime.id.clone(),
-                cx,
-            ));
-            rows.push(runtime_detail_row(
-                locale::text("Certificate", "证书", "憑證"),
+            summary_rows.push(runtime_detail_row(
+                locale::text("Last connected", "最近连接", "最近連線"),
                 runtime
-                    .credential
-                    .pinned_tls_certificate_der
-                    .as_deref()
-                    .and_then(pinned_certificate_fingerprint)
-                    .unwrap_or_else(|| {
-                        locale::text("System roots", "系统根证书", "系統根憑證").to_string()
-                    }),
+                    .last_connected_at_ms
+                    .map(relative_time_label)
+                    .unwrap_or_else(|| locale::text("Never", "从未", "從未").to_string()),
                 cx,
             ));
             if let Some(reason) = self.runtime_connect_errors.get(&id) {
-                rows.push(runtime_detail_row(
+                summary_rows.push(runtime_detail_row_tinted(
                     locale::text("Last error", "上次错误", "上次錯誤"),
                     reason.clone(),
+                    cx.theme().danger,
                     cx,
                 ));
             }
             if upgrade_profile.is_some() {
                 if self.ssh_upgrade_running {
-                    rows.push(runtime_detail_row(
+                    summary_rows.push(runtime_detail_row(
                         locale::text("Upgrade", "升级", "升級"),
                         locale::text("Upgrading runtime…", "正在升级运行时…", "正在升級執行階段…")
                             .to_string(),
@@ -22105,7 +22745,7 @@ impl VibexWorkbench {
                     ));
                 }
                 if self.ssh_uninstall_running {
-                    rows.push(runtime_detail_row(
+                    summary_rows.push(runtime_detail_row(
                         locale::text("Uninstall", "卸载", "解除安裝"),
                         locale::text(
                             "Uninstalling runtime…",
@@ -22116,116 +22756,260 @@ impl VibexWorkbench {
                         cx,
                     ));
                 }
-                if let Some(error) = self.ssh_upgrade_error.clone() {
-                    rows.push(
-                        v_flex()
-                            .w_full()
-                            .gap_1()
-                            .px_2()
-                            .py_1()
-                            .rounded(cx.theme().radius)
-                            .border_1()
-                            .border_color(cx.theme().danger.opacity(0.4))
-                            .bg(cx.theme().danger.opacity(0.08))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(cx.theme().danger)
-                                            .child(locale::text(
-                                                "Upgrade failed",
-                                                "升级失败",
-                                                "升級失敗",
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("runtime-upgrade-error-dismiss")
-                                            .small()
-                                            .ghost()
-                                            .label(locale::text("Dismiss", "关闭", "關閉"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.ssh_upgrade_error = None;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .whitespace_normal()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(error),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                if let Some(error) = self.ssh_uninstall_error.clone() {
-                    rows.push(
-                        v_flex()
-                            .w_full()
-                            .gap_1()
-                            .px_2()
-                            .py_1()
-                            .rounded(cx.theme().radius)
-                            .border_1()
-                            .border_color(cx.theme().danger.opacity(0.4))
-                            .bg(cx.theme().danger.opacity(0.08))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(cx.theme().danger)
-                                            .child(locale::text(
-                                                "Uninstall failed",
-                                                "卸载失败",
-                                                "解除安裝失敗",
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("runtime-uninstall-error-dismiss")
-                                            .small()
-                                            .ghost()
-                                            .label(locale::text("Dismiss", "关闭", "關閉"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.ssh_uninstall_error = None;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .whitespace_normal()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(error),
-                            )
-                            .into_any_element(),
-                    );
-                }
             }
-            rows.push(runtime_detail_row(
-                locale::text("Last connected", "最近连接", "最近連線"),
-                runtime
-                    .last_connected_at_ms
-                    .map(relative_time_label)
-                    .unwrap_or_else(|| locale::text("Never", "从未", "從未").to_string()),
-                cx,
-            ));
         }
 
-        let ssh_busy = self.ssh_upgrade_running || self.ssh_uninstall_running;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        rows.push(
+            v_flex()
+                .w_full()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary.opacity(0.42))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.60))
+                .children(summary_rows)
+                .into_any_element(),
+        );
+
+        if upgrade_profile.is_some() {
+            if let Some(error) = self.ssh_upgrade_error.clone() {
+                rows.push(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().danger.opacity(0.4))
+                        .bg(cx.theme().danger.opacity(0.08))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().danger)
+                                        .child(locale::text(
+                                            "Upgrade failed",
+                                            "升级失败",
+                                            "升級失敗",
+                                        )),
+                                )
+                                .child(
+                                    Button::new("runtime-upgrade-error-dismiss")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(locale::text("Dismiss", "关闭", "關閉"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ssh_upgrade_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .whitespace_normal()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(error),
+                        )
+                        .into_any_element(),
+                );
+            }
+            if let Some(error) = self.ssh_uninstall_error.clone() {
+                rows.push(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().danger.opacity(0.4))
+                        .bg(cx.theme().danger.opacity(0.08))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().danger)
+                                        .child(locale::text(
+                                            "Uninstall failed",
+                                            "卸载失败",
+                                            "解除安裝失敗",
+                                        )),
+                                )
+                                .child(
+                                    Button::new("runtime-uninstall-error-dismiss")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(locale::text("Dismiss", "关闭", "關閉"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ssh_uninstall_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .whitespace_normal()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(error),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        if let Some(profile) = upgrade_profile.as_ref() {
+            let mut policy_card = v_flex()
+                .w_full()
+                .gap_1p5()
+                .px_2()
+                .py_1p5()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary.opacity(0.28))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.55))
+                .child(self.render_runtime_upgrade_policy(profile, cx));
+            if profile.remote_os.as_deref().is_some_and(|os| {
+                matches!(
+                    os.trim().to_ascii_lowercase().as_str(),
+                    "macos" | "mac" | "osx" | "darwin"
+                )
+            }) {
+                policy_card = policy_card
+                    .child(divider_lane(cx))
+                    .child(self.render_macos_lifecycle(profile, cx));
+            }
+            rows.push(policy_card.into_any_element());
+        }
+
+        if let Some(runtime) = runtime.as_ref() {
+            let tech_expanded = self.runtime_detail_tech_expanded;
+            let mut tech_section = v_flex().w_full().gap_1().child(
+                Button::new("runtime-detail-tech-toggle")
+                    .w_full()
+                    .xsmall()
+                    .ghost()
+                    .px_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(if tech_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(locale::text(
+                                                "Technical details",
+                                                "技术信息",
+                                                "技術資訊",
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.runtime_detail_tech_expanded = !this.runtime_detail_tech_expanded;
+                        cx.notify();
+                    })),
+            );
+            if tech_expanded {
+                let mut tech_rows: Vec<AnyElement> = Vec::new();
+                if upgrade_profile.is_some() {
+                    tech_rows.push(runtime_tech_detail_row(
+                        "runtime-tech-copy-tunnel",
+                        locale::text("Tunnel", "本地隧道", "本機通道"),
+                        runtime.credential.record.server_url.clone(),
+                        cx,
+                    ));
+                }
+                tech_rows.push(runtime_tech_detail_row(
+                    "runtime-tech-copy-server-id",
+                    locale::text("Server ID", "服务器 ID", "伺服器 ID"),
+                    runtime.id.clone(),
+                    cx,
+                ));
+                let cert_value = runtime
+                    .credential
+                    .pinned_tls_certificate_der
+                    .as_deref()
+                    .and_then(pinned_certificate_fingerprint)
+                    .unwrap_or_else(|| {
+                        locale::text("System roots", "系统根证书", "系統根憑證").to_string()
+                    });
+                tech_rows.push(runtime_tech_detail_row(
+                    "runtime-tech-copy-cert",
+                    locale::text("Certificate", "证书指纹", "憑證指紋"),
+                    cert_value,
+                    cx,
+                ));
+                if let Some(profile) = upgrade_profile.as_ref() {
+                    tech_rows.push(runtime_tech_detail_row(
+                        "runtime-tech-copy-home",
+                        locale::text("Data dir", "数据目录", "資料目錄"),
+                        profile.runtime_home_path(),
+                        cx,
+                    ));
+                }
+                tech_section = tech_section.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary.opacity(0.32))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.55))
+                        .children(tech_rows),
+                );
+            }
+            rows.push(tech_section.into_any_element());
+        }
+
+        let upgrade_confirm_profile = self
+            .runtime_upgrade_pending
+            .as_deref()
+            .zip(upgrade_profile.as_ref())
+            .filter(|(pending, profile)| *pending == profile.id)
+            .map(|(_, profile)| profile);
+        let uninstall_confirm_profile = self
+            .runtime_uninstall_pending
+            .as_deref()
+            .zip(upgrade_profile.as_ref())
+            .filter(|(pending, profile)| *pending == profile.id)
+            .map(|(_, profile)| profile);
+        let remove_confirm_active = self.runtime_remove_pending.as_deref() == Some(id.as_str());
+
         let primary_action = if is_active && !is_local {
             Button::new("runtime-detail-connect")
                 .w_full()
@@ -22258,7 +23042,7 @@ impl VibexWorkbench {
                 }))
         };
 
-        let mut secondary_actions = h_flex().w_full().flex_wrap().items_center().gap_1();
+        let mut update_action: Option<AnyElement> = None;
         if let (Some(profile), Some(report)) = (upgrade_profile.as_ref(), compatibility.as_ref())
             && profile.upgrade_policy != SshUpgradePolicy::Pinned
             && matches!(
@@ -22268,8 +23052,9 @@ impl VibexWorkbench {
             )
         {
             let profile_id = profile.id.clone();
-            secondary_actions = secondary_actions.child(
+            update_action = Some(
                 Button::new("runtime-detail-update")
+                    .w_full()
                     .small()
                     .outline()
                     .label(locale::text("Update runtime", "更新运行时", "更新執行階段"))
@@ -22278,7 +23063,8 @@ impl VibexWorkbench {
                         this.clear_runtime_detail_modes();
                         this.runtime_upgrade_pending = Some(profile_id.clone());
                         cx.notify();
-                    })),
+                    }))
+                    .into_any_element(),
             );
         }
         // A runtime newer than this desktop cannot be fixed on the remote side;
@@ -22287,8 +23073,9 @@ impl VibexWorkbench {
             report.state
                 == crate::ssh_connection::compat::RuntimeCompatibility::DesktopUpdateRequired
         }) {
-            secondary_actions = secondary_actions.child(
+            update_action = Some(
                 Button::new("runtime-detail-update-vibex")
+                    .w_full()
                     .small()
                     .outline()
                     .label(locale::text("Update Vibex", "更新 Vibex", "更新 Vibex"))
@@ -22296,15 +23083,18 @@ impl VibexWorkbench {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.close_runtime_manager(cx);
                         this.open_settings_section(SettingsSection::About, window, cx);
-                    })),
+                    }))
+                    .into_any_element(),
             );
         }
+
+        let mut left_actions = h_flex().items_center().gap_0p5();
         // Renaming is offered for the embedded runtime as well: it is the
         // runtime its paired clients see, and the name is published to all of
         // them.
-        secondary_actions = secondary_actions.child(
+        left_actions = left_actions.child(
             Button::new("runtime-detail-rename")
-                .small()
+                .xsmall()
                 .ghost()
                 .label(locale::text("Rename", "重命名", "重新命名"))
                 .disabled(switching)
@@ -22315,25 +23105,30 @@ impl VibexWorkbench {
         );
         if let Some(profile) = upgrade_profile.as_ref() {
             let edit_profile = profile.clone();
-            secondary_actions = secondary_actions.child(
+            left_actions = left_actions.child(
                 Button::new("runtime-detail-edit")
-                    .small()
+                    .xsmall()
                     .ghost()
-                    .label(locale::text("Edit", "编辑", "編輯"))
+                    .label(locale::text("Edit…", "编辑…", "編輯…"))
                     .disabled(switching)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_ssh_profile_edit(&edit_profile, window, cx)
+                        this.open_ssh_profile_edit_dialog(&edit_profile, None, window, cx)
                     })),
             );
+        }
+
+        let mut right_actions = h_flex().items_center().gap_0p5();
+        if let Some(profile) = upgrade_profile.as_ref() {
             let profile_id = profile.id.clone();
-            secondary_actions = secondary_actions.child(
+            right_actions = right_actions.child(
                 Button::new("runtime-detail-uninstall")
-                    .small()
+                    .xsmall()
                     .ghost()
-                    .label(locale::text(
-                        "Uninstall runtime",
-                        "卸载运行时",
-                        "解除安裝執行階段",
+                    .label(locale::text("Uninstall", "卸载", "解除安裝"))
+                    .tooltip(locale::text(
+                        "Uninstall runtime from the remote host",
+                        "卸载远端服务器上的运行时",
+                        "從遠端伺服器解除安裝執行階段",
                     ))
                     .disabled(switching || ssh_busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -22345,11 +23140,17 @@ impl VibexWorkbench {
             );
         }
         if runtime.is_some() {
-            secondary_actions = secondary_actions.child(
+            // Quiet danger-ghost: transparent at rest with semantic danger ink,
+            // washing lightly only on hover so destructive actions don't shout
+            // beside neutral secondary buttons.
+            let danger_ghost = ButtonCustomVariant::new(cx)
+                .foreground(cx.theme().danger)
+                .hover(cx.theme().danger.opacity(0.12))
+                .active(cx.theme().danger.opacity(0.20));
+            right_actions = right_actions.child(
                 Button::new("runtime-detail-remove")
-                    .small()
-                    .ghost()
-                    .danger()
+                    .xsmall()
+                    .custom(danger_ghost)
                     .label(locale::text("Remove", "移除", "移除"))
                     .disabled(switching || ssh_busy)
                     .on_click(cx.listener({
@@ -22358,94 +23159,149 @@ impl VibexWorkbench {
                     })),
             );
         }
-        let actions = v_flex()
-            .w_full()
-            .gap_1p5()
-            .flex_none()
-            .pt_1()
-            .child(primary_action)
-            .child(secondary_actions);
 
-        if self.runtime_remove_pending.as_deref() == Some(id.as_str()) {
-            rows.push(self.render_runtime_remove_confirmation(&label, cx));
+        let footer: AnyElement = if let Some(profile) = upgrade_confirm_profile {
+            self.render_runtime_upgrade_confirmation(profile, cx)
+        } else if let Some(profile) = uninstall_confirm_profile {
+            self.render_runtime_uninstall_confirmation(profile, cx)
+        } else if remove_confirm_active {
+            self.render_runtime_remove_confirmation(&label, cx)
         } else if self.runtime_rename_active {
-            rows.push(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(locale::text("Name", "名称", "名稱")),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(Input::new(&self.runtime_rename_input).small().h(px(28.0)))
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("runtime-rename-save")
-                                            .small()
-                                            .label(locale::text("Save", "保存", "儲存"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.commit_runtime_rename(cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("runtime-rename-cancel")
-                                            .small()
-                                            .ghost()
-                                            .label(locale::text("Cancel", "取消", "取消"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.runtime_rename_active = false;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
+            v_flex()
+                .w_full()
+                .flex_none()
+                .gap_2()
+                .p_2()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary.opacity(0.45))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child(locale::text(
+                            "Rename runtime",
+                            "重命名运行时",
+                            "重新命名執行階段",
+                        )),
+                )
+                .child(Input::new(&self.runtime_rename_input).small())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_1p5()
+                        .child(
+                            Button::new("runtime-rename-cancel")
+                                .xsmall()
+                                .outline()
+                                .label(locale::text("Cancel", "取消", "取消"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.runtime_rename_active = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("runtime-rename-save")
+                                .xsmall()
+                                .primary()
+                                .label(locale::text("Save", "保存", "儲存"))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.commit_runtime_rename(cx)),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_1p5()
+                .flex_none()
+                .pt_1()
+                .child(primary_action)
+                .when_some(update_action, |this, action| this.child(action))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(left_actions)
+                        .child(right_actions),
+                )
+                .into_any_element()
+        };
 
         v_flex()
             .w_full()
             .min_h_0()
             .child(
                 h_flex()
+                    .w_full()
                     .flex_none()
-                    .gap_1()
-                    .px_2()
-                    .pt_1()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_1()
+                    .pt_0p5()
                     .pb_2()
                     .child(
-                        Button::new("runtime-detail-back")
-                            .small()
-                            .ghost()
-                            .compact()
-                            .size(px(24.0))
-                            .px_0()
-                            .tooltip(locale::text("Back", "返回", "返回"))
-                            .accessibility_label(locale::text("Back", "返回", "返回"))
-                            .child(Icon::new(IconName::ChevronLeft).size(px(14.0)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.runtime_manager_stage = RuntimeManagerStage::List;
-                                this.runtime_manager_target = None;
-                                this.clear_runtime_detail_modes();
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("runtime-detail-back")
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .size(px(24.0))
+                                    .px_0()
+                                    .tooltip(locale::text("Back", "返回", "返回"))
+                                    .accessibility_label(locale::text("Back", "返回", "返回"))
+                                    .child(Icon::new(IconName::ChevronLeft).size(px(14.0)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.runtime_manager_stage = RuntimeManagerStage::List;
+                                        this.runtime_manager_target = None;
+                                        this.runtime_detail_tech_expanded = false;
+                                        this.clear_runtime_detail_modes();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(label),
+                            ),
                     )
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_lg()
-                            .font_medium()
-                            .child(label),
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_full_style(cx)
+                            .bg(cx.theme().secondary.opacity(0.85))
+                            .child(
+                                div()
+                                    .size(px(7.0))
+                                    .rounded_full_style(cx)
+                                    .bg(runtime_state_color(state, cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(runtime_state_text_color(state, cx))
+                                    .child(runtime_state_label(state)),
+                            ),
                     ),
             )
             .child(
@@ -22453,6 +23309,7 @@ impl VibexWorkbench {
                     .id("runtime-manager-detail-scroll")
                     .relative()
                     .min_h_0()
+                    .gap_2()
                     // Long values wrap to this region's edge, so the bar gets
                     // a lane of its own instead of covering their last words.
                     .scroll_gutter()
@@ -22462,7 +23319,7 @@ impl VibexWorkbench {
                     .pinned_scrollbar(&self.runtime_manager_detail_scroll, ScrollbarAxis::Vertical),
             )
             .child(divider_lane(cx))
-            .child(actions)
+            .child(footer)
             .into_any_element()
     }
 
@@ -22538,37 +23395,62 @@ impl VibexWorkbench {
         ];
         v_flex()
             .w_full()
-            .gap_1()
-            .px_2()
-            .py_1()
+            .gap_1p5()
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(locale::text(
-                        "macOS lifecycle",
-                        "macOS 启动方式",
-                        "macOS 啟動方式",
-                    )),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(locale::text(
+                                "macOS lifecycle",
+                                "macOS 启动方式",
+                                "macOS 啟動方式",
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.0))
+                            .p(px(2.0))
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().secondary.opacity(0.85))
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.65))
+                            .children(options.into_iter().map(|(id, lifecycle, label)| {
+                                let profile_id = profile_id.clone();
+                                let active = profile.macos_lifecycle == lifecycle;
+                                let segment_style = if active {
+                                    ButtonCustomVariant::new(cx)
+                                        .color(cx.theme().background)
+                                        .foreground(cx.theme().foreground)
+                                        .hover(cx.theme().background)
+                                        .active(cx.theme().background)
+                                } else {
+                                    ButtonCustomVariant::new(cx)
+                                        .foreground(cx.theme().muted_foreground)
+                                        .hover(cx.theme().list_hover)
+                                        .active(cx.theme().secondary_active)
+                                };
+                                Button::new(id)
+                                    .xsmall()
+                                    .custom(segment_style)
+                                    .h(px(22.0))
+                                    .px_2()
+                                    .rounded(px(5.0))
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_macos_lifecycle(&profile_id, lifecycle, cx)
+                                    }))
+                                    .into_any_element()
+                            })),
+                    ),
             )
-            .child(h_flex().w_full().gap_1().children(options.into_iter().map(
-                |(id, lifecycle, label)| {
-                    let profile_id = profile_id.clone();
-                    Button::new(id)
-                        .small()
-                        .when(profile.macos_lifecycle == lifecycle, |button| {
-                            button.primary()
-                        })
-                        .when(profile.macos_lifecycle != lifecycle, |button| {
-                            button.ghost()
-                        })
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_macos_lifecycle(&profile_id, lifecycle, cx)
-                        }))
-                        .into_any_element()
-                },
-            )))
             // Neither lifecycle survives the Mac going to sleep: the runtime
             // pauses and the tunnel drops until it wakes. Say so where the
             // user picks how the runtime runs.
@@ -22609,31 +23491,55 @@ impl VibexWorkbench {
                 locale::text("Pin", "固定", "固定"),
             ),
         ];
-        v_flex()
+        h_flex()
             .w_full()
-            .gap_1()
-            .px_2()
-            .py_1()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(locale::text("Upgrade policy", "升级策略", "升級策略")),
             )
-            .child(h_flex().w_full().gap_1().children(options.into_iter().map(
-                |(id, policy, label)| {
-                    let profile_id = profile_id.clone();
-                    Button::new(id)
-                        .small()
-                        .when(profile.upgrade_policy == policy, |button| button.primary())
-                        .when(profile.upgrade_policy != policy, |button| button.ghost())
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_ssh_upgrade_policy(&profile_id, policy, cx)
-                        }))
-                        .into_any_element()
-                },
-            )))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().secondary.opacity(0.85))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .children(options.into_iter().map(|(id, policy, label)| {
+                        let profile_id = profile_id.clone();
+                        let active = profile.upgrade_policy == policy;
+                        let segment_style = if active {
+                            ButtonCustomVariant::new(cx)
+                                .color(cx.theme().background)
+                                .foreground(cx.theme().foreground)
+                                .hover(cx.theme().background)
+                                .active(cx.theme().background)
+                        } else {
+                            ButtonCustomVariant::new(cx)
+                                .foreground(cx.theme().muted_foreground)
+                                .hover(cx.theme().list_hover)
+                                .active(cx.theme().secondary_active)
+                        };
+                        Button::new(id)
+                            .xsmall()
+                            .custom(segment_style)
+                            .h(px(22.0))
+                            .px_2()
+                            .rounded(px(5.0))
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_ssh_upgrade_policy(&profile_id, policy, cx)
+                            }))
+                            .into_any_element()
+                    })),
+            )
             .into_any_element()
     }
 
@@ -22662,10 +23568,14 @@ impl VibexWorkbench {
         };
         v_flex()
             .w_full()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .child(div().text_sm().font_medium().child(locale::text(
+            .flex_none()
+            .gap_1p5()
+            .p_2p5()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().secondary.opacity(0.45))
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.65))
+            .child(div().text_xs().font_semibold().child(locale::text(
                 "Upgrade runtime?",
                 "升级运行时？",
                 "升級執行階段？",
@@ -22679,184 +23589,29 @@ impl VibexWorkbench {
             )
             .child(
                 h_flex()
-                    .gap_1()
+                    .w_full()
+                    .justify_end()
+                    .gap_1p5()
                     .pt_1()
                     .child(
-                        Button::new("runtime-upgrade-confirm")
-                            .small()
+                        Button::new("runtime-upgrade-cancel")
+                            .xsmall()
                             .outline()
+                            .label(locale::text("Cancel", "取消", "取消"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.runtime_upgrade_pending = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("runtime-upgrade-confirm")
+                            .xsmall()
+                            .primary()
                             .label(locale::text("Upgrade now", "立即升级", "立即升級"))
                             .disabled(self.ssh_upgrade_running)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.runtime_upgrade_pending = None;
                                 this.start_ssh_runtime_upgrade(profile_id.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("runtime-upgrade-cancel")
-                            .small()
-                            .ghost()
-                            .label(locale::text("Cancel", "取消", "取消"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.runtime_upgrade_pending = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// The data-directory section of the SSH edit dialog.
-    ///
-    /// A remote runtime normally owns `{install_root}/home`. When the host
-    /// already runs Vibex — usually its own desktop build — the reader can
-    /// point this connection at that directory instead, and this section is how
-    /// they find it: one scan, one click, and the sessions in that database are
-    /// the sessions this connection opens.
-    fn render_ssh_runtime_home_field(&self, cx: &mut Context<Self>) -> AnyElement {
-        let scanning = self.runtime_edit_homes_scanning;
-        let candidates = self.runtime_edit_homes.clone();
-        let error = self.runtime_edit_homes_error.clone();
-        let input = self.runtime_edit_home_input.clone();
-        let clear_input = self.runtime_edit_home_input.clone();
-        v_flex()
-            .w_full()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(locale::text(
-                        "Runtime data directory",
-                        "运行时数据目录",
-                        "執行階段資料目錄",
-                    )),
-            )
-            .child(Input::new(&self.runtime_edit_home_input).small())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .whitespace_normal()
-                    .child(locale::text(
-                        "Leave it empty to use this connection's own data directory. Choosing one that already exists on the host reuses its sessions and installed Agents; the connection then pairs again, and provider credentials may have to be entered once more because the desktop keeps them in its own keychain.",
-                        "留空则使用这条连接自己的数据目录。选择主机上已有的目录会复用它里面的会话和已装 Agent；之后这条连接需要重新配对，provider 凭据可能需要再录一次（桌面端把它们放在自己的 keychain 里）。",
-                        "留空則使用這條連線自己的資料目錄。選擇主機上已有的目錄會沿用其中的工作階段與已裝 Agent；之後這條連線需要重新配對，provider 憑據可能需要再輸入一次（桌面端將它們放在自己的 keychain 裡）。",
-                    )),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        Button::new("runtime-edit-home-scan")
-                            .small()
-                            .ghost()
-                            .label(if scanning {
-                                locale::text("Scanning…", "正在检测…", "正在偵測…")
-                            } else {
-                                locale::text("Detect existing data", "检测已有数据", "偵測現有資料")
-                            })
-                            .disabled(scanning)
-                            .on_click(cx.listener(|this, _, _, cx| this.scan_ssh_profile_homes(cx))),
-                    )
-                    .child(
-                        Button::new("runtime-edit-home-clear")
-                            .small()
-                            .ghost()
-                            .label(locale::text(
-                                "Independent data",
-                                "独立数据",
-                                "獨立資料",
-                            ))
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                clear_input.update(cx, |input, cx| input.set_value("", window, cx));
-                                cx.notify();
-                            })),
-                    )
-                    .children(candidates.into_iter().enumerate().map(|(index, home)| {
-                        let (english, chinese, traditional) = runtime_home_kind_labels(home.kind);
-                        let label = format!(
-                            "{}{} — {}",
-                            locale::text(english, chinese, traditional),
-                            if home.adoptable() {
-                                ""
-                            } else if home.has_database {
-                                locale::text(" (in use)", "（正在使用）", "（使用中）")
-                            } else {
-                                locale::text(" (no data)", "（无数据）", "（無資料）")
-                            },
-                            home.path
-                        );
-                        let value = home.path.clone();
-                        let adoptable = home.adoptable();
-                        let input = input.clone();
-                        Button::new(SharedString::from(format!("runtime-edit-home-{index}")))
-                            .small()
-                            .ghost()
-                            .disabled(!adoptable)
-                            .label(label)
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                input.update(cx, |input, cx| {
-                                    input.set_value(value.clone(), window, cx)
-                                });
-                                cx.notify();
-                            }))
-                    })),
-            )
-            .when_some(error, |this, error| {
-                this.child(div().text_xs().text_color(cx.theme().danger).child(error))
-            })
-            .into_any_element()
-    }
-
-    fn render_ssh_profile_edit(
-        &self,
-        _profile: &SshConnectionProfile,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        v_flex()
-            .w_full()
-            .gap_2()
-            .px_2()
-            .py_2()
-            .child(div().text_sm().font_medium().child(locale::text(
-                "Edit SSH connection",
-                "编辑 SSH 连接",
-                "編輯 SSH 連線",
-            )))
-            .child(ssh_profile_edit_fields(
-                &self.runtime_edit_name_input,
-                &self.runtime_edit_client_input,
-                &self.runtime_edit_config_input,
-                &self.runtime_edit_workspaces_input,
-                &self.runtime_edit_local_port_input,
-                self.runtime_edit_error.clone(),
-                cx,
-            ))
-            .child(self.render_ssh_runtime_home_field(cx))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("runtime-edit-save")
-                            .small()
-                            .outline()
-                            .label(locale::text("Save", "保存", "儲存"))
-                            .on_click(cx.listener(|this, _, _, cx| this.save_ssh_profile_edit(cx))),
-                    )
-                    .child(
-                        Button::new("runtime-edit-cancel")
-                            .small()
-                            .ghost()
-                            .label(locale::text("Cancel", "取消", "取消"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.runtime_edit_pending = None;
-                                this.runtime_edit_error = None;
-                                cx.notify();
                             })),
                     ),
             )
@@ -22870,15 +23625,21 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let profile_id = profile.id.clone();
         let remove_home = self.runtime_uninstall_remove_home;
+        let entity = cx.weak_entity();
         v_flex()
             .w_full()
-            .gap_1()
-            .px_2()
-            .py_1()
+            .flex_none()
+            .gap_1p5()
+            .p_2p5()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().danger.opacity(0.06))
+            .border_1()
+            .border_color(cx.theme().danger.opacity(0.35))
             .child(
                 div()
-                    .text_sm()
-                    .font_medium()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
                     .child(locale::text(
                         "Uninstall this runtime?",
                         "卸载此运行时？",
@@ -22897,27 +23658,40 @@ impl VibexWorkbench {
                     )),
             )
             .child(
-                Button::new("runtime-uninstall-data-toggle")
+                Checkbox::new("runtime-uninstall-data-toggle")
                     .small()
-                    .when(remove_home, |button| button.primary())
-                    .when(!remove_home, |button| button.ghost())
-                    .label(if remove_home {
-                        locale::text("Also delete runtime data", "同时删除运行时数据", "同時刪除執行階段資料")
-                    } else {
-                        locale::text("Keep runtime data", "保留运行时数据", "保留執行階段資料")
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.runtime_uninstall_remove_home = !this.runtime_uninstall_remove_home;
-                        cx.notify();
-                    })),
+                    .checked(remove_home)
+                    .label(locale::text(
+                        "Also delete runtime data",
+                        "同时删除运行时数据",
+                        "同時刪除執行階段資料",
+                    ))
+                    .on_click(move |checked, _, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.runtime_uninstall_remove_home = *checked;
+                            cx.notify();
+                        });
+                    }),
             )
             .child(
                 h_flex()
-                    .gap_1()
+                    .w_full()
+                    .justify_end()
+                    .gap_1p5()
                     .pt_1()
                     .child(
+                        Button::new("runtime-uninstall-cancel")
+                            .xsmall()
+                            .outline()
+                            .label(locale::text("Cancel", "取消", "取消"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.runtime_uninstall_pending = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("runtime-uninstall-confirm")
-                            .small()
+                            .xsmall()
                             .danger()
                             .label(locale::text("Uninstall", "卸载", "解除安裝"))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -22927,16 +23701,6 @@ impl VibexWorkbench {
                                     this.runtime_uninstall_remove_home,
                                     cx,
                                 );
-                            })),
-                    )
-                    .child(
-                        Button::new("runtime-uninstall-cancel")
-                            .small()
-                            .ghost()
-                            .label(locale::text("Cancel", "取消", "取消"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.runtime_uninstall_pending = None;
-                                cx.notify();
                             })),
                     ),
             )
@@ -22953,14 +23717,19 @@ impl VibexWorkbench {
         let id = self.runtime_remove_pending.clone().unwrap_or_default();
         v_flex()
             .w_full()
-            .gap_1()
-            .px_2()
-            .py_1()
+            .flex_none()
+            .gap_1p5()
+            .p_2p5()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().danger.opacity(0.06))
+            .border_1()
+            .border_color(cx.theme().danger.opacity(0.35))
             .child(
                 div()
-                    .text_sm()
-                    .font_medium()
+                    .text_xs()
+                    .font_semibold()
                     .whitespace_normal()
+                    .text_color(cx.theme().foreground)
                     .child(self.runtime_remove_title(label)),
             )
             .child(
@@ -22976,25 +23745,27 @@ impl VibexWorkbench {
             )
             .child(
                 h_flex()
-                    .gap_1()
+                    .w_full()
+                    .justify_end()
+                    .gap_1p5()
                     .pt_1()
                     .child(
-                        Button::new("runtime-remove-confirm")
-                            .small()
-                            .danger()
-                            .label(locale::text("Remove", "移除", "移除"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_runtime(id.clone(), cx)
-                            })),
-                    )
-                    .child(
                         Button::new("runtime-remove-cancel")
-                            .small()
-                            .ghost()
+                            .xsmall()
+                            .outline()
                             .label(locale::text("Cancel", "取消", "取消"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.runtime_remove_pending = None;
                                 cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("runtime-remove-confirm")
+                            .xsmall()
+                            .danger()
+                            .label(locale::text("Remove", "移除", "移除"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_runtime(id.clone(), cx)
                             })),
                     ),
             )
@@ -23044,10 +23815,16 @@ impl VibexWorkbench {
     }
 
     fn remote_runtime_meta(&self, runtime: &RegisteredRuntime) -> String {
-        if let Some(distro) = self.wsl_runtime_labels.get(runtime.id.as_str()) {
-            return format!("WSL · {distro}");
-        }
-        let address = runtime.credential.record.server_url.clone();
+        let identity = if let Some(distro) = self.wsl_runtime_labels.get(runtime.id.as_str()) {
+            format!("WSL · {distro}")
+        } else if let Some(profile) = self.ssh_profile_for_runtime(&runtime.id) {
+            format!(
+                "SSH · {}",
+                ssh_profile_endpoint_label(&profile, Some(&runtime.display_label()))
+            )
+        } else {
+            runtime.credential.record.server_url.clone()
+        };
         // A failed pairing is the one runtime fact with no other home on the
         // row: the status lane says `Not connected` either way, so the reason
         // has to ride the identity line or be lost until the detail stage.
@@ -23056,16 +23833,16 @@ impl VibexWorkbench {
             .contains_key(runtime.id.as_str())
         {
             return format!(
-                "{address} · {}",
+                "{identity} · {}",
                 locale::text("last attempt failed", "上次连接失败", "上次連線失敗")
             );
         }
         if let Some(report) = self.runtime_compatibility.get(runtime.id.as_str())
             && report.state != crate::ssh_connection::compat::RuntimeCompatibility::Compatible
         {
-            return format!("{address} · {}", runtime_compatibility_label(report.state));
+            return format!("{identity} · {}", runtime_compatibility_label(report.state));
         }
-        address
+        identity
     }
 
     /// Returns the display name of the remote instance that is either active
@@ -96681,57 +97458,6 @@ fn runtime_home_kind_labels(
     }
 }
 
-fn ssh_profile_edit_fields(
-    name: &Entity<InputState>,
-    client: &Entity<InputState>,
-    config: &Entity<InputState>,
-    workspaces: &Entity<InputState>,
-    local_port: &Entity<InputState>,
-    error: Option<String>,
-    cx: &App,
-) -> AnyElement {
-    let field = |label: &'static str, input: Entity<InputState>| {
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label),
-            )
-            .child(Input::new(&input).small())
-            .into_any_element()
-    };
-    v_flex()
-        .w_full()
-        .gap_2()
-        .when_some(error, |this, error| {
-            this.child(div().text_xs().text_color(cx.theme().danger).child(error))
-        })
-        .child(field(
-            locale::text("Display name", "显示名称", "顯示名稱"),
-            name.clone(),
-        ))
-        .child(field(
-            locale::text("SSH client path", "SSH 客户端路径", "SSH 用戶端路徑"),
-            client.clone(),
-        ))
-        .child(field(
-            locale::text("SSH config path", "SSH 配置路径", "SSH 設定路徑"),
-            config.clone(),
-        ))
-        .child(field(
-            locale::text("Workspace roots", "工作区根目录", "工作區根目錄"),
-            workspaces.clone(),
-        ))
-        .child(field(
-            locale::text("Local tunnel port", "本地隧道端口", "本機通道連接埠"),
-            local_port.clone(),
-        ))
-        .into_any_element()
-}
-
 /// Parses the runtime port typed in the WSL add dialog.
 ///
 /// The server binds inside the distro as the logged-in user, so the useful
@@ -97952,9 +98678,6 @@ struct FoundationSettings {
     /// the runtime registry or the live client; the workbench pushes what it
     /// knows whenever a runtime is installed, parked, refused or removed.
     connections_live_status: BTreeMap<String, ConnectionRowStatus>,
-    /// Why the row edit dialog rejected the last save. The dialog keeps itself
-    /// open on a rejection and renders this where the fields are.
-    connections_edit_error: Option<String>,
     /// The provisioning attempt whose dialog is open, as
     /// `(profile id, attempt id)`.
     ///
@@ -98542,7 +99265,6 @@ impl FoundationSettings {
                 connections_snapshot: None,
                 connections_error: None,
                 connections_live_status: BTreeMap::new(),
-                connections_edit_error: None,
                 connections_progress_target: None,
                 connections_progress_dismissed: None,
                 connections_progress_open: false,
@@ -103875,98 +104597,13 @@ impl FoundationSettings {
         else {
             return;
         };
-        // The edit inputs live on the workbench, which also commits the save.
+        // Both Settings and the top runtime switcher share one modal SSH edit
+        // dialog owned by the workbench so every field (including runtime data
+        // directory discovery) stays in sync across both entry points.
         let workbench = self.workbench.clone();
+        let settings = cx.weak_entity();
         let _ = workbench.update(cx, |workbench, cx| {
-            workbench.open_ssh_profile_edit(&profile, window, cx)
-        });
-        // Capture the handles once: the dialog body must not read the workbench
-        // while Settings renders inside the workbench's own update.
-        let Some((name, client, config, workspaces, port)) = workbench
-            .read_with(cx, |workbench, _| {
-                (
-                    workbench.runtime_edit_name_input.clone(),
-                    workbench.runtime_edit_client_input.clone(),
-                    workbench.runtime_edit_config_input.clone(),
-                    workbench.runtime_edit_workspaces_input.clone(),
-                    workbench.runtime_edit_local_port_input.clone(),
-                )
-            })
-            .ok()
-        else {
-            return;
-        };
-        self.connections_edit_error = None;
-        let entity = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let entity = entity.clone();
-            let entity_for_footer = entity.clone();
-            let workbench_for_save = workbench.clone();
-            let error = entity
-                .read_with(cx, |this, _| this.connections_edit_error.clone())
-                .ok()
-                .flatten();
-            dialog
-                .title(locale::text(
-                    "Edit SSH connection",
-                    "编辑 SSH 连接",
-                    "編輯 SSH 連線",
-                ))
-                .w(px(480.0))
-                .child(ssh_profile_edit_fields(
-                    &name,
-                    &client,
-                    &config,
-                    &workspaces,
-                    &port,
-                    error,
-                    cx,
-                ))
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            DialogClose::new().child(
-                                Button::new("connections-edit-cancel")
-                                    .outline()
-                                    .label(locale::text("Cancel", "取消", "取消")),
-                            ),
-                        )
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("connections-edit-save")
-                                    .primary()
-                                    .label(locale::text("Save", "保存", "儲存")),
-                            ),
-                        ),
-                )
-                .on_ok(move |_, _, cx| {
-                    let saved = workbench_for_save
-                        .update(cx, |workbench, cx| {
-                            workbench.save_ssh_profile_edit(cx);
-                            workbench.runtime_edit_pending.is_none()
-                        })
-                        .unwrap_or(false);
-                    let failure = if saved {
-                        None
-                    } else {
-                        workbench_for_save
-                            .read_with(cx, |workbench, _| workbench.runtime_edit_error.clone())
-                            .ok()
-                            .flatten()
-                    };
-                    let _ = entity_for_footer.update(cx, |this, cx| {
-                        if saved {
-                            this.connections_edit_error = None;
-                            this.reload_connections_profiles();
-                        } else {
-                            // A rejected edit keeps the dialog open so the error
-                            // is readable where the fields are.
-                            this.connections_edit_error = failure;
-                        }
-                        cx.notify();
-                    });
-                    saved
-                })
+            workbench.open_ssh_profile_edit_dialog(&profile, Some(settings), window, cx)
         });
     }
 
@@ -110784,6 +111421,15 @@ fn divider_lane(cx: &App) -> AnyElement {
 /// A label/value pair in the runtime detail stage. Labels share one lane so
 /// the values form a single readable column.
 fn runtime_detail_row(label: &'static str, value: String, cx: &App) -> AnyElement {
+    runtime_detail_row_tinted(label, value, cx.theme().foreground, cx)
+}
+
+fn runtime_detail_row_tinted(
+    label: &'static str,
+    value: String,
+    value_color: Hsla,
+    cx: &App,
+) -> AnyElement {
     h_flex()
         .w_full()
         .gap_2()
@@ -110803,10 +111449,100 @@ fn runtime_detail_row(label: &'static str, value: String, cx: &App) -> AnyElemen
                 .flex_1()
                 .min_w_0()
                 .text_xs()
+                .text_color(value_color)
                 .whitespace_normal()
                 .child(value),
         )
         .into_any_element()
+}
+
+/// A single-line monospace technical metadata row with a one-click copy action
+/// so raw server IDs, tunnel URLs, certificate fingerprints, and paths stay
+/// scannable without wrapping across multiple lines.
+fn runtime_tech_detail_row(
+    copy_id: &'static str,
+    label: &'static str,
+    value: String,
+    cx: &App,
+) -> AnyElement {
+    let copy_value = value.clone();
+    let tooltip_value = value.clone();
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .w(px(RUNTIME_DETAIL_LABEL_WIDTH))
+                .flex_none()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{copy_id}-value")))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .text_color(cx.theme().foreground)
+                .tooltip(move |window, cx| Tooltip::new(tooltip_value.clone()).build(window, cx))
+                .child(value),
+        )
+        .child(
+            Button::new(copy_id)
+                .xsmall()
+                .ghost()
+                .compact()
+                .size(px(20.0))
+                .px_0()
+                .flex_none()
+                .tooltip(locale::text("Copy", "复制", "複製"))
+                .accessibility_label(locale::text("Copy", "复制", "複製"))
+                .child(
+                    Icon::new(IconName::Copy)
+                        .size(px(12.0))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()));
+                }),
+        )
+        .into_any_element()
+}
+
+/// Formats an SSH profile's human-readable host endpoint (`user@host[:port]`,
+/// prefixed with its `~/.ssh/config` alias when distinct from the row title and
+/// hostname) so the switcher and dialogs never leak opaque loopback tunnel URLs
+/// as a host's primary identity.
+fn ssh_profile_endpoint_label(
+    profile: &SshConnectionProfile,
+    display_label: Option<&str>,
+) -> String {
+    let host = profile.host.trim();
+    let mut endpoint = match profile
+        .user
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty())
+    {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_string(),
+    };
+    if profile.port != 0 && profile.port != 22 {
+        endpoint.push_str(&format!(":{}", profile.port));
+    }
+    let alias = profile.ssh_alias.trim();
+    let alias_redundant = alias.is_empty()
+        || alias.eq_ignore_ascii_case(host)
+        || display_label.is_some_and(|label| alias.eq_ignore_ascii_case(label.trim()));
+    if alias_redundant {
+        endpoint
+    } else {
+        format!("{alias} · {endpoint}")
+    }
 }
 
 /// "3 minutes ago" without a formatting dependency: the panel only needs
