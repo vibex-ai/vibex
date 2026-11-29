@@ -4001,7 +4001,9 @@ impl SessionService {
         let (raw_draft, raw_attachments) = self.clear_composer_for_send();
         let service = self.clone();
         let session_id = active.clone();
-        spawn(async move {
+        // Detach from the delay sheet's owner: closing the sheet immediately
+        // disposes its scope and would cancel a task tied to it before polling.
+        detach(async move {
             let mutation = RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
                 session_id: session_id.clone(),
                 text,
@@ -4038,7 +4040,7 @@ impl SessionService {
     fn cancel_scheduled_send(&self, session_id: &str, message_id: u64) {
         let service = self.clone();
         let session_id = session_id.to_owned();
-        spawn(async move {
+        detach(async move {
             let mutation = RemoteSidebarOrganizationMutation::SetScheduledSend {
                 session_id,
                 message_id,
@@ -4055,7 +4057,7 @@ impl SessionService {
         let service = self.clone();
         let session_id = session_id.to_owned();
         let due = unix_timestamp_ms() + (seconds as i64) * 1000;
-        spawn(async move {
+        detach(async move {
             let mutation = RemoteSidebarOrganizationMutation::SetScheduledSend {
                 session_id,
                 message_id,
@@ -4177,7 +4179,11 @@ impl SessionService {
     ) {
         let (raw_draft, raw_attachments) = self.clear_composer_for_send();
         let service = self.clone();
-        spawn(async move {
+        // Clearing the draft while a turn is running flips the composer's
+        // `dynamic` button back from Send to Stop, disposing the Send button's
+        // owner immediately after this handler returns. Detach the RPC so it
+        // outlives that transient button branch.
+        detach(async move {
             let mutation = RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
                 session_id: session.clone(),
                 text,
@@ -6446,7 +6452,10 @@ impl SessionService {
         self.pause_next_auto_continue(session_id.as_str());
         let service = self.clone();
         let backend = self.backend.clone();
-        spawn(async move {
+        // Detach from the Stop button's `dynamic` branch owner so typing a
+        // draft or receiving a state flip while the stop RPC is in flight
+        // cannot cancel it.
+        detach(async move {
             let result = crate::runtime::handle()
                 .spawn(async move {
                     backend
@@ -15776,6 +15785,106 @@ mod optimistic_send_tests {
         let config = EngineConfig::new(Root::of::<SessionAutoContinueDisableProbe>());
         let mut app = Headless::start(config).unwrap();
         app.wait_for("session-auto-continue-disable-ok").unwrap();
+    }
+
+    struct FakeQueueSidebarBackend {
+        snapshot: std::sync::Mutex<RemoteSidebarOrganizationSnapshot>,
+    }
+
+    impl FakeQueueSidebarBackend {
+        fn new() -> Self {
+            Self {
+                snapshot: std::sync::Mutex::new(RemoteSidebarOrganizationSnapshot::default()),
+            }
+        }
+    }
+
+    impl SidebarBackend for FakeQueueSidebarBackend {
+        fn sidebar_organization(
+            &self,
+        ) -> vibex_backend::BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
+            let snapshot = self.snapshot.lock().unwrap().clone();
+            Box::pin(async move { Ok(snapshot) })
+        }
+
+        fn mutate_sidebar_organization(
+            &self,
+            mutation: RemoteSidebarOrganizationMutation,
+            _expected_revision: Option<u64>,
+        ) -> vibex_backend::BackendFuture<'_, RemoteSidebarOrganizationSnapshot> {
+            let next = {
+                let mut snapshot = self.snapshot.lock().unwrap();
+                if let RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+                    session_id,
+                    text,
+                    attachments,
+                    mentions,
+                } = mutation
+                {
+                    let next_id = snapshot
+                        .queued_sends
+                        .iter()
+                        .map(|send| send.message_id)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    snapshot.queued_sends.push(vibex_core::RemoteQueuedSend {
+                        message_id: next_id,
+                        session_id,
+                        text,
+                        attachments,
+                        mentions,
+                        scheduled_at_ms: None,
+                    });
+                    snapshot.revision += 1;
+                }
+                snapshot.clone()
+            };
+            // Yield across a real async boundary so any task tied to the
+            // transient composer Send-button owner is cancelled before completion.
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(next)
+            })
+        }
+    }
+
+    #[component]
+    fn RunningSessionQueueView() -> impl IntoElement {
+        let mut service = SessionService::build_unstarted(
+            &test_bundle(),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        )
+        .unwrap();
+        service.sidebar_backend = Arc::new(FakeQueueSidebarBackend::new());
+        let (_session_id, mut session_record) = seed_existing_session(&service);
+        session_record.state = AgentSessionState::Running;
+        service.apply_event(BackendEvent::SessionUpdated(session_record));
+        view()
+            .size_full()
+            .child(vibex_mobile_ui::screens::session::session(service.host()))
+    }
+
+    #[test]
+    fn sending_in_running_session_enqueues_and_shows_queue_card() {
+        let mut config = EngineConfig::new(Root::of::<RunningSessionQueueView>());
+        config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("role:button[Stop]").unwrap();
+        app.type_text(
+            "text:/ commands @files & refs $skills",
+            "Follow up while running",
+        )
+        .unwrap();
+        app.press("role:button[Queue for the turn]").unwrap();
+        app.wait_for("Queued · 1").unwrap();
+        app.wait_for("Follow up while running").unwrap();
+        app.wait_for("role:button[Stop]").unwrap();
     }
 }
 
