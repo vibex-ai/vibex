@@ -612,6 +612,31 @@ impl AgentBackend for NativeBackend {
         })
     }
 
+    fn agent_subscription_quota(
+        &self,
+        agent_id: AgentId,
+        force_refresh: bool,
+    ) -> BackendFuture<'_, vibex_core::AgentSubscriptionQuota> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let service = runtime.agent_quota();
+            Ok(service.get_agent_quota(&agent_id, force_refresh).await)
+        })
+    }
+
+    fn list_agent_subscription_quotas(
+        &self,
+        force_refresh: bool,
+    ) -> BackendFuture<'_, vibex_core::AgentSubscriptionQuotaList> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let service = runtime.agent_quota();
+            Ok(service.list_all_quotas(force_refresh).await)
+        })
+    }
+
     fn send_message(
         &self,
         request: MutationRequest<SendAgentMessageRequest>,

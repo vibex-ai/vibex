@@ -4,6 +4,7 @@ mod acp_terminal;
 mod agent_auth_context;
 mod agent_daemons;
 mod agent_install;
+mod agent_quota;
 mod auth_catalog;
 mod browser;
 mod catalog;
@@ -89,6 +90,7 @@ pub use computer::{
 };
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
+pub use agent_quota::AgentSubscriptionQuotaService;
 pub use auth_catalog::AgentAuthCatalogService;
 pub use catalog::{
     ProviderModelRuntimeOptionKey, ProviderModelRuntimeOptionProbeResult,
@@ -2950,6 +2952,7 @@ pub struct DesktopRuntime {
     remote: RemoteHandle,
     relay: RelayClientRuntime,
     usage: AgentUsageService,
+    agent_quota: AgentSubscriptionQuotaService,
     sidebar_organization: Arc<SidebarOrganizationBridge>,
     session_group_presentation: Arc<SessionGroupPresentationBridge>,
     vibex_use: Arc<VibexUseService>,
@@ -3512,6 +3515,7 @@ impl DesktopRuntime {
             remote,
             relay,
             usage,
+            agent_quota: AgentSubscriptionQuotaService::new(),
             sidebar_organization,
             session_group_presentation,
             vibex_use,
@@ -4824,6 +4828,10 @@ impl DesktopRuntime {
 
     pub fn usage(&self) -> AgentUsageService {
         self.usage.clone()
+    }
+
+    pub fn agent_quota(&self) -> AgentSubscriptionQuotaService {
+        self.agent_quota.clone()
     }
 
     pub fn agent_token_usage_snapshot(

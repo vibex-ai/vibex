@@ -647,6 +647,46 @@ pub struct AgentUsageFilterOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentUsageRankedEntry {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_label: Option<String>,
+    pub requests: u64,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageWeekdayHourCell {
+    /// Monday = 0 .. Sunday = 6 in the query's local timezone.
+    pub weekday: u8,
+    /// Local hour 0..24.
+    pub hour: u8,
+    pub requests: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageBreakdowns {
+    #[serde(default)]
+    pub agents: Vec<AgentUsageRankedEntry>,
+    #[serde(default)]
+    pub models: Vec<AgentUsageRankedEntry>,
+    #[serde(default)]
+    pub projects: Vec<AgentUsageRankedEntry>,
+    #[serde(default)]
+    pub sessions: Vec<AgentUsageRankedEntry>,
+    #[serde(default)]
+    pub weekday_hours: Vec<AgentUsageWeekdayHourCell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentUsageStatistics {
     pub generated_at_ms: i64,
     pub effective_range: AgentUsageEffectiveRange,
@@ -656,6 +696,8 @@ pub struct AgentUsageStatistics {
     pub filter_options: AgentUsageFilterOptions,
     #[serde(default)]
     pub annual: Option<AgentUsageAnnualProjection>,
+    #[serde(default)]
+    pub breakdowns: Option<AgentUsageBreakdowns>,
 }
 
 #[cfg(test)]
@@ -742,6 +784,7 @@ mod tests {
             dimension_rows: Vec::new(),
             filter_options: AgentUsageFilterOptions::default(),
             annual: None,
+            breakdowns: None,
         };
         let mut serialized = serde_json::to_value(statistics).unwrap();
         serialized.as_object_mut().unwrap().remove("annual");

@@ -5,17 +5,20 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{
     Datelike, Duration, FixedOffset, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone,
+    Timelike,
 };
 use vibex_agent::AgentUsageTelemetryEvent;
 use vibex_core::{
     AgentTokenUsage, AgentTurnUsageFact, AgentUsageAggregate, AgentUsageAnnualDay,
-    AgentUsageAnnualProjection, AgentUsageCacheHitRate, AgentUsageCounterOrigin,
-    AgentUsageCoverage, AgentUsageCoverageSummary, AgentUsageDailyModelUsage, AgentUsageDimension,
-    AgentUsageDimensionRow, AgentUsageEffectiveRange, AgentUsageFilterOption,
-    AgentUsageFilterOptions, AgentUsageMetricCoverage, AgentUsageMetricValue, AgentUsageRange,
+    AgentUsageAnnualProjection, AgentUsageBreakdowns, AgentUsageCacheHitRate,
+    AgentUsageCounterOrigin, AgentUsageCoverage, AgentUsageCoverageSummary,
+    AgentUsageDailyModelUsage, AgentUsageDimension, AgentUsageDimensionRow,
+    AgentUsageEffectiveRange, AgentUsageFilterOption, AgentUsageFilterOptions,
+    AgentUsageMetricCoverage, AgentUsageMetricValue, AgentUsageRange, AgentUsageRankedEntry,
     AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics,
-    AgentUsageStatisticsRequest, AgentUsageTimeZone, AgentUsageTrendBucket, RuntimeBindingId,
-    VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
+    AgentUsageStatisticsRequest, AgentUsageTimeZone, AgentUsageTrendBucket,
+    AgentUsageWeekdayHourCell, RuntimeBindingId, VibexError, VibexResult, VibexSessionId,
+    unix_timestamp_ms,
 };
 use vibex_db::{
     AgentSessionRuntimeRepository, AgentUsageFactProjection, AgentUsageRepository,
@@ -220,6 +223,7 @@ impl AgentUsageService {
         );
         let annual =
             build_annual_projection(annual_buckets, annual_facts.as_slice(), bounds.end_at_ms)?;
+        let breakdowns = build_breakdowns(facts.as_slice(), &time_zone)?;
 
         Ok(AgentUsageStatistics {
             generated_at_ms,
@@ -233,6 +237,7 @@ impl AgentUsageService {
             dimension_rows,
             filter_options,
             annual: Some(annual),
+            breakdowns: Some(breakdowns),
         })
     }
 }
@@ -570,6 +575,130 @@ fn build_annual_projection(
             bucket_kind: "day".to_string(),
         },
         days,
+    })
+}
+
+fn build_breakdowns(
+    facts: &[&AgentUsageFactProjection],
+    time_zone: &ResolvedUsageTimeZone,
+) -> VibexResult<AgentUsageBreakdowns> {
+    type BreakdownGroupMap<'a> =
+        BTreeMap<(String, String), (Option<String>, Vec<&'a AgentUsageFactProjection>)>;
+
+    fn rank_groups(
+        groups: BreakdownGroupMap<'_>,
+        limit: usize,
+    ) -> VibexResult<Vec<AgentUsageRankedEntry>> {
+        let mut entries = groups
+            .into_iter()
+            .map(|((id, label), (secondary_label, group_facts))| {
+                let agg = aggregate(group_facts.as_slice())?;
+                Ok(AgentUsageRankedEntry {
+                    id,
+                    label,
+                    secondary_label,
+                    requests: agg.requests,
+                    total_tokens: agg.total_tokens.value.unwrap_or(0),
+                    input_tokens: agg.input_tokens.value.unwrap_or(0),
+                    output_tokens: agg.output_tokens.value.unwrap_or(0),
+                    cached_tokens: agg.cached_tokens.value.unwrap_or(0),
+                })
+            })
+            .collect::<VibexResult<Vec<_>>>()?;
+        entries.sort_by(|left, right| {
+            right
+                .total_tokens
+                .cmp(&left.total_tokens)
+                .then_with(|| right.requests.cmp(&left.requests))
+                .then_with(|| left.label.cmp(&right.label))
+        });
+        entries.truncate(limit);
+        Ok(entries)
+    }
+
+    let mut agent_groups: BreakdownGroupMap<'_> = BTreeMap::new();
+    let mut model_groups: BreakdownGroupMap<'_> = BTreeMap::new();
+    let mut project_groups: BreakdownGroupMap<'_> = BTreeMap::new();
+    let mut session_groups: BreakdownGroupMap<'_> = BTreeMap::new();
+    let mut hour_grid: [[(u64, Vec<&AgentUsageFactProjection>); 24]; 7] =
+        std::array::from_fn(|_| std::array::from_fn(|_| (0, Vec::new())));
+
+    for projection in facts {
+        let fact = &projection.fact;
+        agent_groups
+            .entry((
+                fact.agent_id.as_str().to_string(),
+                projection.agent_label.clone(),
+            ))
+            .or_insert_with(|| (None, Vec::new()))
+            .1
+            .push(*projection);
+        model_groups
+            .entry((
+                model_series_id(fact.model_id.as_deref()),
+                model_label(projection),
+            ))
+            .or_insert_with(|| (Some(projection.agent_label.clone()), Vec::new()))
+            .1
+            .push(*projection);
+        project_groups
+            .entry((
+                fact.project_id.as_str().to_string(),
+                projection.project_label.clone(),
+            ))
+            .or_insert_with(|| (None, Vec::new()))
+            .1
+            .push(*projection);
+        session_groups
+            .entry((
+                fact.session_id.as_str().to_string(),
+                projection.session_label.clone(),
+            ))
+            .or_insert_with(|| {
+                (
+                    Some(format!(
+                        "{} · {}",
+                        projection.project_label, projection.agent_label
+                    )),
+                    Vec::new(),
+                )
+            })
+            .1
+            .push(*projection);
+
+        if let Ok(local_dt) = time_zone.local_datetime(fact.dispatched_at_ms) {
+            let weekday = local_dt.weekday().num_days_from_monday() as usize;
+            let hour = local_dt.hour() as usize;
+            if weekday < 7 && hour < 24 {
+                hour_grid[weekday][hour].0 = hour_grid[weekday][hour].0.saturating_add(1);
+                hour_grid[weekday][hour].1.push(*projection);
+            }
+        }
+    }
+
+    let mut weekday_hours = Vec::with_capacity(7 * 24);
+    for (weekday, row) in hour_grid.iter().enumerate() {
+        for (hour, (requests, cell_facts)) in row.iter().enumerate() {
+            let total_tokens = if cell_facts.is_empty() {
+                0
+            } else {
+                total_metric(cell_facts.as_slice())?.value.unwrap_or(0)
+            };
+            weekday_hours.push(AgentUsageWeekdayHourCell {
+                weekday: weekday as u8,
+                hour: hour as u8,
+                requests: *requests,
+                total_tokens,
+            });
+        }
+    }
+
+    Ok(AgentUsageBreakdowns {
+        agents: rank_groups(agent_groups, 12)?,
+        models: rank_groups(model_groups, 12)?,
+        projects: rank_groups(project_groups, 12)?,
+        sessions: rank_groups(session_groups, 10)?,
+        weekday_hours,
     })
 }
 

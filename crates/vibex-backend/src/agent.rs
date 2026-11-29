@@ -9,14 +9,14 @@ use vibex_core::{
     AgentCommandExecuteRequest, AgentCommandExecuteResult, AgentId, AgentLogoutRequest,
     AgentNotificationIntent, AgentRuntimeOptionProbeRequest, AgentRuntimeOptionProbeResult,
     AgentSession, AgentSessionRuntimeSelectionEvent, AgentSessionRuntimeSelectionState,
-    AgentTimelineDisplaySettings, AgentTokenUsage, AgentUsageStatistics,
-    AgentUsageStatisticsRequest, CancelAgentSessionRuntimeSwitchRequest, ContinueAgentTurnRequest,
-    CreateAgentSessionRequest, FetchTimelineItemRequest, FetchTimelineRequest,
-    FetchTurnIndexRequest, ForkAgentSessionRequest, GetMessageSubmissionRequest,
-    MessageSubmissionLiveEvent, MessageSubmissionState, ProviderConfiguredModel, ProviderProfile,
-    RemoteDeepLinkResolution, RenameAgentSessionRequest, ReplaceUserMessagePayload,
-    ResolveElicitationRequest, ResolvePermissionRequest, RuntimeSessionEvent,
-    SendAgentMessageRequest, SessionCloneBundle, SessionCloneExportRequest,
+    AgentSubscriptionQuota, AgentSubscriptionQuotaList, AgentTimelineDisplaySettings,
+    AgentTokenUsage, AgentUsageStatistics, AgentUsageStatisticsRequest,
+    CancelAgentSessionRuntimeSwitchRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
+    FetchTimelineItemRequest, FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
+    GetMessageSubmissionRequest, MessageSubmissionLiveEvent, MessageSubmissionState,
+    ProviderConfiguredModel, ProviderProfile, RemoteDeepLinkResolution, RenameAgentSessionRequest,
+    ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
+    RuntimeSessionEvent, SendAgentMessageRequest, SessionCloneBundle, SessionCloneExportRequest,
     SessionCloneImportRequest, SessionCloneImportResult, SessionRuntimeOptionCatalog,
     SetDesiredAgentSessionRuntimeRequest, SteerAgentMessageRequest, SteerAgentMessageResult,
     TimelineItem, TimelineLiveEvent, TimelinePage, TimelineTurnIndex, VibexSessionId,
@@ -369,6 +369,31 @@ pub trait AgentBackend: BackendBound {
             Err(crate::BackendError::unsupported(
                 "agent_usage_statistics_unavailable",
                 "Agent usage statistics are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn agent_subscription_quota(
+        &self,
+        _agent_id: AgentId,
+        _force_refresh: bool,
+    ) -> BackendFuture<'_, AgentSubscriptionQuota> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "agent_subscription_quota_unavailable",
+                "Agent subscription quota telemetry is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn list_agent_subscription_quotas(
+        &self,
+        _force_refresh: bool,
+    ) -> BackendFuture<'_, AgentSubscriptionQuotaList> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "agent_subscription_quota_unavailable",
+                "Agent subscription quota telemetry is unavailable on this backend",
             ))
         })
     }

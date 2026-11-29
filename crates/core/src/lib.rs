@@ -9,6 +9,7 @@ pub mod agent_auth;
 pub mod agent_config;
 pub mod agent_model_source;
 pub mod agent_provider_runtime;
+pub mod agent_quota;
 pub mod automation_graph;
 pub mod browser;
 pub mod canonical_json;
@@ -108,6 +109,10 @@ pub use agent_model_source::{
     ClearAgentModelSourceDefaultRequest, SetAgentModelSourceDefaultRequest,
 };
 pub use agent_provider_runtime::*;
+pub use agent_quota::{
+    AgentQuotaBalance, AgentQuotaDetailItem, AgentQuotaStatus, AgentQuotaWindow,
+    AgentQuotaWindowKind, AgentSubscriptionQuota, AgentSubscriptionQuotaList,
+};
 pub use automation_graph::{
     AutomationAgentPromptConfig, AutomationApprovalGateConfig, AutomationEdge,
     AutomationEdgeCondition, AutomationEdgeConditionKind, AutomationEdgeCreateRequest,
@@ -662,17 +667,17 @@ pub use timeline::{
 };
 pub use usage::{
     AgentTurnUsageFact, AgentUsageAggregate, AgentUsageAnnualDay, AgentUsageAnnualProjection,
-    AgentUsageCacheHitRate, AgentUsageCounterOrigin, AgentUsageCounterScope, AgentUsageCoverage,
-    AgentUsageCoverageSummary, AgentUsageDailyModelUsage, AgentUsageDimension,
+    AgentUsageBreakdowns, AgentUsageCacheHitRate, AgentUsageCounterOrigin, AgentUsageCounterScope,
+    AgentUsageCoverage, AgentUsageCoverageSummary, AgentUsageDailyModelUsage, AgentUsageDimension,
     AgentUsageDimensionRow, AgentUsageEffectiveRange, AgentUsageExecution,
     AgentUsageExecutionContext, AgentUsageExecutionStatus, AgentUsageExecutionStatusUpdate,
     AgentUsageFilterOption, AgentUsageFilterOptions, AgentUsageMetricCoverage,
     AgentUsageMetricValue, AgentUsageObservation, AgentUsageObservationSource, AgentUsageRange,
-    AgentUsageReportedFields, AgentUsageReportingContract, AgentUsageSortDirection,
-    AgentUsageSortMetric, AgentUsageStatistics, AgentUsageStatisticsRequest,
-    AgentUsageStreamAttribution, AgentUsageTimeZone, AgentUsageTokenValues, AgentUsageTrendBucket,
-    AgentUsageTrendMetric, MAX_AGENT_USAGE_TOKEN_VALUE, agent_usage_counter_scope,
-    agent_usage_reporting_contract,
+    AgentUsageRankedEntry, AgentUsageReportedFields, AgentUsageReportingContract,
+    AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics,
+    AgentUsageStatisticsRequest, AgentUsageStreamAttribution, AgentUsageTimeZone,
+    AgentUsageTokenValues, AgentUsageTrendBucket, AgentUsageTrendMetric, AgentUsageWeekdayHourCell,
+    MAX_AGENT_USAGE_TOKEN_VALUE, agent_usage_counter_scope, agent_usage_reporting_contract,
 };
 pub use vibex_use::{
     AppliedGroupLayout, ApprovalCardView, ApprovalListPage, DelegationAccepted,

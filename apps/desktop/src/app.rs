@@ -72,6 +72,7 @@ use gpui_component::{
         Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
     },
     h_flex,
+    hover_card::HoverCard,
     input::{
         Backspace as InputBackspace, Copy as InputCopy, Delete as InputDelete, DisplayMap,
         Enter as InputEnter, Escape as InputEscape, IndentInline as InputIndentInline, InlineToken,
@@ -220,6 +221,11 @@ use crate::markdown::{
     resources as markdown_resources, text_view_style, utf8_prefix,
 };
 use crate::typography::{apply_code_font_weight, apply_terminal_visuals, code_font_weight};
+use crate::usage_hover::{
+    ComposerUsageHoverCallbacks, ComposerUsageHoverModel, ComposerUsageHoverTab,
+    render_composer_usage_hover_card,
+};
+use vibex_core::AgentSubscriptionQuota;
 
 use crate::actions::{
     GoToLineInEditor, NavigateBack, NavigateForward, NewSession, OpenCommandPalette,
@@ -12594,6 +12600,9 @@ pub struct VibexWorkbench {
     usage_view: Entity<UsageView>,
     usage_session_filter: Option<VibexSessionId>,
     usage_refresh_in_flight: bool,
+    agent_subscription_quotas: BTreeMap<String, AgentSubscriptionQuota>,
+    agent_quota_loading: BTreeSet<String>,
+    composer_usage_hover_tab: ComposerUsageHoverTab,
     /// The workbench-wide command palette: session content, settings entries,
     /// and quick actions behind one query field. It owns the query and the
     /// highlighted row; the workbench owns what the rows mean.
@@ -14712,6 +14721,9 @@ impl VibexWorkbench {
             usage_view,
             usage_session_filter: None,
             usage_refresh_in_flight: false,
+            agent_subscription_quotas: BTreeMap::new(),
+            agent_quota_loading: BTreeSet::new(),
+            composer_usage_hover_tab: ComposerUsageHoverTab::Session,
             command_palette,
             command_palette_input,
             command_palette_open: false,
@@ -53854,6 +53866,52 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn request_agent_subscription_quota(
+        &mut self,
+        agent_id_raw: &str,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(agent_id) = AgentId::parse(agent_id_raw) else {
+            return;
+        };
+        let key = agent_id.as_str().to_string();
+        if self.agent_quota_loading.contains(&key) {
+            return;
+        }
+        if !force_refresh
+            && let Some(cached) = self.agent_subscription_quotas.get(&key)
+            && unix_timestamp_ms().saturating_sub(cached.fetched_at_ms) < 60_000
+        {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.agent_quota_loading.insert(key.clone());
+        cx.notify();
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .agent_subscription_quota(agent_id, force_refresh)
+                .await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.agent_quota_loading.remove(&key);
+                    if let Ok(Ok(quota)) = outcome {
+                        this.agent_subscription_quotas.insert(key, quota);
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
     fn open_management_and_discover_agents(&mut self, cx: &mut Context<Self>) {
         self.open_management(cx);
         self.management_view.update(cx, |management, cx| {
@@ -83832,6 +83890,26 @@ impl VibexWorkbench {
         // above it or the instruments on its own right.
         let caption_ink = cx.theme().muted_foreground.opacity(0.92);
         let mut leading = h_flex().min_w_0().items_center().gap(px(6.0));
+        let hover_agent_id = agent_identity.clone();
+        let hover_agent_label = hover_agent_id
+            .as_deref()
+            .map(|id| {
+                vibex_core::builtin_agent_definitions()
+                    .into_iter()
+                    .find(|def| def.id.as_str() == id)
+                    .map(|def| def.label)
+                    .unwrap_or_else(|| id.to_string())
+            })
+            .unwrap_or_else(|| "Agent".to_string());
+        let hover_model_label = self.runtime_selection.as_ref().and_then(|sel| {
+            sel.effective
+                .model
+                .model_id()
+                .or_else(|| sel.desired.model.model_id())
+                .map(ToString::to_string)
+        });
+        let hover_token_usage = self.token_usage.clone();
+
         if let Some(identity) = agent_identity {
             leading = leading.child(agent_brand_icon(
                 &identity,
@@ -83867,28 +83945,106 @@ impl VibexWorkbench {
                     COMPOSER_FOOTER_CONTROL_SIZE,
                     COMPOSER_FOOTER_GLYPH_SIZE,
                     cx,
-                ))
-                .child(button_with_aria_label(
-                    Button::new("open-session-usage")
-                        .ghost()
-                        .compact()
-                        .size(px(COMPOSER_FOOTER_CONTROL_SIZE))
-                        // The ring is the button's whole content, so the seat
-                        // gives it every point it has: the kit's inset padding
-                        // would clip the readout on all four sides of a 22px
-                        // square. Same rule as the terminal control above.
-                        .p(px(0.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let session_filter = this.selected_session_id.clone();
-                            this.open_usage(session_filter, cx);
-                        }))
-                        .child(render_cache_token_ring(
-                            self.token_usage.as_ref(),
-                            COMPOSER_FOOTER_CONTROL_SIZE,
-                            cx,
-                        )),
-                    locale::text("Open usage statistics", "打开用量统计", "開啟用量統計"),
                 ));
+            let app_weak = cx.entity().downgrade();
+            let app_weak_open = app_weak.clone();
+            let open_agent_id = hover_agent_id.clone();
+            let usage_button = button_with_aria_label(
+                Button::new("open-session-usage")
+                    .ghost()
+                    .compact()
+                    .size(px(COMPOSER_FOOTER_CONTROL_SIZE))
+                    // The ring is the button's whole content, so the seat
+                    // gives it every point it has: the kit's inset padding
+                    // would clip the readout on all four sides of a 22px
+                    // square. Same rule as the terminal control above.
+                    .p(px(0.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let session_filter = this.selected_session_id.clone();
+                        this.open_usage(session_filter, cx);
+                    }))
+                    .child(render_cache_token_ring(
+                        self.token_usage.as_ref(),
+                        COMPOSER_FOOTER_CONTROL_SIZE,
+                        cx,
+                    )),
+                locale::text("Open usage statistics", "打开用量统计", "開啟用量統計"),
+            );
+            let usage_hover_card = HoverCard::new("composer-usage-hover-card")
+                .anchor(Anchor::BottomRight)
+                .open_delay(Duration::from_millis(160))
+                .close_delay(Duration::from_millis(260))
+                .p_0()
+                .trigger(usage_button)
+                .on_open_change(move |open, _, cx| {
+                    if *open && let Some(ref aid) = open_agent_id {
+                        let aid = aid.clone();
+                        let _ = app_weak_open.update(cx, |this, cx| {
+                            this.request_agent_subscription_quota(&aid, false, cx);
+                        });
+                    }
+                })
+                .content(move |_, _, cx| {
+                    let hover_entity = cx.entity().downgrade();
+                    let (active_tab, quota, quota_loading) = app_weak
+                        .upgrade()
+                        .map(|app| {
+                            let state = app.read(cx);
+                            let quota = hover_agent_id
+                                .as_deref()
+                                .and_then(|id| state.agent_subscription_quotas.get(id).cloned());
+                            let loading = hover_agent_id
+                                .as_deref()
+                                .is_some_and(|id| state.agent_quota_loading.contains(id));
+                            (state.composer_usage_hover_tab, quota, loading)
+                        })
+                        .unwrap_or((ComposerUsageHoverTab::Session, None, false));
+
+                    let tab_app = app_weak.clone();
+                    let tab_hover = hover_entity.clone();
+                    let refresh_app = app_weak.clone();
+                    let refresh_hover = hover_entity.clone();
+                    let refresh_agent = hover_agent_id.clone();
+                    let open_stats_app = app_weak.clone();
+
+                    render_composer_usage_hover_card(
+                        ComposerUsageHoverModel {
+                            locale,
+                            active_tab,
+                            agent_label: hover_agent_label.clone(),
+                            model_label: hover_model_label.clone(),
+                            token_usage: hover_token_usage.clone(),
+                            quota,
+                            quota_loading,
+                        },
+                        ComposerUsageHoverCallbacks {
+                            on_select_tab: Box::new(move |tab, _, cx| {
+                                let _ = tab_app.update(cx, |this, cx| {
+                                    this.composer_usage_hover_tab = tab;
+                                    cx.notify();
+                                });
+                                let _ = tab_hover.update(cx, |_, cx| cx.notify());
+                            }),
+                            on_refresh_quota: Box::new(move |_, cx| {
+                                if let Some(ref aid) = refresh_agent {
+                                    let aid = aid.clone();
+                                    let _ = refresh_app.update(cx, |this, cx| {
+                                        this.request_agent_subscription_quota(&aid, true, cx);
+                                    });
+                                    let _ = refresh_hover.update(cx, |_, cx| cx.notify());
+                                }
+                            }),
+                            on_open_usage: Box::new(move |_, cx| {
+                                let _ = open_stats_app.update(cx, |this, cx| {
+                                    let session_filter = this.selected_session_id.clone();
+                                    this.open_usage(session_filter, cx);
+                                });
+                            }),
+                        },
+                        cx,
+                    )
+                });
+            trailing = trailing.child(usage_hover_card);
         }
         h_flex()
             .id("composer-footer")
@@ -95954,102 +96110,6 @@ fn render_cache_token_ring(usage: Option<&AgentTokenUsage>, size: f32, cx: &mut 
         _ => theme::semantic_color("muted-foreground", is_dark),
     };
     let context_percent = context_fraction.unwrap_or(0.0).clamp(0.0, 1.0) * 100.0;
-    let overview_label = locale::text("Token usage", "Token 使用情况", "Token 使用情況");
-    let context_value = match usage.and_then(|usage| {
-        Some((
-            context_window_usage_fraction(usage)?,
-            usage.context_window_used_tokens?,
-            usage.context_window_size_tokens?,
-        ))
-    }) {
-        Some((fraction, used, size)) => match locale::current_locale() {
-            locale::ResolvedLocale::En => format!(
-                "Context {}% · {} / {}",
-                token_usage_percent(fraction),
-                format_compact_tokens(used),
-                format_compact_tokens(size)
-            ),
-            locale::ResolvedLocale::ZhCn => format!(
-                "上下文 {}% · {} / {}",
-                token_usage_percent(fraction),
-                format_compact_tokens(used),
-                format_compact_tokens(size)
-            ),
-            locale::ResolvedLocale::ZhTw => format!(
-                "上下文 {}% · {} / {}",
-                token_usage_percent(fraction),
-                format_compact_tokens(used),
-                format_compact_tokens(size)
-            ),
-            _ => format!(
-                "Context {}% · {} / {}",
-                token_usage_percent(fraction),
-                format_compact_tokens(used),
-                format_compact_tokens(size)
-            ),
-        },
-        None => locale::text(
-            "Context window not reported",
-            "Agent 未上报上下文窗口",
-            "Agent 未回報上下文視窗",
-        )
-        .to_string(),
-    };
-    let cache_value = match usage {
-        Some(usage) if usage.cached_read_tokens.is_some() => {
-            let cached_read = usage.cached_read_tokens.unwrap_or_default();
-            let cached_write = usage.cached_write_tokens;
-            let hit_prefix = cache_hit_fraction(usage)
-                .map(|fraction| format!("{}% · ", token_usage_percent(fraction)))
-                .unwrap_or_default();
-            match (locale::current_locale(), cached_write) {
-                (locale::ResolvedLocale::En, Some(written)) => format!(
-                    "Cache {hit_prefix}{} read · {} written",
-                    format_compact_tokens(cached_read),
-                    format_compact_tokens(written)
-                ),
-                (locale::ResolvedLocale::En, None) => {
-                    format!(
-                        "Cache {hit_prefix}{} read",
-                        format_compact_tokens(cached_read)
-                    )
-                }
-                (locale::ResolvedLocale::ZhCn, Some(written)) => format!(
-                    "缓存 {hit_prefix}读取 {} · 写入 {}",
-                    format_compact_tokens(cached_read),
-                    format_compact_tokens(written)
-                ),
-                (locale::ResolvedLocale::ZhCn, None) => format!(
-                    "缓存 {hit_prefix}读取 {}",
-                    format_compact_tokens(cached_read)
-                ),
-                (locale::ResolvedLocale::ZhTw, Some(written)) => format!(
-                    "快取 {hit_prefix}讀取 {} · 寫入 {}",
-                    format_compact_tokens(cached_read),
-                    format_compact_tokens(written)
-                ),
-                (locale::ResolvedLocale::ZhTw, None) => format!(
-                    "快取 {hit_prefix}讀取 {}",
-                    format_compact_tokens(cached_read)
-                ),
-                (_, Some(written)) => format!(
-                    "Cache {hit_prefix}{} read · {} written",
-                    format_compact_tokens(cached_read),
-                    format_compact_tokens(written)
-                ),
-                (_, None) => format!(
-                    "Cache {hit_prefix}{} read",
-                    format_compact_tokens(cached_read)
-                ),
-            }
-        }
-        _ => locale::text(
-            "Cache usage not reported",
-            "Agent 未上报缓存用量",
-            "Agent 未回報快取用量",
-        )
-        .to_string(),
-    };
     div()
         .id("composer-cache-token-ring")
         .flex_none()
@@ -96068,27 +96128,6 @@ fn render_cache_token_ring(usage: Option<&AgentTokenUsage>, size: f32, cx: &mut 
                 .value(context_percent)
                 .color(progress_color),
         )
-        .tooltip(move |window, cx| {
-            let context_value = context_value.clone();
-            let cache_value = cache_value.clone();
-            Tooltip::element(move |_, cx| {
-                v_flex()
-                    .gap(px(2.0))
-                    .text_xs()
-                    .child(div().font_medium().child(overview_label))
-                    .child(
-                        div()
-                            .text_color(cx.theme().popover_foreground.opacity(0.75))
-                            .child(context_value.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_color(cx.theme().popover_foreground.opacity(0.75))
-                            .child(cache_value.clone()),
-                    )
-            })
-            .build(window, cx)
-        })
         .into_any_element()
 }
 

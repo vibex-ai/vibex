@@ -10,11 +10,12 @@
 
 use gpui::{
     AnyElement, App, Bounds, Corners, ElementId, Hsla, IntoElement, Pixels, Point, SharedString,
-    TextAlign, Window, point, px, size,
+    Styled as _, TextAlign, Window, div, point, prelude::*, px, size,
 };
 use gpui_base::{Spring, spring};
 use gpui_component::{
-    ActiveTheme as _,
+    ActiveTheme as _, StyledExt as _,
+    chart::PieChart,
     plot::{
         AxisText, Grid, IntoPlot, Plot, PlotAxis, axis_gutter,
         label::{TEXT_GAP, TEXT_SIZE},
@@ -22,6 +23,7 @@ use gpui_component::{
         shape::{Bar, Stack, StackSeries},
         tooltip::{CrossLine, PlotHover, Tooltip, TooltipState},
     },
+    v_flex,
 };
 
 use crate::{locale, usage::format_full_number};
@@ -34,8 +36,8 @@ use crate::{locale, usage::format_full_number};
 /// labels reserves more room instead of clipping them.
 const AXIS_LABEL_SIZE: Pixels = px(TEXT_SIZE);
 
-/// Left gutter the trend chart reserves for its K-unit Token axis.
-const TREND_AXIS_GUTTER: f32 = 48.0;
+/// Left gutter the trend chart reserves for its compact Token axis (K / M / B).
+const TREND_AXIS_GUTTER: f32 = 52.0;
 /// Left gutter the model chart reserves for its 0–100% axis.
 const MODEL_AXIS_GUTTER: f32 = 38.0;
 /// Bars stop this far below the top of the plot, leaving the tallest one air.
@@ -43,9 +45,8 @@ const VALUE_HEADROOM: f32 = 10.0;
 /// The trend axis always shows at least this much, so an empty range still
 /// reads as a Token scale instead of a flat line.
 const MIN_TOKEN_AXIS_MAXIMUM: u64 = 1_000;
-/// Hairline radius shared by every column segment, matching the rest of the
-/// workbench's data marks.
-const SEGMENT_RADIUS: f32 = 1.0;
+/// Subtle radius shared by every column segment, keeping stacked columns crisp.
+const SEGMENT_RADIUS: f32 = 2.0;
 
 /// Where a chart's hover highlight is this frame.
 ///
@@ -709,14 +710,126 @@ fn axis_ticks(maximum: u64) -> [u64; 5] {
     ]
 }
 
-/// Format one Token axis tick in K units without trailing zeroes.
+/// Format one Token axis tick compactly without trailing zeroes (K, M, or B).
 fn format_token_axis_k(value: u64) -> String {
-    if value.is_multiple_of(1_000) {
-        format!("{}K", value / 1_000)
-    } else {
-        let formatted = format!("{:.2}", value as f64 / 1_000.0);
-        format!("{}K", formatted.trim_end_matches('0').trim_end_matches('.'))
+    fn format_scaled(value: u64, unit: u64, suffix: &str) -> String {
+        if value.is_multiple_of(unit) {
+            format!("{}{}", value / unit, suffix)
+        } else {
+            let formatted = format!("{:.2}", value as f64 / unit as f64);
+            format!(
+                "{}{}",
+                formatted.trim_end_matches('0').trim_end_matches('.'),
+                suffix
+            )
+        }
     }
+    if value >= 1_000_000_000 {
+        format_scaled(value, 1_000_000_000, "B")
+    } else if value >= 1_000_000 {
+        format_scaled(value, 1_000_000, "M")
+    } else {
+        format_scaled(value, 1_000, "K")
+    }
+}
+
+/// One slice of the token composition donut chart.
+#[derive(Clone)]
+pub(crate) struct TokenCompositionSlice {
+    pub(crate) label: SharedString,
+    pub(crate) value: u64,
+    pub(crate) color: Hsla,
+}
+
+/// Donut chart built from `gpui_component::chart::PieChart` with a centered
+/// headline readout (e.g., cache hit rate or total tokens).
+pub(crate) fn render_token_composition_donut(
+    id: impl Into<ElementId>,
+    slices: Vec<TokenCompositionSlice>,
+    center_primary: impl Into<SharedString>,
+    center_secondary: impl Into<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    let center_primary = center_primary.into();
+    let center_secondary = center_secondary.into();
+    let non_zero = slices
+        .into_iter()
+        .filter(|slice| slice.value > 0)
+        .collect::<Vec<_>>();
+    let chart_size = px(136.0);
+    let center_overlay = v_flex()
+        .items_center()
+        .justify_center()
+        .gap(px(1.0))
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(center_primary),
+        )
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(cx.theme().muted_foreground)
+                .child(center_secondary),
+        );
+
+    if non_zero.is_empty() {
+        return div()
+            .relative()
+            .flex_none()
+            .size(chart_size)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(px(108.0))
+                    .rounded_full()
+                    .border(px(14.0))
+                    .border_color(cx.theme().muted.opacity(0.45))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(center_overlay),
+            )
+            .into_any_element();
+    }
+
+    let chart = PieChart::new(non_zero)
+        .id(id)
+        .outer_radius(58.0)
+        .inner_radius_ratio(0.66)
+        .pad_angle(0.025)
+        .appear(false)
+        .interactive(true)
+        .value(|slice| slice.value as f32)
+        .color(|slice| slice.color)
+        .tooltip_name(|slice| slice.label.clone())
+        .tooltip_value(|slice, _raw, share| {
+            SharedString::from(format!(
+                "{} · {:.1}%",
+                format_full_number(slice.value),
+                share
+            ))
+        });
+
+    div()
+        .relative()
+        .flex_none()
+        .size(chart_size)
+        .child(chart)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(center_overlay),
+        )
+        .into_any_element()
 }
 
 fn format_percentage_axis(share: f64) -> String {
@@ -768,6 +881,9 @@ mod tests {
         assert_eq!(format_token_axis_k(1_500), "1.5K");
         assert_eq!(format_token_axis_k(750), "0.75K");
         assert_eq!(format_token_axis_k(250), "0.25K");
+        assert_eq!(format_token_axis_k(2_500_000), "2.5M");
+        assert_eq!(format_token_axis_k(120_000_000), "120M");
+        assert_eq!(format_token_axis_k(1_250_000_000), "1.25B");
     }
 
     #[test]

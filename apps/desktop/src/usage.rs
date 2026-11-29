@@ -6,7 +6,7 @@ use chrono::{Datelike as _, NaiveDate};
 use gpui::{
     AnimationExt as _, AnyElement, App, Bounds, Context, Edges, ElementId, Entity, Hsla,
     InteractiveElement as _, IntoElement, Pixels, Render, SharedString, Styled as _, Task,
-    WeakEntity, Window, div, point, prelude::*, px, size, transparent_black,
+    WeakEntity, Window, div, point, prelude::*, px, relative, size, transparent_black,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, FocusableExt as _, Icon, IconName,
@@ -22,23 +22,28 @@ use gpui_component::{
 };
 use vibex_backend::BackendFacade;
 use vibex_core::{
-    AgentId, AgentUsageAggregate, AgentUsageAnnualProjection, AgentUsageDailyModelUsage,
+    AgentId, AgentQuotaStatus, AgentSubscriptionQuota, AgentUsageAggregate,
+    AgentUsageAnnualProjection, AgentUsageBreakdowns, AgentUsageDailyModelUsage,
     AgentUsageDimension, AgentUsageDimensionRow, AgentUsageFilterOption, AgentUsageMetricCoverage,
-    AgentUsageMetricValue, AgentUsageRange, AgentUsageSortDirection, AgentUsageSortMetric,
-    AgentUsageStatistics, AgentUsageStatisticsRequest, AgentUsageTrendMetric, ProjectId,
-    VibexSessionId,
+    AgentUsageMetricValue, AgentUsageRange, AgentUsageRankedEntry, AgentUsageSortDirection,
+    AgentUsageSortMetric, AgentUsageStatistics, AgentUsageStatisticsRequest, AgentUsageTrendMetric,
+    AgentUsageWeekdayHourCell, ProjectId, VibexSessionId,
 };
 
 use crate::{
     gpui_ext::button_with_aria_label,
     locale, motion, skeleton, theme,
     usage_charts::{
-        ModelChart, ModelChartCategory, ModelChartDay, TrendChart, TrendChartBucket,
-        TrendChartSeries,
+        ModelChart, ModelChartCategory, ModelChartDay, TokenCompositionSlice, TrendChart,
+        TrendChartBucket, TrendChartSeries, render_token_composition_donut,
+    },
+    usage_hover::{
+        format_balance_amount, quota_status_color, quota_status_label,
+        render_compact_quota_bar_row, render_status_badge,
     },
 };
 
-const USAGE_CHART_HEIGHT: f32 = 176.0;
+const USAGE_CHART_HEIGHT: f32 = 188.0;
 const USAGE_HEATMAP_CELL_SIZE: f32 = 12.0;
 const USAGE_HEATMAP_GAP: f32 = 3.0;
 const USAGE_HEATMAP_MIN_WIDTH: f32 = 840.0;
@@ -112,6 +117,20 @@ enum UsageModelMetric {
     TotalTokens,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageHeatmapMetric {
+    Tokens,
+    Turns,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageRankedTab {
+    Models,
+    Agents,
+    Projects,
+    Sessions,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct UsageTrendSeries {
     metric: AgentUsageTrendMetric,
@@ -135,6 +154,14 @@ pub struct UsageView {
     trend_view: UsageTrendView,
     enabled_trend_metrics: Vec<AgentUsageTrendMetric>,
     model_metric: UsageModelMetric,
+    heatmap_metric: UsageHeatmapMetric,
+    ranked_tab: UsageRankedTab,
+    subscription_quotas: Vec<AgentSubscriptionQuota>,
+    quotas_loading: bool,
+    quotas_loaded: bool,
+    quotas_show_all: bool,
+    quota_generation: u64,
+    quota_task: Option<Task<()>>,
     /// Segment the range slider's thumb travels from on the next paint: the
     /// range that was selected before the latest switch. Registered when the
     /// range changes so a switch reads as one move instead of a jump.
@@ -168,6 +195,14 @@ impl UsageView {
                 AgentUsageTrendMetric::CachedTokens,
             ],
             model_metric: UsageModelMetric::TotalTokens,
+            heatmap_metric: UsageHeatmapMetric::Tokens,
+            ranked_tab: UsageRankedTab::Models,
+            subscription_quotas: Vec::new(),
+            quotas_loading: false,
+            quotas_loaded: false,
+            quotas_show_all: false,
+            quota_generation: 0,
+            quota_task: None,
             table: None,
             generation: 0,
             refresh_task: None,
@@ -177,6 +212,7 @@ impl UsageView {
     pub fn set_backend(&mut self, backend: BackendFacade, cx: &mut Context<Self>) {
         self.backend = Some(backend);
         self.refresh(cx);
+        self.refresh_quotas(false, cx);
     }
 
     pub fn clear_backend(&mut self, cx: &mut Context<Self>) {
@@ -185,6 +221,11 @@ impl UsageView {
         self.loading = false;
         self.stale = false;
         self.error = None;
+        self.subscription_quotas.clear();
+        self.quotas_loading = false;
+        self.quotas_loaded = false;
+        self.quota_generation = self.quota_generation.saturating_add(1);
+        self.quota_task = None;
         self.generation = self.generation.saturating_add(1);
         self.refresh_task = None;
         cx.notify();
@@ -201,6 +242,9 @@ impl UsageView {
         } else {
             cx.notify();
         }
+        if !self.quotas_loaded && !self.quotas_loading {
+            self.refresh_quotas(false, cx);
+        }
     }
 
     pub fn invalidate(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -214,6 +258,37 @@ impl UsageView {
 
     pub fn is_loading(&self) -> bool {
         self.loading
+    }
+
+    pub fn refresh_quotas(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.quota_generation = self.quota_generation.saturating_add(1);
+        let generation = self.quota_generation;
+        self.quotas_loading = true;
+        let entity = cx.weak_entity();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .list_agent_subscription_quotas(force_refresh)
+                .await
+        });
+        self.quota_task = Some(cx.spawn(async move |_, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.quota_generation != generation {
+                    return;
+                }
+                this.quotas_loading = false;
+                this.quotas_loaded = true;
+                if let Ok(Ok(list)) = outcome {
+                    this.subscription_quotas = list.items;
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -311,6 +386,27 @@ impl UsageView {
     fn choose_model_metric(&mut self, metric: UsageModelMetric, cx: &mut Context<Self>) {
         if self.model_metric != metric {
             self.model_metric = metric;
+            cx.notify();
+        }
+    }
+
+    fn choose_heatmap_metric(&mut self, metric: UsageHeatmapMetric, cx: &mut Context<Self>) {
+        if self.heatmap_metric != metric {
+            self.heatmap_metric = metric;
+            cx.notify();
+        }
+    }
+
+    fn choose_ranked_tab(&mut self, tab: UsageRankedTab, cx: &mut Context<Self>) {
+        if self.ranked_tab != tab {
+            self.ranked_tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn set_quotas_show_all(&mut self, show_all: bool, cx: &mut Context<Self>) {
+        if self.quotas_show_all != show_all {
+            self.quotas_show_all = show_all;
             cx.notify();
         }
     }
@@ -440,7 +536,30 @@ impl UsageView {
                                 .collect(),
                             cx,
                         ),
-                    ),
+                    )
+                    .child(button_with_aria_label(
+                        Button::new("usage-toolbar-refresh")
+                            .small()
+                            .outline()
+                            .compact()
+                            .border_color(cx.theme().border)
+                            .icon(IconName::Redo2)
+                            .disabled(self.loading && self.quotas_loading)
+                            .tooltip(locale::text(
+                                "Refresh usage and quotas",
+                                "刷新用量与订阅额度",
+                                "重新整理用量與訂閱額度",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh(cx);
+                                this.refresh_quotas(true, cx);
+                            })),
+                        locale::text(
+                            "Refresh usage and quotas",
+                            "刷新用量与订阅额度",
+                            "重新整理用量與訂閱額度",
+                        ),
+                    )),
             )
             .into_any_element()
     }
@@ -700,22 +819,98 @@ impl UsageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let columns = summary_columns(viewport_width);
+        let is_dark = cx.theme().is_dark();
         // Turns and API requests differ by two orders of magnitude on agentic
         // adapters, so the tile names whichever it shows. A per-request sum
         // covering only the turns of the adapters that report one would
         // understate the work behind the rest, so the turn count stands in for
         // it until every turn in the selection reported API requests.
-        let (request_label, request_value) = if aggregate.api_requests_are_complete() {
-            (
-                locale::text("API requests", "API 请求数", "API 請求數"),
-                aggregate.api_requests.unwrap_or(aggregate.requests),
+        let (request_label, request_value, request_subtext) =
+            if aggregate.api_requests_are_complete() {
+                (
+                    locale::text("API requests", "API 请求数", "API 請求數"),
+                    aggregate.api_requests.unwrap_or(aggregate.requests),
+                    format!(
+                        "{} {}",
+                        format_compact_number(aggregate.requests),
+                        locale::text("turns", "轮次", "輪次")
+                    ),
+                )
+            } else {
+                let sub = if aggregate.api_requests_reported_turns > 0 {
+                    format!(
+                        "{} {}",
+                        format_compact_number(aggregate.api_requests.unwrap_or(0)),
+                        locale::text("reported reqs", "已报请求", "已報請求")
+                    )
+                } else {
+                    format!(
+                        "{}/{} {}",
+                        aggregate.coverage.complete_requests,
+                        aggregate.coverage.total_requests,
+                        locale::text("complete", "完整统计", "完整統計")
+                    )
+                };
+                (
+                    locale::text("Turns", "对话轮次", "對話輪次"),
+                    aggregate.requests,
+                    sub,
+                )
+            };
+
+        let total_val = aggregate.total_tokens.value.unwrap_or(0);
+        let input_share = aggregate
+            .input_tokens
+            .value
+            .filter(|_| total_val > 0)
+            .map(|v| {
+                format!(
+                    "{:.1}% {}",
+                    v as f64 / total_val as f64 * 100.0,
+                    locale::text("of total", "占比", "佔比")
+                )
+            })
+            .unwrap_or_else(|| metric_coverage_label(aggregate.input_tokens.coverage).to_string());
+        let output_share = aggregate
+            .output_tokens
+            .value
+            .filter(|_| total_val > 0)
+            .map(|v| {
+                format!(
+                    "{:.1}% {}",
+                    v as f64 / total_val as f64 * 100.0,
+                    locale::text("of total", "占比", "佔比")
+                )
+            })
+            .unwrap_or_else(|| metric_coverage_label(aggregate.output_tokens.coverage).to_string());
+        let cached_subtext = if aggregate.cached_write_tokens.value.unwrap_or(0) > 0 {
+            format!(
+                "+{} {}",
+                format_compact_number(aggregate.cached_write_tokens.value.unwrap_or(0)),
+                locale::text("write", "写入", "寫入")
             )
         } else {
-            (
-                locale::text("Turns", "对话轮次", "對話輪次"),
-                aggregate.requests,
-            )
+            metric_coverage_label(aggregate.cached_tokens.coverage).to_string()
         };
+        let cache_hit_subtext = if aggregate.cache_hit_rate.denominator_tokens > 0 {
+            format!(
+                "{} / {}",
+                format_compact_number(aggregate.cache_hit_rate.cached_read_tokens),
+                format_compact_number(aggregate.cache_hit_rate.denominator_tokens)
+            )
+        } else {
+            metric_coverage_label(aggregate.cache_hit_rate.coverage).to_string()
+        };
+        let total_subtext = if aggregate.thought_tokens.value.unwrap_or(0) > 0 {
+            format!(
+                "{} {}",
+                format_compact_number(aggregate.thought_tokens.value.unwrap_or(0)),
+                locale::text("thought", "思考", "思考")
+            )
+        } else {
+            metric_coverage_label(aggregate.total_tokens.coverage).to_string()
+        };
+
         div()
             .grid()
             .grid_cols(columns)
@@ -725,44 +920,63 @@ impl UsageView {
                 summary_metric_value(
                     "total",
                     locale::text("Total tokens", "总 Token", "總 Token"),
-                    IconName::Cpu,
+                    theme::semantic_color("chart-1", is_dark),
                     &aggregate.total_tokens,
+                    total_subtext,
                     cx,
                 ),
                 summary_metric(
                     "requests",
                     request_label,
-                    IconName::Inbox,
+                    theme::semantic_color("chart-2", is_dark),
                     format_compact_number(request_value),
+                    request_subtext,
+                    Some(format!(
+                        "{request_label}: {}",
+                        format_full_number(request_value)
+                    )),
                     false,
                     cx,
                 ),
                 summary_metric_value(
                     "input",
                     locale::text("Input", "输入", "輸入"),
-                    IconName::ArrowDown,
+                    theme::semantic_color("chart-3", is_dark),
                     &aggregate.input_tokens,
+                    input_share,
                     cx,
                 ),
                 summary_metric_value(
                     "output",
                     locale::text("Output", "输出", "輸出"),
-                    IconName::ArrowUp,
+                    theme::semantic_color("chart-4", is_dark),
                     &aggregate.output_tokens,
+                    output_share,
                     cx,
                 ),
                 summary_metric_value(
                     "cached",
                     locale::text("Cached read", "缓存读取", "快取讀取"),
-                    IconName::HardDrive,
+                    theme::semantic_color("chart-5", is_dark),
                     &aggregate.cached_tokens,
+                    cached_subtext,
                     cx,
                 ),
                 summary_metric(
                     "cache-hit",
                     locale::text("Cache hit rate", "缓存命中率", "快取命中率"),
-                    IconName::ChartPie,
+                    cx.theme().success,
                     format_basis_points(aggregate.cache_hit_rate.basis_points),
+                    cache_hit_subtext,
+                    aggregate.cache_hit_rate.basis_points.map(|bp| {
+                        format!(
+                            "{}: {} ({}/{})",
+                            locale::text("Cache hit rate", "缓存命中率", "快取命中率"),
+                            format_basis_points(Some(bp)),
+                            format_full_number(aggregate.cache_hit_rate.cached_read_tokens),
+                            format_full_number(aggregate.cache_hit_rate.denominator_tokens),
+                        )
+                    }),
                     aggregate.cache_hit_rate.basis_points.is_none(),
                     cx,
                 ),
@@ -780,7 +994,9 @@ impl UsageView {
             UsageTrendView::Bars => {
                 render_stacked_trend(statistics, self.enabled_trend_metrics.as_slice(), cx)
             }
-            UsageTrendView::Heatmap => render_usage_heatmap(statistics.annual.as_ref(), cx),
+            UsageTrendView::Heatmap => {
+                render_usage_heatmap(statistics.annual.as_ref(), self.heatmap_metric, cx)
+            }
             UsageTrendView::Models => {
                 render_model_usage(statistics.annual.as_ref(), self.model_metric, cx)
             }
@@ -788,12 +1004,23 @@ impl UsageView {
         let trailing_control = match trend_view {
             UsageTrendView::Bars => Some(self.render_trend_legend(cx)),
             UsageTrendView::Models => Some(self.render_model_metric_control(cx)),
-            UsageTrendView::Heatmap => None,
+            UsageTrendView::Heatmap => Some(self.render_heatmap_metric_control(cx)),
+        };
+        let section_title = match trend_view {
+            UsageTrendView::Bars => locale::text("Usage trend", "用量趋势", "用量趨勢"),
+            UsageTrendView::Heatmap => locale::text(
+                "Annual activity heatmap",
+                "年度用量热力图",
+                "年度用量熱力圖",
+            ),
+            UsageTrendView::Models => {
+                locale::text("Daily model share", "每日模型占比", "每日模型佔比")
+            }
         };
         usage_card(cx)
             .gap_3()
             .px_4()
-            .py_3()
+            .py_3p5()
             .child(
                 h_flex()
                     .w_full()
@@ -804,12 +1031,8 @@ impl UsageView {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_2()
-                            .child(div().text_sm().font_semibold().child(locale::text(
-                                "Usage trend",
-                                "用量趋势",
-                                "用量趨勢",
-                            )))
+                            .gap_2p5()
+                            .child(div().text_sm().font_semibold().child(section_title))
                             .child(
                                 ButtonGroup::new("usage-trend-view-toggle")
                                     .small()
@@ -830,7 +1053,7 @@ impl UsageView {
                                             cx,
                                         )
                                         .icon(IconName::LayoutDashboard)
-                                        .label(locale::text("Heatmap", "热力", "熱力")),
+                                        .label(locale::text("Heatmap", "热力图", "熱力圖")),
                                     )
                                     .child(
                                         usage_outline_option(
@@ -839,7 +1062,7 @@ impl UsageView {
                                             cx,
                                         )
                                         .icon(IconName::ChartPie)
-                                        .label(locale::text("Models", "模型", "模型")),
+                                        .label(locale::text("Models", "模型占比", "模型佔比")),
                                     )
                                     .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
                                         if selected.contains(&0) {
@@ -913,6 +1136,629 @@ impl UsageView {
                 }
             }))
             .into_any_element()
+    }
+
+    fn render_heatmap_metric_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        ButtonGroup::new("usage-heatmap-metric")
+            .small()
+            .outline()
+            .child(
+                usage_outline_option(
+                    "usage-heatmap-metric-tokens",
+                    self.heatmap_metric == UsageHeatmapMetric::Tokens,
+                    cx,
+                )
+                .label(locale::text("Tokens", "Token", "Token")),
+            )
+            .child(
+                usage_outline_option(
+                    "usage-heatmap-metric-turns",
+                    self.heatmap_metric == UsageHeatmapMetric::Turns,
+                    cx,
+                )
+                .label(locale::text("Turns", "轮次", "輪次")),
+            )
+            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                if selected.contains(&0) {
+                    this.choose_heatmap_metric(UsageHeatmapMetric::Tokens, cx);
+                } else if selected.contains(&1) {
+                    this.choose_heatmap_metric(UsageHeatmapMetric::Turns, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn render_subscription_quotas(
+        &self,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.backend.is_none() && self.subscription_quotas.is_empty() {
+            return None;
+        }
+        let current_locale = locale::current_locale();
+        let active_count = self
+            .subscription_quotas
+            .iter()
+            .filter(|q| quota_is_active(q))
+            .count();
+        let total_count = self.subscription_quotas.len();
+        let visible_quotas = sorted_visible_quotas(&self.subscription_quotas, self.quotas_show_all);
+        let columns = quota_grid_columns(viewport_width);
+
+        let active_pill_label = match current_locale {
+            locale::ResolvedLocale::ZhCn => format!("{active_count} 个已接入"),
+            locale::ResolvedLocale::ZhTw => format!("{active_count} 個已接入"),
+            _ => format!("{active_count} active"),
+        };
+        let all_label = match current_locale {
+            locale::ResolvedLocale::ZhCn => format!("全部 ({total_count})"),
+            locale::ResolvedLocale::ZhTw => format!("全部 ({total_count})"),
+            _ => format!("All ({total_count})"),
+        };
+
+        let header = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child(locale::text(
+                        "Subscription accounts & quotas",
+                        "订阅账户与额度",
+                        "訂閱帳戶與額度",
+                    )))
+                    .when(total_count > 0, |row| {
+                        row.child(
+                            div()
+                                .px_2()
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(cx.theme().primary.opacity(0.12))
+                                .text_size(px(11.0))
+                                .font_medium()
+                                .text_color(cx.theme().primary)
+                                .child(active_pill_label),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ButtonGroup::new("usage-quota-scope-toggle")
+                            .small()
+                            .outline()
+                            .child(
+                                usage_outline_option(
+                                    "usage-quota-scope-active",
+                                    !self.quotas_show_all,
+                                    cx,
+                                )
+                                .label(locale::text(
+                                    "Active",
+                                    "已登录",
+                                    "已登入",
+                                )),
+                            )
+                            .child(
+                                usage_outline_option(
+                                    "usage-quota-scope-all",
+                                    self.quotas_show_all,
+                                    cx,
+                                )
+                                .label(if total_count > 0 {
+                                    all_label
+                                } else {
+                                    locale::text("All 16", "全部 16 个", "全部 16 個").to_string()
+                                }),
+                            )
+                            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                                if selected.contains(&0) {
+                                    this.set_quotas_show_all(false, cx);
+                                } else if selected.contains(&1) {
+                                    this.set_quotas_show_all(true, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("usage-quota-refresh")
+                            .small()
+                            .outline()
+                            .border_color(cx.theme().border)
+                            .icon(IconName::Redo2)
+                            .label(if self.quotas_loading {
+                                locale::text("Checking...", "查询中...", "查詢中...")
+                            } else {
+                                locale::text("Refresh", "刷新", "重新整理")
+                            })
+                            .disabled(self.quotas_loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_quotas(true, cx))),
+                    ),
+            );
+
+        let body = if self.quotas_loading && self.subscription_quotas.is_empty() {
+            div()
+                .grid()
+                .grid_cols(columns)
+                .w_full()
+                .gap_3()
+                .children((0..3).map(|_| skeleton::skeleton_bar(116.0, 1.0, cx)))
+                .into_any_element()
+        } else if visible_quotas.is_empty() {
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3p5()
+                .py_3()
+                .rounded_md()
+                .bg(cx.theme().muted.opacity(0.35))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .child(
+                    v_flex()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(locale::text(
+                                    "No active native agent subscriptions detected",
+                                    "暂未检测到已登录的原生 Agent 订阅账号",
+                                    "暫未偵測到已登入的原生 Agent 訂閱帳號",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text(
+                                    "Sign in through an Agent CLI or switch to All to inspect detection status for all 16 Agents.",
+                                    "在对应 Agent CLI 登录账号即可自动采集实时额度，或切换到「全部」查看 16 个 Agent 的检测状态。",
+                                    "在對應 Agent CLI 登入帳號即可自動採集即時額度，或切換至「全部」檢視 16 個 Agent 的偵測狀態。",
+                                )),
+                        ),
+                )
+                .child(
+                    Button::new("usage-quota-show-all-cta")
+                        .small()
+                        .outline()
+                        .border_color(cx.theme().border)
+                        .label(locale::text("Show all 16", "查看全部 16 个", "檢視全部 16 個"))
+                        .on_click(cx.listener(|this, _, _, cx| this.set_quotas_show_all(true, cx))),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .grid()
+                .grid_cols(columns)
+                .w_full()
+                .gap_3()
+                .children(
+                    visible_quotas
+                        .into_iter()
+                        .map(|quota| render_agent_quota_card(quota, current_locale, cx)),
+                )
+                .into_any_element()
+        };
+
+        Some(
+            usage_card(cx)
+                .gap_3()
+                .px_4()
+                .py_3p5()
+                .child(header)
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
+    fn render_insights_grid(
+        &self,
+        statistics: &AgentUsageStatistics,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let columns: u16 = if viewport_width >= 960.0 { 2 } else { 1 };
+        let composition_card = render_token_composition_card(&statistics.totals, cx);
+        let ranking_card = self.render_ranked_breakdown_card(statistics, cx);
+
+        div()
+            .grid()
+            .grid_cols(columns)
+            .w_full()
+            .gap_3()
+            .child(composition_card)
+            .child(ranking_card)
+            .into_any_element()
+    }
+
+    fn render_ranked_breakdown_card(
+        &self,
+        statistics: &AgentUsageStatistics,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active_tab = self.ranked_tab;
+        let entries: &[AgentUsageRankedEntry] = statistics
+            .breakdowns
+            .as_ref()
+            .map(|breakdowns| match active_tab {
+                UsageRankedTab::Models => breakdowns.models.as_slice(),
+                UsageRankedTab::Agents => breakdowns.agents.as_slice(),
+                UsageRankedTab::Projects => breakdowns.projects.as_slice(),
+                UsageRankedTab::Sessions => breakdowns.sessions.as_slice(),
+            })
+            .unwrap_or(&[]);
+
+        let tab_selector = ButtonGroup::new("usage-ranked-tab-toggle")
+            .xsmall()
+            .outline()
+            .child(
+                usage_outline_option(
+                    "usage-ranked-tab-models",
+                    active_tab == UsageRankedTab::Models,
+                    cx,
+                )
+                .label(locale::text("Models", "模型", "模型")),
+            )
+            .child(
+                usage_outline_option(
+                    "usage-ranked-tab-agents",
+                    active_tab == UsageRankedTab::Agents,
+                    cx,
+                )
+                .label(locale::text("Agents", "Agent", "Agent")),
+            )
+            .child(
+                usage_outline_option(
+                    "usage-ranked-tab-projects",
+                    active_tab == UsageRankedTab::Projects,
+                    cx,
+                )
+                .label(locale::text("Projects", "项目", "專案")),
+            )
+            .child(
+                usage_outline_option(
+                    "usage-ranked-tab-sessions",
+                    active_tab == UsageRankedTab::Sessions,
+                    cx,
+                )
+                .label(locale::text("Sessions", "会话", "會話")),
+            )
+            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                if selected.contains(&0) {
+                    this.choose_ranked_tab(UsageRankedTab::Models, cx);
+                } else if selected.contains(&1) {
+                    this.choose_ranked_tab(UsageRankedTab::Agents, cx);
+                } else if selected.contains(&2) {
+                    this.choose_ranked_tab(UsageRankedTab::Projects, cx);
+                } else if selected.contains(&3) {
+                    this.choose_ranked_tab(UsageRankedTab::Sessions, cx);
+                }
+            }));
+
+        let max_tokens = entries
+            .iter()
+            .map(|entry| entry.total_tokens)
+            .max()
+            .unwrap_or(0);
+        let max_requests = entries
+            .iter()
+            .map(|entry| entry.requests)
+            .max()
+            .unwrap_or(0);
+        let sum_tokens: u64 = entries
+            .iter()
+            .map(|entry| entry.total_tokens)
+            .fold(0_u64, |acc, v| acc.saturating_add(v));
+
+        let rows = if entries.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_h(px(140.0))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(locale::text(
+                    "No breakdown data in this range",
+                    "当前范围内暂无排行数据",
+                    "目前範圍內暫無排行資料",
+                ))
+                .into_any_element()
+        } else {
+            let mut list = v_flex().w_full().gap_2p5();
+            let bar_color = cx.theme().primary;
+            for (index, entry) in entries.iter().take(6).enumerate() {
+                let ratio = if max_tokens > 0 {
+                    (entry.total_tokens as f32 / max_tokens as f32).clamp(0.03, 1.0)
+                } else if max_requests > 0 {
+                    (entry.requests as f32 / max_requests as f32).clamp(0.03, 1.0)
+                } else {
+                    0.0
+                };
+                let share_text = (sum_tokens > 0 && entry.total_tokens > 0).then(|| {
+                    format!(
+                        "{:.0}%",
+                        entry.total_tokens as f64 / sum_tokens as f64 * 100.0
+                    )
+                });
+                let primary_value = if entry.total_tokens > 0 {
+                    format_compact_number(entry.total_tokens)
+                } else {
+                    format!(
+                        "{} {}",
+                        format_compact_number(entry.requests),
+                        locale::text("turns", "轮", "輪")
+                    )
+                };
+                let tooltip_text = format!(
+                    "{}{} · {} {} · {} {}",
+                    entry.label,
+                    entry
+                        .secondary_label
+                        .as_deref()
+                        .map(|s| format!(" ({s})"))
+                        .unwrap_or_default(),
+                    format_full_number(entry.total_tokens),
+                    locale::text("tokens", "Token", "Token"),
+                    format_full_number(entry.requests),
+                    locale::text("turns", "轮次", "輪次"),
+                );
+
+                list =
+                    list.child(
+                        v_flex()
+                            .id(SharedString::from(format!(
+                                "usage-ranked-row-{active_tab:?}-{index}"
+                            )))
+                            .w_full()
+                            .gap(px(4.0))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip_text.clone()).build(window, cx)
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(entry.label.clone()),
+                                            )
+                                            .children(entry.secondary_label.as_ref().map(|sub| {
+                                                div()
+                                                    .flex_none()
+                                                    .max_w(px(110.0))
+                                                    .truncate()
+                                                    .text_size(px(10.5))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(sub.clone())
+                                            })),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_2()
+                                            .children(share_text.map(|s| {
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(s)
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(primary_value),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted.opacity(0.55))
+                                    .overflow_hidden()
+                                    .child(div().h_full().w(relative(ratio)).rounded_full().bg(
+                                        bar_color.opacity(if index == 0 { 0.92 } else { 0.65 }),
+                                    )),
+                            ),
+                    );
+            }
+            list.into_any_element()
+        };
+
+        usage_card(cx)
+            .gap_3()
+            .px_4()
+            .py_3p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child(locale::text(
+                        "Top usage",
+                        "用量排行",
+                        "用量排行",
+                    )))
+                    .child(tab_selector),
+            )
+            .child(rows)
+            .into_any_element()
+    }
+
+    fn render_weekday_hour_heatmap(
+        &self,
+        breakdowns: &AgentUsageBreakdowns,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let cells = &breakdowns.weekday_hours;
+        if cells.is_empty() {
+            return None;
+        }
+        let max_tokens = cells
+            .iter()
+            .map(|cell| cell.total_tokens)
+            .max()
+            .unwrap_or(0);
+        let max_requests = cells.iter().map(|cell| cell.requests).max().unwrap_or(0);
+        if max_tokens == 0 && max_requests == 0 {
+            return None;
+        }
+        let use_tokens = max_tokens > 0;
+        let maximum = if use_tokens { max_tokens } else { max_requests };
+
+        let mut grid = [[Option::<&AgentUsageWeekdayHourCell>::None; 24]; 7];
+        let mut peak: Option<(u8, u8, u64)> = None;
+        for cell in cells {
+            let day = (cell.weekday as usize).min(6);
+            let hour = (cell.hour as usize).min(23);
+            grid[day][hour] = Some(cell);
+            let score = if use_tokens {
+                cell.total_tokens
+            } else {
+                cell.requests
+            };
+            if score > 0 && peak.is_none_or(|(_, _, best)| score > best) {
+                peak = Some((cell.weekday, cell.hour, score));
+            }
+        }
+
+        let peak_badge = peak.map(|(weekday, hour, _)| {
+            let day_name = full_weekday_label(weekday as usize);
+            format!(
+                "{}: {day_name} {:02}:00",
+                locale::text("Peak", "最忙", "最忙"),
+                hour
+            )
+        });
+
+        let mut rows = v_flex().w_full().gap(px(3.0));
+        for (day_idx, day_cells) in grid.iter().enumerate() {
+            let mut row = h_flex().w_full().items_center().gap(px(3.0)).child(
+                div()
+                    .w(px(32.0))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(full_weekday_label(day_idx)),
+            );
+            for (hour_idx, cell_opt) in day_cells.iter().enumerate() {
+                let value = cell_opt.map(|cell| {
+                    if use_tokens {
+                        cell.total_tokens
+                    } else {
+                        cell.requests
+                    }
+                });
+                let level = heatmap_level(Some(value.unwrap_or(0)), maximum);
+                let day_name = full_weekday_label(day_idx);
+                let tooltip = match cell_opt {
+                    Some(cell) => format!(
+                        "{day_name} {:02}:00 · {} {} · {} {}",
+                        hour_idx,
+                        format_full_number(cell.total_tokens),
+                        locale::text("tokens", "Token", "Token"),
+                        format_full_number(cell.requests),
+                        locale::text("turns", "轮次", "輪次"),
+                    ),
+                    None => format!(
+                        "{day_name} {:02}:00 · {}",
+                        hour_idx,
+                        locale::text("No activity", "无活动", "無活動")
+                    ),
+                };
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "usage-hour-cell-{day_idx}-{hour_idx}"
+                        )))
+                        .flex_1()
+                        .h(px(14.0))
+                        .rounded(px(3.0))
+                        .bg(heatmap_color(level, cx))
+                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
+                );
+            }
+            rows = rows.child(row);
+        }
+
+        let mut hour_axis = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(3.0))
+            .child(div().w(px(32.0)).flex_none());
+        for hour_idx in 0..24 {
+            let label = if hour_idx % 6 == 0 {
+                format!("{hour_idx:02}")
+            } else {
+                String::new()
+            };
+            hour_axis = hour_axis.child(
+                div()
+                    .flex_1()
+                    .text_size(px(10.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            );
+        }
+
+        Some(
+            usage_card(cx)
+                .gap_2p5()
+                .px_4()
+                .py_3p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_sm().font_semibold().child(locale::text(
+                            "Activity by hour of week",
+                            "按时段活跃分布",
+                            "按時段活躍分佈",
+                        )))
+                        .children(peak_badge.map(|text| {
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(text)
+                        })),
+                )
+                .child(rows)
+                .child(hour_axis)
+                .child(render_heatmap_legend(cx))
+                .into_any_element(),
+        )
     }
 
     fn render_dimensions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1125,17 +1971,25 @@ impl Render for UsageView {
             self.loading,
             self.error.is_some(),
         );
+        let subscription_quotas = self.render_subscription_quotas(viewport_width, cx);
         let content =
             match state {
                 UsageContentState::Ready => {
                     let statistics = statistics.expect("ready usage state requires statistics");
+                    let weekday_heatmap = statistics
+                        .breakdowns
+                        .as_ref()
+                        .and_then(|breakdowns| self.render_weekday_hour_heatmap(breakdowns, cx));
                     v_flex()
                         .w_full()
                         .gap_4()
                         .children(status)
                         .child(self.render_toolbar(window, cx))
                         .child(self.render_summary(&statistics.totals, viewport_width, cx))
+                        .children(subscription_quotas)
                         .child(self.render_trend(&statistics, cx))
+                        .child(self.render_insights_grid(&statistics, viewport_width, cx))
+                        .children(weekday_heatmap)
                         .child(self.render_dimensions(window, cx))
                         .into_any_element()
                 }
@@ -1177,6 +2031,7 @@ impl Render for UsageView {
                                     skeleton::skeleton_bar(USAGE_SUMMARY_TILE_HEIGHT, 1.0, cx)
                                 })),
                         )
+                        .children(subscription_quotas)
                         .child(
                             usage_card(cx)
                                 .gap_3()
@@ -1217,6 +2072,7 @@ impl Render for UsageView {
                     .gap_4()
                     .children(status)
                     .child(self.render_toolbar(window, cx))
+                    .children(subscription_quotas)
                     .child(
                         EmptyState::new().flex_none().h(px(200.0)).gap_2().header(
                             EmptyHeader::new()
@@ -1238,6 +2094,7 @@ impl Render for UsageView {
                     .gap_4()
                     .children(status)
                     .child(self.render_toolbar(window, cx))
+                    .children(subscription_quotas)
                     .child(centered_message(
                         locale::text(
                             "Usage data is not available",
@@ -1424,8 +2281,9 @@ fn usage_filter_trigger_label(
 fn summary_metric_value(
     id: &'static str,
     label: &'static str,
-    icon: IconName,
+    accent: Hsla,
     metric: &AgentUsageMetricValue,
+    subtext: String,
     cx: &mut Context<UsageView>,
 ) -> AnyElement {
     let display_value = metric
@@ -1440,28 +2298,48 @@ fn summary_metric_value(
             }
         })
         .unwrap_or_else(|| locale::text("Unknown", "未知", "未知").to_string());
-    summary_metric(id, label, icon, display_value, metric.value.is_none(), cx)
+    let tooltip = Some(format!(
+        "{label}: {} ({})",
+        metric_full_value(metric),
+        metric_detail(metric)
+    ));
+    summary_metric(
+        id,
+        label,
+        accent,
+        display_value,
+        subtext,
+        tooltip,
+        metric.value.is_none(),
+        cx,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn summary_metric(
     id: &'static str,
     label: &'static str,
-    icon: IconName,
+    accent: Hsla,
     value: String,
+    subtext: String,
+    tooltip: Option<String>,
     unknown: bool,
     cx: &mut Context<UsageView>,
 ) -> AnyElement {
     v_flex()
         .id(SharedString::from(format!("usage-summary-{id}")))
         .min_w_0()
-        .justify_center()
-        .gap_2()
-        .rounded(px(8.0))
+        .justify_between()
+        .gap_1p5()
+        .rounded_lg()
         .border_1()
         .border_color(cx.theme().border)
-        .bg(theme::semantic_color("card", cx.theme().is_dark()).opacity(0.72))
+        .bg(theme::semantic_color("card", cx.theme().is_dark()).opacity(0.76))
         .px_3p5()
         .py_3()
+        .when_some(tooltip, |tile, tip| {
+            tile.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        })
         .child(
             h_flex()
                 .min_w_0()
@@ -1469,32 +2347,484 @@ fn summary_metric(
                 .gap_1p5()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(
-                    h_flex()
-                        .size(px(20.0))
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.0))
-                        .bg(cx.theme().primary.opacity(0.08))
-                        .child(
-                            Icon::new(icon)
-                                .size(px(12.0))
-                                .text_color(cx.theme().primary.opacity(0.82)),
-                        ),
-                )
+                .child(div().size(px(7.0)).flex_none().rounded_full().bg(accent))
                 .child(div().min_w_0().truncate().child(label)),
         )
         .child(
             div()
                 .truncate()
-                .text_xl()
-                .line_height(gpui::relative(1.2))
+                .text_2xl()
+                .line_height(gpui::relative(1.15))
                 .font_semibold()
                 .when(unknown, |this| this.text_color(cx.theme().muted_foreground))
                 .child(value),
         )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(11.0))
+                .text_color(cx.theme().muted_foreground)
+                .child(subtext),
+        )
         .into_any_element()
+}
+
+fn quota_is_active(quota: &AgentSubscriptionQuota) -> bool {
+    !matches!(
+        quota.status,
+        AgentQuotaStatus::Unauthenticated | AgentQuotaStatus::Unavailable
+    )
+}
+
+fn quota_sort_rank(status: AgentQuotaStatus) -> u8 {
+    match status {
+        AgentQuotaStatus::Available => 0,
+        AgentQuotaStatus::LocalOnly => 1,
+        AgentQuotaStatus::ApiKeyOnly => 2,
+        AgentQuotaStatus::Error => 3,
+        AgentQuotaStatus::Unauthenticated => 4,
+        AgentQuotaStatus::Unavailable => 5,
+    }
+}
+
+fn sorted_visible_quotas(
+    quotas: &[AgentSubscriptionQuota],
+    show_all: bool,
+) -> Vec<&AgentSubscriptionQuota> {
+    let mut list = quotas
+        .iter()
+        .filter(|q| show_all || quota_is_active(q))
+        .collect::<Vec<_>>();
+    list.sort_by(|left, right| {
+        quota_sort_rank(left.status)
+            .cmp(&quota_sort_rank(right.status))
+            .then_with(|| {
+                let left_pct = left.lowest_remaining_percent().unwrap_or(101.0);
+                let right_pct = right.lowest_remaining_percent().unwrap_or(101.0);
+                left_pct.total_cmp(&right_pct)
+            })
+            .then_with(|| {
+                left.agent_label
+                    .to_ascii_lowercase()
+                    .cmp(&right.agent_label.to_ascii_lowercase())
+            })
+    });
+    list
+}
+
+fn quota_grid_columns(viewport_width: f32) -> u16 {
+    if viewport_width >= 1180.0 {
+        3
+    } else if viewport_width >= 740.0 {
+        2
+    } else {
+        1
+    }
+}
+
+fn render_agent_quota_card(
+    quota: &AgentSubscriptionQuota,
+    current_locale: locale::ResolvedLocale,
+    cx: &App,
+) -> AnyElement {
+    let status_color = quota_status_color(quota, cx);
+    let status_label = quota_status_label(quota.status, current_locale);
+
+    // Sort windows by most-constrained remaining % first when displaying many buckets.
+    let mut windows = quota.windows.iter().collect::<Vec<_>>();
+    if windows.len() > 4 {
+        windows.sort_by(|left, right| {
+            let l = left.effective_remaining_percent().unwrap_or(101.0);
+            let r = right.effective_remaining_percent().unwrap_or(101.0);
+            l.total_cmp(&r)
+        });
+    }
+    let shown_windows = windows.iter().take(4).copied().collect::<Vec<_>>();
+    let hidden_window_count = windows.len().saturating_sub(shown_windows.len());
+    let hidden_tooltip = if hidden_window_count > 0 {
+        Some(
+            windows
+                .iter()
+                .skip(4)
+                .map(|w| {
+                    let pct = w
+                        .effective_remaining_percent()
+                        .map(|p| format!("{p:.0}%"))
+                        .unwrap_or_else(|| "—".to_string());
+                    format!("{}: {pct}", w.label)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    } else {
+        None
+    };
+
+    let identity_line = match (quota.account_label.as_deref(), quota.auth_mode.as_deref()) {
+        (Some(account), Some(auth)) => Some(format!("{account} · {auth}")),
+        (Some(account), None) => Some(account.to_string()),
+        (None, Some(auth)) => Some(auth.to_string()),
+        (None, None) => None,
+    };
+
+    let mut card = v_flex()
+        .id(SharedString::from(format!(
+            "usage-quota-card-{}",
+            quota.agent_id
+        )))
+        .min_w_0()
+        .gap_2p5()
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.85))
+        .bg(cx.theme().background.opacity(0.72))
+        .px_3p5()
+        .py_3()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(quota.agent_label.clone()),
+                        )
+                        .children(quota.plan_label.as_ref().map(|plan| {
+                            div()
+                                .flex_none()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(cx.theme().primary.opacity(0.12))
+                                .text_size(px(10.0))
+                                .font_medium()
+                                .text_color(cx.theme().primary)
+                                .child(plan.clone())
+                        })),
+                )
+                .child(render_status_badge(status_label, status_color)),
+        );
+
+    if let Some(identity) = identity_line {
+        card = card.child(
+            div()
+                .truncate()
+                .text_size(px(11.0))
+                .text_color(cx.theme().muted_foreground)
+                .child(identity),
+        );
+    }
+
+    if !shown_windows.is_empty() {
+        let mut bars = v_flex().w_full().gap_2();
+        for window in shown_windows {
+            bars = bars.child(render_compact_quota_bar_row(window, current_locale, cx));
+        }
+        if let Some(tip) = hidden_tooltip {
+            let more_label = match current_locale {
+                locale::ResolvedLocale::ZhCn => format!("+{hidden_window_count} 项更多配额"),
+                locale::ResolvedLocale::ZhTw => format!("+{hidden_window_count} 項更多配額"),
+                _ => format!("+{hidden_window_count} more windows"),
+            };
+            bars = bars.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "usage-quota-more-{}",
+                        quota.agent_id
+                    )))
+                    .text_size(px(10.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(more_label)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+            );
+        }
+        card = card.child(bars);
+    }
+
+    if !quota.balances.is_empty() {
+        let mut balances = h_flex().w_full().flex_wrap().gap_1p5();
+        for balance in &quota.balances {
+            let value = match (balance.used, balance.limit) {
+                (Some(used), Some(limit)) => format!(
+                    "{} / {}",
+                    format_balance_amount(used, &balance.currency),
+                    format_balance_amount(limit, &balance.currency),
+                ),
+                _ => format_balance_amount(balance.total, &balance.currency),
+            };
+            balances = balances.child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(cx.theme().muted.opacity(0.45))
+                    .text_size(px(10.5))
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{}:", balance.label)),
+                    )
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(value),
+                    ),
+            );
+        }
+        card = card.child(balances);
+    }
+
+    if !quota.details.is_empty() {
+        let max_details = if quota.windows.is_empty() { 3 } else { 2 };
+        let mut details = v_flex()
+            .w_full()
+            .gap(px(3.0))
+            .pt_1()
+            .border_t_1()
+            .border_color(cx.theme().border.opacity(0.45));
+        for item in quota.details.iter().take(max_details) {
+            details = details.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_size(px(10.5))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(item.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(item.value.clone()),
+                    ),
+            );
+        }
+        card = card.child(details);
+    }
+
+    if quota.windows.is_empty()
+        && quota.balances.is_empty()
+        && let Some(note) = quota.note.as_ref()
+    {
+        card = card.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(cx.theme().muted_foreground)
+                .child(note.clone()),
+        );
+    }
+
+    card.into_any_element()
+}
+
+fn render_token_composition_card(aggregate: &AgentUsageAggregate, cx: &App) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let input_total = aggregate.input_tokens.value.unwrap_or(0);
+    let cache_read = aggregate.cached_tokens.value.unwrap_or(0);
+    let cache_write = aggregate.cached_write_tokens.value.unwrap_or(0);
+    let output = aggregate.output_tokens.value.unwrap_or(0);
+    let thought = aggregate.thought_tokens.value.unwrap_or(0);
+    let uncached_input = input_total.saturating_sub(cache_read);
+
+    let c_uncached = theme::semantic_color("chart-3", is_dark);
+    let c_cache_read = cx.theme().success;
+    let c_cache_write = theme::semantic_color("chart-2", is_dark);
+    let c_output = theme::semantic_color("chart-4", is_dark);
+    let c_thought = theme::semantic_color("chart-5", is_dark);
+
+    let rows: Vec<(&'static str, u64, Hsla)> = vec![
+        (
+            locale::text("Uncached input", "未缓存输入", "未快取輸入"),
+            uncached_input,
+            c_uncached,
+        ),
+        (
+            locale::text("Cache read", "缓存读取", "快取讀取"),
+            cache_read,
+            c_cache_read,
+        ),
+        (
+            locale::text("Cache write", "缓存写入", "快取寫入"),
+            cache_write,
+            c_cache_write,
+        ),
+        (locale::text("Output", "输出", "輸出"), output, c_output),
+        (locale::text("Thought", "思考", "思考"), thought, c_thought),
+    ];
+
+    let composition_sum: u64 = rows
+        .iter()
+        .map(|(_, value, _)| *value)
+        .fold(0_u64, |acc, v| acc.saturating_add(v));
+
+    let slices = rows
+        .iter()
+        .filter(|(_, value, _)| *value > 0)
+        .map(|(label, value, color)| TokenCompositionSlice {
+            label: SharedString::from(*label),
+            value: *value,
+            color: *color,
+        })
+        .collect::<Vec<_>>();
+
+    let (center_primary, center_secondary) = if let Some(bp) = aggregate.cache_hit_rate.basis_points
+    {
+        (
+            format_basis_points(Some(bp)),
+            locale::text("Cache hit", "缓存命中", "快取命中"),
+        )
+    } else {
+        (
+            aggregate
+                .total_tokens
+                .value
+                .map(format_compact_number)
+                .unwrap_or_else(|| "—".to_string()),
+            locale::text("Total", "总 Token", "總 Token"),
+        )
+    };
+
+    let donut = render_token_composition_donut(
+        "usage-token-composition-donut",
+        slices,
+        center_primary,
+        center_secondary,
+        cx,
+    );
+
+    let mut breakdown_list = v_flex().flex_1().min_w_0().gap_1p5();
+    for (label, value, color) in &rows {
+        let share = if composition_sum > 0 && *value > 0 {
+            format!("{:.1}%", *value as f64 / composition_sum as f64 * 100.0)
+        } else {
+            "—".to_string()
+        };
+        breakdown_list = breakdown_list.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(8.0)).flex_none().rounded_full().bg(*color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(*label),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(share),
+                        )
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(format_compact_number(*value)),
+                        ),
+                ),
+        );
+    }
+
+    let mut stacked_bar = h_flex()
+        .w_full()
+        .h(px(6.0))
+        .rounded_full()
+        .bg(cx.theme().muted.opacity(0.5))
+        .overflow_hidden()
+        .gap(px(1.0));
+    for (_, value, color) in &rows {
+        if *value > 0 && composition_sum > 0 {
+            let ratio = (*value as f32 / composition_sum as f32).clamp(0.015, 1.0);
+            stacked_bar = stacked_bar.child(div().h_full().w(relative(ratio)).bg(*color));
+        }
+    }
+
+    let hit_badge = aggregate.cache_hit_rate.basis_points.map(|bp| {
+        let label = format!(
+            "{} {}",
+            locale::text("Hit", "命中", "命中"),
+            format_basis_points(Some(bp))
+        );
+        render_status_badge(&label, cx.theme().success)
+    });
+
+    usage_card(cx)
+        .gap_3()
+        .px_4()
+        .py_3p5()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_sm().font_semibold().child(locale::text(
+                    "Token composition & cache",
+                    "Token 构成与缓存诊断",
+                    "Token 構成與快取診斷",
+                )))
+                .children(hit_badge),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_4()
+                .child(donut)
+                .child(breakdown_list),
+        )
+        .child(stacked_bar)
+        .into_any_element()
+}
+
+fn full_weekday_label(day_index: usize) -> &'static str {
+    match day_index {
+        0 => locale::text("Mon", "周一", "週一"),
+        1 => locale::text("Tue", "周二", "週二"),
+        2 => locale::text("Wed", "周三", "週三"),
+        3 => locale::text("Thu", "周四", "週四"),
+        4 => locale::text("Fri", "周五", "週五"),
+        5 => locale::text("Sat", "周六", "週六"),
+        _ => locale::text("Sun", "周日", "週日"),
+    }
 }
 
 fn metric_coverage_label(coverage: AgentUsageMetricCoverage) -> &'static str {
@@ -1632,13 +2962,21 @@ fn render_stacked_trend(
         .into_any_element()
 }
 
-fn usage_heatmap_entries(annual: &AgentUsageAnnualProjection) -> Vec<UsageHeatmapEntry> {
+fn usage_heatmap_entries(
+    annual: &AgentUsageAnnualProjection,
+    metric: UsageHeatmapMetric,
+) -> Vec<UsageHeatmapEntry> {
     annual
         .days
         .iter()
         .map(|day| UsageHeatmapEntry {
             label: day.label.clone(),
-            value: token_trend_value(day.requests, day.total_tokens.value),
+            value: match metric {
+                UsageHeatmapMetric::Tokens => {
+                    token_trend_value(day.requests, day.total_tokens.value)
+                }
+                UsageHeatmapMetric::Turns => Some(day.requests),
+            },
         })
         .collect()
 }
@@ -1663,13 +3001,14 @@ fn heatmap_level(value: Option<u64>, maximum: u64) -> Option<u8> {
 
 fn heatmap_color(level: Option<u8>, cx: &Context<UsageView>) -> Hsla {
     let is_dark = cx.theme().is_dark();
+    let accent = cx.theme().primary;
     match level {
         None => theme::semantic_color("card", is_dark),
-        Some(0) => cx.theme().muted.opacity(0.28),
-        Some(1) => theme::semantic_color("chart-5", is_dark),
-        Some(2) => theme::semantic_color("chart-4", is_dark),
-        Some(3) => theme::semantic_color("chart-3", is_dark),
-        Some(_) => theme::semantic_color("chart-1", is_dark),
+        Some(0) => cx.theme().muted.opacity(if is_dark { 0.45 } else { 0.65 }),
+        Some(1) => accent.opacity(0.22),
+        Some(2) => accent.opacity(0.45),
+        Some(3) => accent.opacity(0.70),
+        Some(_) => accent.opacity(0.95),
     }
 }
 
@@ -1726,6 +3065,7 @@ fn render_heatmap_legend(cx: &mut Context<UsageView>) -> AnyElement {
 
 fn render_usage_heatmap(
     annual: Option<&AgentUsageAnnualProjection>,
+    metric: UsageHeatmapMetric,
     cx: &mut Context<UsageView>,
 ) -> AnyElement {
     let Some(annual) = annual else {
@@ -1738,7 +3078,7 @@ fn render_usage_heatmap(
             cx,
         );
     };
-    let entries = usage_heatmap_entries(annual);
+    let entries = usage_heatmap_entries(annual, metric);
     if entries.is_empty() {
         return centered_message(
             locale::text(
@@ -1796,6 +3136,10 @@ fn render_usage_heatmap(
                 .child(label),
         );
     }
+    let metric_unit = match metric {
+        UsageHeatmapMetric::Tokens => "Token",
+        UsageHeatmapMetric::Turns => locale::text("turns", "轮次", "輪次"),
+    };
     let mut matrix = h_flex().items_start().gap(px(USAGE_HEATMAP_GAP));
     for column in 0..columns {
         let mut week = v_flex().gap(px(USAGE_HEATMAP_GAP));
@@ -1805,7 +3149,7 @@ fn render_usage_heatmap(
             if let Some(entry) = entry_index.and_then(|index| entries.get(index)) {
                 let level = heatmap_level(entry.value, maximum);
                 let tooltip = format!(
-                    "{} · {} Token",
+                    "{} · {} {metric_unit}",
                     entry.label,
                     entry
                         .value
@@ -2883,6 +4227,7 @@ mod tests {
             ],
             filter_options: vibex_core::AgentUsageFilterOptions::default(),
             annual: None,
+            breakdowns: None,
         }
     }
 
@@ -3287,5 +4632,69 @@ mod tests {
         assert_eq!(categories.len(), USAGE_MODEL_LIMIT);
         assert_eq!(categories[0].id, "model-00");
         assert!(categories.last().unwrap().other);
+    }
+
+    #[test]
+    fn subscription_quota_sorting_prioritizes_active_and_constrained_agents() {
+        let test_quota = |id: &str, label: &str, status: AgentQuotaStatus| AgentSubscriptionQuota {
+            agent_id: vibex_core::AgentId::parse(id).expect("valid agent id"),
+            agent_label: label.to_string(),
+            status,
+            source: "test".to_string(),
+            account_label: None,
+            plan_label: None,
+            auth_mode: None,
+            windows: Vec::new(),
+            balances: Vec::new(),
+            details: Vec::new(),
+            note: None,
+            fetched_at_ms: 1,
+        };
+
+        let mut live_tight = test_quota("claude", "Claude Code", AgentQuotaStatus::Available);
+        live_tight
+            .windows
+            .push(vibex_core::AgentQuotaWindow::from_remaining_percent(
+                "5h",
+                "5h window",
+                vibex_core::AgentQuotaWindowKind::RollingWindow,
+                18.0,
+            ));
+
+        let mut live_plenty = test_quota("codex", "Codex", AgentQuotaStatus::Available);
+        live_plenty
+            .windows
+            .push(vibex_core::AgentQuotaWindow::from_remaining_percent(
+                "5h",
+                "5h window",
+                vibex_core::AgentQuotaWindowKind::RollingWindow,
+                84.0,
+            ));
+
+        let local_only = test_quota("cline", "Cline", AgentQuotaStatus::LocalOnly);
+        let unauth = test_quota("devin", "Devin", AgentQuotaStatus::Unauthenticated);
+
+        let all = vec![unauth, local_only, live_plenty, live_tight];
+        let active_only = sorted_visible_quotas(&all, false);
+        assert_eq!(
+            active_only
+                .iter()
+                .map(|q| q.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex", "cline"]
+        );
+
+        let everything = sorted_visible_quotas(&all, true);
+        assert_eq!(
+            everything
+                .iter()
+                .map(|q| q.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex", "cline", "devin"]
+        );
+
+        assert_eq!(quota_grid_columns(1280.0), 3);
+        assert_eq!(quota_grid_columns(900.0), 2);
+        assert_eq!(quota_grid_columns(600.0), 1);
     }
 }
