@@ -1,11 +1,15 @@
 //! Rich hover inspector for the session composer token ring and shared
 //! quota/usage presentation helpers.
 
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, relative,
+    AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, relative,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -13,13 +17,32 @@ use vibex_core::{
     AgentQuotaStatus, AgentQuotaWindow, AgentSubscriptionQuota, AgentTokenUsage, unix_timestamp_ms,
 };
 
+use crate::context_map::{
+    ContextItemTag, ContextMapCategory, ContextMapItem, SessionContextMap, TreemapLayoutOptions,
+    TreemapTile, layout_context_treemap, layout_context_waffle,
+};
 use crate::locale::{self, ResolvedLocale};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ComposerUsageHoverTab {
     #[default]
     Session,
+    ContextMap,
     AccountQuota,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ContextMapLook {
+    #[default]
+    Treemap,
+    Grid,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ContextMapUiState {
+    look: ContextMapLook,
+    filter: Option<ContextMapCategory>,
+    show_all: bool,
 }
 
 #[derive(Clone)]
@@ -29,38 +52,51 @@ pub struct ComposerUsageHoverModel {
     pub agent_label: String,
     pub model_label: Option<String>,
     pub token_usage: Option<AgentTokenUsage>,
+    pub context_map: Option<SessionContextMap>,
     pub quota: Option<AgentSubscriptionQuota>,
     pub quota_loading: bool,
 }
 
-pub type TabSelectCallback =
-    Box<dyn Fn(ComposerUsageHoverTab, &mut gpui::Window, &mut App) + 'static>;
-pub type HoverActionCallback = Box<dyn Fn(&mut gpui::Window, &mut App) + 'static>;
-type SharedTabSelectCallback = std::rc::Rc<TabSelectCallback>;
+pub type TabSelectCallback = Box<dyn Fn(ComposerUsageHoverTab, &mut Window, &mut App) + 'static>;
+pub type HoverActionCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
+type SharedTabSelectCallback = Rc<TabSelectCallback>;
+type SharedHoverActionCallback = Rc<HoverActionCallback>;
 
 pub struct ComposerUsageHoverCallbacks {
     pub on_select_tab: TabSelectCallback,
     pub on_refresh_quota: HoverActionCallback,
     pub on_open_usage: HoverActionCallback,
+    pub on_redraw: HoverActionCallback,
 }
 
 pub fn render_composer_usage_hover_card(
     model: ComposerUsageHoverModel,
     callbacks: ComposerUsageHoverCallbacks,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let locale = model.locale;
+    let ui_state = window.use_keyed_state("composer-context-map-ui", cx, |_, _| {
+        ContextMapUiState::default()
+    });
     let theme = cx.theme();
     let border = theme.border;
     let muted_fg = theme.muted_foreground;
 
-    let on_tab_session = std::rc::Rc::new(callbacks.on_select_tab);
+    let on_tab_session = Rc::new(callbacks.on_select_tab);
+    let on_tab_context_map = on_tab_session.clone();
     let on_tab_quota = on_tab_session.clone();
-    let on_tab_quota_preview = on_tab_session.clone();
-    let on_refresh = std::rc::Rc::new(callbacks.on_refresh_quota);
-    let on_open_usage = std::rc::Rc::new(callbacks.on_open_usage);
+    let on_tab_session_body = on_tab_session.clone();
+    let on_refresh = Rc::new(callbacks.on_refresh_quota);
+    let on_open_usage = Rc::new(callbacks.on_open_usage);
+    let on_redraw = Rc::new(callbacks.on_redraw);
 
     let quota_dot_color = model.quota.as_ref().map(|q| quota_status_color(q, cx));
+    let context_dot_color = model
+        .context_map
+        .as_ref()
+        .filter(|map| map.has_visual_data())
+        .map(|map| context_health_color(map.used_fraction(), cx));
 
     let header = h_flex()
         .w_full()
@@ -73,7 +109,7 @@ pub fn render_composer_usage_hover_card(
         .child(
             h_flex()
                 .items_center()
-                .gap_1()
+                .gap(px(2.0))
                 .p(px(2.0))
                 .rounded(px(8.0))
                 .bg(theme.muted.opacity(0.65))
@@ -89,8 +125,19 @@ pub fn render_composer_usage_hover_card(
                     cx,
                 ))
                 .child(render_tab_pill(
+                    "usage-hover-tab-context-map",
+                    locale::text_for(locale, "Context map", "上下文地图", "上下文地圖"),
+                    model.active_tab == ComposerUsageHoverTab::ContextMap,
+                    context_dot_color,
+                    {
+                        let cb = on_tab_context_map.clone();
+                        move |window, cx| cb(ComposerUsageHoverTab::ContextMap, window, cx)
+                    },
+                    cx,
+                ))
+                .child(render_tab_pill(
                     "usage-hover-tab-quota",
-                    locale::text_for(locale, "Account quota", "订阅额度", "訂閱額度"),
+                    locale::text_for(locale, "Quota", "订阅额度", "訂閱額度"),
                     model.active_tab == ComposerUsageHoverTab::AccountQuota,
                     quota_dot_color,
                     {
@@ -102,6 +149,7 @@ pub fn render_composer_usage_hover_card(
         )
         .child(
             h_flex()
+                .flex_none()
                 .items_center()
                 .gap_1()
                 .child(
@@ -129,15 +177,23 @@ pub fn render_composer_usage_hover_card(
                 ),
         );
 
+    let (card_width, card_max_width) = match model.active_tab {
+        ComposerUsageHoverTab::ContextMap => (464.0, 484.0),
+        ComposerUsageHoverTab::Session | ComposerUsageHoverTab::AccountQuota => (392.0, 412.0),
+    };
+
     let body = match model.active_tab {
-        ComposerUsageHoverTab::Session => render_session_tab(&model, on_tab_quota_preview, cx),
+        ComposerUsageHoverTab::Session => render_session_tab(&model, on_tab_session_body, cx),
+        ComposerUsageHoverTab::ContextMap => {
+            render_context_map_tab(&model, ui_state, on_redraw, cx)
+        }
         ComposerUsageHoverTab::AccountQuota => render_quota_tab(&model, cx),
     };
 
     v_flex()
         .id("composer-usage-hover-surface")
-        .w(px(368.0))
-        .max_w(px(388.0))
+        .w(px(card_width))
+        .max_w(px(card_max_width))
         .gap_3()
         .p_3()
         .text_xs()
@@ -215,12 +271,14 @@ fn render_tab_pill(
 
 fn render_session_tab(
     model: &ComposerUsageHoverModel,
-    on_open_quota_tab: SharedTabSelectCallback,
+    on_select_tab: SharedTabSelectCallback,
     cx: &App,
 ) -> AnyElement {
     let locale = model.locale;
     let theme = cx.theme();
     let usage = model.token_usage.as_ref();
+    let on_open_context_map = on_select_tab.clone();
+    let on_open_quota_tab = on_select_tab;
 
     let mut col = v_flex().w_full().gap_2p5();
 
@@ -325,6 +383,20 @@ fn render_session_tab(
                 )),
         );
     }
+
+    if let Some(map) = model
+        .context_map
+        .as_ref()
+        .filter(|map| map.has_visual_data())
+    {
+        budget_card = budget_card.child(render_mini_context_map(
+            map,
+            locale,
+            on_open_context_map,
+            cx,
+        ));
+    }
+
     col = col.child(budget_card);
 
     // 2. Token Composition & Prompt Cache Diagnostics
@@ -610,6 +682,1550 @@ fn render_inline_quota_preview(
     }
 
     card.into_any_element()
+}
+
+fn render_mini_context_map(
+    map: &SessionContextMap,
+    locale: ResolvedLocale,
+    on_open_context_map: SharedTabSelectCallback,
+    cx: &App,
+) -> AnyElement {
+    const MINI_W: f32 = 344.0;
+    const MINI_H: f32 = 58.0;
+
+    let theme = cx.theme();
+    let is_dark = theme.is_dark();
+    let tiles = layout_context_treemap(map, TreemapLayoutOptions::mini(MINI_W, MINI_H));
+
+    let mut canvas = div()
+        .id("usage-hover-mini-context-canvas")
+        .relative()
+        .w(px(MINI_W))
+        .h(px(MINI_H))
+        .rounded(px(7.0))
+        .overflow_hidden();
+
+    for (idx, tile) in tiles.iter().enumerate() {
+        let on_open = on_open_context_map.clone();
+        let tooltip_text = SharedString::from(format_tile_tooltip(tile, map, locale));
+        let left = tile.x + 1.0;
+        let top = tile.y + 1.0;
+        let tile_w = (tile.w - 2.0).max(2.0);
+        let tile_h = (tile.h - 2.0).max(2.0);
+        let title = context_tile_display_title(tile, locale);
+
+        let (fill, border_col, title_col, sub_col) = if tile.is_free {
+            (
+                theme.background.opacity(if is_dark { 0.42 } else { 0.55 }),
+                theme.border.opacity(0.55),
+                theme.muted_foreground,
+                theme.muted_foreground.opacity(0.8),
+            )
+        } else {
+            let base =
+                context_category_color(tile.category.unwrap_or(ContextMapCategory::System), cx);
+            (
+                base.opacity(if is_dark { 0.16 } else { 0.14 }),
+                base.opacity(if is_dark { 0.42 } else { 0.46 }),
+                base,
+                theme.muted_foreground,
+            )
+        };
+
+        let mut tile_el = v_flex()
+            .id(("usage-hover-mini-tile", idx))
+            .cursor_pointer()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(tile_w))
+            .h(px(tile_h))
+            .px(px(5.0))
+            .py(px(3.0))
+            .rounded(px(5.0))
+            .bg(fill)
+            .border_1()
+            .border_color(border_col)
+            .overflow_hidden()
+            .hover(move |s| {
+                s.border_color(if tile.is_free {
+                    theme.primary.opacity(0.5)
+                } else {
+                    border_col.opacity(0.9)
+                })
+            })
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .on_click(move |_, window, cx| on_open(ComposerUsageHoverTab::ContextMap, window, cx));
+
+        if tile_w >= 42.0 && tile_h >= 22.0 {
+            tile_el = tile_el.child(
+                div()
+                    .text_size(px(10.0))
+                    .line_height(px(12.0))
+                    .font_medium()
+                    .text_color(title_col)
+                    .truncate()
+                    .child(title),
+            );
+            if tile_w >= 54.0 && tile_h >= 36.0 {
+                let sub = if tile.is_free {
+                    if let Some(limit) = map.window_size_tokens.filter(|&w| w > 0) {
+                        let free_pct =
+                            ((tile.tokens as f64 / limit as f64) * 100.0).clamp(0.0, 100.0);
+                        format!("{} · {:.0}%", format_compact_tokens(tile.tokens), free_pct)
+                    } else {
+                        format_compact_tokens(tile.tokens)
+                    }
+                } else {
+                    format_compact_tokens(tile.tokens)
+                };
+                tile_el = tile_el.child(
+                    div()
+                        .text_size(px(9.5))
+                        .line_height(px(11.0))
+                        .text_color(sub_col)
+                        .truncate()
+                        .child(sub),
+                );
+            }
+        }
+
+        canvas = canvas.child(tile_el);
+    }
+
+    let mut legend = h_flex()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap_x_2()
+        .gap_y(px(3.0));
+    for part in map.parts.iter().take(4) {
+        let color = context_category_color(part.category, cx);
+        legend = legend.child(
+            h_flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(10.0))
+                .child(div().size(px(6.0)).rounded(px(2.0)).bg(color))
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(context_category_label(part.category, locale)),
+                )
+                .child(
+                    div()
+                        .font_medium()
+                        .text_color(theme.foreground.opacity(0.85))
+                        .child(format_compact_tokens(part.tokens)),
+                ),
+        );
+    }
+
+    let on_open_header = on_open_context_map;
+    v_flex()
+        .w_full()
+        .gap_1p5()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme.border.opacity(0.45))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_medium()
+                                .text_color(theme.muted_foreground)
+                                .child(locale::text_for(
+                                    locale,
+                                    "Context map",
+                                    "上下文地图",
+                                    "上下文地圖",
+                                )),
+                        )
+                        .when(!map.calibrated, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(theme.muted.opacity(0.7))
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale::text_for(locale, "Est.", "估算", "估算")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("usage-hover-open-context-map")
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .text_color(theme.primary)
+                        .hover(|s| s.underline())
+                        .on_click(move |_, window, cx| {
+                            on_open_header(ComposerUsageHoverTab::ContextMap, window, cx)
+                        })
+                        .child(locale::text_for(
+                            locale,
+                            "Inspect map →",
+                            "查看完整地图 →",
+                            "檢視完整地圖 →",
+                        )),
+                ),
+        )
+        .child(canvas)
+        .child(legend)
+        .into_any_element()
+}
+
+fn render_context_map_tab(
+    model: &ComposerUsageHoverModel,
+    ui_state: Entity<ContextMapUiState>,
+    on_redraw: SharedHoverActionCallback,
+    cx: &App,
+) -> AnyElement {
+    const MAP_W: f32 = 418.0;
+    const MAP_H: f32 = 144.0;
+    const DEFAULT_VISIBLE_ITEMS: usize = 6;
+
+    let locale = model.locale;
+    let theme = cx.theme();
+
+    let Some(map) = model
+        .context_map
+        .as_ref()
+        .filter(|map| map.has_visual_data())
+    else {
+        return v_flex()
+            .w_full()
+            .py_6()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .font_medium()
+                    .text_size(px(12.0))
+                    .child(locale::text_for(
+                        locale,
+                        "No context occupancy yet",
+                        "当前会话尚未产生上下文占用",
+                        "目前會話尚未產生上下文佔用",
+                    )),
+            )
+            .child(div().text_size(px(11.0)).child(locale::text_for(
+                locale,
+                "Send a message or run a tool to inspect the live context map.",
+                "发送消息或执行工具后即可查看实时上下文地图。",
+                "傳送訊息或執行工具後即可檢視即時上下文地圖。",
+            )))
+            .into_any_element();
+    };
+
+    let state_snapshot = ui_state.read(cx).clone();
+    let active_filter = state_snapshot.filter.filter(|cat| map.part(*cat).is_some());
+    let look = state_snapshot.look;
+    let show_all = state_snapshot.show_all;
+
+    let used_fraction = map.used_fraction();
+    let health_color = context_health_color(used_fraction, cx);
+    let health_label = match used_fraction {
+        Some(f) if f >= 0.90 => locale::text_for(locale, "Critical", "接近上限", "接近上限"),
+        Some(f) if f >= 0.70 => locale::text_for(locale, "Elevated", "偏高", "偏高"),
+        Some(_) => locale::text_for(locale, "Healthy", "健康", "健康"),
+        None => locale::text_for(locale, "Tracked", "已记录", "已記錄"),
+    };
+    let source_label = if map.calibrated {
+        locale::text_for(locale, "Calibrated", "已校准", "已校準")
+    } else {
+        locale::text_for(locale, "Estimated", "本地估算", "本地估算")
+    };
+
+    let usage_caption = match (used_fraction, map.free_tokens) {
+        (Some(f), Some(free)) => {
+            let pct = f * 100.0;
+            let comfort = if f >= 0.90 {
+                locale::text_for(locale, "near limit", "建议整理或压缩", "建議整理或壓縮")
+            } else if f >= 0.70 {
+                locale::text_for(locale, "moderate headroom", "余量适中", "餘量適中")
+            } else {
+                locale::text_for(locale, "plenty of room", "余量充足", "餘量充足")
+            };
+            match locale {
+                ResolvedLocale::ZhCn => format!(
+                    "已用 {pct:.1}% · 剩余 {} · {comfort}",
+                    format_compact_tokens(free)
+                ),
+                ResolvedLocale::ZhTw => format!(
+                    "已用 {pct:.1}% · 剩餘 {} · {comfort}",
+                    format_compact_tokens(free)
+                ),
+                _ => format!(
+                    "{pct:.1}% used · {} free · {comfort}",
+                    format_compact_tokens(free)
+                ),
+            }
+        }
+        _ => locale::text_for(
+            locale,
+            "Estimated from active session timeline",
+            "按当前活跃时间线内容估算",
+            "依目前活躍時間線內容估算",
+        )
+        .to_string(),
+    };
+
+    let left_metrics = v_flex()
+        .min_w_0()
+        .gap(px(3.0))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child(locale::text_for(
+                            locale,
+                            "Used context",
+                            "已用上下文",
+                            "已用上下文",
+                        )),
+                )
+                .child(render_status_badge(health_label, health_color))
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(theme.muted.opacity(0.75))
+                        .text_size(px(9.5))
+                        .text_color(theme.muted_foreground)
+                        .child(source_label),
+                ),
+        )
+        .child(
+            h_flex()
+                .items_baseline()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(18.0))
+                        .line_height(px(21.0))
+                        .font_bold()
+                        .text_color(theme.foreground)
+                        .child(format_compact_tokens(map.used_tokens)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted_foreground)
+                        .child(match map.window_size_tokens {
+                            Some(limit) => format!("/ {} token", format_compact_tokens(limit)),
+                            None => "token".to_string(),
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme.muted_foreground)
+                .truncate()
+                .child(usage_caption),
+        );
+
+    let mut top_row = h_flex()
+        .w_full()
+        .items_start()
+        .justify_between()
+        .gap_3()
+        .child(left_metrics);
+
+    if let Some(hit_ratio) = map.cache_hit_ratio {
+        let hit_pct = (hit_ratio * 100.0).clamp(0.0, 100.0);
+        let hit_color = if hit_pct >= 50.0 {
+            theme.success
+        } else if hit_pct >= 15.0 {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        };
+        let cache_sub = match (map.cache_read_tokens, map.uncached_input_tokens) {
+            (Some(cached), Some(fresh)) => match locale {
+                ResolvedLocale::ZhCn => format!(
+                    "{} 缓存 · {} 新增",
+                    format_compact_tokens(cached),
+                    format_compact_tokens(fresh)
+                ),
+                ResolvedLocale::ZhTw => format!(
+                    "{} 快取 · {} 新增",
+                    format_compact_tokens(cached),
+                    format_compact_tokens(fresh)
+                ),
+                _ => format!(
+                    "{} cached · {} fresh",
+                    format_compact_tokens(cached),
+                    format_compact_tokens(fresh)
+                ),
+            },
+            _ => String::new(),
+        };
+
+        top_row = top_row.child(
+            v_flex()
+                .flex_none()
+                .items_end()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme.muted_foreground)
+                        .child(locale::text_for(
+                            locale,
+                            "Prompt cache",
+                            "提示词缓存",
+                            "提示詞快取",
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .items_baseline()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .line_height(px(18.0))
+                                .font_bold()
+                                .text_color(theme.foreground)
+                                .child(format!("{hit_pct:.1}%")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(hit_color)
+                                .font_medium()
+                                .child(locale::text_for(locale, "hit", "命中", "命中")),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(122.0))
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(theme.border.opacity(0.55))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(hit_ratio as f32))
+                                .rounded_full()
+                                .bg(hit_color),
+                        ),
+                )
+                .when(!cache_sub.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.muted_foreground)
+                            .child(cache_sub),
+                    )
+                }),
+        );
+    }
+
+    let visualization = match look {
+        ContextMapLook::Treemap => render_treemap_canvas(
+            map,
+            active_filter,
+            MAP_W,
+            MAP_H,
+            locale,
+            &ui_state,
+            &on_redraw,
+            cx,
+        ),
+        ContextMapLook::Grid => render_waffle_grid(
+            map,
+            active_filter,
+            MAP_W,
+            MAP_H,
+            locale,
+            &ui_state,
+            &on_redraw,
+            cx,
+        ),
+    };
+
+    // Legend chips (click any category chip to toggle filter) + Treemap/Grid switch
+    let mut legend_items = h_flex()
+        .flex_1()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .gap_x_2()
+        .gap_y(px(4.0));
+
+    for part in &map.parts {
+        let cat = part.category;
+        let color = context_category_color(cat, cx);
+        let selected = active_filter == Some(cat);
+        let dimmed = active_filter.is_some() && !selected;
+        let ui_handle = ui_state.clone();
+        let redraw = on_redraw.clone();
+
+        legend_items = legend_items.child(
+            h_flex()
+                .id(("ctx-legend-cat", cat as usize))
+                .cursor_pointer()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(4.0))
+                .py(px(1.5))
+                .rounded(px(5.0))
+                .when(selected, |s| {
+                    s.bg(color.opacity(0.16))
+                        .border_1()
+                        .border_color(color.opacity(0.45))
+                })
+                .when(!selected, |s| s.hover(|h| h.bg(theme.muted.opacity(0.65))))
+                .opacity(if dimmed { 0.45 } else { 1.0 })
+                .text_size(px(10.5))
+                .on_click(move |_, window, cx| {
+                    ui_handle.update(cx, |s, _| {
+                        s.filter = if s.filter == Some(cat) {
+                            None
+                        } else {
+                            Some(cat)
+                        };
+                    });
+                    redraw(window, cx);
+                })
+                .child(div().size(px(6.5)).rounded(px(2.0)).bg(color))
+                .child(
+                    div()
+                        .text_color(if selected {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(context_category_label(cat, locale)),
+                )
+                .child(
+                    div()
+                        .font_medium()
+                        .text_color(theme.foreground.opacity(0.85))
+                        .child(format_compact_tokens(part.tokens)),
+                ),
+        );
+    }
+
+    if let Some(free) = map.free_tokens.filter(|&f| f > 0) {
+        let ui_handle = ui_state.clone();
+        let redraw = on_redraw.clone();
+        legend_items = legend_items.child(
+            h_flex()
+                .id("ctx-legend-free")
+                .cursor_pointer()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(4.0))
+                .py(px(1.5))
+                .rounded(px(5.0))
+                .hover(|h| h.bg(theme.muted.opacity(0.65)))
+                .text_size(px(10.5))
+                .on_click(move |_, window, cx| {
+                    ui_handle.update(cx, |s, _| s.filter = None);
+                    redraw(window, cx);
+                })
+                .child(
+                    div()
+                        .size(px(6.5))
+                        .rounded(px(2.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted.opacity(0.4)),
+                )
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(locale::text_for(locale, "Free", "剩余空间", "剩餘空間")),
+                )
+                .child(
+                    div()
+                        .font_medium()
+                        .text_color(theme.muted_foreground)
+                        .child(format_compact_tokens(free)),
+                ),
+        );
+    }
+
+    let look_switch = h_flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(6.0))
+        .bg(theme.muted.opacity(0.65))
+        .child(render_look_switch_pill(
+            "ctx-look-treemap",
+            locale::text_for(locale, "Map", "地图", "地圖"),
+            look == ContextMapLook::Treemap,
+            {
+                let ui_handle = ui_state.clone();
+                let redraw = on_redraw.clone();
+                move |window, cx| {
+                    ui_handle.update(cx, |s, _| s.look = ContextMapLook::Treemap);
+                    redraw(window, cx);
+                }
+            },
+            cx,
+        ))
+        .child(render_look_switch_pill(
+            "ctx-look-grid",
+            locale::text_for(locale, "Grid", "网格", "網格"),
+            look == ContextMapLook::Grid,
+            {
+                let ui_handle = ui_state.clone();
+                let redraw = on_redraw.clone();
+                move |window, cx| {
+                    ui_handle.update(cx, |s, _| s.look = ContextMapLook::Grid);
+                    redraw(window, cx);
+                }
+            },
+            cx,
+        ));
+
+    let map_card = v_flex()
+        .w_full()
+        .gap_2()
+        .p_2p5()
+        .rounded(px(10.0))
+        .bg(theme.muted.opacity(0.32))
+        .border_1()
+        .border_color(theme.border.opacity(0.65))
+        .child(top_row)
+        .child(visualization)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(legend_items)
+                .child(look_switch),
+        );
+
+    // Card 2: Ranked Content Breakdown
+    let ranked = map.ranked_items(active_filter);
+    let total_ranked = ranked.len();
+    let max_item_tokens = ranked.first().map(|item| item.tokens).unwrap_or(1).max(1);
+    let visible_limit = if show_all {
+        total_ranked
+    } else {
+        total_ranked.min(DEFAULT_VISIBLE_ITEMS)
+    };
+
+    let mut filter_pills = h_flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(3.0))
+        .child(render_filter_pill(
+            "ctx-filter-all",
+            locale::text_for(locale, "All", "全部", "全部"),
+            active_filter.is_none(),
+            None,
+            {
+                let ui_handle = ui_state.clone();
+                let redraw = on_redraw.clone();
+                move |window, cx| {
+                    ui_handle.update(cx, |s, _| s.filter = None);
+                    redraw(window, cx);
+                }
+            },
+            cx,
+        ));
+
+    for part in &map.parts {
+        let cat = part.category;
+        let ui_handle = ui_state.clone();
+        let redraw = on_redraw.clone();
+        filter_pills = filter_pills.child(render_filter_pill(
+            ("ctx-filter-cat", cat as usize),
+            context_category_label(cat, locale),
+            active_filter == Some(cat),
+            Some(context_category_color(cat, cx)),
+            move |window, cx| {
+                ui_handle.update(cx, |s, _| {
+                    s.filter = if s.filter == Some(cat) {
+                        None
+                    } else {
+                        Some(cat)
+                    };
+                });
+                redraw(window, cx);
+            },
+            cx,
+        ));
+    }
+
+    let mut rows = v_flex()
+        .id("ctx-ranked-items-list")
+        .w_full()
+        .gap(px(3.0))
+        .when(show_all && total_ranked > DEFAULT_VISIBLE_ITEMS, |s| {
+            s.max_h(px(196.0)).overflow_y_scroll().pr_1()
+        });
+
+    for (idx, item) in ranked.iter().take(visible_limit).enumerate() {
+        rows = rows.child(render_context_item_row(
+            idx,
+            item,
+            max_item_tokens,
+            map.used_tokens,
+            locale,
+            cx,
+        ));
+    }
+
+    let mut content_card = v_flex()
+        .w_full()
+        .gap_2()
+        .p_2p5()
+        .rounded(px(10.0))
+        .bg(theme.muted.opacity(0.22))
+        .border_1()
+        .border_color(theme.border.opacity(0.55))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_medium()
+                                .text_size(px(11.5))
+                                .child(locale::text_for(locale, "Contents", "内容", "內容")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground)
+                                .child(format!("({total_ranked})")),
+                        ),
+                )
+                .child(filter_pills),
+        )
+        .child(rows);
+
+    if total_ranked > DEFAULT_VISIBLE_ITEMS {
+        let ui_handle = ui_state.clone();
+        let redraw = on_redraw.clone();
+        let toggle_label = if show_all {
+            locale::text_for(locale, "Show less", "收起", "收合").to_string()
+        } else {
+            match locale {
+                ResolvedLocale::ZhCn => format!("显示全部 {total_ranked} 项"),
+                ResolvedLocale::ZhTw => format!("顯示全部 {total_ranked} 項"),
+                _ => format!("Show all {total_ranked} items"),
+            }
+        };
+        content_card = content_card.child(
+            div()
+                .id("ctx-toggle-show-all")
+                .cursor_pointer()
+                .pt_0p5()
+                .text_size(px(10.5))
+                .text_color(theme.muted_foreground)
+                .hover(|s| s.text_color(theme.foreground))
+                .on_click(move |_, window, cx| {
+                    ui_handle.update(cx, |s, _| s.show_all = !s.show_all);
+                    redraw(window, cx);
+                })
+                .child(toggle_label),
+        );
+    }
+
+    // Activity summary footer strip
+    let activity_left = match locale {
+        ResolvedLocale::ZhCn => format!(
+            "{} 轮对话 · {} 次工具操作",
+            map.turn_count, map.tool_call_count
+        ),
+        ResolvedLocale::ZhTw => format!(
+            "{} 輪對話 · {} 次工具操作",
+            map.turn_count, map.tool_call_count
+        ),
+        _ => format!(
+            "{} turns · {} tool ops",
+            map.turn_count, map.tool_call_count
+        ),
+    };
+    let activity_right = if map.compacted {
+        locale::text_for(
+            locale,
+            "Post-compaction window",
+            "已计入上下文压缩摘要",
+            "已計入上下文壓縮摘要",
+        )
+    } else if map.calibrated {
+        locale::text_for(
+            locale,
+            "Anchored to live token report",
+            "已按实时 Token 报告校准",
+            "已依即時 Token 報告校準",
+        )
+    } else {
+        locale::text_for(
+            locale,
+            "Local content estimate",
+            "基于当前会话内容估算",
+            "基於目前會話內容估算",
+        )
+    };
+
+    v_flex()
+        .w_full()
+        .gap_2p5()
+        .child(map_card)
+        .child(content_card)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px_0p5()
+                .text_size(px(10.5))
+                .text_color(theme.muted_foreground)
+                .child(activity_left)
+                .child(activity_right),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_treemap_canvas(
+    map: &SessionContextMap,
+    active_filter: Option<ContextMapCategory>,
+    width: f32,
+    height: f32,
+    locale: ResolvedLocale,
+    ui_state: &Entity<ContextMapUiState>,
+    on_redraw: &SharedHoverActionCallback,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.is_dark();
+    let tiles = layout_context_treemap(map, TreemapLayoutOptions::full(width, height));
+
+    let mut canvas = div()
+        .id("ctx-treemap-canvas")
+        .relative()
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(8.0))
+        .overflow_hidden();
+
+    for (idx, tile) in tiles.iter().enumerate() {
+        let left = tile.x + 1.5;
+        let top = tile.y + 1.5;
+        let tile_w = (tile.w - 3.0).max(2.0);
+        let tile_h = (tile.h - 3.0).max(2.0);
+        let tooltip_text = SharedString::from(format_tile_tooltip(tile, map, locale));
+        let title = context_tile_display_title(tile, locale);
+        let ui_handle = ui_state.clone();
+        let redraw = on_redraw.clone();
+        let tile_cat = tile.category;
+
+        let is_selected = active_filter.is_some() && active_filter == tile_cat;
+        let is_dimmed = active_filter.is_some() && !tile.is_free && !is_selected;
+
+        let (fill, border_col, hover_border, title_col, sub_col) = if tile.is_free {
+            (
+                theme.background.opacity(if is_dark { 0.40 } else { 0.52 }),
+                theme.border.opacity(0.55),
+                theme.border.opacity(0.95),
+                theme.muted_foreground,
+                theme.muted_foreground.opacity(0.8),
+            )
+        } else {
+            let base = context_category_color(tile_cat.unwrap_or(ContextMapCategory::System), cx);
+            let fill_alpha = if is_selected {
+                if is_dark { 0.24 } else { 0.20 }
+            } else if is_dimmed {
+                0.05
+            } else if is_dark {
+                0.14
+            } else {
+                0.12
+            };
+            let border_alpha = if is_selected {
+                0.85
+            } else if is_dimmed {
+                0.18
+            } else if is_dark {
+                0.40
+            } else {
+                0.44
+            };
+            (
+                base.opacity(fill_alpha),
+                base.opacity(border_alpha),
+                base.opacity(0.92),
+                if is_dimmed { base.opacity(0.45) } else { base },
+                if is_dimmed {
+                    theme.muted_foreground.opacity(0.45)
+                } else {
+                    theme.muted_foreground
+                },
+            )
+        };
+
+        let mut tile_el = v_flex()
+            .id(("ctx-treemap-tile", idx))
+            .cursor_pointer()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(tile_w))
+            .h(px(tile_h))
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(fill)
+            .border_1()
+            .border_color(border_col)
+            .overflow_hidden()
+            .hover(move |s| s.border_color(hover_border))
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .on_click(move |_, window, cx| {
+                ui_handle.update(cx, |s, _| {
+                    s.filter = match tile_cat {
+                        Some(cat) if s.filter == Some(cat) => None,
+                        Some(cat) => Some(cat),
+                        None => None,
+                    };
+                });
+                redraw(window, cx);
+            });
+
+        if tile_w >= 46.0 && tile_h >= 22.0 {
+            tile_el = tile_el.child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(13.0))
+                    .font_medium()
+                    .text_color(title_col)
+                    .truncate()
+                    .child(title),
+            );
+            if tile_w >= 54.0 && tile_h >= 38.0 {
+                let subtitle = if tile.is_free {
+                    if let Some(limit) = map.window_size_tokens.filter(|&w| w > 0) {
+                        let free_pct =
+                            ((tile.tokens as f64 / limit as f64) * 100.0).clamp(0.0, 100.0);
+                        format!("{} · {:.0}%", format_compact_tokens(tile.tokens), free_pct)
+                    } else {
+                        format_compact_tokens(tile.tokens)
+                    }
+                } else if tile_w >= 86.0 {
+                    let cat_label = tile_cat
+                        .map(|c| context_category_label(c, locale))
+                        .unwrap_or("");
+                    if cat_label.is_empty() {
+                        format_compact_tokens(tile.tokens)
+                    } else {
+                        format!("{} · {cat_label}", format_compact_tokens(tile.tokens))
+                    }
+                } else {
+                    format_compact_tokens(tile.tokens)
+                };
+                tile_el = tile_el.child(
+                    div()
+                        .text_size(px(9.5))
+                        .line_height(px(12.0))
+                        .text_color(sub_col)
+                        .truncate()
+                        .child(subtitle),
+                );
+            }
+        }
+
+        canvas = canvas.child(tile_el);
+    }
+
+    canvas.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_waffle_grid(
+    map: &SessionContextMap,
+    active_filter: Option<ContextMapCategory>,
+    width: f32,
+    height: f32,
+    locale: ResolvedLocale,
+    ui_state: &Entity<ContextMapUiState>,
+    on_redraw: &SharedHoverActionCallback,
+    cx: &App,
+) -> AnyElement {
+    const COLS: usize = 20;
+    const ROWS: usize = 5;
+
+    let theme = cx.theme();
+    let is_dark = theme.is_dark();
+    let cells = layout_context_waffle(map, COLS * ROWS);
+    let scale = map
+        .window_size_tokens
+        .unwrap_or(map.used_tokens)
+        .max(map.used_tokens)
+        .max(1);
+
+    let mut grid = v_flex()
+        .id("ctx-waffle-grid")
+        .w(px(width))
+        .h(px(height))
+        .p(px(6.0))
+        .gap(px(4.0))
+        .rounded(px(8.0))
+        .bg(theme.background.opacity(if is_dark { 0.32 } else { 0.48 }))
+        .border_1()
+        .border_color(theme.border.opacity(0.45));
+
+    for row in 0..ROWS {
+        let mut row_el = h_flex().w_full().flex_1().gap(px(4.0));
+        for col in 0..COLS {
+            let idx = row * COLS + col;
+            let cat = cells.get(idx).and_then(|c| c.category);
+            let selected = active_filter.is_some() && active_filter == cat;
+            let dimmed = active_filter.is_some() && cat.is_some() && !selected;
+
+            let (bg, border_col) = match cat {
+                Some(c) => {
+                    let base = context_category_color(c, cx);
+                    let alpha = if selected {
+                        0.92
+                    } else if dimmed {
+                        0.16
+                    } else if is_dark {
+                        0.72
+                    } else {
+                        0.78
+                    };
+                    (
+                        base.opacity(alpha),
+                        base.opacity(if selected { 1.0 } else { 0.45 }),
+                    )
+                }
+                None => (
+                    theme.muted.opacity(if is_dark { 0.42 } else { 0.65 }),
+                    theme.border.opacity(0.35),
+                ),
+            };
+
+            let tip = match cat {
+                Some(c) => {
+                    let tokens = map.part(c).map(|p| p.tokens).unwrap_or(0);
+                    let pct = ((tokens as f64 / scale as f64) * 100.0).clamp(0.0, 100.0);
+                    SharedString::from(format!(
+                        "{} · {} ({pct:.1}%)",
+                        context_category_label(c, locale),
+                        format_compact_tokens(tokens)
+                    ))
+                }
+                None => {
+                    let free = map.free_tokens.unwrap_or(0);
+                    let pct = ((free as f64 / scale as f64) * 100.0).clamp(0.0, 100.0);
+                    SharedString::from(format!(
+                        "{} · {} ({pct:.1}%)",
+                        locale::text_for(locale, "Free space", "剩余空间", "剩餘空間"),
+                        format_compact_tokens(free)
+                    ))
+                }
+            };
+
+            let ui_handle = ui_state.clone();
+            let redraw = on_redraw.clone();
+            row_el = row_el.child(
+                div()
+                    .id(("ctx-waffle-cell", idx))
+                    .cursor_pointer()
+                    .flex_1()
+                    .h_full()
+                    .rounded(px(3.5))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border_col)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(move |_, window, cx| {
+                        ui_handle.update(cx, |s, _| {
+                            s.filter = match cat {
+                                Some(c) if s.filter == Some(c) => None,
+                                Some(c) => Some(c),
+                                None => None,
+                            };
+                        });
+                        redraw(window, cx);
+                    }),
+            );
+        }
+        grid = grid.child(row_el);
+    }
+
+    grid.into_any_element()
+}
+
+fn render_context_item_row(
+    idx: usize,
+    item: &ContextMapItem,
+    max_tokens: u64,
+    total_used: u64,
+    locale: ResolvedLocale,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let color = context_category_color(item.category, cx);
+    let bar_ratio = (item.tokens as f32 / max_tokens.max(1) as f32).clamp(0.05, 1.0);
+    let share_pct = if total_used > 0 {
+        ((item.tokens as f64 / total_used as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let display_name = context_item_display_name(item, locale);
+    let tooltip_text = SharedString::from(format!(
+        "{display_name}\n{} · {} ({share_pct:.1}%)",
+        context_category_label(item.category, locale),
+        format_compact_tokens(item.tokens)
+    ));
+
+    let name_el: AnyElement = if item.category == ContextMapCategory::Files
+        && let Some((base, dir)) = split_file_display_name(&display_name)
+    {
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(5.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(145.0))
+                    .truncate()
+                    .font_medium()
+                    .text_color(theme.foreground)
+                    .child(base.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.0))
+                    .text_color(theme.muted_foreground)
+                    .child(dir.to_string()),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(theme.foreground)
+            .child(display_name)
+            .into_any_element()
+    };
+
+    let mut right = h_flex().flex_none().items_center().gap(px(6.0));
+    if item.count > 1 && item.tag != ContextItemTag::Turn {
+        right = right.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(theme.muted_foreground)
+                .child(format!("×{}", item.count)),
+        );
+    }
+    if let Some(tag_label) = context_tag_label(item.tag) {
+        right = right.child(
+            div()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(theme.muted.opacity(0.85))
+                .border_1()
+                .border_color(theme.border.opacity(0.45))
+                .text_size(px(9.5))
+                .text_color(theme.muted_foreground)
+                .child(tag_label),
+        );
+    }
+    right = right
+        .child(
+            div()
+                .w(px(48.0))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(theme.border.opacity(0.45))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(bar_ratio))
+                        .rounded_full()
+                        .bg(color),
+                ),
+        )
+        .child(
+            div()
+                .w(px(40.0))
+                .text_right()
+                .font_medium()
+                .text_color(theme.foreground.opacity(0.9))
+                .child(format_compact_tokens(item.tokens)),
+        );
+
+    h_flex()
+        .id(("ctx-item-row", idx))
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px(px(5.0))
+        .py(px(3.5))
+        .rounded(px(5.0))
+        .text_size(px(11.0))
+        .hover(|s| s.bg(theme.muted.opacity(0.55)))
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().flex_none().size(px(6.5)).rounded(px(2.0)).bg(color))
+                .child(name_el),
+        )
+        .child(right)
+        .into_any_element()
+}
+
+fn render_look_switch_pill(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(4.5))
+        .text_size(px(10.0))
+        .when(active, |s| {
+            s.bg(theme.background)
+                .font_medium()
+                .text_color(theme.foreground)
+                .border_1()
+                .border_color(theme.border.opacity(0.55))
+        })
+        .when(!active, |s| {
+            s.text_color(theme.muted_foreground)
+                .hover(|h| h.text_color(theme.foreground))
+        })
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(label)
+        .into_any_element()
+}
+
+fn render_filter_pill(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    active: bool,
+    accent: Option<Hsla>,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let active_bg = accent
+        .map(|c| c.opacity(0.18))
+        .unwrap_or_else(|| theme.background);
+    let active_border = accent
+        .map(|c| c.opacity(0.55))
+        .unwrap_or_else(|| theme.border.opacity(0.75));
+    let active_fg = accent.unwrap_or(theme.foreground);
+
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(5.0))
+        .text_size(px(10.0))
+        .when(active, |s| {
+            s.bg(active_bg)
+                .border_1()
+                .border_color(active_border)
+                .font_medium()
+                .text_color(active_fg)
+        })
+        .when(!active, |s| {
+            s.text_color(theme.muted_foreground)
+                .hover(|h| h.bg(theme.muted.opacity(0.6)).text_color(theme.foreground))
+        })
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(label)
+        .into_any_element()
+}
+
+fn context_health_color(fraction: Option<f64>, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match fraction {
+        Some(f) if f >= 0.90 => theme.danger,
+        Some(f) if f >= 0.70 => theme.warning,
+        Some(_) => theme.success,
+        None => theme.primary,
+    }
+}
+
+fn context_category_color(category: ContextMapCategory, cx: &App) -> Hsla {
+    let is_dark = cx.theme().is_dark();
+    match category {
+        ContextMapCategory::System => gpui::hsla(
+            268.0 / 360.0,
+            if is_dark { 0.72 } else { 0.62 },
+            if is_dark { 0.72 } else { 0.48 },
+            1.0,
+        ),
+        ContextMapCategory::Tools => gpui::hsla(
+            198.0 / 360.0,
+            if is_dark { 0.78 } else { 0.72 },
+            if is_dark { 0.62 } else { 0.40 },
+            1.0,
+        ),
+        ContextMapCategory::Files => gpui::hsla(
+            44.0 / 360.0,
+            if is_dark { 0.82 } else { 0.78 },
+            if is_dark { 0.60 } else { 0.42 },
+            1.0,
+        ),
+        ContextMapCategory::ToolResults => gpui::hsla(
+            24.0 / 360.0,
+            if is_dark { 0.84 } else { 0.76 },
+            if is_dark { 0.65 } else { 0.46 },
+            1.0,
+        ),
+        ContextMapCategory::Reasoning => gpui::hsla(
+            166.0 / 360.0,
+            if is_dark { 0.66 } else { 0.62 },
+            if is_dark { 0.56 } else { 0.36 },
+            1.0,
+        ),
+        ContextMapCategory::Conversation => gpui::hsla(
+            232.0 / 360.0,
+            if is_dark { 0.78 } else { 0.66 },
+            if is_dark { 0.72 } else { 0.50 },
+            1.0,
+        ),
+    }
+}
+
+fn context_category_label(category: ContextMapCategory, locale: ResolvedLocale) -> &'static str {
+    match category {
+        ContextMapCategory::System => {
+            locale::text_for(locale, "System", "系统提示词", "系統提示詞")
+        }
+        ContextMapCategory::Tools => locale::text_for(locale, "Tools", "工具", "工具"),
+        ContextMapCategory::Files => locale::text_for(locale, "Files", "文件", "檔案"),
+        ContextMapCategory::ToolResults => {
+            locale::text_for(locale, "Tool results", "工具结果", "工具結果")
+        }
+        ContextMapCategory::Reasoning => locale::text_for(locale, "Reasoning", "思考", "思考"),
+        ContextMapCategory::Conversation => {
+            locale::text_for(locale, "Conversation", "会话内容", "會話內容")
+        }
+    }
+}
+
+fn context_item_display_name(item: &ContextMapItem, locale: ResolvedLocale) -> String {
+    localize_known_context_name(&item.name, item.tag, locale)
+}
+
+fn context_tile_display_title(tile: &TreemapTile, locale: ResolvedLocale) -> String {
+    if tile.is_free {
+        return locale::text_for(locale, "Free space", "剩余空间", "剩餘空間").to_string();
+    }
+    if tile.tag == Some(ContextItemTag::More) {
+        return match locale {
+            ResolvedLocale::ZhCn => format!("另外 {} 项", tile.count),
+            ResolvedLocale::ZhTw => format!("另外 {} 項", tile.count),
+            _ => format!("+{} more", tile.count),
+        };
+    }
+    if tile.tag.is_none()
+        && let Some(cat) = tile.category
+    {
+        return context_category_label(cat, locale).to_string();
+    }
+    let localized = localize_known_context_name(
+        &tile.title,
+        tile.tag.unwrap_or(ContextItemTag::System),
+        locale,
+    );
+    let compact = if tile.category == Some(ContextMapCategory::Files) {
+        split_file_display_name(&localized)
+            .map(|(base, _)| base.to_string())
+            .unwrap_or(localized)
+    } else {
+        localized
+    };
+    if tile.count > 1 && tile.tag != Some(ContextItemTag::Turn) {
+        format!("{compact} ×{}", tile.count)
+    } else {
+        compact
+    }
+}
+
+fn localize_known_context_name(name: &str, tag: ContextItemTag, locale: ResolvedLocale) -> String {
+    match name {
+        "System prompt & tools" => locale::text_for(
+            locale,
+            "System prompt & tools",
+            "系统提示词与工具定义",
+            "系統提示詞與工具定義",
+        )
+        .to_string(),
+        "Compacted summary" => {
+            locale::text_for(locale, "Compacted summary", "历史压缩摘要", "歷史壓縮摘要")
+                .to_string()
+        }
+        "Model reasoning" => {
+            locale::text_for(locale, "Model reasoning", "模型思考过程", "模型思考過程").to_string()
+        }
+        "Plan & tasks" => {
+            locale::text_for(locale, "Plan & tasks", "计划与待办", "計劃與待辦").to_string()
+        }
+        "System notices" => {
+            locale::text_for(locale, "System notices", "系统通知", "系統通知").to_string()
+        }
+        "Web search" => locale::text_for(locale, "Web search", "网页搜索", "網頁搜尋").to_string(),
+        "Agent delegation" => {
+            locale::text_for(locale, "Agent delegation", "多 Agent 协作", "多 Agent 協作")
+                .to_string()
+        }
+        "Generated image" => {
+            locale::text_for(locale, "Generated image", "生成图片", "產生圖片").to_string()
+        }
+        other => {
+            if tag == ContextItemTag::Turn
+                && let Some(num) = other.strip_prefix("Turn ")
+            {
+                return match locale {
+                    ResolvedLocale::ZhCn => format!("第 {num} 轮"),
+                    ResolvedLocale::ZhTw => format!("第 {num} 輪"),
+                    _ => other.to_string(),
+                };
+            }
+            other.to_string()
+        }
+    }
+}
+
+fn context_tag_label(tag: ContextItemTag) -> Option<&'static str> {
+    match tag {
+        ContextItemTag::System => Some("system"),
+        ContextItemTag::Compacted => Some("compact"),
+        ContextItemTag::Mcp => Some("MCP"),
+        ContextItemTag::Tool => None,
+        ContextItemTag::Shell => Some("shell"),
+        ContextItemTag::Search => Some("search"),
+        ContextItemTag::Result => Some("result"),
+        ContextItemTag::Read => Some("read"),
+        ContextItemTag::Edit => Some("edit"),
+        ContextItemTag::Write => Some("write"),
+        ContextItemTag::Delete => Some("del"),
+        ContextItemTag::Image => Some("img"),
+        ContextItemTag::Attachment => Some("file"),
+        ContextItemTag::Thought => Some("thought"),
+        ContextItemTag::Turn | ContextItemTag::More => None,
+    }
+}
+
+fn split_file_display_name(name: &str) -> Option<(&str, &str)> {
+    let (dir, base) = name.rsplit_once('/')?;
+    if base.is_empty() || dir.is_empty() {
+        return None;
+    }
+    Some((base, dir))
+}
+
+fn format_tile_tooltip(
+    tile: &TreemapTile,
+    map: &SessionContextMap,
+    locale: ResolvedLocale,
+) -> String {
+    let title = context_tile_display_title(tile, locale);
+    let scale = map
+        .window_size_tokens
+        .unwrap_or(map.used_tokens)
+        .max(map.used_tokens)
+        .max(1);
+    let window_pct = ((tile.tokens as f64 / scale as f64) * 100.0).clamp(0.0, 100.0);
+
+    if tile.is_free {
+        return format!(
+            "{title}\n{} tokens ({window_pct:.1}%)",
+            format_compact_tokens(tile.tokens)
+        );
+    }
+
+    let cat_label = tile
+        .category
+        .map(|c| context_category_label(c, locale))
+        .unwrap_or("");
+    let used_pct = if map.used_tokens > 0 {
+        ((tile.tokens as f64 / map.used_tokens as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    if map.window_size_tokens.is_some() {
+        match locale {
+            ResolvedLocale::ZhCn => format!(
+                "{title} · {cat_label}\n{} tokens（占已用 {used_pct:.1}% · 占窗口 {window_pct:.1}%）",
+                format_compact_tokens(tile.tokens)
+            ),
+            ResolvedLocale::ZhTw => format!(
+                "{title} · {cat_label}\n{} tokens（佔已用 {used_pct:.1}% · 佔視窗 {window_pct:.1}%）",
+                format_compact_tokens(tile.tokens)
+            ),
+            _ => format!(
+                "{title} · {cat_label}\n{} tokens ({used_pct:.1}% of used · {window_pct:.1}% of window)",
+                format_compact_tokens(tile.tokens)
+            ),
+        }
+    } else {
+        format!(
+            "{title} · {cat_label}\n{} tokens ({used_pct:.1}%)",
+            format_compact_tokens(tile.tokens)
+        )
+    }
 }
 
 fn render_quota_tab(model: &ComposerUsageHoverModel, cx: &App) -> AnyElement {

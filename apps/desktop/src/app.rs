@@ -83984,9 +83984,9 @@ impl VibexWorkbench {
                         });
                     }
                 })
-                .content(move |_, _, cx| {
+                .content(move |_, window, cx| {
                     let hover_entity = cx.entity().downgrade();
-                    let (active_tab, quota, quota_loading) = app_weak
+                    let (active_tab, quota, quota_loading, context_map) = app_weak
                         .upgrade()
                         .map(|app| {
                             let state = app.read(cx);
@@ -83996,9 +83996,14 @@ impl VibexWorkbench {
                             let loading = hover_agent_id
                                 .as_deref()
                                 .is_some_and(|id| state.agent_quota_loading.contains(id));
-                            (state.composer_usage_hover_tab, quota, loading)
+                            let context_map =
+                                Some(crate::context_map::build_session_context_map(
+                                    &state.timeline.items,
+                                    hover_token_usage.as_ref(),
+                                ));
+                            (state.composer_usage_hover_tab, quota, loading, context_map)
                         })
-                        .unwrap_or((ComposerUsageHoverTab::Session, None, false));
+                        .unwrap_or((ComposerUsageHoverTab::Session, None, false, None));
 
                     let tab_app = app_weak.clone();
                     let tab_hover = hover_entity.clone();
@@ -84006,6 +84011,7 @@ impl VibexWorkbench {
                     let refresh_hover = hover_entity.clone();
                     let refresh_agent = hover_agent_id.clone();
                     let open_stats_app = app_weak.clone();
+                    let redraw_hover = hover_entity.clone();
 
                     render_composer_usage_hover_card(
                         ComposerUsageHoverModel {
@@ -84014,6 +84020,7 @@ impl VibexWorkbench {
                             agent_label: hover_agent_label.clone(),
                             model_label: hover_model_label.clone(),
                             token_usage: hover_token_usage.clone(),
+                            context_map,
                             quota,
                             quota_loading,
                         },
@@ -84040,7 +84047,11 @@ impl VibexWorkbench {
                                     this.open_usage(session_filter, cx);
                                 });
                             }),
+                            on_redraw: Box::new(move |_, cx| {
+                                let _ = redraw_hover.update(cx, |_, cx| cx.notify());
+                            }),
                         },
+                        window,
                         cx,
                     )
                 });
