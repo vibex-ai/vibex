@@ -161,7 +161,8 @@ use crate::session_config::{
 };
 use crate::session_restore::{
     RestoreCapabilityEvidence, RestoreCapabilityMap, classify_restore_error,
-    resolve_restore_compatibility, restore_methods, result_for_failure, result_for_success,
+    is_retryable_restore_transient_error, resolve_restore_compatibility, restore_methods,
+    result_for_failure, result_for_success,
 };
 use crate::spawn_config::{ProcessSpawnConfigSnapshot, secret_reference_version};
 use crate::{
@@ -189,6 +190,16 @@ const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 // handshake deadline used for initialize/session requests.
 const ACP_AUTHENTICATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ACP_SESSION_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bounded in-place retries for transient JSON-RPC failures during
+/// `session/resume` or `session/load` (for example, a proxy TLS EOF while an
+/// adapter refreshes an OAuth token or fetches available models on cold start).
+const ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES: usize = 2;
+#[cfg(not(test))]
+const ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS: [Duration; ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES] =
+    [Duration::from_millis(250), Duration::from_millis(500)];
+#[cfg(test)]
+const ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS: [Duration; ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES] =
+    [Duration::from_millis(10), Duration::from_millis(20)];
 /// How long a control request may wait for its answer.
 ///
 /// Steering and channel commands are answered at once by every adapter: they
@@ -11330,14 +11341,43 @@ fn safe_runtime_configuration_cause_code(cause_code: &str) -> String {
     }
 }
 
+fn preserve_acp_error_diagnostics(mut mapped: VibexError, source: &VibexError) -> VibexError {
+    if mapped.recovery_hint.is_none()
+        && let Some(hint) = source.recovery_hint.as_deref()
+    {
+        mapped = mapped.with_recovery_hint(hint);
+    }
+    for entry in &source.diagnostics {
+        if matches!(
+            entry.key.as_str(),
+            "method"
+                | "rpcCode"
+                | "rpcMessage"
+                | "protocolErrorKind"
+                | "agentRefusal"
+                | "configKey"
+                | "stderrSummary"
+                | "restoreOutcome"
+        ) && !mapped
+            .diagnostics
+            .iter()
+            .any(|existing| existing.key == entry.key)
+        {
+            mapped = mapped.with_diagnostic(entry.key.clone(), entry.value.clone());
+        }
+    }
+    mapped
+}
+
 fn map_runtime_switch_acp_error(error: VibexError) -> VibexError {
     match error.code.as_str() {
         "acp_restore_authentication_required" | "provider_authentication_required" => {
-            VibexError::capability(
+            let mapped = VibexError::capability(
                 "runtime_switch_authentication_required",
                 "selected Agent runtime requires authentication",
             )
-            .with_diagnostic("causeCode", error.code)
+            .with_diagnostic("causeCode", error.code.clone());
+            preserve_acp_error_diagnostics(mapped, &error)
         }
         _ => error,
     }
@@ -15568,16 +15608,36 @@ impl AcpRuntimeClient {
     }
 
     fn restore_stopped_error(error: VibexError, outcome: AgentSessionRestoreOutcome) -> VibexError {
-        let code = match outcome {
-            AgentSessionRestoreOutcome::AuthenticationRequired => {
-                "acp_restore_authentication_required"
+        let (code, message, default_hint) = match outcome {
+            AgentSessionRestoreOutcome::AuthenticationRequired => (
+                "acp_restore_authentication_required",
+                "Agent authentication is required to restore this session",
+                Some("Sign in or re-authenticate the Agent account, then try again."),
+            ),
+            AgentSessionRestoreOutcome::TransientFailure => (
+                "acp_restore_transient_failure",
+                "Session restore failed due to a temporary network or runtime error",
+                Some("Check network or proxy connectivity and retry sending the message."),
+            ),
+            AgentSessionRestoreOutcome::FatalFailure => {
+                ("acp_restore_fatal_failure", "Session restore failed", None)
             }
-            AgentSessionRestoreOutcome::TransientFailure => "acp_restore_transient_failure",
-            AgentSessionRestoreOutcome::FatalFailure => "acp_restore_fatal_failure",
-            _ => "acp_restore_failed",
+            _ => (
+                "acp_restore_failed",
+                "ACP native session restore stopped",
+                None,
+            ),
         };
-        VibexError::new(error.category, code, "ACP native session restore stopped")
+        let mut mapped = VibexError::new(error.category, code, message)
             .with_diagnostic("restoreOutcome", format!("{outcome:?}"))
+            .with_diagnostic("causeCode", error.code.clone());
+        mapped = preserve_acp_error_diagnostics(mapped, &error);
+        if mapped.recovery_hint.is_none()
+            && let Some(hint) = default_hint
+        {
+            mapped = mapped.with_recovery_hint(hint);
+        }
+        mapped
     }
 
     async fn restore_existing_session_for_attachment(
@@ -15648,58 +15708,82 @@ impl AcpRuntimeClient {
             if !evidence.supported_for(&process.compatibility_identity, generation) {
                 continue;
             }
-            let opened = match method {
-                AgentSessionRestoreMethod::Resume => {
-                    self.resume_existing_session_for_attachment(
-                        process,
-                        &source_key.native_session_id,
-                    )
-                    .await
-                }
-                AgentSessionRestoreMethod::Load => {
-                    self.load_existing_session_for_attachment(
-                        process,
-                        &source_key.native_session_id,
-                    )
-                    .await
-                }
-                AgentSessionRestoreMethod::New => unreachable!("fresh is outside restore closure"),
-            };
-            match opened {
-                Ok(opened) => {
-                    if let Ok(mut keys) = self.restore_compatibility_keys.lock() {
-                        keys.insert(identity.binding_id.clone(), target_key.clone());
+            let mut retry_index = 0usize;
+            loop {
+                let opened = match method {
+                    AgentSessionRestoreMethod::Resume => {
+                        self.resume_existing_session_for_attachment(
+                            process,
+                            &source_key.native_session_id,
+                        )
+                        .await
                     }
-                    let mut result =
-                        result_for_success(compatibility.clone(), method, evidence, generation);
-                    attempts.extend(result.attempts.clone());
-                    result.attempts = attempts;
-                    self.record_restore_result(&binding.session_id, result);
-                    return Ok(opened);
-                }
-                Err(error) => {
-                    let outcome = classify_restore_error(&error);
-                    let failure = result_for_failure(
-                        compatibility.clone(),
-                        method,
-                        Some(evidence.encoding),
-                        Some(evidence.source),
-                        &error,
-                        generation,
-                    );
-                    attempts.extend(failure.attempts.clone());
-                    last_outcome = outcome;
-                    if matches!(
-                        outcome,
-                        AgentSessionRestoreOutcome::NotFound
-                            | AgentSessionRestoreOutcome::Unsupported
-                    ) {
-                        continue;
+                    AgentSessionRestoreMethod::Load => {
+                        self.load_existing_session_for_attachment(
+                            process,
+                            &source_key.native_session_id,
+                        )
+                        .await
                     }
-                    let mut result = failure;
-                    result.attempts = attempts;
-                    self.record_restore_result(&binding.session_id, result);
-                    return Err(Self::restore_stopped_error(error, outcome));
+                    AgentSessionRestoreMethod::New => {
+                        unreachable!("fresh is outside restore closure")
+                    }
+                };
+                match opened {
+                    Ok(opened) => {
+                        if let Ok(mut keys) = self.restore_compatibility_keys.lock() {
+                            keys.insert(identity.binding_id.clone(), target_key.clone());
+                        }
+                        let mut result =
+                            result_for_success(compatibility.clone(), method, evidence, generation);
+                        attempts.extend(result.attempts.clone());
+                        result.attempts = attempts;
+                        self.record_restore_result(&binding.session_id, result);
+                        return Ok(opened);
+                    }
+                    Err(error) => {
+                        let outcome = classify_restore_error(&error);
+                        let failure = result_for_failure(
+                            compatibility.clone(),
+                            method,
+                            Some(evidence.encoding),
+                            Some(evidence.source),
+                            &error,
+                            generation,
+                        );
+                        attempts.extend(failure.attempts.clone());
+                        last_outcome = outcome;
+                        if matches!(
+                            outcome,
+                            AgentSessionRestoreOutcome::NotFound
+                                | AgentSessionRestoreOutcome::Unsupported
+                        ) {
+                            break;
+                        }
+                        if is_retryable_restore_transient_error(&error)
+                            && retry_index < ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES
+                        {
+                            let backoff = ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS[retry_index];
+                            retry_index += 1;
+                            tracing::warn!(
+                                target: "vibex_agent_acp",
+                                session_id = %binding.session_id,
+                                agent_id = %process.agent_id,
+                                method = ?method,
+                                retry = retry_index,
+                                max_retries = ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES,
+                                backoff_ms = backoff.as_millis() as u64,
+                                error_code = %error.code,
+                                "Retrying ACP session restore after transient RPC failure"
+                            );
+                            tokio::time::sleep(backoff).await;
+                            continue;
+                        }
+                        let mut result = failure;
+                        result.attempts = attempts;
+                        self.record_restore_result(&binding.session_id, result);
+                        return Err(Self::restore_stopped_error(error, outcome));
+                    }
                 }
             }
         }
@@ -28361,6 +28445,7 @@ def send_stream_error(session_id, small, message):
 
 session_counter = 0
 fork_counter = 0
+restore_attempt_counter = 0
 pending_prompt_id = None
 # Prompt id parked by the `empty_end_turn_after_cancel` mode and released by
 # the next `session/cancel` notification.
@@ -28998,6 +29083,7 @@ for line in sys.stdin:
         })
     elif method == "session/resume":
         restore_mode = control_value("restore_mode", restore_mode)
+        restore_attempt_counter += 1
         session_id = msg.get("params", {}).get("sessionId", "mock-import-session")
         if restore_mode == "timeout":
             time.sleep(0.25)
@@ -29011,6 +29097,18 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32003, "message": "authentication required"}})
         elif restore_mode == "provider_failure":
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "provider failed"}})
+        elif restore_mode == "transient_ssl_once" and restore_attempt_counter == 1:
+            sys.stderr.write("I0417 11:41:04.000000 auth_store.go:199] Using file-based secret storage\n")
+            sys.stderr.flush()
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error: Network connection failed to CCPA API: EOF occurred in violation of protocol (_ssl.c:1105)"}})
+        elif restore_mode == "transient_oauth_ssl_once" and restore_attempt_counter == 1:
+            sys.stderr.write("I0417 11:41:33.000000 auth_store.go:199] Using file-based secret storage\n")
+            sys.stderr.flush()
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error: HTTPSConnectionPool(host='oauth2.googleapis.com', port=443): Max retries exceeded with url: /token (Caused by SSLError(SSLEOFError(8, 'EOF occurred in violation of protocol (_ssl.c:1105)')))"}})
+        elif restore_mode == "transient_ssl_always":
+            sys.stderr.write("I0417 11:41:04.000000 auth_store.go:199] Using file-based secret storage\n")
+            sys.stderr.flush()
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error: Network connection failed to CCPA API: EOF occurred in violation of protocol (_ssl.c:1105)"}})
         elif restore_mode == "invalid":
             send({"jsonrpc": "2.0", "id": mid, "result": []})
         elif restore_mode == "native_mismatch":
@@ -38071,6 +38169,127 @@ for line in sys.stdin:
             );
             fixture.cleanup();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_retries_transient_ssl_and_oauth_network_errors_and_recovers() {
+        for (label, mode) in [
+            ("restore-transient-ssl-once", "transient_ssl_once"),
+            (
+                "restore-transient-oauth-ssl-once",
+                "transient_oauth_ssl_once",
+            ),
+        ] {
+            let Some(fixture) = MockAcpFixture::create(label) else {
+                return;
+            };
+            fixture.set_restore_mode(mode, true);
+            let client = fixture.client();
+            let session_id = VibexSessionId::new();
+            let binding =
+                test_restore_binding(&session_id, &fixture.profile_id, "mock-import-session");
+            let turn = prepare_and_send_turn(
+                &client,
+                AcpSendTurnRequest {
+                    session_id: session_id.clone(),
+                    message_submission_id: None,
+                    required_runtime: None,
+                    text: "continue after transient ssl eof".to_string(),
+                    attachments: Vec::new(),
+                    workspace_root: fixture.workspace.display().to_string(),
+                    binding: binding.clone(),
+                    runtime_resources: ProviderRuntimeResources::default(),
+                    execution_identity: None,
+                    event_sender: None,
+                    usage_execution_context: None,
+                    usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                    usage_event_sender: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(turn.completed);
+            let log = fixture.request_log();
+            assert_eq!(logged_request_count(&log, "session/resume"), 2);
+            assert_eq!(logged_request_count(&log, "session/load"), 0);
+            assert_eq!(logged_request_count(&log, "session/new"), 0);
+            assert_eq!(logged_request_count(&log, "session/prompt"), 1);
+            let restore_result = client.last_restore_result(&session_id).unwrap();
+            assert_eq!(restore_result.outcome, AgentSessionRestoreOutcome::Resumed);
+            assert_eq!(restore_result.attempts.len(), 2);
+            assert_eq!(
+                restore_result.attempts[0].outcome,
+                AgentSessionRestoreOutcome::TransientFailure
+            );
+            assert_eq!(
+                restore_result.attempts[1].outcome,
+                AgentSessionRestoreOutcome::Resumed
+            );
+            client.close_session(&binding).await.unwrap();
+            fixture.cleanup();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restore_persistent_transient_ssl_error_preserves_diagnostics_after_retries() {
+        let Some(fixture) = MockAcpFixture::create("restore-transient-ssl-always") else {
+            return;
+        };
+        fixture.set_restore_mode("transient_ssl_always", true);
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let binding = test_restore_binding(&session_id, &fixture.profile_id, "mock-import-session");
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "persistent ssl failure".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding,
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "acp_restore_transient_failure");
+        assert!(error.recovery_hint.is_some());
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|entry| entry.key == "causeCode" && entry.value == "acp_rpc_error")
+        );
+        assert!(error.diagnostics.iter().any(|entry| {
+            entry.key == "rpcMessage"
+                && entry
+                    .value
+                    .contains("Network connection failed to CCPA API")
+        }));
+        let restore_result = client.last_restore_result(&session_id).unwrap();
+        assert_eq!(
+            restore_result.outcome,
+            AgentSessionRestoreOutcome::TransientFailure
+        );
+        assert_eq!(
+            restore_result.attempts.len(),
+            1 + ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES
+        );
+        let log = fixture.request_log();
+        assert_eq!(
+            logged_request_count(&log, "session/resume"),
+            1 + ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES
+        );
+        assert_eq!(logged_request_count(&log, "session/new"), 0);
+        assert_eq!(logged_request_count(&log, "session/prompt"), 0);
+        fixture.cleanup();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

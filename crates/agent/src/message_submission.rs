@@ -1152,12 +1152,14 @@ impl MessageSubmissionCoordinator {
                     // AgentManager persists the user boundary before it calls the
                     // provider. With no new Timeline item, the request failed in
                     // admission/runtime validation and could not have reached ACP.
+                    let detail =
+                        bounded_pre_dispatch_error_detail(&error, PRE_DISPATCH_ERROR_DETAIL);
                     MessageSubmissionRepository::fail(
                         &conn,
                         &record.submission_id,
                         MessageSubmissionStatus::AboutToPrompt,
                         &safe_error_code(&error.code),
-                        Some(PRE_DISPATCH_ERROR_DETAIL),
+                        Some(&detail),
                     )?;
                     return Ok(());
                 }
@@ -1420,17 +1422,18 @@ impl MessageSubmissionCoordinator {
         };
         match record.status {
             MessageSubmissionStatus::AwaitingRuntime | MessageSubmissionStatus::ReadyToDispatch => {
-                let detail = if record.status == MessageSubmissionStatus::AwaitingRuntime {
+                let fallback = if record.status == MessageSubmissionStatus::AwaitingRuntime {
                     RUNTIME_PREPARATION_ERROR_DETAIL
                 } else {
                     PRE_DISPATCH_ERROR_DETAIL
                 };
+                let detail = bounded_pre_dispatch_error_detail(error, fallback);
                 let _ = MessageSubmissionRepository::fail(
                     &conn,
                     submission_id,
                     record.status,
                     &safe_error_code(&error.code),
-                    Some(detail),
+                    Some(&detail),
                 );
                 self.record_queue_wait(&record, RuntimeMetricResult::Failure);
             }
@@ -1604,6 +1607,42 @@ fn safe_error_detail(message: &str) -> String {
         })
         .take(512)
         .collect()
+}
+
+fn bounded_pre_dispatch_error_detail(error: &VibexError, fallback: &str) -> String {
+    let refusal = error
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.key == "agentRefusal")
+        .map(|diagnostic| diagnostic.value.trim())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            error
+                .diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.key == "rpcMessage")
+                .map(|diagnostic| diagnostic.value.trim())
+                .filter(|value| !value.is_empty())
+        });
+    let Some(refusal) = refusal else {
+        return fallback.to_string();
+    };
+    let config_key = error
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.key == "configKey")
+        .map(|diagnostic| diagnostic.value.trim())
+        .filter(|value| !value.is_empty());
+    let combined = match config_key {
+        Some(key) => format!("{key}: {refusal}"),
+        None => refusal.to_string(),
+    };
+    let sanitized = safe_error_detail(combined.trim());
+    if sanitized.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        sanitized
+    }
 }
 
 #[cfg(test)]
@@ -3209,6 +3248,58 @@ mod tests {
             MessageSubmissionStatus::AmbiguousPromptDispatch
         );
         assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 0);
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_drive_error_preserves_bounded_rpc_message_diagnostic() {
+        let db_path = temp_db_path("pre-dispatch-rpc-message");
+        let initial = selection("gpt-5");
+        let session_id = seed_session(&db_path, "pre-dispatch-rpc-message", initial.clone());
+        let (coordinator, _runtime, _dispatcher) =
+            harness(&db_path, &session_id, initial.clone(), false);
+        let submission_id = {
+            let mut conn = open_database(&db_path).unwrap();
+            let record = MessageSubmissionRepository::enqueue(
+                &mut conn,
+                MessageSubmissionId::new(),
+                &request(&session_id, "restore-transient-key", initial),
+            )
+            .unwrap();
+            MessageSubmissionRepository::advance_status(
+                &conn,
+                &record.submission_id,
+                MessageSubmissionStatus::AwaitingRuntime,
+                MessageSubmissionStatus::ReadyToDispatch,
+            )
+            .unwrap();
+            record.submission_id
+        };
+
+        coordinator.terminalize_drive_error(
+            &submission_id,
+            &VibexError::provider(
+                "acp_restore_transient_failure",
+                "Session restore failed due to a temporary network or runtime error",
+            )
+            .with_diagnostic(
+                "rpcMessage",
+                "Internal error: Network connection failed to CCPA API:\nEOF occurred in violation of protocol (_ssl.c:1105)",
+            ),
+        );
+
+        let record = coordinator.required_submission(&submission_id).unwrap();
+        assert_eq!(record.status, MessageSubmissionStatus::Failed);
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("acp_restore_transient_failure")
+        );
+        assert_eq!(
+            record.error_detail_redacted.as_deref(),
+            Some(
+                "Internal error: Network connection failed to CCPA API: EOF occurred in violation of protocol (_ssl.c:1105)"
+            )
+        );
         cleanup_db(db_path);
     }
 }

@@ -175,16 +175,119 @@ pub fn restore_methods(policy: RestorePolicy) -> Vec<AgentSessionRestoreMethod> 
     }
 }
 
-pub fn classify_restore_error(error: &VibexError) -> AgentSessionRestoreOutcome {
+fn restore_error_text(error: &VibexError) -> String {
     let code = error.code.to_ascii_lowercase();
     let diagnostics = error
         .diagnostics
         .iter()
+        .filter(|entry| {
+            !entry.key.eq_ignore_ascii_case("stderrsummary")
+                && !entry.key.eq_ignore_ascii_case("stderr_summary")
+        })
         .map(|entry| entry.value.to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(" ");
-    let text = format!("{code} {diagnostics}");
+    format!("{code} {diagnostics}")
+}
+
+fn is_transient_restore_text(text: &str) -> bool {
+    [
+        "timeout",
+        "timed out",
+        "transport",
+        "process_exited",
+        "network connection failed",
+        "socket operation failed",
+        "eof occurred in violation of protocol",
+        "ssleoferror",
+        "sslerror",
+        "tls handshake",
+        "ssl handshake",
+        "httpsconnectionpool",
+        "httpconnectionpool",
+        "max retries exceeded",
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "connection closed",
+        "remote disconnected",
+        "remotedisconnected",
+        "broken pipe",
+        "proxyerror",
+        "proxy error",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "nodename nor servname",
+        "getaddrinfo failed",
+        "could not resolve host",
+        "failed to resolve",
+        "dns resolution",
+        "dns lookup",
+        "temporarily unavailable",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "econnreset",
+        "econnrefused",
+        "etimedout",
+        "ehostunreach",
+        "enetunreach",
+        "epipe",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn is_explicit_auth_code(code: &str) -> bool {
+    matches!(
+        code,
+        "acp_auth_required"
+            | "acp_restore_authentication_required"
+            | "provider_authentication_required"
+            | "agent_authentication_required"
+            | "runtime_switch_authentication_required"
+            | "authentication_required"
+            | "auth_required"
+    )
+}
+
+fn is_auth_required_text(text: &str) -> bool {
+    [
+        "auth_required",
+        "authentication_required",
+        "authentication required",
+        "auth required",
+        "not authenticated",
+        "unauthenticated",
+        "not logged in",
+        "login required",
+        "please log in",
+        "please login",
+        "unauthorized",
+        "permission denied",
+        "permission_denied",
+        "access denied",
+        "access_denied",
+        "forbidden",
+        "invalid credentials",
+        "invalid_grant",
+        "token expired",
+        "token revoked",
+        "expired token",
+        "revoked token",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+pub fn classify_restore_error(error: &VibexError) -> AgentSessionRestoreOutcome {
+    let code = error.code.to_ascii_lowercase();
+    let text = restore_error_text(error);
     if text.contains("method_not_found")
+        || text.contains("method not found")
         || text.contains("unsupported")
         || matches!(error.category, vibex_core::ErrorCategory::Capability)
     {
@@ -196,20 +299,29 @@ pub fn classify_restore_error(error: &VibexError) -> AgentSessionRestoreOutcome 
         || text.contains("unknown session")
     {
         AgentSessionRestoreOutcome::NotFound
-    } else if text.contains("auth")
-        || text.contains("permission")
-        || matches!(error.category, vibex_core::ErrorCategory::Permission)
-    {
-        AgentSessionRestoreOutcome::AuthenticationRequired
-    } else if text.contains("timeout")
-        || text.contains("transport")
-        || text.contains("process_exited")
-        || matches!(error.category, vibex_core::ErrorCategory::Process)
+    } else if matches!(error.category, vibex_core::ErrorCategory::Process)
+        || is_transient_restore_text(&text)
     {
         AgentSessionRestoreOutcome::TransientFailure
+    } else if matches!(error.category, vibex_core::ErrorCategory::Permission)
+        || is_explicit_auth_code(&code)
+        || is_auth_required_text(&text)
+    {
+        AgentSessionRestoreOutcome::AuthenticationRequired
     } else {
         AgentSessionRestoreOutcome::FatalFailure
     }
+}
+
+/// Whether a failed `session/resume` or `session/load` attempt is a transient
+/// RPC failure on a still-live adapter process that is safe to retry in place.
+///
+/// Process-level failures (timeouts, unexpected exits, broken stdio transport)
+/// are excluded so callers do not stall behind dead or wedged child processes.
+pub fn is_retryable_restore_transient_error(error: &VibexError) -> bool {
+    error.code == "acp_rpc_error"
+        && !matches!(error.category, vibex_core::ErrorCategory::Process)
+        && classify_restore_error(error) == AgentSessionRestoreOutcome::TransientFailure
 }
 
 pub fn result_for_failure(
@@ -503,5 +615,89 @@ mod tests {
             classify_restore_error(&structured_missing),
             AgentSessionRestoreOutcome::NotFound
         );
+    }
+
+    #[test]
+    fn transient_network_and_oauth_ssl_errors_classify_as_transient_and_retryable() {
+        let ccpa_ssl_eof =
+            VibexError::provider("acp_rpc_error", "ACP agent returned a JSON-RPC error")
+                .with_diagnostic("method", "session/resume")
+                .with_diagnostic("rpcCode", "-32603")
+                .with_diagnostic(
+                    "rpcMessage",
+                    "Internal error: Network connection failed to CCPA API: EOF occurred in violation of protocol (_ssl.c:1105)",
+                )
+                .with_diagnostic(
+                    "stderrSummary",
+                    "I0417 11:41:04.000000 auth_store.go:199] Using file-based secret storage",
+                );
+        assert_eq!(
+            classify_restore_error(&ccpa_ssl_eof),
+            AgentSessionRestoreOutcome::TransientFailure
+        );
+        assert!(is_retryable_restore_transient_error(&ccpa_ssl_eof));
+
+        let oauth_ssl_eof =
+            VibexError::provider("acp_rpc_error", "ACP agent returned a JSON-RPC error")
+                .with_diagnostic("method", "session/resume")
+                .with_diagnostic("rpcCode", "-32603")
+                .with_diagnostic(
+                    "rpcMessage",
+                    "Internal error: HTTPSConnectionPool(host='oauth2.googleapis.com', port=443): Max retries exceeded with url: /token (Caused by SSLError(SSLEOFError(8, 'EOF occurred in violation of protocol (_ssl.c:1105)')))",
+                )
+                .with_diagnostic(
+                    "stderrSummary",
+                    "I0417 11:41:33.000000 auth_store.go:199] Using file-based secret storage",
+                );
+        assert_eq!(
+            classify_restore_error(&oauth_ssl_eof),
+            AgentSessionRestoreOutcome::TransientFailure
+        );
+        assert!(is_retryable_restore_transient_error(&oauth_ssl_eof));
+    }
+
+    #[test]
+    fn noisy_stderr_auth_mentions_do_not_misclassify_process_or_fatal_failures() {
+        let process_timeout = VibexError::process(
+            "acp_request_timeout",
+            "ACP agent did not answer the JSON-RPC request in time",
+        )
+        .with_diagnostic(
+            "stderrSummary",
+            "I0417 11:41:04.000000 auth_store.go:199] Using file-based secret storage",
+        );
+        assert_eq!(
+            classify_restore_error(&process_timeout),
+            AgentSessionRestoreOutcome::TransientFailure
+        );
+        assert!(!is_retryable_restore_transient_error(&process_timeout));
+
+        let generic_provider_error =
+            VibexError::provider("acp_rpc_error", "ACP agent returned a JSON-RPC error")
+                .with_diagnostic(
+                    "rpcMessage",
+                    "Internal error: unexpected database corruption",
+                )
+                .with_diagnostic(
+                    "stderrSummary",
+                    "I0417 11:41:04.000000 auth_store.go:199] Using file-based secret storage",
+                );
+        assert_eq!(
+            classify_restore_error(&generic_provider_error),
+            AgentSessionRestoreOutcome::FatalFailure
+        );
+        assert!(!is_retryable_restore_transient_error(
+            &generic_provider_error
+        ));
+
+        let real_auth =
+            VibexError::provider("acp_rpc_error", "ACP agent returned a JSON-RPC error")
+                .with_diagnostic("rpcCode", "-32003")
+                .with_diagnostic("rpcMessage", "permission denied");
+        assert_eq!(
+            classify_restore_error(&real_auth),
+            AgentSessionRestoreOutcome::AuthenticationRequired
+        );
+        assert!(!is_retryable_restore_transient_error(&real_auth));
     }
 }

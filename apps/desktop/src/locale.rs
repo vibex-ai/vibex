@@ -3334,6 +3334,22 @@ fn error_code_summary(locale: ResolvedLocale, code: &str) -> &'static str {
         )
     } else if code.ends_with("_path_missing") {
         ("The path no longer exists", "路径已不存在", "路徑已不存在")
+    } else if code == "acp_restore_transient_failure" {
+        (
+            "Session restore failed due to a temporary network or runtime error",
+            "由于临时网络或运行时错误，无法恢复会话",
+            "由於暫時性網路或執行期錯誤，無法復原工作階段",
+        )
+    } else if code == "acp_restore_authentication_required"
+        || code.contains("authentication_required")
+    {
+        (
+            "Agent authentication is required",
+            "需要先完成 Agent 身份验证",
+            "需要先完成 Agent 身分驗證",
+        )
+    } else if code == "acp_restore_fatal_failure" || code == "acp_restore_failed" {
+        ("Session restore failed", "恢复会话失败", "復原工作階段失敗")
     } else if code.contains("required") || code.contains("missing") {
         (
             "Required information is missing",
@@ -3837,6 +3853,27 @@ mod tests {
                 "provider_access_unavailable: The model provider rejected the request because account usage is unavailable",
             ),
             "provider_access_unavailable: 模型供應商拒絕了請求，因為帳戶用量無法使用"
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "acp_restore_transient_failure: Internal error: Network connection failed to CCPA API",
+            ),
+            "acp_restore_transient_failure: 由于临时网络或运行时错误，无法恢复会话"
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "acp_restore_authentication_required: permission denied",
+            ),
+            "acp_restore_authentication_required: 需要先完成 Agent 身份验证"
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "acp_restore_fatal_failure: unexpected provider failure",
+            ),
+            "acp_restore_fatal_failure: 恢复会话失败"
         );
     }
 

@@ -135,6 +135,30 @@ const RUNTIME_ERRORS: &[ErrorCopy] = &[
         zh_tw: "ACP 復原回應包含無效的原生工作階段 ID",
     },
     ErrorCopy {
+        code: "acp_restore_authentication_required",
+        en: "Agent authentication is required to restore this session",
+        zh_cn: "恢复此会话前需要先完成 Agent 身份验证",
+        zh_tw: "復原此工作階段前需要先完成 Agent 身分驗證",
+    },
+    ErrorCopy {
+        code: "acp_restore_transient_failure",
+        en: "Session restore failed due to a temporary network or runtime error",
+        zh_cn: "由于临时网络或运行时错误，无法恢复会话",
+        zh_tw: "由於暫時性網路或執行期錯誤，無法復原工作階段",
+    },
+    ErrorCopy {
+        code: "acp_restore_fatal_failure",
+        en: "Session restore failed",
+        zh_cn: "恢复会话失败",
+        zh_tw: "復原工作階段失敗",
+    },
+    ErrorCopy {
+        code: "acp_restore_failed",
+        en: "ACP native session restore stopped",
+        zh_cn: "ACP 原生会话恢复已停止",
+        zh_tw: "ACP 原生工作階段復原已停止",
+    },
+    ErrorCopy {
         code: "codex_model_list_page_limit_exceeded",
         en: "Codex model capability probe exceeded the page limit",
         zh_cn: "Codex 模型能力探测超出了分页上限",
@@ -614,5 +638,41 @@ mod tests {
             Some("需要先完成 Agent 身分驗證")
         );
         assert_eq!(known_message(Locale::ZhCn, "not a runtime sentence"), None);
+    }
+
+    #[test]
+    fn acp_restore_runtime_sentences_translate_in_every_locale() {
+        assert_eq!(
+            timeline_error_message(
+                Locale::ZhCn,
+                "acp_restore_transient_failure",
+                "Session restore failed due to a temporary network or runtime error",
+            ),
+            "由于临时网络或运行时错误，无法恢复会话"
+        );
+        assert_eq!(
+            timeline_error_message(
+                Locale::ZhCn,
+                "acp_restore_authentication_required",
+                "Agent authentication is required to restore this session",
+            ),
+            "恢复此会话前需要先完成 Agent 身份验证"
+        );
+        assert_eq!(
+            timeline_error_message(
+                Locale::ZhCn,
+                "acp_restore_fatal_failure",
+                "Session restore failed",
+            ),
+            "恢复会话失败"
+        );
+        assert_eq!(
+            timeline_error_message(
+                Locale::ZhTw,
+                "acp_restore_failed",
+                "ACP native session restore stopped",
+            ),
+            "ACP 原生工作階段復原已停止"
+        );
     }
 }
