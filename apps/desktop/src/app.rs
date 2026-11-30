@@ -21908,6 +21908,7 @@ impl VibexWorkbench {
         }
         self.computer_panel_open_mode = None;
         self.sessions.clear();
+        self.delegated_sessions.clear();
         self.workspaces.clear();
         self.sessions_loaded = false;
         self.selected_session_id = None;
@@ -24732,6 +24733,17 @@ impl VibexWorkbench {
                                     .collect()
                             };
                             this.workspaces = workspaces;
+                            let active_workspace_ids = this
+                                .workspaces
+                                .iter()
+                                .map(|(_, workspace)| workspace.id.as_str().to_string())
+                                .collect::<BTreeSet<_>>();
+                            this.code_workbench.update(cx, |workbench, cx| {
+                                workbench.detach_workspace_if(
+                                    |id| !active_workspace_ids.contains(id),
+                                    cx,
+                                );
+                            });
                             let auto_continue_sessions = this
                                 .sessions
                                 .iter()
@@ -51017,6 +51029,10 @@ impl VibexWorkbench {
         if self.ui_state.workbench.selected_workspace_id.as_deref() == Some(workspace.id.as_str()) {
             self.ui_state.workbench.selected_workspace_id = None;
         }
+        let removed_workspace_id = workspace.id.as_str();
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.detach_workspace_if(|id| id == removed_workspace_id, cx);
+        });
         self.queue_ui_state();
         self.reconcile_sidebar_state();
         self.publish_sidebar_invalidation();
@@ -51131,7 +51147,16 @@ impl VibexWorkbench {
         // transaction that schedules the authoritative deletion, so the row
         // disappears immediately instead of waiting for the database commit
         // plus the overview reload.
-        self.optimistically_remove_project(project_id.as_str());
+        let removed_workspace_ids = self.optimistically_remove_project(project_id.as_str());
+        if !removed_workspace_ids.is_empty() {
+            let removed_ids = removed_workspace_ids
+                .iter()
+                .map(|id| id.as_str().to_string())
+                .collect::<BTreeSet<_>>();
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.detach_workspace_if(|id| removed_ids.contains(id), cx);
+            });
+        }
         let generation = self.session_generation;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -51184,7 +51209,7 @@ impl VibexWorkbench {
         .detach();
     }
 
-    fn optimistically_remove_project(&mut self, project_id: &str) {
+    fn optimistically_remove_project(&mut self, project_id: &str) -> Vec<vibex_core::WorkspaceId> {
         self.agent_overview_generation = self.agent_overview_generation.wrapping_add(1);
         self.optimistically_removed_project_ids
             .insert(project_id.to_string());
@@ -51258,6 +51283,7 @@ impl VibexWorkbench {
         self.reconcile_sidebar_state();
         self.queue_agent_ui_state();
         self.publish_sidebar_invalidation();
+        workspace_ids
     }
 
     fn finish_optimistic_session_deletion(

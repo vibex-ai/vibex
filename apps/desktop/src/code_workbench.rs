@@ -3296,6 +3296,7 @@ impl CodeWorkbench {
         }
         self.preview_layout_generation = self.preview_layout_generation.wrapping_add(1);
         self.reset_preview_surface_state();
+        self.clear_pending_feedback();
         let commit = self.apply_panel_presentation(panel);
         if let Some(hash) = commit {
             self.load_commit_detail(hash, cx);
@@ -3540,15 +3541,81 @@ impl CodeWorkbench {
         }
     }
 
-    pub(crate) fn clear_backend(&mut self, cx: &mut Context<Self>) {
-        // Park the outgoing scope's layout before tearing down the workspace so
-        // switching back to a parked runtime recovers its tabs, while detaching
-        // `self.workspace` cleanly so an unbooted local runtime can restore its
-        // persisted UI state and a new authority never queries a foreign
-        // workspace id.
-        self.park_state_layout();
+    fn clear_pending_feedback(&mut self) {
+        self.pending_error = None;
+        self.pending_note = None;
+        self.pending_warning = None;
+    }
+
+    /// Detaches the active workspace while preserving the installed backend and
+    /// transports (used when a workspace or project is deleted on the current
+    /// authority).
+    pub(crate) fn detach_workspace(&mut self, cx: &mut Context<Self>) {
+        self.detach_workspace_inner(false, cx);
+        self.retire_browser_surfaces(cx);
+        self.active_browser_surface_ids.clear();
+        self.browser_restores.clear();
+        self.local_previews.clear();
+        cx.notify();
+    }
+
+    /// Detaches the active workspace, pending switch, or parked layout for any
+    /// workspace id matching `should_detach`.
+    pub(crate) fn detach_workspace_if(
+        &mut self,
+        mut should_detach: impl FnMut(&str) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.parked_states.retain(|_, parked| {
+            !parked
+                .workspace_id
+                .as_deref()
+                .is_some_and(&mut should_detach)
+        });
+        if self
+            .restored_workspace_id
+            .as_deref()
+            .is_some_and(&mut should_detach)
+        {
+            self.restored_workspace_id = None;
+        }
+        if self
+            .pending_workspace
+            .as_ref()
+            .is_some_and(|pending| should_detach(pending.id.as_str()))
+        {
+            self.pending_workspace = None;
+        }
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| should_detach(workspace.id.as_str()))
+        {
+            self.detach_workspace(cx);
+            return true;
+        }
+        false
+    }
+
+    fn detach_workspace_inner(&mut self, park_layout: bool, cx: &mut Context<Self>) {
+        if park_layout {
+            self.park_state_layout();
+        } else {
+            if let Some(workspace_id) = self
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.id.as_str().to_string())
+            {
+                self.parked_states.retain(|_, parked| {
+                    parked.workspace_id.as_deref() != Some(workspace_id.as_str())
+                });
+            }
+            self.state_owner = None;
+            self.preview = PreviewState::default();
+        }
         self.reset_panel_presentation();
         self.reset_preview_surface_state();
+        self.clear_pending_feedback();
         self.preview_layout_generation = self.preview_layout_generation.wrapping_add(1);
         self.set_preview_panel_fullscreen(false, cx);
         self.workspace_generation = self.workspace_generation.wrapping_add(1).max(1);
@@ -3556,13 +3623,10 @@ impl CodeWorkbench {
         self.pending_workspace = None;
         self.restored_workspace_id = None;
         self.restore_hydration_scheduled = false;
-        self.backend = None;
-        self.terminal_transport = None;
         self.terminals.clear();
         self.reconcile_terminal_selection();
         self.terminal_surfaces.clear();
         self.active_terminal_surface_ids.clear();
-        self.set_browser_transport(None, cx);
         self.local_workspace_root = None;
         self.editors = EditorBufferRegistry::default();
         self.editor_bindings.clear();
@@ -3615,6 +3679,18 @@ impl CodeWorkbench {
         self.commit_body_expanded.clear();
         self.preview_tab_drop_target = None;
         self.preview_pane_drop_target = None;
+    }
+
+    pub(crate) fn clear_backend(&mut self, cx: &mut Context<Self>) {
+        // Park the outgoing scope's layout before tearing down the workspace so
+        // switching back to a parked runtime recovers its tabs, while detaching
+        // `self.workspace` cleanly so an unbooted local runtime can restore its
+        // persisted UI state and a new authority never queries a foreign
+        // workspace id.
+        self.detach_workspace_inner(true, cx);
+        self.backend = None;
+        self.terminal_transport = None;
+        self.set_browser_transport(None, cx);
         cx.notify();
     }
 
@@ -3676,6 +3752,7 @@ impl CodeWorkbench {
             self.restore_hydration_scheduled = false;
         }
         self.reset_preview_surface_state();
+        self.clear_pending_feedback();
         self.restored_workspace_id = None;
         self.workspace_generation = self.workspace_generation.saturating_add(1).max(1);
         self.mutation_task = None;
@@ -3705,6 +3782,7 @@ impl CodeWorkbench {
         self.presentations.clear();
         self.markdown_edit_paths.clear();
         self.close_all_lifecycles();
+        self.pending_editor_refresh.clear();
         self.file_tasks.clear();
         // The watcher is keyed by the paths of the workspace that is leaving;
         // its registrations must go with the buffers they described.
@@ -3712,10 +3790,17 @@ impl CodeWorkbench {
         self.file_watch_task = None;
         self.file_watch_reads.clear();
         self.tree_tasks.clear();
+        self.tree_loading = false;
         self.tree_refreshing = false;
         self.tree_refresh_task = None;
         self.workspace_poll_task = None;
         self.git_status_poll_task = None;
+        self.status_loading = false;
+        self.status_task = None;
+        self.history_loading = false;
+        self.history_task = None;
+        self.branch_task = None;
+        self.terminal_list_task = None;
         self.lifecycle_task = None;
         self.lifecycle_action_task = None;
         self.lifecycle_snapshot = None;
@@ -4421,6 +4506,14 @@ impl CodeWorkbench {
                     .iter()
                     .any(|(path, result)| path.is_empty() && result.is_ok());
                 if !root_loaded {
+                    if let Some((_, Err(error))) = results.iter().find(|(path, _)| path.is_empty())
+                    {
+                        if Self::is_missing_workspace(error) {
+                            this.handle_missing_workspace(cx);
+                        } else if Self::is_missing_workspace_root(error) {
+                            this.mark_workspace_root_unavailable(cx);
+                        }
+                    }
                     return;
                 }
                 let mut entries = Vec::new();
@@ -4471,12 +4564,12 @@ impl CodeWorkbench {
         let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
-                this.tree_tasks.remove(&task_path);
                 if this.workspace.as_ref().map(|current| current.generation)
                     != Some(workspace.generation)
                 {
                     return;
                 }
+                this.tree_tasks.remove(&task_path);
                 if task_path.is_empty() {
                     this.tree_loading = false;
                 }
@@ -4493,6 +4586,10 @@ impl CodeWorkbench {
                     }
                     Ok(Err(error)) => {
                         this.file_tree.fail_load(ticket, &task_path, &error.code);
+                        if Self::is_missing_workspace(&error) {
+                            this.handle_missing_workspace(cx);
+                            return;
+                        }
                         if Self::is_missing_workspace_root(&error) {
                             this.mark_workspace_root_unavailable(cx);
                         } else {
@@ -4662,6 +4759,24 @@ impl CodeWorkbench {
         cx.notify();
     }
 
+    fn is_missing_workspace(error: &BackendError) -> bool {
+        error.code == "workspace_not_found"
+    }
+
+    /// Detaches the active workspace when the authority reports it no longer
+    /// exists so background reads stop polling a deleted or foreign workspace.
+    fn handle_missing_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.is_none() {
+            return;
+        }
+        tracing::debug!(
+            target: "vibex_desktop",
+            "Detaching workbench from missing workspace record"
+        );
+        self.detach_workspace(cx);
+        self.request_parent_lifecycle_refresh(cx);
+    }
+
     pub(crate) fn git_status(&self) -> Option<&GitStatusSummary> {
         self.git.status.as_ref()
     }
@@ -4692,6 +4807,7 @@ impl CodeWorkbench {
             return;
         };
         self.status_loading = true;
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
         let workspace_id = workspace.id.clone();
         let runner =
             gpui_tokio::Tokio::spawn(
@@ -4701,6 +4817,9 @@ impl CodeWorkbench {
         self.status_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
                 this.status_loading = false;
                 match outcome {
                     Ok(Ok(status)) => {
@@ -4714,6 +4833,11 @@ impl CodeWorkbench {
                                 this.load_history(false, cx);
                             }
                         }
+                    }
+                    Ok(Err(error)) if Self::is_missing_workspace(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.handle_missing_workspace(cx);
+                        return;
                     }
                     Ok(Err(error)) if Self::is_missing_workspace_root(&error) => {
                         // The folder is gone, not the repository state: show
@@ -4815,6 +4939,10 @@ impl CodeWorkbench {
                 let reload = std::mem::take(&mut this.lifecycle_reload_requested);
                 match outcome {
                     Ok(Ok(snapshot)) => this.apply_worktree_lifecycle_snapshot(snapshot),
+                    Ok(Err(error)) if Self::is_missing_workspace(&error) => {
+                        this.handle_missing_workspace(cx);
+                        return;
+                    }
                     Ok(Err(error)) if Self::is_missing_workspace_root(&error) => {
                         this.mark_workspace_root_unavailable(cx);
                     }
@@ -5578,6 +5706,7 @@ impl CodeWorkbench {
         let Some(ticket) = self.git.begin_query(GitQueryKind::History, key) else {
             return;
         };
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
         let request = GitHistoryRequest {
             workspace_id: workspace.id,
             limit: Some(60),
@@ -5594,10 +5723,18 @@ impl CodeWorkbench {
         self.history_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
                 this.history_loading = false;
                 match outcome {
                     Ok(Ok(history)) => {
                         this.git.apply_history(&ticket, history, append);
+                    }
+                    Ok(Err(error)) if Self::is_missing_workspace(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.handle_missing_workspace(cx);
+                        return;
                     }
                     Ok(Err(error)) if Self::is_missing_workspace_root(&error) => {
                         this.git.fail_query(&ticket, &error.code);
@@ -5638,6 +5775,7 @@ impl CodeWorkbench {
         let Some(ticket) = self.git.begin_query(GitQueryKind::Branches, "branches") else {
             return;
         };
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
         let workspace_id = workspace.id;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.git().git_branch_list(workspace_id).await
@@ -5645,6 +5783,9 @@ impl CodeWorkbench {
         self.branch_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
                 match outcome {
                     Ok(Ok(branches)) => {
                         if this.git.apply_branches(&ticket, branches)
@@ -5656,6 +5797,10 @@ impl CodeWorkbench {
                     }
                     Ok(Err(error)) => {
                         this.git.fail_query(&ticket, &error.code);
+                        if Self::is_missing_workspace(&error) {
+                            this.handle_missing_workspace(cx);
+                            return;
+                        }
                         if Self::is_missing_workspace_root(&error) {
                             this.mark_workspace_root_unavailable(cx);
                         } else if Self::is_missing_repository(&error) {
@@ -7638,12 +7783,12 @@ impl CodeWorkbench {
         let task = cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
-                this.file_tasks.remove(&task_path);
                 if workspace_generation.is_some_and(|generation| {
                     this.workspace.as_ref().map(|current| current.generation) != Some(generation)
                 }) {
                     return;
                 }
+                this.file_tasks.remove(&task_path);
                 match outcome {
                     Ok(Ok(file)) => {
                         if file.path != task_path {
@@ -9293,6 +9438,7 @@ impl CodeWorkbench {
         let Some(ticket) = self.git.begin_query(GitQueryKind::Diff, query_key) else {
             return;
         };
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
         let request = GitDiffRequest {
             workspace_id: workspace.id,
             path: key.path.clone(),
@@ -9304,6 +9450,9 @@ impl CodeWorkbench {
         let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
                 this.diff_tasks.remove(&task_key);
                 match outcome {
                     Ok(Ok(diff)) => {
@@ -9376,6 +9525,7 @@ impl CodeWorkbench {
         else {
             return;
         };
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
         let request = GitCommitDetailRequest {
             workspace_id: workspace.id,
             commit_hash: hash.clone(),
@@ -9390,6 +9540,9 @@ impl CodeWorkbench {
         let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
                 this.commit_detail_tasks.remove(&task_hash);
                 match outcome {
                     Ok(Ok(detail)) => {
@@ -26267,5 +26420,163 @@ mod tests {
             assert!(this.editor_show_whitespaces);
             assert_eq!(this.editor_autosave, EditorAutosaveMode::Manual);
         });
+    }
+
+    #[gpui::test]
+    fn switching_owner_or_clearing_backend_discards_stale_pending_hints(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+
+        workbench.update(cx, |this, cx| {
+            this.pending_error = Some("workspace_not_found: workspace was not found".to_string());
+            this.pending_note = Some("Saved src/main.rs".to_string());
+            this.pending_warning = Some("README.md was deleted on disk".to_string());
+            this.switch_state_owner(Some("session-b".to_string()), cx);
+        });
+        workbench.read_with(cx, |this, _| {
+            assert_eq!(this.pending_error, None);
+            assert_eq!(this.pending_note, None);
+            assert_eq!(this.pending_warning, None);
+        });
+
+        workbench.update(cx, |this, cx| {
+            this.pending_error = Some("workspace_not_found: workspace was not found".to_string());
+            this.pending_note = Some("Saved src/main.rs".to_string());
+            this.pending_warning = Some("README.md was deleted on disk".to_string());
+            this.clear_backend(cx);
+        });
+        workbench.read_with(cx, |this, _| {
+            assert_eq!(this.pending_error, None);
+            assert_eq!(this.pending_note, None);
+            assert_eq!(this.pending_warning, None);
+        });
+    }
+
+    #[gpui::test]
+    fn detach_workspace_if_detaches_deleted_workspace_and_clears_stale_errors(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let (original_workspace_id, initial_generation) = workbench.read_with(cx, |this, _| {
+            let workspace = this.workspace.as_ref().expect("fixture workspace");
+            (workspace.id.clone(), this.workspace_generation)
+        });
+
+        workbench.update(cx, |this, cx| {
+            this.pending_error = Some("workspace_not_found: workspace was not found".to_string());
+            this.parked_states.insert(
+                "session-removed".to_string(),
+                ParkedStateLayout {
+                    workspace_id: Some(original_workspace_id.as_str().to_string()),
+                    preview: PreviewState::default(),
+                    panel: PanelPresentationState::default(),
+                },
+            );
+            assert!(!this.detach_workspace_if(|id| id == "other-workspace", cx));
+            assert!(this.workspace.is_some());
+            assert!(this.detach_workspace_if(|id| id == original_workspace_id.as_str(), cx));
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert!(this.workspace.is_none());
+            assert!(this.pending_error.is_none());
+            assert!(this.workspace_generation > initial_generation);
+            assert!(this.workspace_poll_task.is_none());
+            assert!(this.git_status_poll_task.is_none());
+            assert!(!this.parked_states.contains_key("session-removed"));
+        });
+    }
+
+    #[gpui::test]
+    fn handle_missing_workspace_detaches_silently_without_queuing_toast(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+
+        workbench.update(cx, |this, cx| {
+            this.pending_error = Some("workspace_not_found: workspace was not found".to_string());
+            this.handle_missing_workspace(cx);
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert!(this.workspace.is_none());
+            assert_eq!(this.pending_error, None);
+            assert!(this.workspace_poll_task.is_none());
+            assert!(this.git_status_poll_task.is_none());
+        });
+    }
+
+    #[test]
+    fn background_workspace_loaders_fence_generations_and_handle_workspace_not_found() {
+        let source = include_str!("code_workbench.rs");
+
+        let (_, after_apply) = source
+            .split_once("    fn apply_workspace(")
+            .expect("apply_workspace should remain inspectable");
+        let apply_body = after_apply
+            .split_once("\n    fn ")
+            .map(|(body, _)| body)
+            .expect("apply_workspace body should end at the next method");
+        assert!(apply_body.contains("self.clear_pending_feedback();"));
+        assert!(apply_body.contains("self.status_task = None;"));
+        assert!(apply_body.contains("self.history_task = None;"));
+        assert!(apply_body.contains("self.branch_task = None;"));
+        assert!(apply_body.contains("self.terminal_list_task = None;"));
+
+        let (_, after_classifier) = source
+            .split_once("    fn is_missing_workspace(")
+            .expect("is_missing_workspace should remain inspectable");
+        let classifier = after_classifier
+            .split_once("\n    fn ")
+            .map(|(body, _)| body)
+            .expect("is_missing_workspace should end at the next method");
+        assert!(classifier.contains("\"workspace_not_found\""));
+
+        for loader in [
+            "    fn load_git_status(",
+            "    fn load_worktree_lifecycle(",
+            "    pub(crate) fn load_history(",
+            "    fn load_branches(",
+            "    fn load_diff(",
+            "    fn load_commit_detail(",
+        ] {
+            let (_, tail) = source
+                .split_once(loader)
+                .unwrap_or_else(|| panic!("{loader} should remain inspectable"));
+            let body = tail
+                .split_once("\n    fn ")
+                .or_else(|| tail.split_once("\n    pub(crate) fn "))
+                .map(|(body, _)| body)
+                .unwrap_or(tail);
+            assert!(
+                body.contains("WorkspaceGenerationFence::capture(&workspace)")
+                    && body.contains("workspace_fence.matches(this.workspace.as_ref())"),
+                "{loader} should fence completions against the active workspace generation"
+            );
+        }
+
+        for loader in [
+            "    fn refresh_file_tree(",
+            "    fn load_tree_path(",
+            "    fn load_git_status(",
+            "    fn load_worktree_lifecycle(",
+            "    pub(crate) fn load_history(",
+            "    fn load_branches(",
+        ] {
+            let (_, tail) = source
+                .split_once(loader)
+                .unwrap_or_else(|| panic!("{loader} should remain inspectable"));
+            let body = tail
+                .split_once("\n    fn ")
+                .or_else(|| tail.split_once("\n    pub(crate) fn "))
+                .map(|(body, _)| body)
+                .unwrap_or(tail);
+            assert!(
+                body.contains("Self::is_missing_workspace(")
+                    && body.contains("this.handle_missing_workspace(cx);"),
+                "{loader} should detach silently when the authority reports workspace_not_found"
+            );
+        }
     }
 }
