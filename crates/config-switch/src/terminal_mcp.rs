@@ -117,7 +117,9 @@ pub fn terminal_mcp_channel(agent_id: &str) -> TerminalMcpChannel {
         // cursor-agent reads only `~/.cursor/mcp.json` and the project's
         // `.cursor/mcp.json`; Gemini CLI's only tier outside its home and the
         // project is the system one, which it skips unless root owns the file
-        // and every parent directory; Grok's `GROK_CONFIG` overlay is confined to an
+        // and every parent directory; Antigravity CLI (`agy`) manages MCP
+        // servers through `agy mcp` in its own config and rejects `mcp`/`mcpServers`
+        // in `--settings`; Grok's `GROK_CONFIG` overlay is confined to an
         // allowlist that excludes MCP; Kimi Code reads only its home and
         // project `mcp.json`; Devin has no MCP file.
         _ => TerminalMcpChannel::Unavailable,

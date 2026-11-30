@@ -5100,6 +5100,7 @@ fn resolve_agent_cli_binary(
     let native_commands: &[&str] = match snapshot.id.as_str() {
         "claude" => &["claude"],
         "codex" => &["codex"],
+        "antigravity" => &["agy"],
         _ => &[],
     };
     native_commands
@@ -12049,10 +12050,24 @@ mod tests {
         let bin_dir = dir.path().join("bin");
         write_fake_executable(&bin_dir, "claude");
         write_fake_executable(&bin_dir, "codex");
+        write_fake_executable(&bin_dir, "agy");
         let _path_guard = EnvVarGuard::set("PATH", &bin_dir);
         let service = ProviderConfigService::new(dir.path().join("vibex.db"));
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: AgentId::parse("antigravity").unwrap(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+            })
+            .unwrap();
 
-        for agent_id in ["claude", "codex"] {
+        for agent_id in ["claude", "codex", "antigravity"] {
             let refreshed = service
                 .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
                     agent_id: AgentId::parse(agent_id).unwrap(),
@@ -12084,24 +12099,27 @@ mod tests {
         }
 
         write_fake_executable(&bin_dir, "codex-acp");
-        let refreshed = service
-            .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
-                agent_id: AgentId::parse("codex").unwrap(),
-                cwd_scope: None,
-            })
-            .unwrap();
-        assert_eq!(
-            refreshed.agent.install_status,
-            AgentInstallStatus::Installed
-        );
-        assert_eq!(refreshed.agent.runtime_status, AgentRuntimeStatus::Ready);
-        assert!(
-            refreshed
-                .agent
-                .diagnostics
-                .iter()
-                .any(|entry| entry.key == "runtimeBinaryPath")
-        );
+        write_fake_executable(&bin_dir, "agy_acp_server");
+        for agent_id in ["codex", "antigravity"] {
+            let refreshed = service
+                .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
+                    agent_id: AgentId::parse(agent_id).unwrap(),
+                    cwd_scope: None,
+                })
+                .unwrap();
+            assert_eq!(
+                refreshed.agent.install_status,
+                AgentInstallStatus::Installed
+            );
+            assert_eq!(refreshed.agent.runtime_status, AgentRuntimeStatus::Ready);
+            assert!(
+                refreshed
+                    .agent
+                    .diagnostics
+                    .iter()
+                    .any(|entry| entry.key == "runtimeBinaryPath")
+            );
+        }
     }
 
     #[test]

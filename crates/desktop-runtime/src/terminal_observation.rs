@@ -329,6 +329,51 @@ impl ScreenProfile {
                 ],
             },
             ScreenProfile {
+                agent: AgentId::parse("antigravity").expect("literal agent id"),
+                rules: vec![
+                    rule(
+                        ScreenReading::Exited,
+                        &[],
+                        &[
+                            "press ctrl+c again to exit",
+                            "press ctrl-c again to exit",
+                            "resume with -c",
+                        ],
+                        &[],
+                    ),
+                    rule(
+                        ScreenReading::Waiting,
+                        &["esc to cancel"],
+                        &["enter to confirm", "enter to select", "allow", "yes"],
+                        &[],
+                    ),
+                    rule(
+                        ScreenReading::Waiting,
+                        &[],
+                        &[
+                            "waiting for permission",
+                            "approval required",
+                            "permission required",
+                            "allow once",
+                            "allow always",
+                        ],
+                        &[],
+                    ),
+                    rule(
+                        ScreenReading::Idle,
+                        &[],
+                        &["? for shortcuts", "shift+tab to cycle"],
+                        &["esc to cancel", "esc to interrupt"],
+                    ),
+                    rule(
+                        ScreenReading::Working,
+                        &[],
+                        &["esc to cancel", "esc to interrupt", "esc to stop"],
+                        &["enter to"],
+                    ),
+                ],
+            },
+            ScreenProfile {
                 agent: AgentId::parse("pi").expect("literal agent id"),
                 rules: vec![
                     rule(
@@ -1112,6 +1157,12 @@ mod tests {
                 "^C^CDisconnected from this task. Any running work continues.\n\
                  To reconnect, run:\n  codex resume abc\nStop the current turn: run codex agents",
             ),
+            (
+                "antigravity",
+                "\npress ctrl+c again to exit\n\
+                 Resume with -c (or command below):\n\
+                 agy --conversation=89c3eb44-7530-4228-a4b7-250166672d5c",
+            ),
         ] {
             let mut watched = WatchedTerminal::new(
                 "session-1",
@@ -1195,6 +1246,11 @@ mod tests {
                 "ses_01JABCDEF",
             ),
             ("gemini", "gemini --resume 1c2d3e4f-5678", "1c2d3e4f-5678"),
+            (
+                "antigravity",
+                "Resume with -c (or command below):\nagy --conversation=89c3eb44-7530-4228-a4b7-250166672d5c",
+                "89c3eb44-7530-4228-a4b7-250166672d5c",
+            ),
             ("pi", "pi --session 01JABCDEF", "01JABCDEF"),
             ("grok", "grok --resume 0a1b2c3d-4e5f", "0a1b2c3d-4e5f"),
             (
@@ -1325,6 +1381,12 @@ mod tests {
                 "? for shortcuts",
                 "Esc to cancel",
                 "waiting for permission",
+            ),
+            (
+                "antigravity",
+                "> Auto mode (shift+tab to cycle)\n? for shortcuts",
+                "Generating...\nesc to cancel  shift+tab to cycle",
+                "Esc to cancel  Enter to confirm",
             ),
             (
                 "pi",

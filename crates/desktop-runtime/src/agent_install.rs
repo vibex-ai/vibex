@@ -358,6 +358,20 @@ impl AgentInstallService {
                 if !program.is_file() {
                     return None;
                 }
+                // Antigravity's managed ACP package ships `agy_acp_server`
+                // (a headless stdio ACP server), not the interactive `agy`
+                // CLI. Only launch the managed binary when it is `agy` itself;
+                // otherwise fall back to `agy` on `PATH`.
+                if agent_id.as_str() == "antigravity"
+                    && !program
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe")
+                        })
+                {
+                    return None;
+                }
                 if let Some(parent) = program.parent() {
                     path_entries.push(parent.to_string_lossy().into_owned());
                 }
@@ -7804,6 +7818,80 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
 
         let launch = service.native_cli_launch(&cursor).unwrap();
         assert_eq!(launch.program, binary.to_string_lossy());
+        assert!(launch.arguments.is_empty());
+    }
+
+    /// Antigravity's managed ACP archive ships `agy_acp_server`, which is a
+    /// stdio ACP server rather than the interactive `agy` CLI, so terminal mode
+    /// must fall back to `agy` on `PATH` unless the managed binary is `agy`.
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_antigravity_acp_server_falls_back_to_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("vibex.db");
+        let root = temp.path().join("managed-agents");
+        let service =
+            AgentInstallService::new(&db_path, &root, ProviderConfigService::new(&db_path))
+                .unwrap();
+        let install_root = root.join("agents/antigravity/1.5.2-fixture");
+        let server_binary = install_root.join("agy_acp_server.par");
+        fs::create_dir_all(server_binary.parent().unwrap()).unwrap();
+        fs::write(&server_binary, b"fixture").unwrap();
+        write_json_private(
+            &install_root.join("vibex-install.json"),
+            &InstallManifest {
+                registry_agent_id: "antigravity-acp".to_string(),
+                version: "1.5.2".to_string(),
+                fingerprint: "fixture".to_string(),
+                runtime_version: None,
+                runtime_dependencies: BTreeMap::new(),
+                distribution_kind: AgentManagedDistributionKind::Binary,
+                launch: ManifestLaunch::Binary {
+                    command: "agy_acp_server.par".to_string(),
+                    args: vec!["--uid=test".to_string()],
+                },
+            },
+        )
+        .unwrap();
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        record_managed_install(
+            &db_path,
+            &antigravity,
+            "antigravity-acp",
+            &install_root,
+            AgentCommandConfig {
+                command: server_binary.to_string_lossy().into_owned(),
+                args: vec!["--uid=test".to_string()],
+            },
+            AgentManagedDistributionKind::Binary,
+        );
+        assert!(
+            service.native_cli_launch(&antigravity).is_none(),
+            "the ACP server binary must never be launched in a terminal session"
+        );
+
+        let cli_binary = install_root.join("agy");
+        fs::write(&cli_binary, b"fixture").unwrap();
+        write_json_private(
+            &install_root.join("vibex-install.json"),
+            &InstallManifest {
+                registry_agent_id: "antigravity-acp".to_string(),
+                version: "1.5.17".to_string(),
+                fingerprint: "fixture".to_string(),
+                runtime_version: None,
+                runtime_dependencies: BTreeMap::new(),
+                distribution_kind: AgentManagedDistributionKind::Binary,
+                launch: ManifestLaunch::Binary {
+                    command: "agy".to_string(),
+                    args: vec!["acp".to_string()],
+                },
+            },
+        )
+        .unwrap();
+        let launch = service
+            .native_cli_launch(&antigravity)
+            .expect("a managed agy binary should launch directly");
+        assert_eq!(launch.program, cli_binary.to_string_lossy());
         assert!(launch.arguments.is_empty());
     }
 

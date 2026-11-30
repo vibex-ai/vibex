@@ -73,27 +73,29 @@ impl TerminalManagerSessionLauncher {
     /// same command. Resolution happens here, at every launch, and only when the
     /// Agent's managed installation currently contains a native entry point.
     fn prepare(&self, spec: &TerminalSessionLaunchSpec) -> (Vec<String>, Vec<(String, String)>) {
+        let mut normalized_argv = spec.argv.clone();
+        vibex_core::native_cli_normalize_arguments(&spec.agent_id, &mut normalized_argv);
         let Some(managed_clis) = self.managed_clis.as_ref() else {
-            return (spec.argv.clone(), spec.env.clone());
+            return (normalized_argv, spec.env.clone());
         };
         let Some(cli) = TerminalCli::for_agent(&spec.agent_id) else {
-            return (spec.argv.clone(), spec.env.clone());
+            return (normalized_argv, spec.env.clone());
         };
-        let Some(command) = spec.argv.first() else {
-            return (spec.argv.clone(), spec.env.clone());
+        let Some(command) = normalized_argv.first() else {
+            return (normalized_argv, spec.env.clone());
         };
         if command != cli.executable() {
             // A caller-supplied argv that does not start with the Agent's own
             // command is already explicit; do not reinterpret it.
-            return (spec.argv.clone(), spec.env.clone());
+            return (normalized_argv, spec.env.clone());
         }
         let Some(launch) = managed_clis.native_cli_launch(&spec.agent_id) else {
-            return (spec.argv.clone(), spec.env.clone());
+            return (normalized_argv, spec.env.clone());
         };
-        let mut argv = Vec::with_capacity(launch.arguments.len() + spec.argv.len());
+        let mut argv = Vec::with_capacity(launch.arguments.len() + normalized_argv.len());
         argv.push(launch.program);
         argv.extend(launch.arguments);
-        argv.extend(spec.argv.iter().skip(1).cloned());
+        argv.extend(normalized_argv.into_iter().skip(1));
         let mut env = spec.env.clone();
         if !launch.path_entries.is_empty() {
             let separator = if cfg!(windows) { ';' } else { ':' };
@@ -419,6 +421,48 @@ mod tests {
         assert_eq!(
             request.args,
             vec!["--resume".to_string(), "abc".to_string()]
+        );
+    }
+
+    #[test]
+    fn antigravity_launch_normalizes_conflicting_model_and_effort_flags() {
+        let launcher = TerminalManagerSessionLauncher {
+            manager: TerminalManager::new(),
+            observations: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::terminal_observation::TerminalObservations::new(),
+            )),
+            managed_clis: None,
+        };
+        let spec = TerminalSessionLaunchSpec {
+            agent_id: vibex_core::AgentId::parse("antigravity").unwrap(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: std::env::temp_dir().to_string_lossy().into_owned(),
+            argv: vec![
+                "agy".to_string(),
+                "--model".to_string(),
+                "gemini-4-neon-high".to_string(),
+                "--effort".to_string(),
+                "low".to_string(),
+                "-i".to_string(),
+                "hello".to_string(),
+            ],
+            env: Vec::new(),
+            title: "antigravity".to_string(),
+            rows: 24,
+            cols: 100,
+        };
+        let (argv, _) = launcher.prepare(&spec);
+        assert_eq!(
+            argv,
+            vec![
+                "agy".to_string(),
+                "--model".to_string(),
+                "gemini-4-neon".to_string(),
+                "--effort".to_string(),
+                "low".to_string(),
+                "-i".to_string(),
+                "hello".to_string(),
+            ]
         );
     }
 }

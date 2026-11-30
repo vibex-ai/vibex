@@ -34,6 +34,7 @@ pub enum TerminalCli {
     Codex,
     OpenCode,
     Gemini,
+    Antigravity,
     Pi,
     Grok,
     Cline,
@@ -52,6 +53,7 @@ impl TerminalCli {
         Self::Codex,
         Self::OpenCode,
         Self::Gemini,
+        Self::Antigravity,
         Self::Pi,
         Self::Grok,
         Self::Cline,
@@ -69,6 +71,7 @@ impl TerminalCli {
             "codex" => Some(Self::Codex),
             "opencode" => Some(Self::OpenCode),
             "gemini" => Some(Self::Gemini),
+            "antigravity" => Some(Self::Antigravity),
             "pi" => Some(Self::Pi),
             "grok" => Some(Self::Grok),
             "cline" => Some(Self::Cline),
@@ -88,6 +91,7 @@ impl TerminalCli {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
             Self::Pi => "pi",
             Self::Grok => "grok",
             Self::Cline => "cline",
@@ -103,16 +107,17 @@ impl TerminalCli {
     /// The executable to start, as it is named on `PATH`.
     ///
     /// Deliberately *not* the ACP adapter binary (`claude-agent-acp`,
-    /// `codex-acp`): the adapter speaks ACP on stdio and has no interface of its
-    /// own. The managed-install resolver may replace this with a path inside a
-    /// Vibex-managed installation; the name stays the same so a recorded argv
-    /// remains portable across installations.
+    /// `codex-acp`, `agy_acp_server`): the adapter speaks ACP on stdio and has
+    /// no interface of its own. The managed-install resolver may replace this
+    /// with a path inside a Vibex-managed installation; the name stays the same
+    /// so a recorded argv remains portable across installations.
     pub fn executable(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::Gemini => "gemini",
+            Self::Antigravity => "agy",
             Self::Pi => "pi",
             Self::Grok => "grok",
             Self::Cline => "cline",
@@ -153,9 +158,11 @@ impl TerminalCli {
             // OpenCode's positional is the project directory, so a positional
             // prompt would be read as "open this project" and silently dropped.
             Self::OpenCode => vec!["--prompt".to_string(), prompt.to_string()],
-            // Copilot's positional is a subcommand; `-i` is the documented
-            // "start interactive and run this prompt" entry point.
-            Self::Copilot => vec!["-i".to_string(), prompt.to_string()],
+            // Copilot's positional is a subcommand, and Antigravity rejects
+            // positional prompts outright; `-i` (`--prompt-interactive`) is
+            // their documented "start interactive and run this prompt" entry
+            // point.
+            Self::Copilot | Self::Antigravity => vec!["-i".to_string(), prompt.to_string()],
             // Devin separates paths from the prompt with `--`.
             Self::Devin => vec!["--".to_string(), prompt.to_string()],
             // Kimi's interactive session has no initial-prompt flag (`-p` is
@@ -176,7 +183,12 @@ impl TerminalCli {
         let Some(model_id) = model_id.filter(|model| !model.trim().is_empty()) else {
             return Vec::new();
         };
-        vec!["--model".to_string(), model_id.to_string()]
+        let normalized = if matches!(self, Self::Antigravity) {
+            normalize_antigravity_cli_model_id(model_id, false)
+        } else {
+            model_id.to_string()
+        };
+        vec!["--model".to_string(), normalized]
     }
 
     /// The arguments that make a native CLI start with the session's other
@@ -201,6 +213,15 @@ impl TerminalCli {
             // Claude's own ladder, and the only values its flag documents.
             Self::Claude if matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") => {
                 vec!["--effort".to_string(), effort.to_string()]
+            }
+            // Antigravity CLI validates `low|medium|high|xhigh|max`. Its ACP
+            // adapter spells extra high as `extra_high`, which is translated
+            // here so the page's selection reaches the CLI cleanly.
+            Self::Antigravity if matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") => {
+                vec!["--effort".to_string(), effort.to_string()]
+            }
+            Self::Antigravity if effort == "extra_high" => {
+                vec!["--effort".to_string(), "xhigh".to_string()]
             }
             // Codex takes the effort as configuration rather than a flag of
             // its own.
@@ -286,6 +307,20 @@ impl TerminalCli {
             // `manual` spelling is `default`, and it has no `max` effort.
             Self::Grok => permission_mode("--permission-mode", grok_permission_mode(mode)),
             Self::Gemini => permission_mode("--approval-mode", gemini_approval_mode(mode)),
+            // Antigravity CLI accepts `--mode accept-edits|auto|plan` plus
+            // `--dangerously-skip-permissions`. `accept-edits` works across
+            // every account tier (whereas `--mode auto` is account-gated and
+            // prints a warning when unavailable).
+            Self::Antigravity => match mode {
+                ConversationMode::Plan => vec!["--mode".to_string(), "plan".to_string()],
+                ConversationMode::Auto => {
+                    vec!["--mode".to_string(), "accept-edits".to_string()]
+                }
+                ConversationMode::Bypass | ConversationMode::Never => {
+                    vec!["--dangerously-skip-permissions".to_string()]
+                }
+                ConversationMode::Ask => Vec::new(),
+            },
             Self::Codebuddy => {
                 permission_mode("--permission-mode", codebuddy_permission_mode(mode))
             }
@@ -364,6 +399,7 @@ impl TerminalCli {
                 Self::Codex => vec!["resume".to_string(), id.to_string()],
                 Self::OpenCode => vec!["--session".to_string(), id.to_string()],
                 Self::Gemini => vec!["--resume".to_string(), id.to_string()],
+                Self::Antigravity => vec!["--resume".to_string(), id.to_string()],
                 Self::Pi => vec!["--session".to_string(), id.to_string()],
                 Self::Grok => vec!["--resume".to_string(), id.to_string()],
                 Self::Cline => vec!["--id".to_string(), id.to_string()],
@@ -383,6 +419,7 @@ impl TerminalCli {
             Self::OpenCode => vec!["--continue".to_string()],
             // Gemini resumes by index or `latest`, never by a bare flag.
             Self::Gemini => vec!["--resume".to_string(), "latest".to_string()],
+            Self::Antigravity => vec!["--continue".to_string()],
             Self::Pi => vec!["--continue".to_string()],
             Self::Grok => vec!["--continue".to_string()],
             Self::Copilot => vec!["--continue".to_string()],
@@ -408,6 +445,13 @@ impl TerminalCli {
             Self::Codex => &["codex resume ", "codex resume --last "],
             Self::OpenCode => &["opencode --session ", "opencode -s "],
             Self::Gemini => &["gemini --resume ", "gemini -r "],
+            Self::Antigravity => &[
+                "agy --conversation=",
+                "agy --conversation ",
+                "agy --resume=",
+                "agy --resume ",
+                "agy -r ",
+            ],
             Self::Pi => &["pi --session ", "pi --resume "],
             Self::Grok => &["grok --resume ", "grok -r "],
             Self::Cline => &["cline --id ", "cline --tui --id "],
@@ -536,6 +580,129 @@ pub fn native_cli_project_model_arguments(argv: &mut [String], projections: &[(S
                 index += 1;
             }
         }
+    }
+}
+
+const ANTIGRAVITY_CLI_EFFORT_SUFFIXES: &[&str] = &[
+    "-extra_high",
+    "-xhigh",
+    "-high",
+    "-medium",
+    "-low",
+    "-minimal",
+    "-max",
+];
+
+fn normalize_antigravity_cli_model_id(model_id: &str, strip_effort_suffix: bool) -> String {
+    let trimmed = model_id.trim();
+    if trimmed.contains('/') {
+        return trimmed.to_string();
+    }
+    if strip_effort_suffix {
+        for suffix in ANTIGRAVITY_CLI_EFFORT_SUFFIXES {
+            if let Some(base) = trimmed.strip_suffix(suffix)
+                && !base.is_empty()
+            {
+                return base.to_string();
+            }
+        }
+    }
+    if let Some(base) = trimmed.strip_suffix("-extra_high")
+        && !base.is_empty()
+    {
+        return format!("{base}-xhigh");
+    }
+    trimmed.to_string()
+}
+
+fn agy_flag_takes_separate_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--add-dir"
+            | "--agent"
+            | "--conversation"
+            | "-r"
+            | "--resume"
+            | "--effort"
+            | "-i"
+            | "--prompt-interactive"
+            | "--input-format"
+            | "--json-schema"
+            | "--log-file"
+            | "--mode"
+            | "--model"
+            | "--output-format"
+            | "-p"
+            | "--print"
+            | "--prompt"
+            | "--print-timeout"
+            | "--project"
+            | "--settings"
+    )
+}
+
+/// Normalizes an already-built terminal argv for CLI-specific flag interactions.
+///
+/// Antigravity's `agy` CLI rejects `--model <base>-<effort>` when `--effort` is
+/// passed with a different level (`--model gemini-4-neon-high conflicts with
+/// --effort=low`), and rejects the ACP adapter's `-extra_high` suffix spelling
+/// (`agy` uses `-xhigh`). Because `--model`, `--effort`, and provider model
+/// projections are assembled in separate passes, normalizing the final argv
+/// ensures no combination fails at startup.
+pub fn native_cli_normalize_arguments(agent_id: &AgentId, argv: &mut [String]) {
+    if TerminalCli::for_agent(agent_id) != Some(TerminalCli::Antigravity) || argv.len() < 2 {
+        return;
+    }
+
+    let mut has_effort = false;
+    let mut index = 1;
+    while index < argv.len() {
+        let arg = argv[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--effort" {
+            has_effort = true;
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--effort=") {
+            has_effort = true;
+            index += 1;
+            continue;
+        }
+        if agy_flag_takes_separate_value(arg) {
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+
+    let mut index = 1;
+    while index < argv.len() {
+        let arg = argv[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--model" {
+            if let Some(value) = argv.get(index + 1) {
+                let normalized = normalize_antigravity_cli_model_id(value, has_effort);
+                argv[index + 1] = normalized;
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--model=") {
+            let normalized = normalize_antigravity_cli_model_id(value, has_effort);
+            argv[index] = format!("--model={normalized}");
+            index += 1;
+            continue;
+        }
+        if agy_flag_takes_separate_value(arg) {
+            index += 2;
+            continue;
+        }
+        index += 1;
     }
 }
 
@@ -709,11 +876,16 @@ mod tests {
         // launch a stdio server into a terminal nobody can drive.
         assert_eq!(native_cli_executable(&agent("claude")), Some("claude"));
         assert_eq!(native_cli_executable(&agent("codex")), Some("codex"));
+        assert_eq!(native_cli_executable(&agent("antigravity")), Some("agy"));
         assert_ne!(
             native_cli_executable(&agent("claude")),
             Some("claude-agent-acp")
         );
         assert_ne!(native_cli_executable(&agent("codex")), Some("codex-acp"));
+        assert_ne!(
+            native_cli_executable(&agent("antigravity")),
+            Some("agy_acp_server")
+        );
     }
 
     #[test]
@@ -765,6 +937,10 @@ mod tests {
         assert_eq!(
             native_cli_model_arguments(&agent("cursor"), Some("sonnet-4-thinking")),
             vec!["--model".to_string(), "sonnet-4-thinking".to_string()]
+        );
+        assert_eq!(
+            native_cli_model_arguments(&agent("antigravity"), Some("gemini-4-neon-extra_high")),
+            vec!["--model".to_string(), "gemini-4-neon-xhigh".to_string()]
         );
     }
 
@@ -837,6 +1013,78 @@ mod tests {
         assert_eq!(no_projection[2], "claude-opus-4-6");
     }
 
+    /// Antigravity rejects `--model <base>-<effort>` when `--effort` is also
+    /// given, and rejects the ACP `-extra_high` suffix spelling.
+    #[test]
+    fn antigravity_argv_normalization_avoids_model_effort_conflicts() {
+        let agy = agent("antigravity");
+
+        let mut conflicting = vec![
+            "agy".to_string(),
+            "--model".to_string(),
+            "gemini-4-neon-high".to_string(),
+            "--effort".to_string(),
+            "low".to_string(),
+            "-i".to_string(),
+            "--model gemini-4-neon-high".to_string(),
+        ];
+        native_cli_normalize_arguments(&agy, &mut conflicting);
+        assert_eq!(
+            conflicting,
+            vec![
+                "agy".to_string(),
+                "--model".to_string(),
+                "gemini-4-neon".to_string(),
+                "--effort".to_string(),
+                "low".to_string(),
+                "-i".to_string(),
+                "--model gemini-4-neon-high".to_string(),
+            ]
+        );
+
+        let mut equals = vec![
+            "agy".to_string(),
+            "--model=claude-opus-5-5-high".to_string(),
+            "--effort=low".to_string(),
+        ];
+        native_cli_normalize_arguments(&agy, &mut equals);
+        assert_eq!(equals[1], "--model=claude-opus-5-5");
+
+        // Without `--effort`, a suffixed model id stays intact except that the
+        // ACP `-extra_high` spelling becomes `agy`'s `-xhigh`.
+        let mut no_effort = vec![
+            "agy".to_string(),
+            "--model".to_string(),
+            "gemini-4-neon-extra_high".to_string(),
+            "-i".to_string(),
+            "--effort".to_string(),
+        ];
+        native_cli_normalize_arguments(&agy, &mut no_effort);
+        assert_eq!(
+            no_effort[2], "gemini-4-neon-xhigh",
+            "a prompt after `-i` that looks like `--effort` must not strip the suffix"
+        );
+
+        let mut kept_high = vec![
+            "agy".to_string(),
+            "--model".to_string(),
+            "gemini-4-neon-high".to_string(),
+        ];
+        native_cli_normalize_arguments(&agy, &mut kept_high);
+        assert_eq!(kept_high[2], "gemini-4-neon-high");
+
+        // Custom/namespaced ids are forwarded verbatim.
+        let mut namespaced = vec![
+            "agy".to_string(),
+            "--model".to_string(),
+            "models/any/gemini-4-neon-high".to_string(),
+            "--effort".to_string(),
+            "low".to_string(),
+        ];
+        native_cli_normalize_arguments(&agy, &mut namespaced);
+        assert_eq!(namespaced[2], "models/any/gemini-4-neon-high");
+    }
+
     /// The Agent's own default stays its own: no flag, no guess.
     #[test]
     fn an_agent_default_passes_no_flag() {
@@ -869,6 +1117,11 @@ mod tests {
             "copilot only takes an initial interactive prompt through -i"
         );
         assert_eq!(
+            native_cli_prompt_arguments(&agent("antigravity"), "fix the test"),
+            vec!["-i".to_string(), "fix the test".to_string()],
+            "antigravity rejects positional prompts and requires -i"
+        );
+        assert_eq!(
             native_cli_prompt_arguments(&agent("devin"), "fix the test"),
             vec!["--".to_string(), "fix the test".to_string()]
         );
@@ -878,6 +1131,7 @@ mod tests {
         );
         assert!(!native_cli_accepts_initial_prompt(&agent("hermes")));
         assert!(native_cli_accepts_initial_prompt(&agent("cline")));
+        assert!(native_cli_accepts_initial_prompt(&agent("antigravity")));
     }
 
     /// The TUIs that need a mode flag to stay interactive get one on every
@@ -900,6 +1154,14 @@ mod tests {
     fn the_chosen_effort_becomes_a_flag() {
         assert_eq!(
             native_cli_option_arguments(&agent("claude"), Some("xhigh"), None),
+            vec!["--effort".to_string(), "xhigh".to_string()]
+        );
+        assert_eq!(
+            native_cli_option_arguments(&agent("antigravity"), Some("xhigh"), None),
+            vec!["--effort".to_string(), "xhigh".to_string()]
+        );
+        assert_eq!(
+            native_cli_option_arguments(&agent("antigravity"), Some("extra_high"), None),
             vec!["--effort".to_string(), "xhigh".to_string()]
         );
         assert_eq!(
@@ -947,6 +1209,19 @@ mod tests {
             vec!["--approval-mode".to_string(), "auto_edit".to_string()]
         );
         assert_eq!(
+            native_cli_option_arguments(&agent("antigravity"), None, Some("plan")),
+            vec!["--mode".to_string(), "plan".to_string()]
+        );
+        assert_eq!(
+            native_cli_option_arguments(&agent("antigravity"), None, Some("auto")),
+            vec!["--mode".to_string(), "accept-edits".to_string()]
+        );
+        assert_eq!(
+            native_cli_option_arguments(&agent("antigravity"), None, Some("bypass")),
+            vec!["--dangerously-skip-permissions".to_string()]
+        );
+        assert!(native_cli_option_arguments(&agent("antigravity"), None, Some("ask")).is_empty());
+        assert_eq!(
             native_cli_option_arguments(&agent("grok"), None, Some("bypass")),
             vec![
                 "--permission-mode".to_string(),
@@ -985,6 +1260,9 @@ mod tests {
                 .all(|argument| argument != "high")
         );
         assert!(native_cli_option_arguments(&agent("hermes"), Some("high"), None).is_empty());
+        assert!(
+            native_cli_option_arguments(&agent("antigravity"), Some("minimal"), None).is_empty()
+        );
     }
 
     /// The values each CLI validates are the ones it gets.
@@ -1027,6 +1305,7 @@ mod tests {
             ("codex", vec!["resume", "id-1"]),
             ("opencode", vec!["--session", "id-1"]),
             ("gemini", vec!["--resume", "id-1"]),
+            ("antigravity", vec!["--resume", "id-1"]),
             ("pi", vec!["--session", "id-1"]),
             ("grok", vec!["--resume", "id-1"]),
             ("cline", vec!["--id", "id-1"]),
@@ -1053,6 +1332,7 @@ mod tests {
             ("codex", vec!["resume", "--last"]),
             ("opencode", vec!["--continue"]),
             ("gemini", vec!["--resume", "latest"]),
+            ("antigravity", vec!["--continue"]),
             ("pi", vec!["--continue"]),
             ("grok", vec!["--continue"]),
             ("copilot", vec!["--continue"]),
