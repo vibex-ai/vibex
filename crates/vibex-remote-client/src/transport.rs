@@ -1734,15 +1734,39 @@ impl DirectWebSocketTransport {
                     })
                 }
             });
-            let results = futures_util::future::join_all(probes)
-                .await
-                .into_iter()
-                .filter_map(Result::ok)
-                .collect::<Vec<_>>();
+            let outcomes = futures_util::future::join_all(probes).await;
+            let mut results = Vec::new();
+            let mut explicit_error = None;
+            let mut last_error = None;
+            for outcome in outcomes {
+                match outcome {
+                    Ok(result) => results.push(result),
+                    Err(error) => {
+                        if matches!(
+                            error.code.as_str(),
+                            "remote_rate_limited"
+                                | "remote_device_revoked"
+                                | "remote_protocol_incompatible"
+                                | "remote_server_identity_mismatch"
+                        ) && explicit_error.is_none()
+                        {
+                            explicit_error = Some(error);
+                        } else {
+                            last_error = Some(error);
+                        }
+                    }
+                }
+            }
             if results.is_empty() {
+                if let Some(error) = explicit_error {
+                    return Err(error);
+                }
+                let detail = last_error
+                    .map(|error| format!(" ({}: {})", error.code, error.message))
+                    .unwrap_or_default();
                 return Err(BackendError::offline(
                     "remote_candidates_unreachable",
-                    "no Direct candidate passed the secure protocol probe",
+                    format!("no Direct candidate passed the secure protocol probe{detail}"),
                 ));
             }
             Ok(results)
@@ -5569,42 +5593,83 @@ impl AutoRemoteTransport {
             .lock()
             .map(|cursors| cursors.clone())
             .unwrap_or_default();
+        let mut last_direct_error: Option<BackendError> = None;
         if !self.config.direct_candidates.is_empty() {
             let probe = DirectWebSocketTransport::new(self.config.remote.clone())?;
-            if let Ok(candidate) = probe
+            match probe
                 .select_direct_candidate(self.config.direct_candidates.clone())
                 .await
             {
-                let mut config = self.config.remote.clone();
-                config.base_url = candidate.candidate.url;
-                config.pinned_tls_certificate_der = candidate.candidate.tls_certificate_der;
-                let transport = Shared::new(DirectWebSocketTransport::new(config)?)
-                    as Shared<dyn RemoteTransport>;
-                transport.seed_cursors(handoff_cursors.clone());
-                match transport.connect().await {
-                    Ok(info) => {
-                        return self
-                            .install_selected(ActiveRemoteRoute::Direct, transport, info)
-                            .await;
+                Ok(candidate) => {
+                    let mut config = self.config.remote.clone();
+                    config.base_url = candidate.candidate.url;
+                    config.pinned_tls_certificate_der = candidate.candidate.tls_certificate_der;
+                    let transport = Shared::new(DirectWebSocketTransport::new(config)?)
+                        as Shared<dyn RemoteTransport>;
+                    transport.seed_cursors(handoff_cursors.clone());
+                    match transport.connect().await {
+                        Ok(info) => {
+                            return self
+                                .install_selected(ActiveRemoteRoute::Direct, transport, info)
+                                .await;
+                        }
+                        Err(error)
+                            if matches!(
+                                error.code.as_str(),
+                                "remote_device_revoked" | "remote_protocol_incompatible"
+                            ) =>
+                        {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            last_direct_error = Some(error);
+                        }
                     }
-                    Err(error)
-                        if matches!(
-                            error.code.as_str(),
-                            "remote_device_revoked" | "remote_protocol_incompatible"
-                        ) =>
-                    {
-                        return Err(error);
-                    }
-                    Err(_) => {}
+                }
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "remote_device_revoked" | "remote_protocol_incompatible"
+                    ) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    last_direct_error = Some(error);
                 }
             }
         }
-        let relay = self.config.relay.clone().ok_or_else(|| {
-            BackendError::offline(
+        let Some(relay) = self.config.relay.clone() else {
+            if let Some(error) = last_direct_error {
+                if matches!(
+                    error.code.as_str(),
+                    "remote_rate_limited"
+                        | "remote_gateway_connection_limit"
+                        | "remote_device_revoked"
+                        | "remote_protocol_incompatible"
+                        | "remote_server_identity_mismatch"
+                        | "remote_client_identity_mismatch"
+                        | "remote_auth_invalid"
+                ) {
+                    return Err(error);
+                }
+                let detail = if error.code == "remote_candidates_unreachable" {
+                    format!(" ({})", error.message)
+                } else {
+                    format!(" ({}: {})", error.code, error.message)
+                };
+                return Err(BackendError::offline(
+                    "remote_candidates_unreachable",
+                    format!(
+                        "Direct candidates were unreachable and no self-hosted Relay was configured{detail}"
+                    ),
+                ));
+            }
+            return Err(BackendError::offline(
                 "remote_candidates_unreachable",
                 "Direct candidates were unreachable and no self-hosted Relay was configured",
-            )
-        })?;
+            ));
+        };
         let transport = Shared::new(RelayE2eeTransport::new(relay)?) as Shared<dyn RemoteTransport>;
         transport.seed_cursors(handoff_cursors);
         let info = transport.connect().await?;
@@ -6681,5 +6746,53 @@ mod tests {
         assert_eq!(expired, None);
 
         drive_outside_tokio(sleep_for(Duration::from_millis(10)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn auto_transport_surfaces_explicit_direct_errors_without_relay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "error": VibexError::new(
+                        vibex_core::ErrorCategory::Remote,
+                        "remote_rate_limited",
+                        "too many auth attempts",
+                    )
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut remote = test_config(&format!("http://{addr}"));
+        remote.allow_insecure_local_dev = true;
+        let transport = AutoRemoteTransport::new(AutoRemoteTransportConfig {
+            remote,
+            direct_candidates: vec![DirectCandidate {
+                url: format!("http://{addr}"),
+                label: "direct".to_string(),
+                priority: 0,
+                tls_certificate_der: None,
+            }],
+            relay: None,
+        })
+        .unwrap();
+
+        let err = transport.connect().await.unwrap_err();
+        let _ = server.await;
+        assert_eq!(err.code, "remote_rate_limited");
     }
 }

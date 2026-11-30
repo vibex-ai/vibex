@@ -104,7 +104,7 @@ struct StatusJson {
     running: bool,
     pid: Option<u32>,
     port: u16,
-    version: &'static str,
+    version: String,
     home: String,
     health: &'static str,
 }
@@ -144,12 +144,23 @@ impl fmt::Debug for PairingJson {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn run_async<F>(future: F) -> Result<(), Box<dyn Error>>
+where
+    F: std::future::Future<Output = Result<(), Box<dyn Error>>>,
+{
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(future)
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     // The delegation broker spawns this same executable once per session that
     // uses sub-agents, so the headless runtime serves delegation from the
-    // binary that already owns the agent manager.
+    // binary that already owns the agent manager. This dispatch must run
+    // before any Tokio runtime is created because the stdio MCP runners build
+    // their own single-threaded runtime with `block_on`.
     if arguments.len() == 1 && arguments[0] == "--agent-delegation-mcp" {
         if let Err(error) = vibex_agent::run_delegation_mcp_stdio() {
             eprintln!("Agent delegation MCP sidecar failed: {error}");
@@ -214,11 +225,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
         let config = headless_config()?;
         config_check(&config)?;
-        if let Err(message) = im_cli::run(&config, command).await {
-            eprintln!("error: {message}");
-            std::process::exit(2);
-        }
-        return Ok(());
+        return run_async(async move {
+            if let Err(message) = im_cli::run(&config, command).await {
+                eprintln!("error: {message}");
+                std::process::exit(2);
+            }
+            Ok(())
+        });
     }
     let command = Command::parse(arguments)?;
     match command {
@@ -246,8 +259,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 println!("warning=one-time code; it is not stored in plaintext");
             }
         }
-        Command::Serve { pairing } => serve(pairing).await?,
-        Command::Tui { local } => tui(local).await?,
+        Command::Serve { pairing } => run_async(serve(pairing))?,
+        Command::Tui { local } => run_async(tui(local))?,
         Command::Status { json } => status(json)?,
         Command::Stop => stop()?,
         Command::Revoke { device_id, reason } => revoke(&device_id, reason.as_deref())?,
@@ -695,6 +708,15 @@ fn status(json: bool) -> Result<(), VibexError> {
         starting_server_pid,
         &config,
     );
+    let reported_version = if state_alive {
+        state
+            .as_ref()
+            .map(|state| state.version.clone())
+            .filter(|version| !version.trim().is_empty())
+            .unwrap_or_else(|| VERSION.to_string())
+    } else {
+        VERSION.to_string()
+    };
 
     if json {
         let payload = StatusJson {
@@ -702,7 +724,7 @@ fn status(json: bool) -> Result<(), VibexError> {
             running,
             pid,
             port,
-            version: VERSION,
+            version: reported_version,
             home: config.home_dir.to_string_lossy().into_owned(),
             health,
         };
@@ -721,7 +743,7 @@ fn status(json: bool) -> Result<(), VibexError> {
             println!("pid={pid}");
         }
         println!("port={port}");
-        println!("version={VERSION}");
+        println!("version={reported_version}");
         println!("home={}", config.home_dir.display());
         println!("health={health}");
         println!(
@@ -1162,7 +1184,7 @@ mod tests {
             running: true,
             pid: Some(7),
             port: 8765,
-            version: VERSION,
+            version: VERSION.to_string(),
             home: "/tmp/vibex".to_string(),
             health: "ok",
         };

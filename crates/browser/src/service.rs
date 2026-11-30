@@ -973,22 +973,26 @@ impl BrowserService {
         self.inner.state.lock().await.granted_origins.clone()
     }
 
-    /// Returns the session for a key, creating it if needed.
-    pub async fn ensure_session(
+    /// Returns the session for a key, registering an in-memory record without
+    /// launching a browser process.
+    ///
+    /// MCP handshakes (`initialize`, `tools/list`) authenticate against the
+    /// session before any browser tool is invoked. Launching Chrome during
+    /// token resolution would both spawn a browser for sessions that never use
+    /// it and turn a missing or disabled browser (such as on a headless remote
+    /// host) into an HTTP 401 `Unauthorized` error. Actual browser actions
+    /// launch Chrome lazily via [`Self::create_tab`] / [`Self::ensure_process`].
+    pub async fn ensure_session_without_launch(
         &self,
         key: BrowserSessionKey,
         workspace_id: Option<WorkspaceId>,
-    ) -> BrowserResult<BrowserSessionId> {
-        {
-            let state = self.inner.state.lock().await;
-            if let Some(session) = state.sessions.values().find(|session| session.key == key) {
-                return Ok(session.session_id.clone());
-            }
-        }
-        self.ensure_process().await?;
+    ) -> BrowserSessionId {
         let now = unix_timestamp_ms();
-        let session_id = BrowserSessionId::new();
         let mut state = self.inner.state.lock().await;
+        if let Some(session) = state.sessions.values().find(|session| session.key == key) {
+            return session.session_id.clone();
+        }
+        let session_id = BrowserSessionId::new();
         state.sessions.insert(
             session_id.clone(),
             SessionRecord {
@@ -1007,7 +1011,18 @@ impl BrowserService {
             },
         );
         state.last_activity_ms = now;
-        Ok(session_id)
+        session_id
+    }
+
+    /// Returns the session for a key, creating it if needed and ensuring the
+    /// browser process is running.
+    pub async fn ensure_session(
+        &self,
+        key: BrowserSessionKey,
+        workspace_id: Option<WorkspaceId>,
+    ) -> BrowserResult<BrowserSessionId> {
+        self.ensure_process().await?;
+        Ok(self.ensure_session_without_launch(key, workspace_id).await)
     }
 
     /// Drops a session and every tab it owns.
@@ -4957,5 +4972,51 @@ mod tests {
         assert!(is_chrome_error_page("chrome-error://chromewebdata/"));
         assert!(!is_chrome_error_page("https://example.com/"));
         assert!(!is_chrome_error_page("chrome://version/"));
+    }
+
+    #[tokio::test]
+    async fn ensure_session_without_launch_works_when_browser_is_disabled() {
+        let home = tempfile::tempdir().expect("temp home");
+        let mut config = BrowserServiceConfig::new(home.path());
+        config.enabled = false;
+        let service = BrowserService::new(config);
+
+        let eager = service
+            .ensure_session(BrowserSessionKey::Anonymous, None)
+            .await
+            .expect_err("eager ensure_session should still fail when browser is disabled");
+        assert_eq!(eager.code, "browser_feature_disabled");
+
+        let session_id = service
+            .ensure_session_without_launch(BrowserSessionKey::Anonymous, None)
+            .await;
+        let same_session = service
+            .ensure_session_without_launch(BrowserSessionKey::Anonymous, None)
+            .await;
+        assert_eq!(session_id, same_session);
+
+        let ctx = BrowserToolContext {
+            session_id: session_id.clone(),
+            agent_session_id: None,
+            workspace_id: None,
+            authorized_roots: Vec::new(),
+            tier: BrowserToolTier::Fine,
+            approved_origins: vec!["https://example.com".to_string()],
+        };
+        let listed = service
+            .call_tool_checked(&ctx, "browser_list_tabs", &json!({}))
+            .await
+            .expect("listing tabs on an empty lazy session succeeds without launching Chrome");
+        assert!(!listed.is_error);
+
+        let nav_error = service
+            .call_tool_checked(
+                &ctx,
+                "browser_navigate",
+                &json!({ "url": "https://example.com" }),
+            )
+            .await
+            .expect_err("navigating triggers lazy launch and surfaces the real browser error");
+        assert_eq!(nav_error.code, "browser_feature_disabled");
     }
 }

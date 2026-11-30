@@ -4997,6 +4997,138 @@ fn composer_slim_runtime_control_width(
     0.0
 }
 
+/// Cached wrap measurement for the composer's density decision.
+///
+/// Kept per session view so a group's panes never share one probe, and rebuilt
+/// only when the draft, its inline tokens, the measuring width, or the font
+/// moves.
+struct ComposerDensityProbe {
+    draft: String,
+    /// `(range, label, is_agent)` for every inline token in `draft`.
+    tokens: Vec<(std::ops::Range<usize>, SharedString, bool)>,
+    input_width: f32,
+    font: gpui::Font,
+    font_size: f32,
+    wrapped_rows: usize,
+}
+
+/// Estimated rendered width of one inline composer token chip.
+///
+/// Matches the two chip renderers in the composer: stock [`InputToken`] wraps
+/// the label in `border_1()` (2px) + `px_1()` (0.5rem), and collaborator chips
+/// ([`render_composer_inline_token`]) prepend a 14px brand icon plus `gap_1()`
+/// (0.25rem). Clamped to `wrap_width`, matching `TextElement::measure_tokens`.
+fn composer_inline_token_width(
+    label: &str,
+    is_agent: bool,
+    wrap_width: Pixels,
+    font: &gpui::Font,
+    font_size: f32,
+    text_system: &gpui::WindowTextSystem,
+) -> Pixels {
+    let rem_size = (font_size / 0.875).max(1.0);
+    let chrome = 2.0
+        + 0.5 * rem_size
+        + if is_agent {
+            14.0 + 0.25 * rem_size
+        } else {
+            0.0
+        };
+    let layout = text_system.layout_line(
+        label,
+        px(font_size),
+        &[gpui::TextRun {
+            len: label.len(),
+            font: font.clone(),
+            color: gpui::black(),
+            ..Default::default()
+        }],
+        None,
+    );
+    (layout.width.ceil() + px(chrome))
+        .min(wrap_width)
+        .max(px(1.0))
+}
+
+/// Wraps a draft carrying inline tokens at `wrap_width` without reading the
+/// live textarea's layout cache.
+///
+/// Mirrors `gpui-base`'s `TextWrapper`: each logical line splits into
+/// `LineFragment::text` and `LineFragment::element` segments and counts wrap
+/// boundaries through GPUI's `LineWrapper`.
+fn composer_wrapped_rows_with_tokens(
+    draft: &str,
+    tokens: &[(std::ops::Range<usize>, SharedString, bool)],
+    wrap_width: Pixels,
+    font: &gpui::Font,
+    font_size: f32,
+    cx: &App,
+) -> usize {
+    let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
+    let mut metrics: Vec<(std::ops::Range<usize>, Pixels)> = tokens
+        .iter()
+        .map(|(range, label, is_agent)| {
+            (
+                range.clone(),
+                composer_inline_token_width(
+                    label.as_str(),
+                    *is_agent,
+                    wrap_width,
+                    font,
+                    font_size,
+                    &text_system,
+                ),
+            )
+        })
+        .collect();
+    metrics.sort_by_key(|(range, _)| range.start);
+
+    let mut line_wrapper = cx.text_system().line_wrapper(font.clone(), px(font_size));
+    let mut total_rows = 0usize;
+    let mut line_start = 0usize;
+    for raw_line in draft.split('\n') {
+        let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line_end = line_start + line_str.len();
+        let mut fragments = Vec::new();
+        let mut offset = 0usize;
+        let first = metrics.partition_point(|(range, _)| range.end <= line_start);
+        for (range, width) in &metrics[first..] {
+            if range.start >= line_end {
+                break;
+            }
+            if range.start < line_start || range.end > line_end {
+                continue;
+            }
+            let rel_start = range.start - line_start;
+            let rel_end = range.end - line_start;
+            if !line_str.is_char_boundary(rel_start)
+                || !line_str.is_char_boundary(rel_end)
+                || rel_start < offset
+            {
+                continue;
+            }
+            if offset < rel_start {
+                fragments.push(gpui::LineFragment::text(&line_str[offset..rel_start]));
+            }
+            fragments.push(gpui::LineFragment::element(*width, rel_end - rel_start));
+            offset = rel_end;
+        }
+        if offset < line_str.len() {
+            fragments.push(gpui::LineFragment::text(&line_str[offset..]));
+        }
+        let wraps = if fragments.is_empty() {
+            0
+        } else {
+            line_wrapper
+                .wrap_line(&fragments, wrap_width, gpui::IndentAdjustment::SameIndent)
+                .count()
+        };
+        total_rows += 1 + wraps;
+        line_start += raw_line.len() + 1;
+    }
+    total_rows.max(1)
+}
+
 /// How many rows the draft needs on the one-line bar's own input width.
 ///
 /// The density decision must not read the live input's wrapped rows: the two
@@ -5004,51 +5136,75 @@ fn composer_slim_runtime_control_width(
 /// beside the text, the full box moves them out of the row), so a draft near
 /// the wrap boundary reads two rows in one density and one in the other, and
 /// the composer oscillates between them on every frame. This probe wraps the
-/// draft through its own display map at the width the SLIM row gives the
-/// input — measured from the bar's own slot, or estimated from the pane for a
-/// composer that has not painted one — so the decision is a fixed point: a
-/// draft that fits the bar keeps the bar, and a draft that does not keeps the
-/// box, whose input is wider still.
+/// draft at the width the SLIM row gives the input — measured from the bar's
+/// own slot, or estimated from the pane for a composer that has not painted
+/// one — so the decision is a fixed point: a draft that fits the bar keeps the
+/// bar, and a draft that does not keeps the box, whose input is wider still.
 ///
-/// A draft carrying inline tokens (agent chips, attachment markers) falls
-/// back to the input's own count: the tokens' element widths live in the
-/// input's layout cache where a probe cannot measure them, and the live count
-/// errs toward the box rather than hiding a chip's row inside the bar. The
-/// probe map is rebuilt only when the draft, the width or the font moves, so
-/// a resting composer pays one comparison per frame.
+/// Inline tokens (`@file`, `@agent`) must follow the same rule: falling back
+/// to the live input's row count caused a token-bearing draft at the wrap
+/// boundary to read two rows in the slim bar, unwrap to one row in the full
+/// box, and bounce between densities on every frame. Instead, token chips are
+/// measured directly against the slim width with GPUI's `LineWrapper` and
+/// cached alongside plain-text results so a resting composer pays only a
+/// comparison per frame.
 fn composer_draft_wrapped_rows(
-    probe: &mut Option<(String, f32, gpui::Font, f32, DisplayMap)>,
+    probe: &mut Option<ComposerDensityProbe>,
     input: &Entity<TextareaState>,
     draft: &str,
     input_width: f32,
-    font: gpui::Font,
-    font_size: f32,
+    probe_font: (gpui::Font, f32),
+    agents: &[(String, String)],
     cx: &mut App,
 ) -> usize {
-    if !input.read(cx).tokens().is_empty() {
-        return composer_wrapped_rows(input.read(cx), draft);
+    let (font, font_size) = probe_font;
+    let token_spans = input.read(cx).tokens();
+    let reusable = probe.as_ref().is_some_and(|cached| {
+        cached.draft == draft
+            && (cached.input_width - input_width).abs() <= 0.5
+            && cached.font == font
+            && (cached.font_size - font_size).abs() <= 0.01
+            && cached.tokens.len() == token_spans.len()
+            && cached.tokens.iter().zip(token_spans.iter()).all(
+                |((range, label, is_agent), span)| {
+                    *range == span.range()
+                        && label == span.token().label()
+                        && *is_agent
+                            == composer_token_agent_identity(span.token(), agents).is_some()
+                },
+            )
+    });
+    if let Some(cached) = probe.as_ref().filter(|_| reusable) {
+        return cached.wrapped_rows;
     }
-    let reusable = probe
-        .as_ref()
-        .is_some_and(|(text, width, probe_font, size, _)| {
-            text == draft
-                && (*width - input_width).abs() <= 0.5
-                && *probe_font == font
-                && (*size - font_size).abs() <= 0.01
-        });
-    if !reusable {
-        let mut map = DisplayMap::new(
-            font.clone(),
-            px(font_size),
-            Some(px((input_width - COMPOSER_INPUT_TEXT_INSET).max(1.0))),
-        );
+
+    let tokens: Vec<(std::ops::Range<usize>, SharedString, bool)> = token_spans
+        .iter()
+        .map(|span| {
+            (
+                span.range(),
+                span.token().label().clone(),
+                composer_token_agent_identity(span.token(), agents).is_some(),
+            )
+        })
+        .collect();
+    let wrap_width = px((input_width - COMPOSER_INPUT_TEXT_INSET).max(1.0));
+    let wrapped_rows = if tokens.is_empty() {
+        let mut map = DisplayMap::new(font.clone(), px(font_size), Some(wrap_width));
         map.set_text(&Rope::from(draft), cx);
-        *probe = Some((draft.to_string(), input_width, font, font_size, map));
-    }
-    probe
-        .as_ref()
-        .map(|(_, _, _, _, map)| map.wrap_row_count().max(1))
-        .unwrap_or_else(|| draft.lines().count().max(1))
+        map.wrap_row_count().max(1)
+    } else {
+        composer_wrapped_rows_with_tokens(draft, &tokens, wrap_width, &font, font_size, cx)
+    };
+    *probe = Some(ComposerDensityProbe {
+        draft: draft.to_string(),
+        tokens,
+        input_width,
+        font,
+        font_size,
+        wrapped_rows,
+    });
+    wrapped_rows
 }
 
 /// The height the composer surface asks for, before the morph glides to it.
@@ -7329,10 +7485,10 @@ pub struct SessionView {
     /// borrow that moved to another session snaps the morph instead of
     /// gliding between two sessions' heights.
     composer_surface_session: Option<VibexSessionId>,
-    /// The density probe's wrapped draft (text, input width, font, size, map).
-    /// Kept per session view so a group's panes never share one probe, and
-    /// rebuilt only when the draft or its measuring width moves.
-    composer_density_probe: Option<(String, f32, gpui::Font, f32, DisplayMap)>,
+    /// The density probe's cached wrapped-row measurement. Kept per session
+    /// view so a group's panes never share one probe, and rebuilt only when the
+    /// draft, its inline tokens, the measuring width, or the font moves.
+    composer_density_probe: Option<ComposerDensityProbe>,
     composer_goal_editing: bool,
     composer_plan_expanded: Option<ComposerPlanIdentity>,
     dismissed_composer_plans: BTreeSet<ComposerPlanIdentity>,
@@ -9262,36 +9418,6 @@ fn user_message_edit_action_state(
     } else {
         UserMessageEditActionState::Disabled
     }
-}
-
-/// How many times the transcript's list has notified its workbench for a scroll.
-///
-/// `gpui::list` notifies the view holding it from inside its own wheel handler,
-/// and every shell view observing that workbench rebuilds with it — the
-/// composer, the sidebar, the rails. None of them reads what a scroll changes,
-/// and a composer rebuilt beside the transcript is what makes the transcript's
-/// list fail `scroll_only`: the layer asks whether the scroll was the only thing
-/// that happened, and a sibling rebuilt in the same frame answers no.
-///
-/// The count lives in the app's globals rather than on the workbench because a
-/// notify callback is handed the entity that is being updated and cannot read
-/// it. A view records the count it last rendered at and skips a notify that
-/// moved nothing else.
-#[derive(Default)]
-struct TranscriptScrollNotifies(u64);
-
-impl Global for TranscriptScrollNotifies {}
-
-fn note_transcript_scroll(cx: &mut App) {
-    let count = cx
-        .try_global::<TranscriptScrollNotifies>()
-        .map_or(0, |notifies| notifies.0);
-    cx.set_global(TranscriptScrollNotifies(count.wrapping_add(1)));
-}
-
-fn transcript_scroll_notifies(cx: &App) -> u64 {
-    cx.try_global::<TranscriptScrollNotifies>()
-        .map_or(0, |notifies| notifies.0)
 }
 
 /// How far the viewport's bottom is above the content's bottom.
@@ -11346,36 +11472,20 @@ impl Render for SessionTerminalView {
 /// workbench center uses this one.
 struct TimelineView {
     workbench: WeakEntity<VibexWorkbench>,
-    /// The transcript-scroll count this view last rendered at.
-    ///
-    /// A workbench notify that only moved the transcript's list is skipped: the
-    /// list repaints itself, and rebuilding the view around it is exactly what
-    /// keeps the list from being composited.
-    last_seen_scroll_notifies: u64,
     #[cfg(test)]
     render_count: Cell<usize>,
 }
 
 impl TimelineView {
     fn new(workbench: &Entity<VibexWorkbench>, cx: &mut Context<Self>) -> Self {
-        // The transcript's list notifies the view that painted it from inside
-        // its own wheel handler, which is this one. Rebuilding here is what
-        // stops the list from compositing: `scroll_only` asks whether the
-        // scroll was the only thing that happened, and a view rebuilt by the
-        // scroll itself answers no. The count of those notifies lets this
-        // subscription tell them apart from every other workbench change.
-        cx.observe(workbench, |view, _, cx| {
-            let notifies = transcript_scroll_notifies(cx);
-            if notifies != view.last_seen_scroll_notifies {
-                view.last_seen_scroll_notifies = notifies;
-                return;
-            }
-            cx.notify();
-        })
-        .detach();
+        // The transcript's list lives inside [`TimelineSurfaceView`], so wheel
+        // frames notify only that surface and never reach the workbench. Every
+        // workbench notify that arrives here is a genuine state update (scroll
+        // idle, scrollbar release, older-page load, session change) and must
+        // refresh this boundary instead of being dropped.
+        cx.observe(workbench, |_, _, cx| cx.notify()).detach();
         Self {
             workbench: workbench.downgrade(),
-            last_seen_scroll_notifies: transcript_scroll_notifies(cx),
             #[cfg(test)]
             render_count: Cell::new(0),
         }
@@ -11417,12 +11527,6 @@ struct ComposerView {
     /// ring, and the pane frame around it stays a quiet card edge. The
     /// single-session column has no pane to mark, so it stays false there.
     pane_focused: bool,
-    /// The workbench's transcript-scroll count when this view last rendered.
-    ///
-    /// A workbench notify that only moved the transcript is skipped: the
-    /// composer reads nothing a scroll changes, and rebuilding it there is what
-    /// stops the transcript's list from compositing.
-    last_seen_scroll_notifies: u64,
     #[cfg(test)]
     render_count: Cell<usize>,
 }
@@ -11437,35 +11541,14 @@ impl ComposerView {
     ) -> Self {
         // The composer renders workbench state, so a workbench notify has to
         // refresh it. Dropping the subscription would freeze it on frame one.
-        //
-        // It does not read any of what a transcript scroll changes, though, and
-        // the list notifies the workbench from inside its own scroll handler.
-        // Rebuilding the composer there costs a frame's work and, worse, makes
-        // the transcript's layer see content that changed: `scroll_only` asks
-        // whether the scroll was the only thing that happened, and a composer
-        // rebuilt beside it answers no. The scroll count lets this subscription
-        // skip exactly those notifies.
-        cx.observe(workbench, |composer, _, cx| {
-            // A notify callback cannot read the entity being updated, so the
-            // count of transcript scrolls lives in the app's globals. A notify
-            // that only moved the transcript leaves the composer retained: it
-            // reads nothing a scroll changes, and rebuilding it there is what
-            // stops the transcript's list from compositing.
-            let notifies = transcript_scroll_notifies(cx);
-            if notifies != composer.last_seen_scroll_notifies {
-                composer.last_seen_scroll_notifies = notifies;
-                return;
-            }
-            cx.notify();
-        })
-        .detach();
-        let last_seen_scroll_notifies = transcript_scroll_notifies(cx);
+        // Transcript scroll frames are isolated inside [`TimelineSurfaceView`]
+        // and do not notify the workbench.
+        cx.observe(workbench, |_, _, cx| cx.notify()).detach();
         Self {
             workbench: workbench.downgrade(),
             session_id,
             enabled,
             pane_focused,
-            last_seen_scroll_notifies,
             #[cfg(test)]
             render_count: Cell::new(0),
         }
@@ -11897,6 +11980,7 @@ enum NewSessionCreateSignal {
         Option<Vec<(ProjectRecord, WorkspaceRecord)>>,
         bool,
     ),
+    InitialTurnInterruptSettled(VibexSessionId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12609,6 +12693,9 @@ pub struct VibexWorkbench {
     runtime_edit_homes_task: Option<Task<()>>,
     /// The runtime id a switch is connecting to; blocks a second switch.
     runtime_switch_pending: Option<String>,
+    /// One-shot fallback to rebuild an SSH tunnel if connecting through a
+    /// reused parked forward fails with an unreachable transport error.
+    ssh_restore_fallback: Option<(RegisteredRuntime, SshConnectionProfile)>,
     /// A pairing link or code is being claimed; blocks a second claim while
     /// the first is still talking to the server.
     remote_pairing_pending: bool,
@@ -14785,6 +14872,7 @@ impl VibexWorkbench {
             runtime_edit_homes_error: None,
             runtime_edit_homes_task: None,
             runtime_switch_pending: None,
+            ssh_restore_fallback: None,
             remote_pairing_pending: false,
             remote_pairing_task: None,
             runtime_remove_pending: None,
@@ -20692,6 +20780,7 @@ impl VibexWorkbench {
         self.sync_ssh_profile_display_name(&runtime_id, cx);
         let backend = client.backend.clone();
         let sidebar_authority = remote_authority_key(&client.credential);
+        self.disconnect_remote_client(cx);
         self.remote_client = Some(client);
         self.refresh_runtime_compatibility(&runtime_id);
         self.activate_sidebar_authority(&sidebar_authority, cx);
@@ -21169,7 +21258,24 @@ impl VibexWorkbench {
                     let spawn_spec = spec.clone();
                     let spawn_result = cx
                         .background_executor()
-                        .spawn(async move { TunnelProcess::spawn(&spawn_spec) })
+                        .spawn(async move {
+                            let mut tunnel = match TunnelProcess::spawn(&spawn_spec) {
+                                Ok(tunnel) => tunnel,
+                                Err(error) => return Err(error),
+                            };
+                            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                            while !crate::ssh_connection::wsl::localhost_forwarded(
+                                spawn_spec.local_port,
+                            ) {
+                                if std::time::Instant::now() >= deadline
+                                    || tunnel.try_wait().ok().flatten().is_some()
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            Ok(tunnel)
+                        })
                         .await;
                     let restarted = entity.update(cx, |this, cx| {
                         if this.ssh_tunnel_generation != generation {
@@ -21287,12 +21393,14 @@ impl VibexWorkbench {
                 )
                 .to_string(),
             );
+            self.ssh_restore_fallback = Some((runtime.clone(), profile));
             self.begin_remote_connect(runtime, origin, cx);
             return;
         }
         // A tunnel that is dead or points somewhere else cannot be reused, and
         // it still holds the loopback port. Close it before the replacement
         // binds, so the new forward does not die on `ExitOnForwardFailure`.
+        self.ssh_restore_fallback = None;
         self.ssh_tunnel = None;
         self.ssh_tunnel_spec = None;
         self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
@@ -21623,6 +21731,13 @@ impl VibexWorkbench {
         if self.runtime_switch_pending.is_some() {
             return;
         }
+        if self
+            .ssh_restore_fallback
+            .as_ref()
+            .is_some_and(|(fallback_runtime, _)| fallback_runtime.id != runtime.id)
+        {
+            self.ssh_restore_fallback = None;
+        }
         self.runtime_switch_pending = Some(runtime.id.clone());
         self.runtime_note = Some(locale::text("Connecting…", "正在连接…", "正在連線…").to_string());
         if matches!(origin, RuntimeConnectOrigin::Boot) {
@@ -21630,6 +21745,7 @@ impl VibexWorkbench {
         }
         self.sync_connections_live_status(cx);
         let runtime_id = runtime.id.clone();
+        let target_runtime_id = runtime.id.clone();
         let credential = runtime.credential.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             DesktopRemoteClient::start(runtime_id, credential).await
@@ -21639,14 +21755,34 @@ impl VibexWorkbench {
             let _ = entity.update(cx, |this, cx| {
                 match outcome {
                     Ok(Ok(client)) => {
+                        this.ssh_restore_fallback = None;
                         this.runtime_switch_pending = None;
                         this.install_remote_client(client, cx);
                     }
                     Ok(Err(error)) => {
+                        let fallback = this.ssh_restore_fallback.take();
+                        let retryable_tunnel_failure = error.code
+                            == "remote_candidates_unreachable"
+                            || error.code.starts_with("remote_http_")
+                            || error.code.starts_with("remote_ws_");
+                        if retryable_tunnel_failure
+                            && let Some((fallback_runtime, fallback_profile)) = fallback
+                            && fallback_runtime.id == target_runtime_id
+                        {
+                            this.ssh_tunnel = None;
+                            this.ssh_tunnel_spec = None;
+                            this.ssh_tunnel_generation = this.ssh_tunnel_generation.wrapping_add(1);
+                            this.ssh_tunnel_task = None;
+                            this.runtime_switch_pending = None;
+                            this.begin_ssh_restore(fallback_runtime, fallback_profile, origin, cx);
+                            cx.notify();
+                            return;
+                        }
                         this.finish_runtime_connect_failure(error, origin, cx);
                         this.runtime_switch_pending = None;
                     }
                     Err(_) => {
+                        this.ssh_restore_fallback = None;
                         this.finish_runtime_connect_failure(
                             BackendError::offline(
                                 "desktop_remote_client_boot_task_failed",
@@ -21910,10 +22046,22 @@ impl VibexWorkbench {
         self.runtime.clone()
     }
 
+    /// Detaches the installed remote client and closes its WebSocket transport
+    /// cleanly so the remote gateway releases the connection slot immediately.
+    fn disconnect_remote_client(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(client) = self.remote_client.take() else {
+            return false;
+        };
+        gpui_tokio::Tokio::handle(cx).spawn(async move {
+            let _ = client.backend.disconnect().await;
+        });
+        true
+    }
+
     /// Makes the embedded runtime authoritative again. A parked runtime is
     /// reused as-is; only a shell that never started one pays for a boot.
     fn activate_local_runtime(&mut self, cx: &mut Context<Self>) {
-        let leaving_remote = self.remote_client.take().is_some()
+        let leaving_remote = self.disconnect_remote_client(cx)
             || self.ui_state.sidebar.active_authority() != SidebarUiState::LOCAL_AUTHORITY;
         if leaving_remote {
             self.event_task = None;
@@ -21954,6 +22102,9 @@ impl VibexWorkbench {
         self.agent_catalog_task = None;
         self.agent_catalog_retry_pending = false;
         self.agent_catalog_retry_task = None;
+        self.agent_action_pending = false;
+        self.agent_action_task = None;
+        self.pending_initial_turn_interrupts.clear();
         self.runtime_authentication_generation =
             self.runtime_authentication_generation.wrapping_add(1);
         self.runtime_authentication_task = None;
@@ -24127,10 +24278,17 @@ impl VibexWorkbench {
         backend: Arc<WebRemoteBackend>,
         cx: &mut Context<Self>,
     ) {
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
         let (signal_tx, mut signal_rx) = mpsc::channel(RUNTIME_UI_SIGNAL_QUEUE_CAPACITY);
         let agent_streaming_surface_visible = self.agent_streaming_surface_visible.clone();
         let pump_backend = backend.clone();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+        let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
             let Ok(mut subscription) = pump_backend.subscribe() else {
                 let _ = signal_tx.send(RuntimeUiSignal::RemoteReconnecting).await;
                 return;
@@ -24232,9 +24390,10 @@ impl VibexWorkbench {
                     }
                 }
             }
-        });
+        }));
         self.event_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let _pump_guard = pump_guard;
                 while let Some(signal) = signal_rx.recv().await {
                     let mut signals = vec![signal];
                     if !matches!(signals.first(), Some(RuntimeUiSignal::Shutdown)) {
@@ -24258,7 +24417,6 @@ impl VibexWorkbench {
                     }
                 }
                 drop(signal_rx);
-                let _ = runner.await;
             },
         ));
     }
@@ -36432,19 +36590,6 @@ impl VibexWorkbench {
         }
     }
 
-    /// Teaches the transcript's list to announce its scrolls.
-    ///
-    /// `gpui::list` notifies the view that painted it from inside its own wheel
-    /// handler, and every shell view observing the workbench rebuilds with it.
-    /// The handler runs just before that notify, so counting here is what lets
-    /// the views that read nothing a scroll changes stay retained; see
-    /// [`transcript_scroll_notifies`].
-    fn install_timeline_scroll_handler(&self) {
-        self.timeline_scroll.set_scroll_handler(|_, _, cx| {
-            note_transcript_scroll(cx);
-        });
-    }
-
     /// Applies a reveal the last prepaint could not, and clears it.
     ///
     /// A `ListState` cannot be moved from inside its own prepaint, so the reveal
@@ -36595,14 +36740,23 @@ impl VibexWorkbench {
             // is still kept in step, by splicing, which leaves every measured row
             // alone; the hints are seeded once the width holds still.
             if rows > count {
+                let added = rows - count;
                 let previous = &self.timeline_list_synced_turn_ids;
                 let prepended = count > 0
                     && previous.len() == count
-                    && turn_ids[rows - count..] == previous[..];
-                if prepended {
-                    self.timeline_scroll.splice(0..0, rows - count);
+                    && turn_ids[added..] == previous[..];
+                let hint_slice = if prepended {
+                    self.timeline_scroll.splice(0..0, added);
+                    &self.timeline_row_sizes[..added]
                 } else {
-                    self.timeline_scroll.splice(count..count, rows - count);
+                    self.timeline_scroll.splice(count..count, added);
+                    &self.timeline_row_sizes[count..]
+                };
+                if let Some(hint) = timeline_row_height_hint(hint_slice) {
+                    let _ = self
+                        .timeline_scroll
+                        .clone()
+                        .with_uniform_item_height(hint.max(px(1.0)));
                 }
             }
             self.timeline_list_synced_turn_ids = turn_ids;
@@ -36639,39 +36793,69 @@ impl VibexWorkbench {
         // below the fold moved the reader's place by the difference between the
         // mean and what those rows really measure — a jump on every live turn
         // while the session runs. A splice keeps the untouched rows' measured
-        // heights and leaves the anchor alone (the append is below it), so the
-        // reader stays exactly on the row they were reading. A prepend or a
-        // mid-window replacement still resets: those shift the indices the
-        // measured heights sit at, and the captured anchor is the tool for them.
+        // heights and leaves the anchor alone (the append is below it), and
+        // `with_uniform_item_height` only fills `size_hint: None` entries so
+        // existing rows keep their exact heights while appended rows gain real
+        // extent.
         let splice_ends = !hints_missing && rows != count && count > 0 && rows > 0 && {
             let previous = &self.timeline_list_synced_turn_ids;
             previous.len() == count && rows > count && turn_ids[..count] == previous[..]
         };
         if splice_ends {
-            self.timeline_scroll.splice(count..count, rows - count);
+            let added = rows - count;
+            self.timeline_scroll.splice(count..count, added);
+            let seeded = if let Some(hint) = timeline_row_height_hint(&self.timeline_row_sizes[count..])
+            {
+                let _ = self
+                    .timeline_scroll
+                    .clone()
+                    .with_uniform_item_height(hint.max(px(1.0)));
+                true
+            } else {
+                false
+            };
             self.timeline_list_synced_turn_ids = turn_ids;
-            // The spliced rows carry no hint yet. Mark the hints lost so the
-            // next frame runs; it finds the count agreeing and the ids
-            // unchanged, and records the width without re-seeding (above).
-            self.timeline_list_hint_width = None;
+            if !seeded {
+                // The spliced rows carry no hint yet. Mark the hints lost so the
+                // next frame runs; it finds the count agreeing and the ids
+                // unchanged, and records the width without re-seeding (above).
+                self.timeline_list_hint_width = None;
+            }
             return;
         }
         // A page that landed *above* the reader takes the same treatment from the
         // other end: `splice(0..0, added)` inserts its rows and shifts every
         // anchor by their count, so the reader keeps the row they were on and
-        // every measurement survives. A reset here would put the whole page into
-        // the document at once and rebuild the measured rows above and below the
-        // reader from one mean hint — the jump a reader reports the first time
-        // they scroll up into history in a session, and never again once every
-        // row has been measured.
+        // every existing height survives. Crucially, `splice` inserts new items
+        // with `size_hint: None` (0px height in the list's SumTree); with zero
+        // overdraw, `ListState::scroll` then sees 0px above `item_ix = added`
+        // and `SumTree::find(Height(0), Bias::Right)` skips past all 0px rows
+        // right back to `item_ix = added`, permanently trapping upward wheel
+        // scrolling at the old top boundary. `with_uniform_item_height` fills
+        // only those `None` hints while preserving every already-measured row's
+        // exact `size_hint`, so the reader does not jump and can immediately
+        // scroll up into the prepended turns.
         let splice_head = !hints_missing && count > 0 && rows > count && {
             let previous = &self.timeline_list_synced_turn_ids;
             previous.len() == count && turn_ids[rows - count..] == previous[..]
         };
         if splice_head {
-            self.timeline_scroll.splice(0..0, rows - count);
+            let added = rows - count;
+            self.timeline_scroll.splice(0..0, added);
+            let seeded = if let Some(hint) = timeline_row_height_hint(&self.timeline_row_sizes[..added])
+            {
+                let _ = self
+                    .timeline_scroll
+                    .clone()
+                    .with_uniform_item_height(hint.max(px(1.0)));
+                true
+            } else {
+                false
+            };
             self.timeline_list_synced_turn_ids = turn_ids;
-            self.timeline_list_hint_width = None;
+            if !seeded {
+                self.timeline_list_hint_width = None;
+            }
             return;
         }
         // A row the list has never measured contributes nothing to the extent,
@@ -38316,6 +38500,14 @@ impl VibexWorkbench {
         self.pending_permission_reveal_item_id = None;
         self.timeline_follow.set_following_bottom(false);
         let scrolled_toward_bottom = delta_y < 0.0;
+        if !scrolled_toward_bottom && self.timeline_older_in_flight == 0 {
+            // `gpui::list` has already applied this wheel step in bubble phase,
+            // and active scroll frames repaint only `TimelineSurfaceView` so
+            // `render_agent_workbench_for` does not run until inertia settles.
+            // Kick off the older-page read as soon as an upward scroll crosses
+            // the prefetch threshold without notifying the workbench mid-scroll.
+            self.prefetch_older_timeline_if_needed(cx);
+        }
         // A wheel event is routed to the pane under the pointer, which is not
         // necessarily the focused one, so the follow state just cleared above
         // belongs to the session this handler was borrowed for. Carry it into
@@ -38379,6 +38571,8 @@ impl VibexWorkbench {
         self.timeline_follow.set_following_bottom(should_follow);
         if should_follow {
             self.request_timeline_scroll_to_latest();
+        } else if self.timeline_older_in_flight == 0 {
+            self.prefetch_older_timeline_if_needed(cx);
         }
         cx.notify();
     }
@@ -48248,7 +48442,14 @@ impl VibexWorkbench {
             let initial_message = if has_initial_message {
                 let initial_attachments = attachments;
                 let message_mentions = mentions.clone();
+                let interrupt_signal_tx = created_tx.clone();
                 Some(async move {
+                    if *initial_turn_interrupt_rx.borrow() {
+                        let _ = interrupt_signal_tx.send(
+                            NewSessionCreateSignal::InitialTurnInterruptSettled(session_id.clone()),
+                        );
+                        return Err(initial_message_interrupted_error());
+                    }
                     let desired_runtime = message_backend
                         .agent()
                         .runtime_selection(session_id.clone())
@@ -48257,6 +48458,11 @@ impl VibexWorkbench {
                         .unwrap_or_else(|_| selection.clone());
                     if let Some(invocation) = command_invocation {
                         if *initial_turn_interrupt_rx.borrow() {
+                            let _ = interrupt_signal_tx.send(
+                                NewSessionCreateSignal::InitialTurnInterruptSettled(
+                                    session_id.clone(),
+                                ),
+                            );
                             return Err(initial_message_interrupted_error());
                         }
                         let command = message_backend.agent().execute_agent_command(
@@ -48293,17 +48499,65 @@ impl VibexWorkbench {
                                         interrupt_sent = true;
                                         continue;
                                     }
-                                    message_backend
-                                        .agent()
-                                        .interrupt(MutationRequest::new(session_id.clone()))
-                                        .await
-                                        .map_err(backend_error_to_vibex)?;
+                                    let mut last_error = None;
+                                    for attempt in 0..5 {
+                                        match message_backend
+                                            .agent()
+                                            .interrupt(MutationRequest::new(session_id.clone()))
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                last_error = None;
+                                                break;
+                                            }
+                                            Err(error)
+                                                if attempt < 4
+                                                    && matches!(
+                                                        error.code.as_str(),
+                                                        "session_runtime_not_ready"
+                                                            | "session_runtime_selection_missing"
+                                                    ) =>
+                                            {
+                                                last_error = Some(error);
+                                                tokio::select! {
+                                                    outcome = &mut command => {
+                                                        let _ = interrupt_signal_tx.send(
+                                                            NewSessionCreateSignal::InitialTurnInterruptSettled(
+                                                                session_id.clone(),
+                                                            ),
+                                                        );
+                                                        return outcome
+                                                            .map(|_| ())
+                                                            .map_err(backend_error_to_vibex);
+                                                    }
+                                                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                                                }
+                                            }
+                                            Err(error) => {
+                                                last_error = Some(error);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let _ = interrupt_signal_tx.send(
+                                        NewSessionCreateSignal::InitialTurnInterruptSettled(
+                                            session_id.clone(),
+                                        ),
+                                    );
+                                    if let Some(error) = last_error {
+                                        return Err(backend_error_to_vibex(error));
+                                    }
                                     interrupt_sent = true;
                                 }
                             }
                         }
                     } else {
                         if *initial_turn_interrupt_rx.borrow() {
+                            let _ = interrupt_signal_tx.send(
+                                NewSessionCreateSignal::InitialTurnInterruptSettled(
+                                    session_id.clone(),
+                                ),
+                            );
                             return Err(initial_message_interrupted_error());
                         }
                         let submission = message_backend.agent().send_message_with_mentions(
@@ -48357,11 +48611,54 @@ impl VibexWorkbench {
                                         interrupt_sent = true;
                                         continue;
                                     }
-                                    message_backend
-                                        .agent()
-                                        .interrupt(MutationRequest::new(session_id.clone()))
-                                        .await
-                                        .map_err(backend_error_to_vibex)?;
+                                    let mut last_error = None;
+                                    for attempt in 0..5 {
+                                        match message_backend
+                                            .agent()
+                                            .interrupt(MutationRequest::new(session_id.clone()))
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                last_error = None;
+                                                break;
+                                            }
+                                            Err(error)
+                                                if attempt < 4
+                                                    && matches!(
+                                                        error.code.as_str(),
+                                                        "session_runtime_not_ready"
+                                                            | "session_runtime_selection_missing"
+                                                    ) =>
+                                            {
+                                                last_error = Some(error);
+                                                tokio::select! {
+                                                    outcome = &mut submission => {
+                                                        let _ = interrupt_signal_tx.send(
+                                                            NewSessionCreateSignal::InitialTurnInterruptSettled(
+                                                                session_id.clone(),
+                                                            ),
+                                                        );
+                                                        return outcome
+                                                            .map(|_| ())
+                                                            .map_err(backend_error_to_vibex);
+                                                    }
+                                                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                                                }
+                                            }
+                                            Err(error) => {
+                                                last_error = Some(error);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let _ = interrupt_signal_tx.send(
+                                        NewSessionCreateSignal::InitialTurnInterruptSettled(
+                                            session_id.clone(),
+                                        ),
+                                    );
+                                    if let Some(error) = last_error {
+                                        return Err(backend_error_to_vibex(error));
+                                    }
                                     interrupt_sent = true;
                                 }
                             }
@@ -48392,6 +48689,7 @@ impl VibexWorkbench {
         cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
             let mut created_session_id = None;
             let mut turn_generation = None;
+            let mut initial_turn_interrupt_settled = false;
             while let Some(signal) = created_rx.recv().await {
                 match signal {
                     NewSessionCreateSignal::WorkspaceReady(workspace) => {
@@ -48498,21 +48796,29 @@ impl VibexWorkbench {
                             created_session_id = Some(session_id);
                             turn_generation = generation;
                         }
-                        break;
+                    }
+                    NewSessionCreateSignal::InitialTurnInterruptSettled(session_id) => {
+                        initial_turn_interrupt_settled = true;
+                        let _ = entity.update_in(cx, |this, _window, cx| {
+                            this.pending_initial_turn_interrupts
+                                .remove(session_id.as_str());
+                            this.release_initial_turn_interrupt_lock(true);
+                            this.set_session_turn_pending(&session_id, false);
+                            cx.notify();
+                        });
                     }
                 }
             }
             let outcome = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
-                let initial_turn_interrupted = created_session_id
-                    .as_ref()
-                    .and_then(|session_id| {
-                        this.pending_initial_turn_interrupts
-                            .remove(session_id.as_str())
-                    })
+                let cleanup_session_id = created_session_id.as_ref().unwrap_or(&pending_session_id);
+                let initial_turn_interrupted = this
+                    .pending_initial_turn_interrupts
+                    .remove(cleanup_session_id.as_str())
                     .is_some_and(|interrupt| *interrupt.borrow());
                 this.release_initial_turn_interrupt_lock(initial_turn_interrupted);
-                if has_initial_message && let Some(session_id) = created_session_id.as_ref() {
+                if has_initial_message && !initial_turn_interrupt_settled {
+                    let session_id = cleanup_session_id;
                     this.set_session_turn_pending(session_id, false);
                 }
                 if this.authority_generation != authority_generation {
@@ -69801,21 +70107,37 @@ impl VibexWorkbench {
                         .min_h_0()
                         .min_w_0()
                         .overflow_hidden()
-                        .capture_any_mouse_down(cx.listener(
-                            |this, event: &MouseDownEvent, _, cx| {
-                                this.begin_timeline_scrollbar_interaction(event, cx)
-                            },
-                        ))
+                        .capture_any_mouse_down(cx.listener({
+                            let scroll_session_id = timeline_render_session_id.clone();
+                            move |this, event: &MouseDownEvent, _, cx| {
+                                this.with_session_view_for_render(
+                                    scroll_session_id.as_ref(),
+                                    |this| this.begin_timeline_scrollbar_interaction(event, cx),
+                                );
+                            }
+                        }))
                         .on_mouse_up(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.finish_timeline_scrollbar_interaction(cx)
+                            cx.listener({
+                                let scroll_session_id = timeline_render_session_id.clone();
+                                move |this, _, _, cx| {
+                                    this.with_session_view_for_render(
+                                        scroll_session_id.as_ref(),
+                                        |this| this.finish_timeline_scrollbar_interaction(cx),
+                                    );
+                                }
                             }),
                         )
                         .on_mouse_up_out(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.finish_timeline_scrollbar_interaction(cx)
+                            cx.listener({
+                                let scroll_session_id = timeline_render_session_id.clone();
+                                move |this, _, _, cx| {
+                                    this.with_session_view_for_render(
+                                        scroll_session_id.as_ref(),
+                                        |this| this.finish_timeline_scrollbar_interaction(cx),
+                                    );
+                                }
                             }),
                         )
                         .on_scroll(cx.listener({
@@ -70069,7 +70391,6 @@ impl VibexWorkbench {
         // Traced after the moves above, so the frame that moved the transcript
         // is the frame the trace names.
         self.trace_timeline_scroll();
-        self.install_timeline_scroll_handler();
         self.prefetch_older_timeline_if_needed(cx);
         self.request_expanded_timeline_details(cx);
         let turns_summary = self.conversation_turns_summary;
@@ -84745,13 +85066,14 @@ impl VibexWorkbench {
         // The textarea draws at the component's Medium input size: 0.875rem.
         let composer_probe_font = window.text_style().font();
         let composer_probe_font_size = f32::from(window.rem_size()) * 0.875;
+        let composer_agent_identities = self.composer_agent_token_identities();
         let composer_density_rows = composer_draft_wrapped_rows(
             &mut self.composer_density_probe,
             &composer_input,
             composer_draft.as_str(),
             composer_slim_width,
-            composer_probe_font,
-            composer_probe_font_size,
+            (composer_probe_font, composer_probe_font_size),
+            &composer_agent_identities,
             cx,
         );
         // The surface's height still follows the input's own wrapped rows: the
@@ -85594,8 +85916,7 @@ impl VibexWorkbench {
                                             .child(
                                                 Textarea::new(&composer_input)
                                                     .token({
-                                                        let agents = self
-                                                            .composer_agent_token_identities();
+                                                        let agents = composer_agent_identities;
                                                         let active = self.delegation_chip_range_for(
                                                             ComposerTarget::Session,
                                                             cx,
@@ -122092,7 +122413,7 @@ mod tests {
         let render = source
             .split_once("        self.apply_pending_timeline_scroll();")
             .and_then(|(_, tail)| {
-                tail.split_once("        self.install_timeline_scroll_handler();")
+                tail.split_once("        self.prefetch_older_timeline_if_needed(cx);")
             })
             .map(|(body, _)| body)
             .expect("the render's scroll resolution should remain inspectable");
@@ -133307,8 +133628,8 @@ mod tests {
                 &input,
                 draft,
                 slim_width,
-                font.clone(),
-                font_size,
+                (font.clone(), font_size),
+                &[],
                 cx,
             )
         });
@@ -133324,8 +133645,8 @@ mod tests {
                 &input,
                 draft,
                 slim_width,
-                font.clone(),
-                font_size,
+                (font.clone(), font_size),
+                &[],
                 cx,
             )
         });
@@ -133343,8 +133664,8 @@ mod tests {
                 &input,
                 draft,
                 full_width,
-                font.clone(),
-                font_size,
+                (font.clone(), font_size),
+                &[],
                 cx,
             )
         });
@@ -133352,7 +133673,15 @@ mod tests {
         // And back at the bar's width the answer returns to two: the probe
         // tracks the width it is asked about, never the painted layout.
         let rows_back = cx.update(|_, cx| {
-            composer_draft_wrapped_rows(&mut probe, &input, draft, slim_width, font, font_size, cx)
+            composer_draft_wrapped_rows(
+                &mut probe,
+                &input,
+                draft,
+                slim_width,
+                (font, font_size),
+                &[],
+                cx,
+            )
         });
         assert_eq!(rows_back, rows_at_bar_width);
         // A short draft is one row at the bar's width and keeps the bar.
@@ -133363,8 +133692,8 @@ mod tests {
                 &input,
                 short,
                 slim_width,
-                window.text_style().font(),
-                font_size,
+                (window.text_style().font(), font_size),
+                &[],
                 cx,
             )
         });
@@ -133372,6 +133701,220 @@ mod tests {
         assert_eq!(
             composer_density(short_rows, false, true, false),
             ComposerDensity::Slim
+        );
+    }
+
+    /// Inline tokens (`@file`, `@agent`) must not cause `Slim <-> Full`
+    /// oscillation at the wrap boundary.
+    ///
+    /// Falling back to the live textarea's `display_map().wrap_row_count()`
+    /// meant a token-bearing draft wrapped to 2 rows in the narrow slim bar,
+    /// switched to the wider full box, unwrapped to 1 row there, and flipped
+    /// back to slim on the next frame forever.
+    #[gpui::test]
+    fn composer_density_does_not_oscillate_with_inline_tokens(cx: &mut TestAppContext) {
+        struct ResizableTokenProbe {
+            input: Entity<TextareaState>,
+            width: f32,
+            agents: Vec<(String, String)>,
+        }
+
+        impl Render for ResizableTokenProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let agents = self.agents.clone();
+                div().w(px(self.width)).h(px(240.0)).child(
+                    Textarea::new(&self.input)
+                        .appearance(false)
+                        .size_full()
+                        .token(move |context, _, cx| {
+                            render_composer_inline_token(context, &agents, None, cx)
+                        }),
+                )
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let slim_width = 180.0;
+        let full_width = 640.0;
+        let agents = vec![("Claude Code".to_string(), "claude Claude Code".to_string())];
+        let input_slot: Rc<RefCell<Option<Entity<TextareaState>>>> = Rc::new(RefCell::new(None));
+        let view_slot: Rc<RefCell<Option<Entity<ResizableTokenProbe>>>> =
+            Rc::new(RefCell::new(None));
+        let stored_input = input_slot.clone();
+        let stored_view = view_slot.clone();
+        let view_agents = agents.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8));
+            *stored_input.borrow_mut() = Some(input.clone());
+            let probe = cx.new(|_| ResizableTokenProbe {
+                input,
+                width: slim_width,
+                agents: view_agents,
+            });
+            *stored_view.borrow_mut() = Some(probe.clone());
+            gpui_component::Root::new(probe, window, cx)
+        });
+        let input = input_slot.borrow().clone().expect("probe owns its input");
+        let view = view_slot.borrow().clone().expect("probe view exists");
+        let (font, font_size) = cx.update(|window, _| {
+            (
+                window.text_style().font(),
+                f32::from(window.rem_size()) * 0.875,
+            )
+        });
+
+        let cases = [
+            (
+                "file token",
+                "@apps/desktop/src/app.rs check this wrap boundary",
+                0..24,
+                InlineToken::new(
+                    "reference:file:apps/desktop/src/app.rs",
+                    "@apps/desktop/src/app.rs",
+                )
+                .with_label("@app.rs"),
+            ),
+            (
+                "agent collaborator token",
+                "@Claude Code please inspect the wrap boundary",
+                0..12,
+                InlineToken::new("reference:agent:claude:sha256:test", "@Claude Code")
+                    .with_label("@Claude Code"),
+            ),
+        ];
+
+        let mut probe = None;
+        for (name, text, token_range, token) in cases {
+            let content = InputContent::new(text)
+                .with_token(token_range, token)
+                .expect("token span should be valid");
+            // 1. Lay out at the narrow slim width: the live textarea wraps to 2+ rows.
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.width = slim_width;
+                    cx.notify();
+                });
+                input.update(cx, |input, cx| input.set_value(content, window, cx));
+                let _ = window.draw(cx);
+            });
+            let live_slim_rows = cx.update(|_, cx| input.read(cx).display_map().wrap_row_count());
+            assert!(
+                live_slim_rows >= 2,
+                "{name} must wrap on the narrow slim width: {live_slim_rows}"
+            );
+            let rows_while_slim = cx.update(|_, cx| {
+                composer_draft_wrapped_rows(
+                    &mut probe,
+                    &input,
+                    text,
+                    slim_width,
+                    (font.clone(), font_size),
+                    &agents,
+                    cx,
+                )
+            });
+            assert!(
+                rows_while_slim >= 2,
+                "{name} density probe should ask for Full when slim wraps: {rows_while_slim}"
+            );
+            assert_eq!(
+                composer_density(rows_while_slim, false, true, false),
+                ComposerDensity::Full
+            );
+
+            // 2. Now lay out the exact same textarea at the wider Full width:
+            //    the live display map unwraps to 1 row, which previously flipped
+            //    density back to Slim on the next frame.
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.width = full_width;
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+            });
+            let live_full_rows = cx.update(|_, cx| input.read(cx).display_map().wrap_row_count());
+            assert_eq!(
+                live_full_rows, 1,
+                "{name} must unwrap to one live row in Full so the regression is exercised"
+            );
+            let rows_while_full = cx.update(|_, cx| {
+                composer_draft_wrapped_rows(
+                    &mut probe,
+                    &input,
+                    text,
+                    slim_width,
+                    (font.clone(), font_size),
+                    &agents,
+                    cx,
+                )
+            });
+            assert_eq!(
+                rows_while_full, rows_while_slim,
+                "{name} probe answer must stay invariant across Slim -> Full layout"
+            );
+            assert_eq!(
+                composer_density(rows_while_full, false, true, false),
+                ComposerDensity::Full,
+                "{name} must stay in Full instead of bouncing back to Slim"
+            );
+        }
+
+        // 3. A short token draft that fits on one slim row returns to Slim.
+        let short_text = "@a hi";
+        let short_content = InputContent::new(short_text)
+            .with_token(
+                0..2,
+                InlineToken::new("reference:file:a", "@a").with_label("@a"),
+            )
+            .expect("short token span should be valid");
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value(short_content, window, cx));
+            let _ = window.draw(cx);
+        });
+        let short_rows = cx.update(|_, cx| {
+            composer_draft_wrapped_rows(
+                &mut probe,
+                &input,
+                short_text,
+                slim_width,
+                (font.clone(), font_size),
+                &agents,
+                cx,
+            )
+        });
+        assert_eq!(short_rows, 1);
+        assert_eq!(
+            composer_density(short_rows, false, true, false),
+            ComposerDensity::Slim
+        );
+
+        // 4. A trailing newline after a token still counts as two rows (Full).
+        let newline_text = "@a\n";
+        let newline_content = InputContent::new(newline_text)
+            .with_token(
+                0..2,
+                InlineToken::new("reference:file:a", "@a").with_label("@a"),
+            )
+            .expect("newline token span should be valid");
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value(newline_content, window, cx));
+            let _ = window.draw(cx);
+        });
+        let newline_rows = cx.update(|_, cx| {
+            composer_draft_wrapped_rows(
+                &mut probe,
+                &input,
+                newline_text,
+                slim_width,
+                (font, font_size),
+                &agents,
+                cx,
+            )
+        });
+        assert_eq!(newline_rows, 2);
+        assert_eq!(
+            composer_density(newline_rows, false, true, false),
+            ComposerDensity::Full
         );
     }
 
@@ -137659,6 +138202,68 @@ mod tests {
         assert!(
             reuse < teardown && teardown < spawn,
             "reuse first, then close the old forward before the new one binds"
+        );
+    }
+
+    #[test]
+    fn switching_away_from_remote_disconnects_client_and_resets_agent_action_lock() {
+        let source = include_str!("app.rs");
+        let activate_local = source
+            .split_once("    fn activate_local_runtime(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Clears authority-scoped UI caches"))
+            .map(|(body, _)| body)
+            .expect("activate_local_runtime should remain inspectable");
+        assert!(
+            activate_local.contains("self.disconnect_remote_client(cx)"),
+            "leaving a remote authority must disconnect its WebSocket client cleanly"
+        );
+
+        let reset = source
+            .split_once("    fn reset_authority_state(")
+            .and_then(|(_, tail)| {
+                tail.split_once(
+                    "\n    /// The single entry point for changing the authoritative runtime.",
+                )
+            })
+            .map(|(body, _)| body)
+            .expect("reset_authority_state should remain inspectable");
+        assert!(reset.contains("self.agent_action_pending = false;"));
+        assert!(reset.contains("self.agent_action_task = None;"));
+        assert!(reset.contains("self.pending_initial_turn_interrupts.clear();"));
+    }
+
+    #[test]
+    fn dead_reused_ssh_tunnel_falls_back_to_rebuild_once() {
+        let source = include_str!("app.rs");
+        let connect = source
+            .split_once("    fn begin_remote_connect(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Reports a failed connect without moving the workbench.")
+            })
+            .map(|(body, _)| body)
+            .expect("begin_remote_connect should remain inspectable");
+        assert!(connect.contains("let fallback = this.ssh_restore_fallback.take();"));
+        assert!(connect.contains("this.ssh_tunnel = None;"));
+        assert!(
+            connect.contains(
+                "this.begin_ssh_restore(fallback_runtime, fallback_profile, origin, cx);"
+            )
+        );
+    }
+
+    #[test]
+    fn immediate_interrupt_on_new_session_unlocks_ui_without_waiting_for_send_rpc() {
+        let source = include_str!("app.rs");
+        let submit = source
+            .split_once("    fn submit_new_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn choose_runtime_selection("))
+            .map(|(body, _)| body)
+            .expect("submit_new_session should remain inspectable");
+        assert!(submit.contains("NewSessionCreateSignal::InitialTurnInterruptSettled("));
+        assert!(submit.contains("this.release_initial_turn_interrupt_lock(true);"));
+        assert!(
+            submit.contains("created_session_id.as_ref().unwrap_or(&pending_session_id)"),
+            "pre-SessionReady failures must still clear pending_initial_turn_interrupts and the action lock"
         );
     }
 

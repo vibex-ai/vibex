@@ -589,25 +589,51 @@ impl std::fmt::Debug for RuntimeBrowserHost {
 #[async_trait]
 impl BrowserMcpHost for RuntimeBrowserHost {
     async fn resolve_token(&self, token: &str) -> Option<BrowserMcpSession> {
-        let session_id = verify_session_token(self.runtime.capability_token(), token)?;
-        let agent_session_id = VibexSessionId::parse(session_id.clone()).ok()?;
+        let Some(session_id) = verify_session_token(self.runtime.capability_token(), token) else {
+            tracing::warn!(
+                target: "vibex_browser",
+                "rejected browser MCP request: session token failed verification"
+            );
+            return None;
+        };
+        let Ok(agent_session_id) = VibexSessionId::parse(session_id) else {
+            tracing::warn!(
+                target: "vibex_browser",
+                "rejected browser MCP request: token carried an invalid session id"
+            );
+            return None;
+        };
         // The Agent session must still exist: a revoked or deleted session must
         // not keep a live browser credential.
-        let session = self
+        let session = match self
             .runtime
             .agent
             .manager()
             .get_session(&agent_session_id)
             .await
-            .ok()?;
+        {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::warn!(
+                    target: "vibex_browser",
+                    session_id = %agent_session_id,
+                    error_code = %error.code,
+                    "rejected browser MCP request: agent session lookup failed"
+                );
+                return None;
+            }
+        };
         let tier = browser_tool_tier(&session.agent_id);
         let session_key = BrowserSessionKey::Agent(agent_session_id.clone());
+        // Register the session record without launching Chrome here: `initialize`
+        // and `tools/list` authenticate via `resolve_token` before any tool is
+        // invoked, and eagerly launching Chrome turned a missing or disabled
+        // browser (e.g. on a headless remote server) into HTTP 401 Unauthorized.
         let browser_session_id = self
             .runtime
             .service
-            .ensure_session(session_key, Some(session.workspace_id.clone()))
-            .await
-            .ok()?;
+            .ensure_session_without_launch(session_key, Some(session.workspace_id.clone()))
+            .await;
         let mut roots = vec![PathBuf::from(&session.workspace_root)];
         roots.extend(workspace_roots(&session.workspace_root));
         self.runtime
@@ -1028,5 +1054,128 @@ mod tests {
     #[test]
     fn workspace_roots_do_not_widen_authorization() {
         assert!(workspace_roots("/work/project").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_initialize_succeeds_over_http_when_browser_is_disabled() {
+        let home = tempfile::tempdir().expect("temp home");
+        let runtime =
+            crate::DesktopRuntime::start(crate::DesktopRuntimeConfig::isolated_test(home.path()))
+                .await
+                .expect("start isolated runtime");
+        let connection = vibex_db::open_database(&runtime.config.database_path).expect("db");
+        let (project, workspace) = vibex_db::WorkspaceRepository::ensure(
+            &connection,
+            home.path(),
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .expect("workspace");
+        let now = unix_timestamp_ms();
+        let agent_session = vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: "headless browser mcp test".to_string(),
+            project_id: project.id,
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        vibex_db::SessionRepository::insert(&connection, &agent_session).expect("insert session");
+        drop(connection);
+
+        let mut browser_config = BrowserServiceConfig::new(home.path());
+        browser_config.enabled = false;
+        let browser = Arc::new(BrowserRuntime {
+            service: BrowserService::new(browser_config),
+            capability_token: format!("cap_{}", RequestId::new().as_str()),
+            agent: runtime.agent.clone(),
+            endpoint: Mutex::new(None),
+            endpoint_url: Mutex::new(None),
+            session_owners: Mutex::new(HashMap::new()),
+            audit_task: Mutex::new(None),
+        });
+        let endpoint = browser.start_endpoint().await.expect("start mcp endpoint");
+        let token = browser.session_token(&agent_session.id);
+
+        let client = reqwest::Client::new();
+        let init_response = client
+            .post(&endpoint)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                BrowserMcpEndpoint::authorization_header(&token),
+            )
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }))
+            .send()
+            .await
+            .expect("send initialize");
+        assert_eq!(
+            init_response.status(),
+            reqwest::StatusCode::OK,
+            "MCP initialize must not return 401 Unauthorized when browser is unavailable/disabled"
+        );
+        let init_body: Value = init_response.json().await.expect("initialize json");
+        assert_eq!(
+            init_body["result"]["serverInfo"]["name"],
+            vibex_core::BROWSER_MCP_SERVER_ID
+        );
+
+        let list_response = client
+            .post(&endpoint)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                BrowserMcpEndpoint::authorization_header(&token),
+            )
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .send()
+            .await
+            .expect("send tools/list");
+        assert_eq!(list_response.status(), reqwest::StatusCode::OK);
+
+        let call_response = client
+            .post(&endpoint)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                BrowserMcpEndpoint::authorization_header(&token),
+            )
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_create_tab",
+                    "arguments": {}
+                }
+            }))
+            .send()
+            .await
+            .expect("send tools/call");
+        assert_eq!(call_response.status(), reqwest::StatusCode::OK);
+        let call_body: Value = call_response.json().await.expect("call json");
+        assert_eq!(call_body["result"]["isError"], true);
+
+        browser.shutdown().await;
+        crate::DesktopRuntimeFacade::shutdown(runtime.as_ref())
+            .await
+            .expect("shutdown runtime");
     }
 }

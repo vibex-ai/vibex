@@ -409,6 +409,11 @@ pub fn load_selected_font_families(cx: &mut App, families: &[&str]) -> Result<()
         cx.default_global::<LoadedSystemFontPaths>()
             .0
             .extend(paths_to_mark);
+        // Adding fonts advances TextSystem's font_generation; force a full
+        // redraw so gpui-fast does not reuse retained prepaint ranges from the
+        // previous generation (where `reuse_layouts` returns early and trips
+        // `a reused prepaint range changed length` in debug builds).
+        cx.refresh_windows();
         Ok(())
     }
 

@@ -6221,6 +6221,11 @@ impl AgentManager {
         for item in cancelled {
             self.publish_timeline_item(item)?;
         }
+        if had_cancelled_submissions
+            && let Some(coordinator) = self.message_submission.get().and_then(Weak::upgrade)
+        {
+            coordinator.notify_progress();
+        }
         if !matches!(
             session.state,
             AgentSessionState::Running | AgentSessionState::NeedsInput
@@ -6251,6 +6256,10 @@ impl AgentManager {
                 if had_cancelled_submissions || !cancelled.is_empty() {
                     for item in cancelled {
                         self.publish_timeline_item(item)?;
+                    }
+                    if let Some(coordinator) = self.message_submission.get().and_then(Weak::upgrade)
+                    {
+                        coordinator.notify_progress();
                     }
                     let _ = self.session_interrupts.send(session.id.clone());
                     return Ok(());

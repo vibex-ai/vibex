@@ -991,7 +991,11 @@ estimate was a few pixels wide at the wrap boundary — the run-configuration
 chip, its padding and device-pixel rounding all move — and a draft the estimate
 called one line wrapped inside the painted bar. That measurement lives on the
 row's own prepaint and is recorded only while the surface is the bar; the full
-box's input is wider, and reading it would flip the density back.
+box's input is wider, and reading it would flip the density back. Drafts
+carrying inline tokens (`@file`, `@agent`) follow the same rule — measure their
+chips against the slim input width via `LineWrapper` rather than falling back to
+the live textarea's `wrap_row_count`, which unwraps in the full box and makes
+the surface oscillate between densities every frame.
 
 The run-configuration chip names the **supplier and the model together** —
 `provider/model` — through `runtime_provider_model_label`, the same pair the

@@ -4300,13 +4300,13 @@ fn remote_pending_message_submission_projects_optimistically_and_hides_initializ
 
 #[gpui::test]
 fn remote_enqueue_resolves_runtime_for_unopened_running_session(cx: &mut TestAppContext) {
-    let (workbench, visual) = open_workbench(cx);
+    let (workbench, cx, _) = fixture(cx, 2);
     let active_session = session(0);
     let mut unopened_running = session(1);
     unopened_running.state = AgentSessionState::Running;
     let expected_selection = selection("gpt-5.4");
 
-    visual.update(|_window, cx| {
+    cx.update(|_window, cx| {
         workbench.update(cx, |workbench, _| {
             workbench.sessions = vec![active_session.clone(), unopened_running.clone()];
             workbench.selected_session_id = Some(active_session.id.clone());
@@ -4314,16 +4314,21 @@ fn remote_enqueue_resolves_runtime_for_unopened_running_session(cx: &mut TestApp
             workbench.session_views.clear();
             workbench.optimistic_runtime_selections.clear();
             workbench.runtime_selection_uninitialized_sessions.clear();
-            workbench.runtime_catalog = Some(Arc::new(SessionRuntimeOptionCatalog {
+            workbench.runtime_catalog = Some(std::rc::Rc::new(SessionRuntimeOptionCatalog {
+                revision: 1,
+                agents: Vec::new(),
+                auth_sources: Vec::new(),
                 options: vec![SessionRuntimeOption {
                     selection: expected_selection.clone(),
-                    display_label: "Codex · gpt-5.4".to_string(),
-                    provider_profile_name: Some("Test".to_string()),
-                    available: true,
-                    unavailable_reason: None,
+                    agent_label: "Codex".to_string(),
+                    auth_source_label: "Test".to_string(),
+                    model_label: "gpt-5.4".to_string(),
                     reasoning_efforts: Vec::new(),
-                    default_reasoning_effort: None,
-                    context_window_tokens: None,
+                    modes: Vec::new(),
+                    features: Vec::new(),
+                    availability: RuntimeOptionAvailability::Available,
+                    member_count: 1,
+                    auto_routes: false,
                 }],
             }));
 

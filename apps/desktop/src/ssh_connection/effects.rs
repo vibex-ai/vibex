@@ -193,6 +193,29 @@ impl ProvisioningEffects for SshProvisioningEffects {
     }
 
     async fn start(&mut self) -> Result<(), ProvisioningEffectError> {
+        let installed_fresh_binary = self
+            .installed
+            .as_ref()
+            .is_some_and(|outcome| outcome.uploaded_bytes > 0);
+        let expected_version = self
+            .installed
+            .as_ref()
+            .map(|outcome| outcome.version.as_str())
+            .unwrap_or(self.artifact.version.as_str());
+        let needs_restart = match supervisor::status(&self.command, &self.launch) {
+            Ok(current) => {
+                current.running
+                    && current.pid.is_some()
+                    && (installed_fresh_binary || current.version != expected_version)
+            }
+            Err(_) => false,
+        };
+        if needs_restart {
+            if let Some(label) = self.launch.launch_agent_label.as_deref() {
+                launchd::stop(&self.command, label).map_err(map_launchd)?;
+            }
+            supervisor::ensure_stopped(&self.command, &self.launch).map_err(map_supervisor)?;
+        }
         let status = if let Some(label) = self.launch.launch_agent_label.as_deref() {
             launchd::ensure_started(&self.command, &self.launch, label).map_err(map_launchd)?
         } else {
@@ -454,5 +477,67 @@ mod tests {
         assert_eq!(tracker.snapshot(), (512, 2048));
         writer.record(2048, 2048);
         assert_eq!(tracker.snapshot(), (2048, 2048));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_restarts_running_daemon_after_fresh_binary_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("running.state");
+        let log = dir.path().join("calls.log");
+        fs::write(&state, "old").unwrap();
+        let command = command(
+            dir.path(),
+            &format!(
+                "script=$(cat)\n\
+                 case \"$script\" in\n\
+                   *'\"$binary\" stop'*)\n\
+                     echo stop >> {log}\n\
+                     echo stopped > {state}\n\
+                     echo 'stopped=true'\n\
+                     ;;\n\
+                   *launch=started*)\n\
+                     echo start >> {log}\n\
+                     echo new > {state}\n\
+                     echo 'launch=started pid=99'\n\
+                     ;;\n\
+                   *'status --json'*)\n\
+                     cur=$(cat {state})\n\
+                     if [ \"$cur\" = \"old\" ]; then\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":42,\"port\":8765,\"version\":\"0.1.0-rc.8\",\"home\":\"/home/dev/.local/share/vibex/server/home\",\"health\":\"ok\"}}'\n\
+                     elif [ \"$cur\" = \"new\" ]; then\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":true,\"pid\":99,\"port\":8765,\"version\":\"0.1.0-rc.8\",\"home\":\"/home/dev/.local/share/vibex/server/home\",\"health\":\"ok\"}}'\n\
+                     else\n\
+                       echo '{{\"schemaVersion\":\"vibex-server-status.v1\",\"running\":false,\"pid\":null,\"port\":8765,\"version\":\"0.1.0-rc.8\",\"home\":\"/home/dev/.local/share/vibex/server/home\",\"health\":\"stopped\"}}'\n\
+                     fi\n\
+                     ;;\n\
+                   *) echo 'env=ok' ;;\n\
+                 esac",
+                log = log.display(),
+                state = state.display(),
+            ),
+        );
+        let mut effects = SshProvisioningEffects::new(
+            command,
+            destination(),
+            None,
+            launch(),
+            artifact(dir.path()),
+            dir.path().to_path_buf(),
+            18765,
+            0,
+        )
+        .unwrap();
+        effects.installed = Some(InstallOutcome {
+            binary_path: "/home/dev/.local/share/vibex/server/0.1.0-rc.8/vibex-server".to_string(),
+            version: "0.1.0-rc.8".to_string(),
+            uploaded_bytes: 8,
+        });
+
+        effects.start().await.unwrap();
+        assert_eq!(effects.runtime_status().unwrap().pid, Some(99));
+        let recorded = fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = recorded.lines().collect();
+        assert_eq!(calls, vec!["stop", "start"]);
     }
 }

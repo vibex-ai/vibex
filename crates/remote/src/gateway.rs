@@ -2935,13 +2935,40 @@ fn encrypted_zero_config_response<T: serde::Serialize>(
     }
 }
 
+async fn run_blocking_gateway<F, T>(task: F) -> VibexResult<T>
+where
+    F: FnOnce() -> VibexResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        tokio::task::spawn_blocking(task).await.map_err(|error| {
+            VibexError::new(
+                ErrorCategory::Remote,
+                "remote_gateway_worker_failed",
+                format!("remote gateway blocking worker did not finish: {error}"),
+            )
+        })?
+    } else {
+        task()
+    }
+}
+
 async fn gateway_info(State(state): State<GatewayState>) -> Response {
     // A pairing client probes this before it holds a grant, so the published
     // name has to be readable without authentication. It is a display name and
     // never a secret.
-    let server_display_name = open_migrated_database(&state.db_path)
-        .map(|connection| gateway_server_display_name(&state, &connection))
-        .unwrap_or_else(|_| state.config.service.service_name.clone());
+    let db_path = state.db_path.clone();
+    let fallback_name = state.config.service.service_name.clone();
+    let server_display_name = run_blocking_gateway({
+        let state = state.clone();
+        move || {
+            open_migrated_database(&db_path)
+                .map(|connection| gateway_server_display_name(&state, &connection))
+        }
+    })
+    .await
+    .unwrap_or(fallback_name);
     Json(serde_json::json!({
         "serverId": state.identity.server_id(),
         "serverIdentityPublicKey": state.identity.public_key_base64(),
@@ -3099,18 +3126,22 @@ async fn issue_ws_ticket(
     {
         return rate_limited_response(retry_after_ms);
     }
-    let connection = match open_migrated_database(&state.db_path) {
-        Ok(connection) => connection,
-        Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
-    };
-    let auth = match RemoteTrustService::authenticate(&connection, request.auth.clone()) {
-        Ok(auth) => auth,
-        Err(error) => {
+    let db_path = state.db_path.clone();
+    let auth_proof = request.auth.clone();
+    let auth = match run_blocking_gateway(move || {
+        let connection = open_migrated_database(&db_path)?;
+        Ok(RemoteTrustService::authenticate(&connection, auth_proof))
+    })
+    .await
+    {
+        Ok(Ok(auth)) => auth,
+        Ok(Err(error)) => {
             state
                 .peer_limiter
                 .record_auth_failure(&peer, &state.config.peer_limits, now_ms);
             return protocol_error_response(StatusCode::UNAUTHORIZED, error);
         }
+        Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
     let ticket = secure_secret("ws");
     let proof_challenge = secure_secret("proof");
@@ -3176,7 +3207,7 @@ async fn ws_v2(
             ),
         );
     };
-    let ticket_record = match consume_ws_ticket(&state, ticket) {
+    let ticket_record = match consume_ws_ticket(&state, ticket).await {
         Ok(record) => record,
         Err(error) => return protocol_error_response(StatusCode::UNAUTHORIZED, error),
     };
@@ -3187,7 +3218,7 @@ async fn ws_v2(
         .into_response()
 }
 
-fn consume_ws_ticket(state: &GatewayState, ticket: &str) -> VibexResult<WsTicketRecord> {
+async fn consume_ws_ticket(state: &GatewayState, ticket: &str) -> VibexResult<WsTicketRecord> {
     let record = state
         .tickets
         .lock()
@@ -3207,8 +3238,13 @@ fn consume_ws_ticket(state: &GatewayState, ticket: &str) -> VibexResult<WsTicket
             "WebSocket ticket has expired",
         ));
     }
-    let connection = open_migrated_database(&state.db_path)?;
-    let auth = RemoteTrustService::authenticate(&connection, record.proof.clone())?;
+    let db_path = state.db_path.clone();
+    let proof = record.proof.clone();
+    let auth = run_blocking_gateway(move || {
+        let connection = open_migrated_database(&db_path)?;
+        RemoteTrustService::authenticate(&connection, proof)
+    })
+    .await?;
     Ok(WsTicketRecord { auth, ..record })
 }
 
@@ -3271,7 +3307,14 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
         finish_writer(outbound_tx, writer_task).await;
         return;
     }
-    let session_crypto = match verify_hello_device_identity(&state, &hello, &ticket) {
+    let session_crypto = match run_blocking_gateway({
+        let state = state.clone();
+        let hello = hello.clone();
+        let ticket = ticket.clone();
+        move || verify_hello_device_identity(&state, &hello, &ticket)
+    })
+    .await
+    {
         Ok(session_crypto) => session_crypto,
         Err(error) => {
             close_with_error(&outbound_tx, error).await;
@@ -3310,9 +3353,15 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     let subscriptions = Arc::new(Mutex::new(GatewaySubscriptions::default()));
     // The runtime's published name is read at handshake time, so a rename made
     // while this socket was connecting is what the client renders.
-    let server_display_name = open_migrated_database(&state.db_path)
-        .map(|connection| gateway_server_display_name(&state, &connection))
-        .unwrap_or_else(|_| state.config.service.service_name.clone());
+    let server_display_name = run_blocking_gateway({
+        let state = state.clone();
+        move || {
+            open_migrated_database(&state.db_path)
+                .map(|connection| gateway_server_display_name(&state, &connection))
+        }
+    })
+    .await
+    .unwrap_or_else(|_| state.config.service.service_name.clone());
     let server_info = RemoteServerInfoV2 {
         server_id: state.identity.server_id().to_string(),
         server_identity_public_key: state.identity.public_key_base64(),

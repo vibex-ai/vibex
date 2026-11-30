@@ -4846,21 +4846,18 @@ fn an_older_page_above_the_reader_keeps_their_place(cx: &mut TestAppContext) {
     for _ in 0..4 {
         draw_disclosure_frame(cx);
     }
-    let (before, top_turn, offset_in_turn) = workbench.read_with(cx, |workbench, _| {
-        let offset = workbench.timeline_scroll.scroll_px_offset_for_scrollbar().y;
-        let heights = workbench.timeline_row_heights();
-        let (row, offset_in_turn) = timeline_scroll_anchor_from_offset(
-            &heights,
-            f32::from(offset),
-            workbench.timeline_list_padding_top_px,
-        )
-        .expect("the fixture is scrolled into a row");
-        (
-            offset,
-            workbench.conversation_turns_cache[row].id.clone(),
-            offset_in_turn,
-        )
-    });
+    let (before, row_before, top_turn, offset_in_turn, top_bounds_before) =
+        workbench.read_with(cx, |workbench, _| {
+            let offset = workbench.timeline_scroll.scroll_px_offset_for_scrollbar().y;
+            let top = workbench.timeline_scroll.logical_scroll_top();
+            (
+                offset,
+                top.item_ix,
+                workbench.conversation_turns_cache[top.item_ix].id.clone(),
+                f32::from(top.offset_in_item),
+                workbench.timeline_scroll.bounds_for_item(top.item_ix),
+            )
+        });
     assert!(
         before < px(-100.0),
         "the fixture should be scrolled up: {before:?}"
@@ -4910,31 +4907,32 @@ fn an_older_page_above_the_reader_keeps_their_place(cx: &mut TestAppContext) {
     for _ in 0..6 {
         draw_disclosure_frame(cx);
     }
-    let (after, turns_after) = workbench.read_with(cx, |workbench, _| {
-        (
-            workbench.timeline_scroll.scroll_px_offset_for_scrollbar().y,
-            workbench.timeline_row_sizes.len(),
-        )
-    });
+    let (after, turns_after, row_after, offset_after, top_bounds_after, prepended_table_height) =
+        workbench.read_with(cx, |workbench, _| {
+            let top = workbench.timeline_scroll.logical_scroll_top();
+            let prepended_height: f32 = workbench.timeline_row_sizes[..6]
+                .iter()
+                .map(|size| f32::from(size.height))
+                .sum();
+            (
+                workbench.timeline_scroll.scroll_px_offset_for_scrollbar().y,
+                workbench.timeline_row_sizes.len(),
+                top.item_ix,
+                top.offset_in_item,
+                workbench.timeline_scroll.bounds_for_item(top.item_ix),
+                px(prepended_height),
+            )
+        });
     assert_eq!(
         turns_after,
         turns_before + 6,
         "the older page is six more rows above the window"
     );
-    // The page is *spliced* above the reader, not rebuilt into the list: the row
-    // they were in keeps its index shift and its distance into it, and the page's
-    // rows enter the document as they are measured on the way up. A reset would
-    // put the whole page into the document at once and rebuild every measured
-    // height from one hint, which is a jump the size of the page — the bounce a
-    // reader reports the first time they scroll up into history in a session.
-    assert!(
-        (after - before).abs() <= px(1.0),
-        "a page above moved the reader: {before:?} -> {after:?}"
+    assert_eq!(
+        row_after,
+        row_before + 6,
+        "the spliced older page shifts the reader's row index by exactly six"
     );
-    let (row_after, offset_after) = workbench.read_with(cx, |workbench, _| {
-        let top = workbench.timeline_scroll.logical_scroll_top();
-        (top.item_ix, top.offset_in_item)
-    });
     assert_eq!(
         workbench.read_with(cx, |workbench, _| workbench.conversation_turns_cache
             [row_after]
@@ -4943,14 +4941,26 @@ fn an_older_page_above_the_reader_keeps_their_place(cx: &mut TestAppContext) {
         top_turn,
         "the older page must not rename the turn the reader was in"
     );
-    // One padding band is the list's own bookkeeping: the rows it now holds above
-    // the reader have no height yet, so its fill branch counts the list's padding
-    // where the spliced anchor does not. It is bounded by the padding and does not
-    // grow with the page, which is what made the rebuild too expensive to keep.
-    let slack = px(workbench.read_with(cx, |workbench, _| workbench.timeline_list_padding_top_px));
     assert!(
-        (offset_after - px(offset_in_turn)).abs() <= slack,
+        (offset_after - px(offset_in_turn)).abs() <= px(1.0),
         "the reader's distance into their row moved: {offset_in_turn:?} -> {offset_after:?}"
+    );
+    if let (Some(before_bounds), Some(after_bounds)) = (top_bounds_before, top_bounds_after) {
+        assert!(
+            (after_bounds.top() - before_bounds.top()).abs() <= px(1.0),
+            "the reader's visible row moved on screen: {:?} -> {:?}",
+            before_bounds.top(),
+            after_bounds.top()
+        );
+    }
+    // The 6 prepended rows above the reader must contribute their height to the
+    // document extent instead of sitting at 0px (which traps upward scrolling
+    // at index 6), while existing rows keep their exact heights so the offset
+    // shifts by exactly the prepended page's height.
+    let expected_after = before - prepended_table_height;
+    assert!(
+        (after - expected_after).abs() <= px(1.0),
+        "prepended rows should shift document offset by their height ({prepended_table_height:?}): before={before:?}, after={after:?}, expected={expected_after:?}"
     );
 }
 
@@ -6242,3 +6252,543 @@ async fn extend_timeline_window_back_to_reaches_cover_sequence_with_large_live_t
     assert!(!extended.has_older);
     assert_eq!(extended.items.len(), 9_401);
 }
+
+/// Mounts `TimelineView` with `.cached(...)` the way [`VibexWorkbench::render_session_page`]
+/// does, so `gpui-fast` splices dirty `TimelineSurfaceView` scroll frames around
+/// `TimelineView` without re-rendering `TimelineView` or `ComposerView`.
+struct CachedTimelineProbe {
+    workbench: Entity<VibexWorkbench>,
+}
+
+impl Render for CachedTimelineProbe {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let timeline = self
+            .workbench
+            .update(cx, |workbench, cx| workbench.ensure_timeline_view(cx));
+        div()
+            .size_full()
+            .child(timeline.cached(StyleRefinement::default().size_full()))
+    }
+}
+
+#[gpui::test]
+async fn scrolling_up_to_top_loads_older_timeline_pages_through_timeline_surface(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    cx.update(gpui_tokio::init);
+    cx.executor().allow_parking();
+    let session_id = VibexSessionId::parse("session_scroll_up_loads_older").unwrap();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        CachedTimelineProbe { workbench }
+    });
+    let workbench = slot
+        .borrow()
+        .clone()
+        .expect("the probe mounted the workbench");
+
+    let home = tempfile::tempdir().unwrap();
+    let home_path = home.path().to_path_buf();
+    let runtime = cx
+        .update(|_, cx| {
+            gpui_tokio::Tokio::spawn(cx, async move {
+                DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home_path))
+                    .await
+                    .unwrap()
+            })
+        })
+        .await
+        .unwrap();
+    let mut conn = vibex_db::open_database(&runtime.config().database_path).unwrap();
+    let (project, workspace) = vibex_db::WorkspaceRepository::ensure(
+        &conn,
+        home.path().join("workspace"),
+        vibex_core::WorkspaceMode::CurrentCheckout,
+    )
+    .unwrap();
+    let session = vibex_core::AgentSession {
+        id: session_id.clone(),
+        title: "Scroll up older load".to_string(),
+        project_id: project.id.clone(),
+        workspace_id: workspace.id.clone(),
+        workspace_root: workspace.root_path.clone(),
+        workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+        agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+        state: vibex_core::AgentSessionState::Idle,
+        safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+        last_message_at_ms: 1_700_000_000_000,
+        archived_at_ms: None,
+        deleted_at_ms: None,
+        tools: Default::default(),
+        transport: vibex_core::SessionTransport::Acp,
+        terminal: None,
+    };
+    vibex_db::SessionRepository::insert(&conn, &session).unwrap();
+
+    // Seed 12 older turns (more than one `AGENT_TIMELINE_TURN_WINDOW` = 8 page)
+    // plus one tall newest turn so scrolling up exercises BOTH:
+    // 1. Triggering the first older-page load through wheel scrolling.
+    // 2. Scrolling upward *into* the newly prepended rows (which used to stay
+    //    permanently clamped at `item_ix == added` because `splice(0..0, added)`
+    //    left prepended rows at `0px` height with `overdraw = 0px`) and loading
+    //    the second older page all the way back to sequence 1.
+    let mut all_items = Vec::new();
+    for turn in 1..=12usize {
+        let user = vibex_db::TimelineRepository::append(
+            &mut conn,
+            &session_id,
+            vibex_core::TimelineSource::User,
+            TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: format!("Question for older turn {turn}"),
+                ..Default::default()
+            }),
+            None,
+            None,
+            vibex_core::TimelineRedactionState::None,
+        )
+        .unwrap();
+        let older_reply = (1..=8)
+            .map(|line| {
+                format!(
+                    "Older turn {turn} paragraph {line}: enough text so the first prepended page \
+                     spans multiple viewports above the viewport top."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let agent = vibex_db::TimelineRepository::append(
+            &mut conn,
+            &session_id,
+            vibex_core::TimelineSource::Agent,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: older_reply,
+                is_final: true,
+            }),
+            None,
+            None,
+            vibex_core::TimelineRedactionState::None,
+        )
+        .unwrap();
+        all_items.push(user);
+        all_items.push(agent);
+    }
+    let newest_user = vibex_db::TimelineRepository::append(
+        &mut conn,
+        &session_id,
+        vibex_core::TimelineSource::User,
+        TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+            text: "Question for newest tall turn".to_string(),
+            ..Default::default()
+        }),
+        None,
+        None,
+        vibex_core::TimelineRedactionState::None,
+    )
+    .unwrap();
+    let tall_reply = (1..=100)
+        .map(|line| {
+            format!(
+                "Paragraph {line}: detailed multi-screen output so the newest turn overflows \
+                 multiple viewports above the bottom edge."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let newest_agent = vibex_db::TimelineRepository::append(
+        &mut conn,
+        &session_id,
+        vibex_core::TimelineSource::Agent,
+        TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+            text: tall_reply,
+            is_final: true,
+        }),
+        None,
+        None,
+        vibex_core::TimelineRedactionState::None,
+    )
+    .unwrap();
+    all_items.push(newest_user);
+    all_items.push(newest_agent);
+
+    // Seed the view with only the newest tall turn (turn 13) while turns 1..=12
+    // remain in the database behind `timeline_has_older = true`.
+    let initial_window = all_items[24..].to_vec();
+    let initial_first_seq = initial_window.first().unwrap().sequence;
+    assert_eq!(initial_first_seq, 25);
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.runtime = Some(runtime.clone());
+        workbench.workspaces = vec![(project.clone(), workspace.clone())];
+        workbench.sessions = vec![session.clone()];
+        workbench.selected_session_id = Some(session_id.clone());
+        workbench.view_session_id = Some(session_id.clone());
+        workbench
+            .timeline
+            .replace_authoritative(session_id.clone(), initial_window);
+        workbench.timeline_has_older = true;
+        workbench.timeline_follow.set_following_bottom(true);
+        workbench.request_timeline_scroll_to_latest();
+        workbench.rebuild_timeline_sizes();
+        cx.notify();
+    });
+
+    for _ in 0..8 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    let (viewport, max_offset, initial_distance_to_top) = workbench.read_with(cx, |workbench, _| {
+        (
+            workbench.timeline_scroll.viewport_bounds(),
+            workbench.timeline_scroll.max_offset_for_scrollbar().y,
+            workbench.timeline_distance_to_top(),
+        )
+    });
+    assert!(
+        max_offset > px(0.0),
+        "fixture transcript must overflow the viewport"
+    );
+    assert!(
+        initial_distance_to_top
+            > f32::from(viewport.size.height) * AGENT_TIMELINE_OLDER_PREFETCH_SCREENS,
+        "fixture must start below the top prefetch band: dist={initial_distance_to_top}, viewport={:?}",
+        viewport.size.height
+    );
+
+    // Step 1: Scroll up to the top of the initial window through real wheel
+    // events. Upward scrolling into the top prefetch band must kick off the
+    // first older-page load.
+    let wheel_pos = viewport.center();
+    for _ in 0..120 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: wheel_pos,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(240.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        if workbench.read_with(cx, |workbench, _| {
+            workbench.timeline_distance_to_top() <= 1.0
+                || workbench.timeline_older_in_flight > 0
+                || workbench
+                    .timeline
+                    .items
+                    .first()
+                    .is_some_and(|item| item.sequence < initial_first_seq)
+        }) {
+            break;
+        }
+    }
+
+    let (step1_in_flight, step1_dist, step1_has_older, step1_following, step1_first_seq) =
+        workbench.read_with(cx, |workbench, _| {
+            (
+                workbench.timeline_older_in_flight,
+                workbench.timeline_distance_to_top(),
+                workbench.timeline_has_older,
+                workbench.timeline_follow.following_bottom,
+                workbench.timeline.items.first().map(|item| item.sequence),
+            )
+        });
+    assert!(
+        step1_in_flight > 0 || step1_first_seq.is_some_and(|seq| seq < initial_first_seq),
+        "scrolling up into the top prefetch band must trigger the first older-page load \
+         (in_flight={step1_in_flight}, dist={step1_dist}, viewport={:?}, max_offset={:?}, \
+          has_older={step1_has_older}, following={step1_following}, first_seq={step1_first_seq:?})",
+        viewport.size.height,
+        max_offset
+    );
+
+    // Wait for page 1 (turns 5..=12, starting at sequence 9) to land and sync
+    // into `timeline_scroll` via `splice(0..0, added)`.
+    cx.executor()
+        .advance_clock(AGENT_TIMELINE_SCROLL_IDLE_DELAY + Duration::from_millis(40));
+    for _ in 0..30 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (loaded_first, in_flight) = workbench.read_with(cx, |workbench, _| {
+            (
+                workbench.timeline.items.first().map(|item| item.sequence),
+                workbench.timeline_older_in_flight,
+            )
+        });
+        if loaded_first.is_some_and(|seq| seq < initial_first_seq) && in_flight == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let (page1_first_seq, page1_has_older, anchor_after_page1) =
+        workbench.read_with(cx, |workbench, _| {
+            (
+                workbench.timeline.items.first().map(|item| item.sequence),
+                workbench.timeline_has_older,
+                workbench.timeline_scroll.logical_scroll_top(),
+            )
+        });
+    assert!(
+        page1_first_seq.is_some_and(|seq| seq > 1 && seq < initial_first_seq),
+        "first older page should prepend turns 5..=12 while leaving turns 1..=4 in the db: first={page1_first_seq:?}"
+    );
+    assert!(
+        page1_has_older,
+        "turns 1..=4 must still remain behind timeline_has_older after page 1"
+    );
+    assert!(
+        anchor_after_page1.item_ix > 0,
+        "prepending page 1 must place newly spliced rows above the current scroll anchor"
+    );
+
+    // Step 2: Keep scrolling up through the newly prepended rows. Before the
+    // height-hint fix, `splice(0..0, added)` left prepended rows at `0px`, so
+    // upward wheel events stayed permanently clamped at `anchor_after_page1.item_ix`
+    // and never scrolled into page 1 or loaded page 2.
+    let mut moved_into_prepended_rows = false;
+    for _ in 0..120 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: wheel_pos,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(280.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        let (anchor, loaded_first, has_older) = workbench.read_with(cx, |workbench, _| {
+            (
+                workbench.timeline_scroll.logical_scroll_top(),
+                workbench.timeline.items.first().map(|item| item.sequence),
+                workbench.timeline_has_older,
+            )
+        });
+        if anchor.item_ix < anchor_after_page1.item_ix {
+            moved_into_prepended_rows = true;
+        }
+        if loaded_first == Some(1) && !has_older {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        moved_into_prepended_rows,
+        "upward wheel scrolling must move into rows prepended by splice(0..0, added), not stay clamped at item_ix={}",
+        anchor_after_page1.item_ix
+    );
+
+    // Let any in-flight page 2 read settle.
+    cx.executor()
+        .advance_clock(AGENT_TIMELINE_SCROLL_IDLE_DELAY + Duration::from_millis(40));
+    for _ in 0..30 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (loaded_first, in_flight) = workbench.read_with(cx, |workbench, _| {
+            (
+                workbench.timeline.items.first().map(|item| item.sequence),
+                workbench.timeline_older_in_flight,
+            )
+        });
+        if loaded_first == Some(1) && in_flight == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let (first_seq, has_older, in_flight) = workbench.read_with(cx, |workbench, _| {
+        (
+            workbench.timeline.items.first().map(|item| item.sequence),
+            workbench.timeline_has_older,
+            workbench.timeline_older_in_flight,
+        )
+    });
+    assert_eq!(
+        first_seq,
+        Some(1),
+        "continuing to scroll up through spliced rows must load all remaining older turns back to sequence 1"
+    );
+    assert!(!has_older);
+    assert_eq!(in_flight, 0);
+}
+
+#[gpui::test]
+fn wheel_scroll_idle_notify_reaches_timeline_view_and_updates_bottom_control(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse("session_scroll_idle_reaches_timeline_view").unwrap();
+    let initial_session_id = session_id.clone();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench.selected_session_id = Some(initial_session_id.clone());
+            workbench.view_session_id = Some(initial_session_id.clone());
+            let items = vec![
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    1,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: "Prompt 1".to_string(),
+                        ..Default::default()
+                    }),
+                ),
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    2,
+                    TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                        text: (1..=60)
+                            .map(|line| {
+                                format!("Answer paragraph {line} with enough height to scroll.")
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n"),
+                        is_final: true,
+                    }),
+                ),
+            ];
+            workbench
+                .timeline
+                .replace_authoritative(initial_session_id.clone(), items);
+            workbench.timeline_has_older = false;
+            workbench.timeline_follow.set_following_bottom(true);
+            workbench.request_timeline_scroll_to_latest();
+            workbench.rebuild_timeline_sizes();
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        CachedTimelineProbe { workbench }
+    });
+    let workbench = slot
+        .borrow()
+        .clone()
+        .expect("the probe mounted the workbench");
+
+    for _ in 0..8 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    let viewport = workbench.read_with(cx, |workbench, _| {
+        assert!(
+            workbench.timeline_scroll.max_offset_for_scrollbar().y > px(0.0),
+            "fixture must be scrollable"
+        );
+        assert!(!workbench.timeline_bottom_control_visible);
+        workbench.timeline_scroll.viewport_bounds()
+    });
+    let timeline_view = workbench
+        .read_with(cx, |workbench, _| workbench.timeline_view.clone())
+        .expect("timeline view mounted");
+    let composer_view = workbench
+        .read_with(cx, |workbench, _| {
+            workbench
+                .composer_views
+                .get(session_id.as_str())
+                .cloned()
+        })
+        .expect("composer view mounted");
+
+    // Scroll all the way to the top edge, including an extra clamped upward
+    // wheel event at the top. Previously, the stale `TranscriptScrollNotifies`
+    // counter incremented on wheel events without notifying `VibexWorkbench`,
+    // causing `TimelineView` and `ComposerView` to swallow the very next
+    // genuine `VibexWorkbench` notify.
+    for _ in 0..30 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: viewport.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(300.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    let composer_before_idle = composer_view.read_with(cx, |view, _| view.render_count.get());
+
+    // Once inertia settles, `handle_timeline_scroll_wheel` notifies the
+    // workbench and both `TimelineView` and `ComposerView` must receive it.
+    cx.executor()
+        .advance_clock(AGENT_TIMELINE_SCROLL_IDLE_DELAY + Duration::from_millis(20));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    assert!(
+        workbench.read_with(cx, |workbench, _| workbench.timeline_bottom_control_visible),
+        "scroll-to-bottom control should become visible after upward wheel scroll"
+    );
+    assert!(
+        composer_view.read_with(cx, |view, _| view.render_count.get()) > composer_before_idle,
+        "post-scroll workbench notify must reach ComposerView instead of being swallowed"
+    );
+
+    // Emit another clamped upward scroll at the top, then send a genuine
+    // workbench notify (the same pattern as an older-page load completion);
+    // `TimelineView` must not swallow it.
+    cx.simulate_event(gpui::ScrollEvent {
+        position: viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(300.0))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let timeline_before_notify = timeline_view.read_with(cx, |view, _| view.render_count.get());
+    let composer_before_notify = composer_view.read_with(cx, |view, _| view.render_count.get());
+
+    workbench.update(cx, |_, cx| {
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    assert!(
+        timeline_view.read_with(cx, |view, _| view.render_count.get()) > timeline_before_notify,
+        "genuine workbench notify after clamped upward wheel scroll must reach TimelineView"
+    );
+    assert!(
+        composer_view.read_with(cx, |view, _| view.render_count.get()) > composer_before_notify,
+        "genuine workbench notify after clamped upward wheel scroll must reach ComposerView"
+    );
+}
+

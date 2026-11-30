@@ -1170,6 +1170,11 @@ impl MessageSubmissionCoordinator {
         })?;
         {
             let conn = self.open_connection()?;
+            if MessageSubmissionRepository::get(&conn, &record.submission_id)?
+                .is_some_and(|current| current.status == MessageSubmissionStatus::Cancelled)
+            {
+                return Ok(());
+            }
             MessageSubmissionRepository::mark_about_to_prompt(&conn, &record.submission_id)?;
         }
         drop(admission);
@@ -1613,6 +1618,11 @@ impl MessageSubmissionCoordinator {
 
     fn open_connection(&self) -> VibexResult<vibex_db::DbConnection> {
         open_database(&self.db_path)
+    }
+
+    /// Wakes every waiter parked in [`Self::wait_for_terminal`].
+    pub(crate) fn notify_progress(&self) {
+        self.publish_progress();
     }
 
     /// Wakes every waiter parked in [`Self::wait_for_terminal`].
