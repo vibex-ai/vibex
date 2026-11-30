@@ -57306,7 +57306,9 @@ impl VibexWorkbench {
         // while the band is now describing several. Folding the group header into
         // this row is what frees the row the workspace used to spend repeating
         // itself under the chrome.
-        let active_session_group = self.active_session_group();
+        let active_session_group = show_session_context
+            .then(|| self.active_session_group())
+            .flatten();
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
         let usage_loading = usage_open && self.usage_refresh_in_flight;
@@ -142685,6 +142687,12 @@ mod tests {
             .expect("title bar should remain inspectable");
         assert!(title_bar.contains("show_session_context"));
         assert!(title_bar.contains("title_bar_session_context_visible"));
+        assert!(
+            title_bar.contains(
+                "let active_session_group = show_session_context\n            .then(|| self.active_session_group())\n            .flatten();"
+            ),
+            "a session group heading must only appear while session context is visible"
+        );
         assert!(
             title_bar.contains("show_session_context && active_session_group.is_none()"),
             "a group replaces the single session's heading"
