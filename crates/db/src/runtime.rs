@@ -3006,7 +3006,11 @@ impl RuntimeSwitchRepository {
             RuntimeSwitchStatus::Failed | RuntimeSwitchStatus::AmbiguousExternalEffect => {
                 tx.execute(
                     "UPDATE agent_sessions
-                     SET desired_runtime_selection_json = COALESCE(
+                     SET state = CASE
+                             WHEN state = 'initializing' AND current_binding_id IS NULL THEN 'error'
+                             ELSE state
+                         END,
+                         desired_runtime_selection_json = COALESCE(
                              effective_runtime_selection_json,
                              desired_runtime_selection_json
                          ),
@@ -3031,7 +3035,11 @@ impl RuntimeSwitchRepository {
             RuntimeSwitchStatus::Cancelled => {
                 tx.execute(
                     "UPDATE agent_sessions
-                     SET desired_runtime_selection_json = effective_runtime_selection_json,
+                     SET state = CASE
+                             WHEN state = 'initializing' AND current_binding_id IS NULL THEN 'idle'
+                             ELSE state
+                         END,
+                         desired_runtime_selection_json = effective_runtime_selection_json,
                          runtime_selection_status = ?3,
                          runtime_selection_error_code = NULL,
                          updated_at_ms = ?4
@@ -5878,7 +5886,8 @@ impl AgentSessionRuntimeRepository {
         let changed = tx
             .execute(
                 "UPDATE agent_sessions
-                 SET desired_runtime_selection_json = ?2,
+                 SET state = CASE WHEN state = 'idle' THEN 'initializing' ELSE state END,
+                     desired_runtime_selection_json = ?2,
                      runtime_selection_status = ?3,
                      runtime_selection_error_code = NULL,
                      selection_revision = 1,
@@ -7451,6 +7460,58 @@ mod tests {
                 .error_detail_redacted
                 .as_deref(),
             Some("redacted configuration failure")
+        );
+        assert_eq!(
+            SessionRepository::get(&conn, &session_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentSessionState::Error
+        );
+        cleanup_db(temp);
+    }
+
+    #[test]
+    fn initial_runtime_switch_moves_idle_session_to_initializing_and_settles_on_cancel() {
+        let temp = temp_db_path("initial-switch-idle-to-initializing");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let session_id = seeded_session(&conn, "initial-switch-idle-to-initializing");
+        assert_eq!(
+            SessionRepository::get(&conn, &session_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentSessionState::Idle
+        );
+
+        let desired = sample_selection();
+        let request = desired_enqueue_request(&session_id, "initial-switch-idle", 0, desired);
+        let record = AgentSessionRuntimeRepository::enqueue_initial_runtime_switch(
+            &mut conn,
+            RuntimeSwitchId::new(),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(
+            SessionRepository::get(&conn, &session_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentSessionState::Initializing
+        );
+
+        assert_eq!(
+            RuntimeSwitchRepository::claim_requested(&mut conn, &record.switch_id).unwrap(),
+            RequestedSwitchClaimOutcome::Claimed
+        );
+        RuntimeSwitchRepository::cancel(&mut conn, &session_id, &record.switch_id).unwrap();
+        assert_eq!(
+            SessionRepository::get(&conn, &session_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentSessionState::Idle
         );
         cleanup_db(temp);
     }

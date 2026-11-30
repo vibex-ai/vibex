@@ -4,8 +4,8 @@
 //! Exporting captures a single-project snapshot of one or more ACP sessions:
 //! durable timeline entries (normalized so interrupted turns settle cleanly),
 //! the session's `SessionRuntimeSelection` + non-secret Provider Profile hint,
-//! and a bounded native session artifact (`Claude`, `Codex`, `OpenCode`) when
-//! available.
+//! and a bounded native session artifact (`Claude`, `Codex`, `OpenCode`,
+//! `Antigravity`) when available.
 //!
 //! Importing materializes new sessions on the target runtime with **zero ACP
 //! subprocesses spawned at import time**. When a native artifact is present, it
@@ -19,9 +19,10 @@
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -49,6 +50,15 @@ use crate::AgentManager;
 const CLAUDE_AGENT_ID: &str = "claude";
 const CODEX_AGENT_ID: &str = "codex";
 const OPENCODE_AGENT_ID: &str = "opencode";
+const ANTIGRAVITY_AGENT_ID: &str = "antigravity";
+
+const GEMINI_HOME_ENV_VAR: &str = "GEMINI_HOME";
+const DEFAULT_GEMINI_HOME_DIR_NAME: &str = ".gemini";
+const ANTIGRAVITY_ACP_DIR_NAME: &str = "antigravity-acp";
+const ANTIGRAVITY_CONVERSATIONS_DIR_NAME: &str = "conversations";
+const MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ANTIGRAVITY_SIDECAR_META_BYTES: usize = 64 * 1024;
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 impl AgentManager {
     /// Exports a bounded, single-project session clone bundle.
@@ -669,6 +679,9 @@ fn export_session_native_artifact(
             provider_profile,
         ),
         OPENCODE_AGENT_ID => export_opencode_session(&native_session_id),
+        ANTIGRAVITY_AGENT_ID => {
+            export_antigravity_conversation(db_path, &native_session_id, provider_profile)
+        }
         _ => None,
     };
 
@@ -1079,6 +1092,213 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
     rows.flatten().any(|col| col == column)
 }
 
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![table],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+struct TempFileCleanup(PathBuf);
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let mut wal = self.0.as_os_str().to_os_string();
+        wal.push("-wal");
+        let _ = fs::remove_file(PathBuf::from(wal));
+        let mut shm = self.0.as_os_str().to_os_string();
+        shm.push("-shm");
+        let _ = fs::remove_file(PathBuf::from(shm));
+    }
+}
+
+fn expand_leading_tilde(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return dirs::home_dir();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return dirs::home_dir().map(|home| home.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn antigravity_home_candidates(profile: Option<&ProviderProfile>) -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !homes.contains(&path) {
+            homes.push(path);
+        }
+    };
+
+    if let Some(from_profile) = profile_literal_env(profile, GEMINI_HOME_ENV_VAR) {
+        let expanded = from_profile
+            .to_str()
+            .and_then(expand_leading_tilde)
+            .unwrap_or(from_profile);
+        push_unique(expanded);
+    }
+    if let Ok(env_dir) = std::env::var(GEMINI_HOME_ENV_VAR)
+        && let Some(expanded) = expand_leading_tilde(&env_dir)
+    {
+        push_unique(expanded);
+    }
+    if let Some(home) = dirs::home_dir() {
+        push_unique(home.join(DEFAULT_GEMINI_HOME_DIR_NAME));
+    }
+    homes
+}
+
+fn antigravity_conversations_dir(gemini_home: &Path) -> PathBuf {
+    gemini_home
+        .join(ANTIGRAVITY_ACP_DIR_NAME)
+        .join(ANTIGRAVITY_CONVERSATIONS_DIR_NAME)
+}
+
+fn open_antigravity_source_connection(db_path: &Path) -> Option<Connection> {
+    let try_open = |flags: OpenFlags| -> Option<Connection> {
+        let conn = Connection::open_with_flags(db_path, flags).ok()?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+        conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+            .optional()
+            .ok()?;
+        Some(conn)
+    };
+    try_open(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .or_else(|| try_open(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX))
+}
+
+fn export_antigravity_conversation(
+    db_path: &Path,
+    native_session_id: &str,
+    profile: Option<&ProviderProfile>,
+) -> Option<NativeSessionCloneArtifact> {
+    if !is_safe_native_id(native_session_id) {
+        return None;
+    }
+    let scratch_dir = db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    for gemini_home in antigravity_home_candidates(profile) {
+        if let Some(artifact) =
+            export_antigravity_conversation_from_home(&scratch_dir, &gemini_home, native_session_id)
+        {
+            return Some(artifact);
+        }
+    }
+    None
+}
+
+fn export_antigravity_conversation_from_home(
+    scratch_dir: &Path,
+    gemini_home: &Path,
+    native_session_id: &str,
+) -> Option<NativeSessionCloneArtifact> {
+    let conversations_dir = antigravity_conversations_dir(gemini_home);
+    let source_db_path = conversations_dir.join(format!("{native_session_id}.db"));
+    if !source_db_path.is_file() {
+        return None;
+    }
+
+    let src_conn = open_antigravity_source_connection(&source_db_path)?;
+    if !table_exists(&src_conn, "steps") {
+        return None;
+    }
+    let step_count: i64 = src_conn
+        .query_row("SELECT COUNT(*) FROM steps", [], |row| row.get(0))
+        .ok()?;
+    if step_count <= 0 {
+        return None;
+    }
+
+    let _ = fs::create_dir_all(scratch_dir);
+    let snapshot_path =
+        scratch_dir.join(format!(".agy-clone-export-{}.db", Uuid::new_v4().simple()));
+    let _cleanup = TempFileCleanup(snapshot_path.clone());
+    let snapshot_path_str = snapshot_path.to_str()?;
+
+    // Use SQLite `VACUUM INTO` so live WAL-mode conversation databases produce
+    // a consistent, self-contained rollback-journal snapshot without touching
+    // the source file.
+    src_conn
+        .execute("VACUUM INTO ?1", params![snapshot_path_str])
+        .ok()?;
+    drop(src_conn);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(0o600));
+    }
+
+    // Prune `gen_metadata` (ephemeral rendered-prompt debug dumps that can hold
+    // multi-megabyte embedded media) and reclaim pages before compressing.
+    {
+        let snap_conn = Connection::open_with_flags(
+            &snapshot_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = snap_conn.busy_timeout(std::time::Duration::from_secs(3));
+        if table_exists(&snap_conn, "gen_metadata") {
+            let deleted = snap_conn
+                .execute("DELETE FROM gen_metadata", [])
+                .unwrap_or(0);
+            if deleted > 0 {
+                snap_conn.execute_batch("VACUUM;").ok()?;
+            }
+        }
+    }
+
+    let snapshot_len = fs::metadata(&snapshot_path).ok()?.len() as usize;
+    if snapshot_len > MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES {
+        return Some(NativeSessionCloneArtifact::AntigravityConversation {
+            sqlite_zstd_base64: "x".repeat(MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION + 1),
+            sidecar_meta_json: None,
+        });
+    }
+    let raw_bytes = fs::read(&snapshot_path).ok()?;
+    if raw_bytes.len() < SQLITE_HEADER_MAGIC.len()
+        || &raw_bytes[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC
+    {
+        return None;
+    }
+
+    let compressed = zstd::bulk::compress(&raw_bytes, 3).ok()?;
+    let sqlite_zstd_base64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
+
+    let sidecar_meta_path = conversations_dir.join(format!("{native_session_id}.meta"));
+    let sidecar_meta_json = fs::metadata(&sidecar_meta_path)
+        .ok()
+        .filter(|meta| {
+            meta.is_file() && (meta.len() as usize) <= MAX_ANTIGRAVITY_SIDECAR_META_BYTES
+        })
+        .and_then(|_| fs::read_to_string(&sidecar_meta_path).ok())
+        .filter(|raw| {
+            serde_json::from_str::<Value>(raw)
+                .map(|val| val.is_object())
+                .unwrap_or(false)
+        });
+
+    Some(NativeSessionCloneArtifact::AntigravityConversation {
+        sqlite_zstd_base64,
+        sidecar_meta_json,
+    })
+}
+
 pub(crate) fn remap_workspace_path_string(
     raw: &str,
     source_workspace_root: &str,
@@ -1155,6 +1375,19 @@ fn import_native_session_artifact(
             source_workspace_root,
             target_workspace_root,
         ),
+        (
+            ANTIGRAVITY_AGENT_ID,
+            NativeSessionCloneArtifact::AntigravityConversation {
+                sqlite_zstd_base64,
+                sidecar_meta_json,
+            },
+        ) => import_antigravity_conversation(
+            sqlite_zstd_base64,
+            sidecar_meta_json.as_deref(),
+            target_workspace_root,
+            target_profile,
+        )
+        .map(Some),
         _ => Ok(None),
     }
 }
@@ -1650,6 +1883,228 @@ fn rewrite_opencode_json_blob(
     serde_json::to_string(&val).unwrap_or_else(|_| raw_json.to_string())
 }
 
+fn import_antigravity_conversation(
+    sqlite_zstd_base64: &str,
+    sidecar_meta_json: Option<&str>,
+    target_workspace_root: &str,
+    target_profile: Option<&ProviderProfile>,
+) -> VibexResult<String> {
+    let gemini_home = antigravity_home_candidates(target_profile)
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            VibexError::storage(
+                "session_clone_antigravity_home_unavailable",
+                "Antigravity home directory could not be resolved on target instance",
+            )
+        })?;
+    import_antigravity_conversation_into_home(
+        sqlite_zstd_base64,
+        sidecar_meta_json,
+        target_workspace_root,
+        &gemini_home,
+    )
+}
+
+fn import_antigravity_conversation_into_home(
+    sqlite_zstd_base64: &str,
+    sidecar_meta_json: Option<&str>,
+    target_workspace_root: &str,
+    gemini_home: &Path,
+) -> VibexResult<String> {
+    if sqlite_zstd_base64.trim().is_empty() {
+        return Err(VibexError::validation(
+            "session_clone_antigravity_payload_empty",
+            "Antigravity conversation artifact payload is empty",
+        ));
+    }
+
+    let compressed = base64::engine::general_purpose::STANDARD
+        .decode(sqlite_zstd_base64.trim())
+        .map_err(|error| {
+            VibexError::validation(
+                "session_clone_antigravity_base64_invalid",
+                "Failed to decode Antigravity conversation artifact payload",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+
+    let decoder = zstd::stream::read::Decoder::new(compressed.as_slice()).map_err(|error| {
+        VibexError::validation(
+            "session_clone_antigravity_zstd_invalid",
+            "Failed to initialize zstd decoder for Antigravity conversation artifact",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    let mut limited = decoder.take((MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES + 1) as u64);
+    let mut raw_db = Vec::new();
+    limited.read_to_end(&mut raw_db).map_err(|error| {
+        VibexError::validation(
+            "session_clone_antigravity_decompress_failed",
+            "Failed to decompress Antigravity conversation artifact",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    if raw_db.len() > MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES {
+        return Err(VibexError::validation(
+            "session_clone_antigravity_db_too_large",
+            "Decompressed Antigravity conversation database exceeds the safety limit",
+        ));
+    }
+    if raw_db.len() < SQLITE_HEADER_MAGIC.len()
+        || &raw_db[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC
+    {
+        return Err(VibexError::validation(
+            "session_clone_antigravity_sqlite_invalid",
+            "Antigravity conversation artifact is not a valid SQLite database",
+        ));
+    }
+
+    let conversations_dir = antigravity_conversations_dir(gemini_home);
+    ensure_private_dir(&conversations_dir)?;
+
+    let new_session_id = Uuid::new_v4().to_string();
+    let staged_path = conversations_dir.join(format!(
+        ".{new_session_id}.db.tmp-{}",
+        Uuid::new_v4().simple()
+    ));
+    let _cleanup = TempFileCleanup(staged_path.clone());
+
+    {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&staged_path).map_err(|error| {
+            VibexError::storage(
+                "session_clone_antigravity_stage_failed",
+                "Failed to stage Antigravity conversation database",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+        file.write_all(&raw_db).map_err(|error| {
+            VibexError::storage(
+                "session_clone_antigravity_stage_failed",
+                "Failed to write staged Antigravity conversation database",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+        let _ = file.sync_all();
+    }
+
+    {
+        let conn = Connection::open_with_flags(
+            &staged_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| {
+            VibexError::validation(
+                "session_clone_antigravity_sqlite_open_failed",
+                "Failed to open staged Antigravity conversation database",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+
+        if !table_exists(&conn, "steps") {
+            return Err(VibexError::validation(
+                "session_clone_antigravity_steps_missing",
+                "Antigravity conversation database is missing the steps table",
+            ));
+        }
+        let step_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM steps", [], |row| row.get(0))
+            .map_err(|error| {
+                VibexError::validation(
+                    "session_clone_antigravity_steps_unreadable",
+                    "Failed to inspect steps in Antigravity conversation database",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
+        if step_count <= 0 {
+            return Err(VibexError::validation(
+                "session_clone_antigravity_steps_empty",
+                "Antigravity conversation database contains no steps",
+            ));
+        }
+
+        if table_exists(&conn, "trajectory_meta") {
+            let has_trajectory_id = table_has_column(&conn, "trajectory_meta", "trajectory_id");
+            let has_cascade_id = table_has_column(&conn, "trajectory_meta", "cascade_id");
+            let rewrite_sql = match (has_trajectory_id, has_cascade_id) {
+                (true, true) => {
+                    Some("UPDATE trajectory_meta SET trajectory_id = ?1, cascade_id = ?1")
+                }
+                (true, false) => Some("UPDATE trajectory_meta SET trajectory_id = ?1"),
+                (false, true) => Some("UPDATE trajectory_meta SET cascade_id = ?1"),
+                (false, false) => None,
+            };
+            if let Some(sql) = rewrite_sql {
+                conn.execute(sql, params![new_session_id])
+                    .map_err(|error| {
+                        VibexError::storage(
+                        "session_clone_antigravity_meta_rewrite_failed",
+                        "Failed to rewrite trajectory metadata for cloned Antigravity conversation",
+                    )
+                    .with_diagnostic("error", error.to_string())
+                    })?;
+            }
+        }
+    }
+
+    let target_db_path = conversations_dir.join(format!("{new_session_id}.db"));
+    fs::rename(&staged_path, &target_db_path).map_err(|error| {
+        VibexError::storage(
+            "session_clone_antigravity_commit_failed",
+            "Failed to commit cloned Antigravity conversation database",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+
+    let sanitized_meta =
+        sanitize_antigravity_sidecar_meta(sidecar_meta_json, target_workspace_root);
+    let target_meta_path = conversations_dir.join(format!("{new_session_id}.meta"));
+    write_private_file_atomic(&target_meta_path, sanitized_meta.as_bytes())?;
+
+    Ok(new_session_id)
+}
+
+fn sanitize_antigravity_sidecar_meta(
+    sidecar_meta_json: Option<&str>,
+    target_workspace_root: &str,
+) -> String {
+    let mut obj = sidecar_meta_json
+        .filter(|raw| raw.len() <= MAX_ANTIGRAVITY_SIDECAR_META_BYTES)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+
+    // Never carry source-machine tool approval allowlists across instances.
+    obj.remove("allowed_tools_workspace");
+    obj.remove("allowed_tool_calls");
+    obj.remove("allowed_tools");
+
+    obj.insert(
+        "cwd".to_string(),
+        Value::String(target_workspace_root.to_string()),
+    );
+    obj.insert(
+        "additional_directories".to_string(),
+        Value::Array(Vec::new()),
+    );
+
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| {
+        json!({
+            "cwd": target_workspace_root,
+            "additional_directories": [],
+        })
+        .to_string()
+    })
+}
+
 fn ensure_private_dir(path: &Path) -> VibexResult<()> {
     fs::create_dir_all(path).map_err(|error| {
         VibexError::storage(
@@ -2084,5 +2539,416 @@ mod tests {
             .await
             .expect_err("existing regular file must be rejected as workspace root");
         assert_eq!(err.code, "workspace_root_not_directory");
+    }
+
+    #[tokio::test]
+    async fn export_and_import_bundle_migrates_antigravity_conversation_wal_safely_and_prunes_gen_metadata()
+     {
+        let base_dir = tempfile::tempdir().expect("tempdir");
+        let src_db = base_dir.path().join("instance-a").join("vibex.db");
+        let dst_db = base_dir.path().join("instance-b").join("vibex.db");
+        fs::create_dir_all(src_db.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst_db.parent().unwrap()).unwrap();
+
+        let src_ws = base_dir.path().join("ws-a");
+        let dst_ws = base_dir.path().join("ws-b");
+        fs::create_dir_all(&src_ws).unwrap();
+        fs::create_dir_all(&dst_ws).unwrap();
+
+        let src_gemini_home = base_dir.path().join("gemini-home-a");
+        let dst_gemini_home = base_dir.path().join("gemini-home-b");
+        let src_conv_dir = antigravity_conversations_dir(&src_gemini_home);
+        fs::create_dir_all(&src_conv_dir).unwrap();
+
+        let manager_a = AgentManager::new(&src_db).expect("manager a");
+        let manager_b = AgentManager::new(&dst_db).expect("manager b");
+
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let seed_profile = |db: &Path, gemini_home: &Path, name: &str| -> ProviderProfileId {
+            let conn = vibex_db::open_database(db).unwrap();
+            let acp_config_json = json!({
+                "env": [{ "key": "GEMINI_HOME", "value": gemini_home.to_string_lossy() }]
+            })
+            .to_string();
+            let profile =
+                ProviderProfileRepository::from_create_request(ProviderProfileCreateRequest {
+                    agent_id: Some(antigravity.clone()),
+                    kind: ProviderKind::Acp,
+                    display_name: name.to_string(),
+                    account_alias: None,
+                    base_url: None,
+                    default_model: Some("gemini-4-neon-xhigh".to_string()),
+                    small_model: None,
+                    large_model: None,
+                    configured_models: vec![ProviderConfiguredModel {
+                        id: "gemini-4-neon-xhigh".to_string(),
+                        display_name: Some("Gemini".to_string()),
+                        enabled: true,
+                        wire_api: None,
+                        capabilities: Default::default(),
+                    }],
+                    reasoning_effort: None,
+                    sandbox_defaults: None,
+                    network_defaults: None,
+                    permission_defaults: None,
+                    provider_options: Some(vibex_core::ProviderOptions {
+                        schema_version: 1,
+                        entries: vec![vibex_core::ProviderBindingMetadata {
+                            key: "acp_config_json".to_string(),
+                            value: acp_config_json,
+                        }],
+                    }),
+                    secret_references: Vec::new(),
+                });
+            ProviderProfileRepository::insert(&conn, &profile).unwrap();
+            profile.id
+        };
+        let profile_id_a = seed_profile(&src_db, &src_gemini_home, "Antigravity A");
+        let profile_id_b = seed_profile(&dst_db, &dst_gemini_home, "Antigravity B");
+
+        let source_native_id = "bf0597b0-4537-48bf-9216-b73b0ffecc9a";
+        let src_conv_db_path = src_conv_dir.join(format!("{source_native_id}.db"));
+        // Keep an open WAL-mode writer connection with an active WAL frame so
+        // export must capture WAL state cleanly via `VACUUM INTO`.
+        let live_writer = Connection::open(&src_conv_db_path).unwrap();
+        live_writer
+            .execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA wal_autocheckpoint = 0;
+                CREATE TABLE steps (
+                    step_idx INTEGER PRIMARY KEY,
+                    step_json TEXT NOT NULL
+                );
+                CREATE TABLE trajectory_meta (
+                    id INTEGER PRIMARY KEY,
+                    trajectory_id TEXT NOT NULL,
+                    cascade_id TEXT NOT NULL
+                );
+                CREATE TABLE gen_metadata (
+                    gen_idx INTEGER PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );
+                INSERT INTO trajectory_meta (id, trajectory_id, cascade_id)
+                VALUES (1, 'bf0597b0-4537-48bf-9216-b73b0ffecc9a', 'bf0597b0-4537-48bf-9216-b73b0ffecc9a');
+                INSERT INTO steps (step_idx, step_json) VALUES (0, '{\"type\":\"USER_INPUT\",\"text\":\"readme\"}');
+                INSERT INTO steps (step_idx, step_json) VALUES (1, '{\"type\":\"PLANNER_RESPONSE\",\"text\":\"wal-step-body\"}');
+                ",
+            )
+            .unwrap();
+        let bloated_prompt_dump = "A".repeat(256 * 1024);
+        live_writer
+            .execute(
+                "INSERT INTO gen_metadata (gen_idx, payload) VALUES (0, ?1)",
+                params![bloated_prompt_dump],
+            )
+            .unwrap();
+        fs::write(
+            src_conv_dir.join(format!("{source_native_id}.meta")),
+            json!({
+                "cwd": src_ws.to_string_lossy(),
+                "additional_directories": ["/source/extra"],
+                "model_id": "gemini-4-neon-xhigh",
+                "mode_id": "yolo",
+                "tool_filter": "default",
+                "allowed_tools_workspace": ["run_command"],
+                "allowed_tool_calls": ["bash"],
+                "allowed_tools": ["edit_file"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let created = {
+            let conn = manager_a.open_migrated().unwrap();
+            let (project, workspace) =
+                WorkspaceRepository::ensure(&conn, &src_ws, WorkspaceMode::CurrentCheckout)
+                    .unwrap();
+            let session = AgentSession {
+                id: VibexSessionId::new(),
+                title: "readme".to_string(),
+                project_id: project.id,
+                workspace_id: workspace.id,
+                workspace_root: workspace.root_path,
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: antigravity.clone(),
+                transport: SessionTransport::Acp,
+                terminal: None,
+                tools: SessionToolSettings::default(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_050_000,
+                last_message_at_ms: 1_700_000_020_000,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+            };
+            SessionRepository::insert(&conn, &session).unwrap();
+            session
+        };
+
+        {
+            let mut conn_a = vibex_db::open_database(&src_db).unwrap();
+            TimelineRepository::append(
+                &mut conn_a,
+                &created.id,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "readme".to_string(),
+                    ..Default::default()
+                }),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .unwrap();
+            TimelineRepository::append(
+                &mut conn_a,
+                &created.id,
+                TimelineSource::Agent,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "readme summary".to_string(),
+                    is_final: true,
+                }),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .unwrap();
+
+            let selection_a = SessionRuntimeSelection {
+                agent_id: antigravity.clone(),
+                auth_source: RuntimeAuthSource::provider_profile(profile_id_a.clone()),
+                model: RuntimeModelSelection::explicit("gemini-4-neon-xhigh"),
+                reasoning_effort: None,
+                mode_id: Some("yolo".to_string()),
+                config_values: BTreeMap::new(),
+            };
+            SessionCloneRepository::upsert_runtime_hint(&conn_a, &created.id, &selection_a)
+                .unwrap();
+
+            let binding_a = RuntimeBinding {
+                binding_id: RuntimeBindingId::new(),
+                session_id: created.id.clone(),
+                agent_id: antigravity.clone(),
+                transport_kind: TransportKind::Acp,
+                auth_source: selection_a.auth_source.clone(),
+                auth_source_revision: 1,
+                adapter_id: AcpAdapterId::parse("antigravity").unwrap(),
+                adapter_version: "1.5.2".to_string(),
+                adapter_compatibility_identity: "antigravity:1.5.2".to_string(),
+                native_session_id: Some(source_native_id.to_string()),
+                native_state_home_id: NativeStateHomeId::new(),
+                provider_resume_identity: Some("acp-session-resume-v1".to_string()),
+                process_spawn_fingerprint: "fp".to_string(),
+                session_runtime_config_state: SessionRuntimeConfigState::default(),
+                capability_snapshot: None,
+                restore_compatibility_key: None,
+                last_context_sequence: 2,
+                last_summary_sequence: 0,
+                context_bridge_version: 1,
+                activation_generation: 1,
+                binding_state: BindingState::Current,
+                created_by_switch_id: None,
+                created_at_ms: 100,
+                updated_at_ms: 200,
+            };
+            RuntimeBindingRepository::insert(&conn_a, &binding_a).unwrap();
+        }
+
+        let bundle = manager_a
+            .export_session_clone_bundle(SessionCloneExportRequest {
+                session_ids: vec![created.id.clone()],
+                include_native_artifacts: true,
+            })
+            .await
+            .expect("export antigravity bundle");
+        drop(live_writer);
+
+        assert_eq!(bundle.sessions.len(), 1);
+        let exported = &bundle.sessions[0];
+        assert!(!exported.native_artifact_omitted);
+        assert!(matches!(
+            exported.native_artifact,
+            Some(NativeSessionCloneArtifact::AntigravityConversation { .. })
+        ));
+
+        let mapped_selection_b = SessionRuntimeSelection {
+            agent_id: antigravity.clone(),
+            auth_source: RuntimeAuthSource::provider_profile(profile_id_b.clone()),
+            model: RuntimeModelSelection::explicit("gemini-4-neon-xhigh"),
+            reasoning_effort: None,
+            mode_id: Some("yolo".to_string()),
+            config_values: BTreeMap::new(),
+        };
+        let import_result = manager_b
+            .import_session_clone_bundle(SessionCloneImportRequest {
+                source_workspace_root: bundle.source_workspace_root.clone(),
+                target_workspace_root: dst_ws.to_string_lossy().into_owned(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                sessions: vec![ImportCloneSessionEntry {
+                    session: exported.clone(),
+                    mapped_runtime_selection: Some(mapped_selection_b),
+                }],
+            })
+            .await
+            .expect("import antigravity bundle");
+
+        assert_eq!(import_result.imported_sessions.len(), 1);
+        let mapping = &import_result.imported_sessions[0];
+        assert!(mapping.native_state_restorable);
+
+        let conn_b = vibex_db::open_database(&dst_db).unwrap();
+        let bindings_b =
+            RuntimeBindingRepository::list_by_session(&conn_b, &mapping.target_session.id).unwrap();
+        assert_eq!(bindings_b.len(), 1);
+        assert_eq!(bindings_b[0].binding_state, BindingState::Inactive);
+        assert_eq!(
+            bindings_b[0].provider_resume_identity.as_deref(),
+            Some(CLONED_SESSION_RESUME_IDENTITY)
+        );
+        assert_eq!(bindings_b[0].last_context_sequence, 2);
+        let new_native_id = bindings_b[0].native_session_id.as_deref().unwrap();
+        assert_ne!(new_native_id, source_native_id);
+
+        let dst_conv_dir = antigravity_conversations_dir(&dst_gemini_home);
+        let imported_db = dst_conv_dir.join(format!("{new_native_id}.db"));
+        let imported_meta = dst_conv_dir.join(format!("{new_native_id}.meta"));
+        assert!(imported_db.is_file());
+        assert!(imported_meta.is_file());
+
+        let dst_conv_conn = Connection::open(&imported_db).unwrap();
+        let steps_count: i64 = dst_conv_conn
+            .query_row("SELECT COUNT(*) FROM steps", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(steps_count, 2);
+        let wal_step: String = dst_conv_conn
+            .query_row(
+                "SELECT step_json FROM steps WHERE step_idx = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(wal_step.contains("wal-step-body"));
+        let gen_meta_count: i64 = dst_conv_conn
+            .query_row("SELECT COUNT(*) FROM gen_metadata", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(gen_meta_count, 0, "ephemeral gen_metadata should be pruned");
+        let (traj_id, cascade_id): (String, String) = dst_conv_conn
+            .query_row(
+                "SELECT trajectory_id, cascade_id FROM trajectory_meta WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(traj_id, new_native_id);
+        assert_eq!(cascade_id, new_native_id);
+
+        let meta_val: Value =
+            serde_json::from_str(&fs::read_to_string(&imported_meta).unwrap()).unwrap();
+        assert_eq!(
+            meta_val.get("cwd").and_then(Value::as_str),
+            Some(dst_ws.canonicalize().unwrap().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            meta_val
+                .get("additional_directories")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(
+            meta_val.get("model_id").and_then(Value::as_str),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(
+            meta_val.get("mode_id").and_then(Value::as_str),
+            Some("yolo")
+        );
+        assert_eq!(
+            meta_val.get("tool_filter").and_then(Value::as_str),
+            Some("default")
+        );
+        assert!(meta_val.get("allowed_tools_workspace").is_none());
+        assert!(meta_val.get("allowed_tool_calls").is_none());
+        assert!(meta_val.get("allowed_tools").is_none());
+    }
+
+    #[tokio::test]
+    async fn import_antigravity_conversation_rejects_corrupt_or_oversized_payloads_and_falls_back()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_home = dir.path().join("gemini-home");
+
+        let bad_b64 = import_antigravity_conversation_into_home(
+            "!!!not-base64!!!",
+            None,
+            "/dst/ws",
+            &gemini_home,
+        )
+        .expect_err("invalid base64 must be rejected");
+        assert_eq!(bad_b64.code, "session_clone_antigravity_base64_invalid");
+
+        let non_sqlite_compressed = zstd::bulk::compress(b"not a sqlite file at all", 3).unwrap();
+        let non_sqlite_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&non_sqlite_compressed);
+        let bad_magic = import_antigravity_conversation_into_home(
+            &non_sqlite_b64,
+            None,
+            "/dst/ws",
+            &gemini_home,
+        )
+        .expect_err("non-SQLite payload must be rejected");
+        assert_eq!(bad_magic.code, "session_clone_antigravity_sqlite_invalid");
+
+        // A highly compressible payload that expands past MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES
+        // must be stopped by the bounded zstd reader.
+        let bomb_raw = vec![0u8; MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES + 4096];
+        let bomb_compressed = zstd::bulk::compress(&bomb_raw, 3).unwrap();
+        let bomb_b64 = base64::engine::general_purpose::STANDARD.encode(&bomb_compressed);
+        let too_large =
+            import_antigravity_conversation_into_home(&bomb_b64, None, "/dst/ws", &gemini_home)
+                .expect_err("over-limit decompressed payload must be rejected");
+        assert_eq!(too_large.code, "session_clone_antigravity_db_too_large");
+
+        // Bundle-level import must still succeed and fall back to ContextBridgeService
+        // (`native_state_restorable == false`) when the native artifact is corrupt.
+        let db_path = dir.path().join("target.db");
+        let manager = AgentManager::new(&db_path).unwrap();
+        let dst_ws = dir.path().join("ws");
+        fs::create_dir_all(&dst_ws).unwrap();
+        let exported_session = ExportedCloneSession {
+            source_session_id: VibexSessionId::parse("session_src_corrupt_agy").unwrap(),
+            title: "Corrupt Artifact Fallback".to_string(),
+            agent_id: AgentId::parse("antigravity").unwrap(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_message_at_ms: 200,
+            archived_at_ms: None,
+            runtime_selection: None,
+            provider_hint: None,
+            timeline_items: Vec::new(),
+            native_artifact: Some(NativeSessionCloneArtifact::AntigravityConversation {
+                sqlite_zstd_base64: non_sqlite_b64,
+                sidecar_meta_json: None,
+            }),
+            native_artifact_omitted: false,
+        };
+        let result = manager
+            .import_session_clone_bundle(SessionCloneImportRequest {
+                source_workspace_root: "/source/ws".to_string(),
+                target_workspace_root: dst_ws.to_string_lossy().into_owned(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                sessions: vec![ImportCloneSessionEntry {
+                    session: exported_session,
+                    mapped_runtime_selection: None,
+                }],
+            })
+            .await
+            .expect("corrupt native artifact should degrade cleanly without failing import");
+        assert_eq!(result.imported_sessions.len(), 1);
+        assert!(!result.imported_sessions[0].native_state_restorable);
     }
 }

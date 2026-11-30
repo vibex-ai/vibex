@@ -190,6 +190,14 @@ pub enum NativeSessionCloneArtifact {
         time_updated: i64,
         messages: Vec<OpenCodeClonedMessage>,
     },
+    /// Zstd-compressed, base64-encoded snapshot of an Antigravity conversation
+    /// SQLite database (with ephemeral `gen_metadata` prompt dumps pruned) plus
+    /// its optional `.meta` sidecar JSON.
+    AntigravityConversation {
+        sqlite_zstd_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sidecar_meta_json: Option<String>,
+    },
 }
 
 impl NativeSessionCloneArtifact {
@@ -228,6 +236,10 @@ impl NativeSessionCloneArtifact {
                         })
                         .sum::<usize>()
             }
+            Self::AntigravityConversation {
+                sqlite_zstd_base64,
+                sidecar_meta_json,
+            } => sqlite_zstd_base64.len() + sidecar_meta_json.as_ref().map_or(0, String::len),
         }
     }
 }
@@ -238,6 +250,7 @@ impl fmt::Debug for NativeSessionCloneArtifact {
             Self::ClaudeTranscript { .. } => "claude_transcript",
             Self::CodexRollout { .. } => "codex_rollout",
             Self::OpenCodeSession { .. } => "opencode_session",
+            Self::AntigravityConversation { .. } => "antigravity_conversation",
         };
         formatter
             .debug_struct("NativeSessionCloneArtifact")
@@ -470,5 +483,29 @@ mod tests {
             too_many.validate().unwrap_err().code,
             "session_clone_bundle_too_large"
         );
+    }
+
+    #[test]
+    fn antigravity_conversation_artifact_roundtrips_and_redacts_debug() {
+        let artifact = NativeSessionCloneArtifact::AntigravityConversation {
+            sqlite_zstd_base64: "secret-base64-payload".to_string(),
+            sidecar_meta_json: Some("{\"cwd\":\"/secret/path\"}".to_string()),
+        };
+        let debug = format!("{artifact:?}");
+        assert!(debug.contains("antigravity_conversation"));
+        assert!(!debug.contains("secret-base64-payload"));
+        assert!(!debug.contains("/secret/path"));
+        assert_eq!(
+            artifact.approx_byte_len(),
+            "secret-base64-payload".len() + "{\"cwd\":\"/secret/path\"}".len()
+        );
+
+        let serialized = serde_json::to_string(&artifact).expect("serialize artifact");
+        assert!(serialized.contains("\"kind\":\"antigravity_conversation\""));
+        assert!(serialized.contains("\"sqliteZstdBase64\""));
+        assert!(serialized.contains("\"sidecarMetaJson\""));
+        let decoded: NativeSessionCloneArtifact =
+            serde_json::from_str(&serialized).expect("deserialize artifact");
+        assert_eq!(decoded, artifact);
     }
 }

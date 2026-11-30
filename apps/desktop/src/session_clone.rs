@@ -1575,6 +1575,42 @@ async fn connect_target_instance(
     })
 }
 
+const REMOTE_CLONE_EXPORT_CHUNK_SESSIONS: usize = 3;
+const MAX_CLONE_IMPORT_CHUNK_ARTIFACT_BYTES: usize = 6 * 1024 * 1024;
+
+fn chunk_import_entries_by_budget(
+    entries: Vec<ImportCloneSessionEntry>,
+    max_sessions: usize,
+    max_artifact_bytes: usize,
+) -> Vec<Vec<ImportCloneSessionEntry>> {
+    let max_sessions = max_sessions.max(1);
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+
+    for entry in entries {
+        let entry_bytes = entry
+            .session
+            .native_artifact
+            .as_ref()
+            .map_or(0, |artifact| artifact.approx_byte_len());
+        if !current.is_empty()
+            && (current.len() >= max_sessions
+                || current_bytes.saturating_add(entry_bytes) > max_artifact_bytes)
+        {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(entry_bytes);
+        current.push(entry);
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 async fn load_source_clone_data(
     source_backend: BackendFacade,
     scope: CollectedCloneScope,
@@ -1582,7 +1618,14 @@ async fn load_source_clone_data(
 ) -> Result<LoadedSourceCloneData, String> {
     let mut exported_sessions = Vec::with_capacity(scope.session_ids.len());
     let mut source_workspace_root = scope.source_workspace_root.clone();
-    for chunk in scope.session_ids.chunks(MAX_CLONE_SESSIONS_PER_BUNDLE) {
+    // Remote exports travel over WS/Relay frames (16 MiB cap) and each session
+    // may carry up to 4 MiB of native artifact plus timeline JSON.
+    let export_chunk_size = if source_is_local {
+        MAX_CLONE_SESSIONS_PER_BUNDLE
+    } else {
+        REMOTE_CLONE_EXPORT_CHUNK_SESSIONS
+    };
+    for chunk in scope.session_ids.chunks(export_chunk_size) {
         let bundle: SessionCloneBundle = source_backend
             .agent()
             .export_session_clone_bundle(SessionCloneExportRequest {
@@ -2729,7 +2772,12 @@ impl SessionCloneDialog {
             let mut imported_session_count = 0usize;
             let mut restorable_native_count = 0usize;
 
-            for (chunk_idx, chunk) in entries.chunks(MAX_CLONE_SESSIONS_PER_BUNDLE).enumerate() {
+            let import_chunks = chunk_import_entries_by_budget(
+                entries,
+                MAX_CLONE_SESSIONS_PER_BUNDLE,
+                MAX_CLONE_IMPORT_CHUNK_ARTIFACT_BYTES,
+            );
+            for (chunk_idx, chunk) in import_chunks.into_iter().enumerate() {
                 let result = target_backend
                     .agent()
                     .import_session_clone_bundle(
@@ -2737,7 +2785,7 @@ impl SessionCloneDialog {
                             source_workspace_root: source_data.source_workspace_root.clone(),
                             target_workspace_root: confirmed_root.clone(),
                             workspace_mode: target_mode,
-                            sessions: chunk.to_vec(),
+                            sessions: chunk,
                         })
                         .with_idempotency_key(format!("clone-{attempt_id}-chunk-{chunk_idx}")),
                     )
@@ -4932,5 +4980,62 @@ mod tests {
         assert!(formatted.contains("session_clone_target_workspace_create_failed"));
         assert!(formatted.contains("/home/peatboy/code/vibex"));
         assert!(formatted.contains("/home/ubuntu"));
+    }
+
+    #[test]
+    fn chunk_import_entries_by_budget_splits_large_artifacts_and_preserves_order() {
+        let make_entry = |id: &str, artifact_bytes: usize| ImportCloneSessionEntry {
+            session: ExportedCloneSession {
+                source_session_id: VibexSessionId::parse(id).unwrap(),
+                title: id.to_string(),
+                agent_id: AgentId::parse("antigravity").unwrap(),
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: vibex_core::SessionToolSettings::default(),
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                last_message_at_ms: 200,
+                archived_at_ms: None,
+                runtime_selection: None,
+                provider_hint: None,
+                timeline_items: Vec::new(),
+                native_artifact: (artifact_bytes > 0).then(|| {
+                    vibex_core::NativeSessionCloneArtifact::AntigravityConversation {
+                        sqlite_zstd_base64: "a".repeat(artifact_bytes),
+                        sidecar_meta_json: None,
+                    }
+                }),
+                native_artifact_omitted: false,
+            },
+            mapped_runtime_selection: None,
+        };
+
+        let entries = vec![
+            make_entry("session_1", 2_500_000),
+            make_entry("session_2", 2_500_000),
+            make_entry("session_3", 2_500_000),
+            make_entry("session_4", 0),
+            make_entry("session_5", 4_000_000),
+        ];
+
+        let chunks = chunk_import_entries_by_budget(entries, 32, 6 * 1024 * 1024);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 2);
+        assert_eq!(chunks[1].len(), 2);
+        assert_eq!(chunks[2].len(), 1);
+        let flattened: Vec<&str> = chunks
+            .iter()
+            .flatten()
+            .map(|e| e.session.source_session_id.as_str())
+            .collect();
+        assert_eq!(
+            flattened,
+            vec![
+                "session_1",
+                "session_2",
+                "session_3",
+                "session_4",
+                "session_5"
+            ]
+        );
     }
 }

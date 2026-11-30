@@ -1754,6 +1754,70 @@ struct TurnStallWatch {
     dismissed: bool,
 }
 
+/// Authoritative revision snapshot captured when a local turn dispatch arms
+/// `pending_agent_turn_session_ids`.
+///
+/// Runtime preparation (for example materializing a cloned session's first
+/// runtime or committing a model switch before prompt dispatch) advances
+/// `updated_at_ms` while the session still reads `Idle` and before any new
+/// timeline entry has been written. Tracking `last_message_at_ms` alongside
+/// `updated_at_ms` distinguishes those pre-dispatch metadata updates from an
+/// actual settled turn while still letting fast turns and overview-only
+/// settles clear without waiting to observe `Running`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingAgentTurnRevision {
+    updated_at_ms: i64,
+    last_message_at_ms: i64,
+    /// Whether the dispatch armed from a non-active state (`Idle`,
+    /// `Initializing`, `Error`, ...). Native steers and `NeedsInput` resumes
+    /// arm from an active turn that may be interrupted without writing another
+    /// timeline timestamp.
+    started_from_settled: bool,
+}
+
+impl PendingAgentTurnRevision {
+    fn from_session(session: &AgentSession) -> Self {
+        Self {
+            updated_at_ms: session.updated_at_ms,
+            last_message_at_ms: session.last_message_at_ms,
+            started_from_settled: !matches!(
+                session.state,
+                AgentSessionState::Running | AgentSessionState::NeedsInput
+            ),
+        }
+    }
+}
+
+fn pending_agent_turn_settled_by_snapshot(
+    armed: Option<PendingAgentTurnRevision>,
+    session: &AgentSession,
+) -> bool {
+    match session.state {
+        // A turn the authority is running has not settled, so the flag stays;
+        // the revision records the dispatch it has to move past.
+        AgentSessionState::Running | AgentSessionState::NeedsInput => false,
+        // `Initializing` is the runtime being prepared, not a turn the
+        // authority admitted: the dispatch it was armed for is still ahead.
+        AgentSessionState::Initializing => false,
+        AgentSessionState::Idle => armed.is_none_or(|anchor| {
+            if session.updated_at_ms <= anchor.updated_at_ms {
+                return false;
+            }
+            if anchor.started_from_settled
+                && anchor.last_message_at_ms > 0
+                && session.last_message_at_ms > 0
+            {
+                session.last_message_at_ms > anchor.last_message_at_ms
+            } else {
+                true
+            }
+        }),
+        AgentSessionState::Error | AgentSessionState::Closed | AgentSessionState::Archived => {
+            armed.is_none_or(|anchor| session.updated_at_ms > anchor.updated_at_ms)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AutoContinueTurnStatus {
     session_updated_at_ms: i64,
@@ -13228,7 +13292,7 @@ pub struct VibexWorkbench {
     /// be answered by a snapshot the authority wrote after the dispatch, which
     /// is what the revision records. Without it a snapshot read before the
     /// dispatch could be mistaken for the dispatch's own settle.
-    pending_agent_turn_revisions: BTreeMap<String, i64>,
+    pending_agent_turn_revisions: BTreeMap<String, PendingAgentTurnRevision>,
     /// When each session's live turn last produced anything at all.
     ///
     /// A turn is never cut for taking long, so the only thing left to watch is
@@ -25668,10 +25732,17 @@ impl VibexWorkbench {
             // The flag speaks for the dispatch that armed it, so it is pinned to
             // the revision the client held then: only a snapshot the authority
             // wrote afterwards can answer it, and a snapshot read before the
-            // dispatch cannot be mistaken for its settle.
-            let revision = self
-                .registered_session(session_id.as_str())
-                .map_or(0, |session| session.updated_at_ms);
+            // dispatch (or a pre-dispatch runtime preparation that bumps
+            // `updated_at_ms` without persisting a new message) cannot be
+            // mistaken for its settle.
+            let revision = self.registered_session(session_id.as_str()).map_or(
+                PendingAgentTurnRevision {
+                    updated_at_ms: 0,
+                    last_message_at_ms: 0,
+                    started_from_settled: true,
+                },
+                PendingAgentTurnRevision::from_session,
+            );
             self.pending_agent_turn_revisions
                 .insert(session_id.as_str().to_string(), revision);
             self.auto_continue_paused_turn_session_ids
@@ -25731,27 +25802,14 @@ impl VibexWorkbench {
         if !self.pending_agent_turn_session_ids.contains(key) {
             return false;
         }
-        match session.state {
-            // A turn the authority is running has not settled, so the flag
-            // stays; the revision records the dispatch it has to move past.
-            AgentSessionState::Running | AgentSessionState::NeedsInput => false,
-            // `Initializing` is the runtime being prepared, not a turn the
-            // authority admitted: the dispatch it was armed for is still ahead.
-            AgentSessionState::Initializing => false,
-            AgentSessionState::Idle
-            | AgentSessionState::Error
-            | AgentSessionState::Closed
-            | AgentSessionState::Archived => {
-                let answered = self
-                    .pending_agent_turn_revisions
-                    .get(key)
-                    .is_none_or(|armed| session.updated_at_ms > *armed);
-                if answered {
-                    self.set_session_turn_pending(&session.id, false);
-                }
-                answered
-            }
+        let answered = pending_agent_turn_settled_by_snapshot(
+            self.pending_agent_turn_revisions.get(key).copied(),
+            session,
+        );
+        if answered {
+            self.set_session_turn_pending(&session.id, false);
         }
+        answered
     }
 
     /// Answers every armed optimistic dispatch against the rows on hand.
@@ -129427,6 +129485,79 @@ mod tests {
             &session
         ));
         assert!(!agent_turn_completion_is_active(7, 7, None, &session));
+    }
+
+    #[test]
+    fn pending_agent_turn_stays_armed_through_pre_dispatch_idle_updates() {
+        let make_session =
+            |state: AgentSessionState, updated_at_ms: i64, last_message_at_ms: i64| AgentSession {
+                id: VibexSessionId::parse("session_cloned").unwrap(),
+                title: "readme".to_string(),
+                project_id: ProjectId::parse("project_1").unwrap(),
+                workspace_id: WorkspaceId::parse("workspace_1").unwrap(),
+                workspace_root: "/tmp/ws".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("antigravity").unwrap(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+                tools: SessionToolSettings::default(),
+                state,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 1_000,
+                updated_at_ms,
+                last_message_at_ms,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+            };
+
+        let initial_cloned = make_session(AgentSessionState::Idle, 2_000, 1_900);
+        let armed = Some(PendingAgentTurnRevision::from_session(&initial_cloned));
+
+        // Runtime preparation (or a model switch before dispatch) bumps
+        // `updated_at_ms` while the session still reads `Idle` and before the
+        // new user message advances `last_message_at_ms`.
+        let preparing_idle = make_session(AgentSessionState::Idle, 3_000, 1_900);
+        assert!(!pending_agent_turn_settled_by_snapshot(
+            armed,
+            &preparing_idle
+        ));
+
+        // Active / initializing states never settle a pending turn.
+        for state in [
+            AgentSessionState::Initializing,
+            AgentSessionState::Running,
+            AgentSessionState::NeedsInput,
+        ] {
+            let active = make_session(state, 3_500, 3_400);
+            assert!(!pending_agent_turn_settled_by_snapshot(armed, &active));
+        }
+
+        // Fast turn or overview-only settle: both `updated_at_ms` and
+        // `last_message_at_ms` moved past the armed anchor.
+        let settled_idle = make_session(AgentSessionState::Idle, 4_000, 3_900);
+        assert!(pending_agent_turn_settled_by_snapshot(armed, &settled_idle));
+
+        // Terminal states settle as soon as `updated_at_ms` advances, even if
+        // prompt dispatch failed before writing a timeline message.
+        for state in [
+            AgentSessionState::Error,
+            AgentSessionState::Closed,
+            AgentSessionState::Archived,
+        ] {
+            let terminal = make_session(state, 3_100, 1_900);
+            assert!(pending_agent_turn_settled_by_snapshot(armed, &terminal));
+        }
+
+        // Steering an already-running session (or resuming NeedsInput) arms
+        // from an active state and may settle to Idle without another message
+        // timestamp bump (for example on interrupt/cancel).
+        let active_session = make_session(AgentSessionState::Running, 5_000, 4_900);
+        let armed_from_active = Some(PendingAgentTurnRevision::from_session(&active_session));
+        let interrupted_idle = make_session(AgentSessionState::Idle, 5_500, 4_900);
+        assert!(pending_agent_turn_settled_by_snapshot(
+            armed_from_active,
+            &interrupted_idle
+        ));
     }
 
     #[test]
