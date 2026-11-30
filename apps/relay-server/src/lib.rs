@@ -71,6 +71,9 @@ pub struct RelayServerConfig {
     /// Accumulation window when `max_traffic_bytes` is enabled
     /// (`daily`, `weekly`, `monthly`, or `total`).
     pub traffic_limit_mode: RelayTrafficLimitMode,
+    /// UTC day of month (`1..=31`, default `1`) when `monthly` traffic quota
+    /// resets. Values above a month's length clamp to the last day of that month.
+    pub traffic_reset_day: u8,
     /// Optional secondary daily global traffic cap (UTC day). Can be combined
     /// with monthly/weekly/total `max_traffic_bytes` to prevent a single day's
     /// abuse from draining an entire month's budget.
@@ -155,6 +158,7 @@ impl std::fmt::Debug for RelayServerConfig {
             )
             .field("max_traffic_bytes", &self.max_traffic_bytes)
             .field("traffic_limit_mode", &self.traffic_limit_mode)
+            .field("traffic_reset_day", &self.traffic_reset_day)
             .field("max_daily_traffic_bytes", &self.max_daily_traffic_bytes)
             .field("has_traffic_state_path", &self.traffic_state_path.is_some())
             .field(
@@ -300,6 +304,13 @@ impl RelayServerConfig {
         {
             config.traffic_limit_mode = parse_traffic_limit_mode(&mode)?;
         }
+        if let Some(reset_day) = std::env::var("VIBEX_RELAY_TRAFFIC_RESET_DAY")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            config.traffic_reset_day = parse_traffic_reset_day(&reset_day)?;
+        }
         config.max_daily_traffic_bytes =
             parse_optional_env_bytes("VIBEX_RELAY_MAX_DAILY_TRAFFIC_BYTES")?;
         config.traffic_state_path = std::env::var("VIBEX_RELAY_TRAFFIC_STATE_PATH")
@@ -397,6 +408,9 @@ impl RelayServerConfig {
             || self.ip_penalty_threshold == Some(0)
         {
             return Err("Relay traffic and abuse limits must be positive".into());
+        }
+        if !(1..=31).contains(&self.traffic_reset_day) {
+            return Err("Relay traffic reset day must be between 1 and 31".into());
         }
         if self.ip_penalty_window_ms <= 0
             || self.ip_ban_base_ms <= 0
@@ -568,6 +582,17 @@ fn parse_traffic_limit_mode(
     }
 }
 
+fn parse_traffic_reset_day(value: &str) -> Result<u8, Box<dyn std::error::Error>> {
+    let day = value
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| "VIBEX_RELAY_TRAFFIC_RESET_DAY must be an integer between 1 and 31")?;
+    if !(1..=31).contains(&day) {
+        return Err("VIBEX_RELAY_TRAFFIC_RESET_DAY must be an integer between 1 and 31".into());
+    }
+    Ok(day)
+}
+
 impl Default for RelayServerConfig {
     fn default() -> Self {
         Self {
@@ -610,6 +635,7 @@ impl Default for RelayServerConfig {
             push_adapter_auth_token: None,
             max_traffic_bytes: None,
             traffic_limit_mode: RelayTrafficLimitMode::Monthly,
+            traffic_reset_day: 1,
             max_daily_traffic_bytes: None,
             traffic_state_path: None,
             max_traffic_bytes_per_ip_per_day: None,
@@ -699,6 +725,8 @@ pub struct RelayServerLimits {
     pub max_traffic_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_limit_mode: Option<RelayTrafficLimitMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_reset_day: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_daily_traffic_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -886,6 +914,7 @@ struct PersistedTrafficQuotaState {
 struct TrafficQuotaTracker {
     limit_bytes: Option<u64>,
     mode: RelayTrafficLimitMode,
+    reset_day: u8,
     daily_limit_bytes: Option<u64>,
     state_path: Option<PathBuf>,
     used_bytes: u64,
@@ -899,15 +928,16 @@ struct TrafficQuotaTracker {
 
 impl TrafficQuotaTracker {
     fn new(config: &RelayServerConfig, now_ms: i64) -> Self {
-        let current_period = config
-            .max_traffic_bytes
-            .and_then(|_| traffic_period_key(config.traffic_limit_mode, now_ms));
+        let current_period = config.max_traffic_bytes.and_then(|_| {
+            traffic_period_key(config.traffic_limit_mode, config.traffic_reset_day, now_ms)
+        });
         let current_daily_period = config
             .max_daily_traffic_bytes
             .map(|_| utc_year_month_day(now_ms));
         let mut tracker = Self {
             limit_bytes: config.max_traffic_bytes,
             mode: config.traffic_limit_mode,
+            reset_day: config.traffic_reset_day,
             daily_limit_bytes: config.max_daily_traffic_bytes,
             state_path: config.traffic_state_path.clone(),
             used_bytes: 0,
@@ -953,7 +983,7 @@ impl TrafficQuotaTracker {
     ) -> (bool, Option<(PathBuf, PersistedTrafficQuotaState)>) {
         let mut rolled = false;
         if self.limit_bytes.is_some()
-            && let Some(current_period) = traffic_period_key(self.mode, now_ms)
+            && let Some(current_period) = traffic_period_key(self.mode, self.reset_day, now_ms)
             && self.period.as_deref() != Some(current_period.as_str())
         {
             self.period = Some(current_period);
@@ -1096,12 +1126,16 @@ fn persist_traffic_state(path: &FsPath, state: &PersistedTrafficQuotaState) {
     }
 }
 
-fn traffic_period_key(mode: RelayTrafficLimitMode, timestamp_ms: i64) -> Option<String> {
+fn traffic_period_key(
+    mode: RelayTrafficLimitMode,
+    reset_day: u8,
+    timestamp_ms: i64,
+) -> Option<String> {
     match mode {
         RelayTrafficLimitMode::Total => None,
         RelayTrafficLimitMode::Daily => Some(utc_year_month_day(timestamp_ms)),
         RelayTrafficLimitMode::Weekly => Some(utc_iso_week(timestamp_ms)),
-        RelayTrafficLimitMode::Monthly => Some(utc_year_month(timestamp_ms)),
+        RelayTrafficLimitMode::Monthly => Some(utc_monthly_billing_period(timestamp_ms, reset_day)),
     }
 }
 
@@ -1136,6 +1170,18 @@ fn days_from_utc_civil_date(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
+fn utc_days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if is_leap { 29 } else { 28 }
+        }
+        _ => 30,
+    }
+}
+
 /// Computes the UTC calendar day string (`YYYY-MM-DD`) for a Unix timestamp in ms.
 fn utc_year_month_day(timestamp_ms: i64) -> String {
     let (year, month, day) = utc_civil_date_from_days(utc_days_since_epoch(timestamp_ms));
@@ -1159,6 +1205,32 @@ fn utc_iso_week(timestamp_ms: i64) -> String {
 fn utc_year_month(timestamp_ms: i64) -> String {
     let (year, month, _) = utc_civil_date_from_days(utc_days_since_epoch(timestamp_ms));
     format!("{year:04}-{month:02}")
+}
+
+/// Computes the active monthly billing cycle key for a Unix timestamp in ms.
+///
+/// - When `reset_day <= 1`, returns `"YYYY-MM"` (calendar month starting on the 1st).
+/// - When `reset_day` is `2..=31`, returns `"YYYY-MM-DD"` for the UTC start date
+///   of the active cycle, clamping `reset_day` to the last day of shorter months.
+fn utc_monthly_billing_period(timestamp_ms: i64, reset_day: u8) -> String {
+    if reset_day <= 1 {
+        return utc_year_month(timestamp_ms);
+    }
+    let (year, month, day) = utc_civil_date_from_days(utc_days_since_epoch(timestamp_ms));
+    let effective_this_month = u32::from(reset_day).min(utc_days_in_month(year, month));
+    let (cycle_year, cycle_month, cycle_day) = if day >= effective_this_month {
+        (year, month, effective_this_month)
+    } else {
+        let (prev_year, prev_month) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        let effective_prev_month =
+            u32::from(reset_day).min(utc_days_in_month(prev_year, prev_month));
+        (prev_year, prev_month, effective_prev_month)
+    };
+    format!("{cycle_year:04}-{cycle_month:02}-{cycle_day:02}")
 }
 
 struct RelayServerInner {
@@ -1918,6 +1990,9 @@ impl RelayServerState {
                 push_adapter_timeout_ms: config.push_adapter_timeout_ms,
                 max_traffic_bytes: config.max_traffic_bytes,
                 traffic_limit_mode: config.max_traffic_bytes.map(|_| config.traffic_limit_mode),
+                traffic_reset_day: (config.max_traffic_bytes.is_some()
+                    && config.traffic_limit_mode == RelayTrafficLimitMode::Monthly)
+                    .then_some(config.traffic_reset_day),
                 max_daily_traffic_bytes: config.max_daily_traffic_bytes,
                 max_traffic_bytes_per_ip_per_day: config.max_traffic_bytes_per_ip_per_day,
                 max_traffic_bytes_per_room_per_day: config.max_traffic_bytes_per_room_per_day,
@@ -5239,6 +5314,143 @@ mod tests {
         assert_eq!(rolled.used_bytes, 0);
         assert_ne!(rolled.period.as_deref(), Some(initial_period.as_str()));
         assert!(state.ensure_traffic_available().is_ok());
+    }
+
+    #[test]
+    fn traffic_reset_day_parser_and_monthly_billing_period_boundaries() {
+        assert_eq!(parse_traffic_reset_day("1").unwrap(), 1);
+        assert_eq!(parse_traffic_reset_day(" 11 ").unwrap(), 11);
+        assert_eq!(parse_traffic_reset_day("31").unwrap(), 31);
+        assert!(parse_traffic_reset_day("0").is_err());
+        assert!(parse_traffic_reset_day("32").is_err());
+        assert!(parse_traffic_reset_day("-1").is_err());
+        assert!(parse_traffic_reset_day("abc").is_err());
+
+        let ms = |y, m, d| days_from_utc_civil_date(y, m, d) * 86_400 * 1000;
+        // reset_day = 1 preserves legacy YYYY-MM format.
+        assert_eq!(utc_monthly_billing_period(ms(2026, 11, 30), 1), "2026-11");
+        assert_eq!(utc_monthly_billing_period(ms(2026, 12, 1), 1), "2026-12");
+
+        // reset_day = 11: Dec 1 stays in 2026-11-11 cycle; Dec 11 rolls to 2026-12-11.
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 11, 10), 11),
+            "2026-10-11"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 11, 11), 11),
+            "2026-11-11"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 11, 30), 11),
+            "2026-11-11"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 12, 1), 11),
+            "2026-11-11"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 12, 11) - 1000, 11),
+            "2026-11-11"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 12, 11), 11),
+            "2026-12-11"
+        );
+        // Cross-year rollover.
+        assert_eq!(
+            utc_monthly_billing_period(ms(2027, 1, 10), 11),
+            "2026-12-11"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2027, 1, 11), 11),
+            "2027-01-11"
+        );
+
+        // reset_day = 31 clamps cleanly on shorter months (leap and non-leap February).
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 1, 31), 31),
+            "2026-01-31"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 2, 27), 31),
+            "2026-01-31"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 2, 28), 31),
+            "2026-02-28"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 3, 30), 31),
+            "2026-02-28"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2026, 3, 31), 31),
+            "2026-03-31"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2024, 2, 28), 31),
+            "2024-01-31"
+        );
+        assert_eq!(
+            utc_monthly_billing_period(ms(2024, 2, 29), 31),
+            "2024-02-29"
+        );
+    }
+
+    #[tokio::test]
+    async fn monthly_traffic_quota_with_custom_reset_day_resets_on_billing_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("monthly-reset-day.json");
+
+        let mut config = test_config();
+        config.max_traffic_bytes = Some(500);
+        config.traffic_limit_mode = RelayTrafficLimitMode::Monthly;
+        config.traffic_reset_day = 11;
+        config.traffic_state_path = Some(state_path);
+
+        let state = RelayServerState::new(config);
+        // Pin virtual clock to 2026-11-30T12:00:00Z via clock_offset_ms.
+        let now_real = unix_timestamp_ms();
+        let target_nov30 =
+            days_from_utc_civil_date(2026, 11, 30) * 86_400 * 1000 + 12 * 3_600 * 1000;
+        state
+            .inner
+            .clock_offset_ms
+            .store(target_nov30 - now_real, Ordering::Release);
+
+        let nov_status = state.traffic_quota_status();
+        assert_eq!(nov_status.period.as_deref(), Some("2026-11-11"));
+        assert!(!state.record_traffic_bytes(600));
+        assert!(state.traffic_quota_status().exceeded);
+
+        // Dec 1 is still inside the 2026-11-11 cycle: must NOT reset yet.
+        let target_dec01 =
+            days_from_utc_civil_date(2026, 12, 1) * 86_400 * 1000 + 12 * 3_600 * 1000;
+        state
+            .inner
+            .clock_offset_ms
+            .store(target_dec01 - now_real, Ordering::Release);
+        let dec1_status = state.traffic_quota_status();
+        assert_eq!(dec1_status.period.as_deref(), Some("2026-11-11"));
+        assert!(dec1_status.exceeded);
+        assert_eq!(dec1_status.used_bytes, 600);
+        assert!(state.ensure_traffic_available().is_err());
+
+        // Dec 11 rolls into 2026-12-11 and resets usage to 0.
+        let target_dec11 = days_from_utc_civil_date(2026, 12, 11) * 86_400 * 1000 + 60 * 1000;
+        state
+            .inner
+            .clock_offset_ms
+            .store(target_dec11 - now_real, Ordering::Release);
+        let dec11_status = state.traffic_quota_status();
+        assert_eq!(dec11_status.period.as_deref(), Some("2026-12-11"));
+        assert!(!dec11_status.exceeded);
+        assert_eq!(dec11_status.used_bytes, 0);
+        assert!(state.ensure_traffic_available().is_ok());
+
+        // Info endpoint exposes traffic_reset_day = 11.
+        let info = state.info();
+        assert_eq!(info.limits.traffic_reset_day, Some(11));
     }
 
     #[tokio::test]
