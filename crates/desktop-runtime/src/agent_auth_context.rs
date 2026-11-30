@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::broadcast;
 use vibex_agent::AgentManager;
@@ -942,7 +943,12 @@ impl AgentAuthContextService {
     ) {
         let service = self.clone();
         tokio::spawn(async move {
-            let completion = service.terminal_host.wait_for_exit(&terminal_id).await;
+            let completion = wait_for_terminal_auth_with_browser_capture(
+                service.terminal_host.as_ref(),
+                &terminal_id,
+                browser_interceptor.as_ref(),
+            )
+            .await;
             drop(browser_interceptor);
             let result = match completion {
                 Ok(status) if terminal_auth_succeeded(&status) => service
@@ -1405,6 +1411,57 @@ fn terminal_auth_succeeded(status: &AcpTerminalExitStatus) -> bool {
     status.exit_code == Some(0) && status.signal.is_none()
 }
 
+/// Waits for an interactive Agent authentication terminal to exit. When a
+/// remote `BrowserLaunchInterceptor` is active, polls the PTY output buffer in
+/// parallel (Layer 2 / Layer 4 fallback) so OAuth sign-in URLs printed to the
+/// terminal are handed off to the controlling client even if the remote Agent
+/// skipped launching a browser or was blocked by Seatbelt.
+///
+/// When `browser_interceptor` is `None` (local logins), performs no scraping
+/// and simply waits for exit.
+async fn wait_for_terminal_auth_with_browser_capture(
+    terminal_host: &dyn AcpTerminalHost,
+    terminal_id: &vibex_core::TerminalId,
+    browser_interceptor: Option<&BrowserLaunchInterceptor>,
+) -> VibexResult<AcpTerminalExitStatus> {
+    let Some(interceptor) = browser_interceptor else {
+        return terminal_host.wait_for_exit(terminal_id).await;
+    };
+
+    const TERMINAL_OAUTH_POLL_INTERVAL: Duration = Duration::from_millis(150);
+    const TERMINAL_OAUTH_OUTPUT_LIMIT: usize = 64 * 1024;
+
+    let wait_fut = terminal_host.wait_for_exit(terminal_id);
+    tokio::pin!(wait_fut);
+    let mut ticker = tokio::time::interval(TERMINAL_OAUTH_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_text = String::new();
+
+    let completion = loop {
+        tokio::select! {
+            status = &mut wait_fut => break status,
+            _ = ticker.tick() => {
+                if let Ok(output) = terminal_host
+                    .output(terminal_id, TERMINAL_OAUTH_OUTPUT_LIMIT)
+                    .await
+                    && output.text != last_text
+                {
+                    interceptor.record_urls_from_text(&output.text);
+                    last_text = output.text;
+                }
+            }
+        }
+    };
+    if let Ok(output) = terminal_host
+        .output(terminal_id, TERMINAL_OAUTH_OUTPUT_LIMIT)
+        .await
+        && output.text != last_text
+    {
+        interceptor.record_urls_from_text(&output.text);
+    }
+    completion
+}
+
 fn agent_authentication_cancelled_error() -> VibexError {
     VibexError::conflict(
         "agent_authentication_cancelled",
@@ -1711,5 +1768,109 @@ mod tests {
             events.lock().unwrap().as_slice(),
             &["shutdown_complete", "logout_wire"]
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_auth_monitor_scrapes_oauth_urls_only_when_remote_interceptor_is_active() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vibex_agent_acp::{
+            AcpTerminalAuthRequest, AcpTerminalCreateRequest, AcpTerminalOutput,
+        };
+
+        struct FakeTerminalHost {
+            output_text: String,
+            output_calls: AtomicUsize,
+            exit_delay: Duration,
+        }
+
+        #[async_trait::async_trait]
+        impl AcpTerminalHost for FakeTerminalHost {
+            async fn create(
+                &self,
+                _request: AcpTerminalCreateRequest,
+            ) -> VibexResult<vibex_core::TerminalId> {
+                unreachable!()
+            }
+
+            async fn kill(&self, _terminal_id: &vibex_core::TerminalId) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn release(&self, _terminal_id: &vibex_core::TerminalId) -> VibexResult<()> {
+                Ok(())
+            }
+
+            async fn output(
+                &self,
+                _terminal_id: &vibex_core::TerminalId,
+                _limit: usize,
+            ) -> VibexResult<AcpTerminalOutput> {
+                self.output_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(AcpTerminalOutput {
+                    text: self.output_text.clone(),
+                    truncated: false,
+                })
+            }
+
+            async fn wait_for_exit(
+                &self,
+                _terminal_id: &vibex_core::TerminalId,
+            ) -> VibexResult<AcpTerminalExitStatus> {
+                tokio::time::sleep(self.exit_delay).await;
+                Ok(AcpTerminalExitStatus {
+                    exit_code: Some(0),
+                    signal: None,
+                })
+            }
+
+            fn terminal_auth_descriptor(
+                &self,
+                _request: AcpTerminalAuthRequest,
+            ) -> VibexResult<TerminalAuthActionDescriptor> {
+                unreachable!()
+            }
+        }
+
+        let terminal_id = vibex_core::TerminalId::new();
+        let oauth_url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A53333%2Foauth-callback";
+
+        // 1. Local login (`browser_interceptor == None`): never polls terminal output.
+        let local_host = FakeTerminalHost {
+            output_text: format!("Open {oauth_url}"),
+            output_calls: AtomicUsize::new(0),
+            exit_delay: Duration::from_millis(20),
+        };
+        let status = wait_for_terminal_auth_with_browser_capture(&local_host, &terminal_id, None)
+            .await
+            .unwrap();
+        assert!(terminal_auth_succeeded(&status));
+        assert_eq!(local_host.output_calls.load(Ordering::Relaxed), 0);
+
+        // 2. Remote login (`browser_interceptor == Some`): polls PTY output and records URL.
+        let registry = Arc::new(BrowserHandoffRegistry::new());
+        let operation_id = vibex_core::AgentAuthenticationOperationId::new();
+        let interceptor =
+            BrowserLaunchInterceptor::start(operation_id.clone(), Arc::clone(&registry)).unwrap();
+        let remote_host = FakeTerminalHost {
+            output_text: "\x1b[1mSign in at:\x1b[0m https://accounts.google.com/o/oauth2/v2/auth?\nclient_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A53333%2Foauth-callback\n"
+                .to_string(),
+            output_calls: AtomicUsize::new(0),
+            exit_delay: Duration::from_millis(200),
+        };
+        let status = wait_for_terminal_auth_with_browser_capture(
+            &remote_host,
+            &terminal_id,
+            Some(&interceptor),
+        )
+        .await
+        .unwrap();
+        assert!(terminal_auth_succeeded(&status));
+        assert!(remote_host.output_calls.load(Ordering::Relaxed) >= 1);
+        let handoff = registry
+            .latest(&operation_id)
+            .expect("remote terminal PTY output OAuth URL should be recorded");
+        assert_eq!(handoff.url, oauth_url);
+        assert_eq!(handoff.callback_port, Some(53333));
+        drop(interceptor);
     }
 }

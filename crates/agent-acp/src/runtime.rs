@@ -98,7 +98,9 @@ use vibex_core::{
     SessionRuntimeConfigMutationRequest, SessionRuntimeConfigMutationResult,
     SessionRuntimeConfigPatch, SessionRuntimeConfigState, SessionRuntimeSelection,
     SystemNoticeLevel, TerminalAuthActionDescriptor, TerminalId, ToolCallStatus, TransportKind,
-    VibexError, VibexResult, VibexSessionId, agent_usage_reporting_contract, unix_timestamp_ms,
+    VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV, VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV, VibexError,
+    VibexResult, VibexSessionId, agent_usage_reporting_contract, extract_oauth_urls_from_text,
+    unix_timestamp_ms,
 };
 #[cfg(test)]
 use vibex_core::{TimelineRedactionState, WorkspaceMode};
@@ -3100,6 +3102,100 @@ impl AcpModelIdProjection {
     }
 }
 
+/// Layer 2 / Layer 4 remote authentication output scraper: watches stderr,
+/// non-JSON stdout lines, and incoming JSON-RPC notifications from an
+/// `AcpProcessPurpose::Authentication` process when remote browser handoff is
+/// active (`VIBEX_AUTH_BROWSER_CAPTURE_DIR` set), atomically writing newly
+/// discovered interactive OAuth URLs into the capture directory.
+struct AuthBrowserOutputCapture {
+    capture_dir: PathBuf,
+    seen_urls: Mutex<BTreeSet<String>>,
+    recent_tail: Mutex<String>,
+    seq: AtomicU64,
+}
+
+impl AuthBrowserOutputCapture {
+    const MAX_RECENT_TAIL_BYTES: usize = 4 * 1024;
+
+    fn from_env_overlays(env_overlays: &[(String, String)]) -> Option<Self> {
+        let dir = env_overlays
+            .iter()
+            .rev()
+            .find(|(key, _)| key == VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV)
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())?;
+        Some(Self {
+            capture_dir: PathBuf::from(dir),
+            seen_urls: Mutex::new(BTreeSet::new()),
+            recent_tail: Mutex::new(String::new()),
+            seq: AtomicU64::new(0),
+        })
+    }
+
+    fn record_text(&self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let combined = if let Ok(mut tail) = self.recent_tail.lock() {
+            if !tail.is_empty() {
+                tail.push('\n');
+            }
+            tail.push_str(text);
+            if tail.len() > Self::MAX_RECENT_TAIL_BYTES {
+                let mut start = tail.len() - Self::MAX_RECENT_TAIL_BYTES;
+                while start < tail.len() && !tail.is_char_boundary(start) {
+                    start += 1;
+                }
+                tail.drain(..start);
+            }
+            tail.clone()
+        } else {
+            text.to_string()
+        };
+        for url in extract_oauth_urls_from_text(&combined) {
+            let is_new = self
+                .seen_urls
+                .lock()
+                .map(|mut seen| seen.insert(url.clone()))
+                .unwrap_or(false);
+            if !is_new {
+                continue;
+            }
+            self.write_captured_url(&url);
+        }
+    }
+
+    fn record_json_strings(&self, value: &Value) {
+        match value {
+            Value::String(text) => self.record_text(text),
+            Value::Array(items) => {
+                for item in items {
+                    self.record_json_strings(item);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    self.record_json_strings(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_captured_url(&self, url: &str) {
+        if !self.capture_dir.is_dir() {
+            return;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_path = self.capture_dir.join(format!(".acp_{pid}_{seq}.tmp"));
+        let dst_path = self.capture_dir.join(format!("acp_{pid}_{seq}.url"));
+        if std::fs::write(&tmp_path, format!("{url}\n")).is_ok() {
+            let _ = std::fs::rename(&tmp_path, &dst_path);
+        }
+    }
+}
+
 pub(crate) struct AcpProcess {
     process_instance_id: AcpProcessInstanceId,
     exit_reporter: Option<ProcessExitReporter<AcpProcess>>,
@@ -3122,6 +3218,10 @@ pub(crate) struct AcpProcess {
     /// read-only inspect the session's native trajectory store when a turn
     /// wedges on pre-turn orphaned background tasks.
     antigravity_home: Option<PathBuf>,
+    /// Active only for remote-driven authentication processes when
+    /// `VIBEX_AUTH_BROWSER_CAPTURE_DIR` is supplied; always `None` for local
+    /// logins and regular sessions.
+    auth_browser_capture: Option<AuthBrowserOutputCapture>,
     /// Bounds concurrent `fs/*` work so a burst of agent requests cannot
     /// exhaust the blocking pool the rest of the runtime shares.
     fs_operation_permits: Arc<tokio::sync::Semaphore>,
@@ -7386,6 +7486,9 @@ impl AcpProcess {
         if let Ok(mut debug_log) = self.debug_log.lock() {
             debug_log.record_line(AcpDebugDirection::Stderr, line);
         }
+        if let Some(capture) = self.auth_browser_capture.as_ref() {
+            capture.record_text(line);
+        }
         if !self.opencode_error_bridge_enabled {
             return;
         }
@@ -7539,6 +7642,9 @@ impl AcpProcess {
             return;
         }
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            if let Some(capture) = self.auth_browser_capture.as_ref() {
+                capture.record_text(trimmed);
+            }
             tracing::debug!(
                 target: "vibex_agent_acp",
                 process_instance = %self.process_instance_id.as_str(),
@@ -7553,6 +7659,12 @@ impl AcpProcess {
             .get("method")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        if method.is_some()
+            && let Some(capture) = self.auth_browser_capture.as_ref()
+            && let Some(params) = value.get("params")
+        {
+            capture.record_json_strings(params);
+        }
         let has_id = value.get("id").is_some();
         match (method, has_id) {
             (Some(method), true) => self.handle_incoming_request(&method, &value),
@@ -14699,7 +14811,7 @@ impl AcpRuntimeClient {
                 args
             }
         };
-        let env_overlays = match materialized_env {
+        let mut env_overlays = match materialized_env {
             Some(env) => env,
             None => match auth_source {
                 RuntimeAuthSource::AgentAccount { .. } => {
@@ -14718,9 +14830,16 @@ impl AcpRuntimeClient {
                 }
             },
         };
-        let mut command = Command::new(&config.command);
+        let auth_command_prefix = if purpose == AcpProcessPurpose::Authentication {
+            take_auth_command_prefix(&mut env_overlays)
+        } else {
+            Vec::new()
+        };
+        let (effective_program, effective_command_args) =
+            wrap_command_with_prefix(&auth_command_prefix, &config.command, &process_args);
+        let mut command = Command::new(&effective_program);
         command
-            .args(&process_args)
+            .args(&effective_command_args)
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -14852,6 +14971,9 @@ impl AcpRuntimeClient {
         let antigravity_home = (agent_id.as_str() == ANTIGRAVITY_AGENT_ID)
             .then(|| antigravity_gemini_home(&spawn_env_overlays))
             .flatten();
+        let auth_browser_capture = (purpose == AcpProcessPurpose::Authentication)
+            .then(|| AuthBrowserOutputCapture::from_env_overlays(&spawn_env_overlays))
+            .flatten();
         let process = Arc::new(AcpProcess {
             exit_reporter: (purpose == AcpProcessPurpose::Session).then(|| {
                 self.process_registry
@@ -14869,6 +14991,7 @@ impl AcpRuntimeClient {
             transcript_strategy,
             transcript_home: claude_config_home(&spawn_env_overlays),
             antigravity_home,
+            auth_browser_capture,
             fs_operation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ACP_FS_CONCURRENT_OPERATION_LIMIT,
             )),
@@ -19706,6 +19829,45 @@ fn merge_auth_extra_env(
     }
 }
 
+fn take_auth_command_prefix(env: &mut Vec<(String, String)>) -> Vec<String> {
+    let mut raw: Option<String> = None;
+    env.retain(|(key, value)| {
+        if key == VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV {
+            raw = Some(value.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .ok()
+        .map(|items| {
+            items
+                .into_iter()
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+fn wrap_command_with_prefix(
+    prefix: &[String],
+    command: &str,
+    args: &[String],
+) -> (String, Vec<String>) {
+    let Some((first, rest)) = prefix.split_first() else {
+        return (command.to_string(), args.to_vec());
+    };
+    let mut wrapped_args = Vec::with_capacity(rest.len() + 1 + args.len());
+    wrapped_args.extend(rest.iter().cloned());
+    wrapped_args.push(command.to_string());
+    wrapped_args.extend(args.iter().cloned());
+    (first.clone(), wrapped_args)
+}
+
 async fn launch_agent_auth_process(
     client: &AcpRuntimeClient,
     agent_id: &AgentId,
@@ -20451,13 +20613,19 @@ impl AcpClient for AcpRuntimeClient {
                             &request.extra_env,
                             &request.extra_env_unsets,
                         );
+                        let command_prefix = take_auth_command_prefix(&mut terminal.env);
+                        let (command, args) = wrap_command_with_prefix(
+                            &command_prefix,
+                            &terminal.command,
+                            &terminal.args,
+                        );
                         let descriptor = auth.process.terminal_host.terminal_auth_descriptor(
                             AcpTerminalAuthRequest {
                                 provider_profile_id: auth.profile_id.clone(),
                                 method_id: request.method_id.clone(),
                                 title: terminal.title,
-                                command: terminal.command,
-                                args: terminal.args,
+                                command,
+                                args,
                                 cwd: terminal.cwd,
                                 env: terminal.env,
                             },
@@ -25564,6 +25732,7 @@ mod tests {
             transcript_strategy: None,
             transcript_home: None,
             antigravity_home: None,
+            auth_browser_capture: None,
             claude_session_settings: None,
             fs_operation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ACP_FS_CONCURRENT_OPERATION_LIMIT,
@@ -44520,5 +44689,114 @@ for line in sys.stdin:
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn auth_command_prefix_is_stripped_from_env_and_wraps_command() {
+        let mut env = vec![
+            ("PATH".to_string(), "/tmp/bin:/usr/bin".to_string()),
+            (
+                VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV.to_string(),
+                r#"["/usr/bin/sandbox-exec","-f","/tmp/p.sb","/tmp/bin/vibex-auth-exec"]"#
+                    .to_string(),
+            ),
+        ];
+        let prefix = take_auth_command_prefix(&mut env);
+        assert_eq!(
+            prefix,
+            vec![
+                "/usr/bin/sandbox-exec",
+                "-f",
+                "/tmp/p.sb",
+                "/tmp/bin/vibex-auth-exec"
+            ]
+        );
+        assert!(
+            !env.iter()
+                .any(|(k, _)| k == VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV),
+            "internal command prefix env var must not leak to child process"
+        );
+
+        let (program, args) = wrap_command_with_prefix(
+            &prefix,
+            "/usr/local/bin/antigravity",
+            &["--acp".to_string(), "--stdio".to_string()],
+        );
+        assert_eq!(program, "/usr/bin/sandbox-exec");
+        assert_eq!(
+            args,
+            vec![
+                "-f",
+                "/tmp/p.sb",
+                "/tmp/bin/vibex-auth-exec",
+                "/usr/local/bin/antigravity",
+                "--acp",
+                "--stdio",
+            ]
+        );
+
+        // Local logins have no prefix and must preserve command & args verbatim.
+        let (unchanged_program, unchanged_args) =
+            wrap_command_with_prefix(&[], "/usr/local/bin/antigravity", &["--acp".to_string()]);
+        assert_eq!(unchanged_program, "/usr/local/bin/antigravity");
+        assert_eq!(unchanged_args, vec!["--acp"]);
+    }
+
+    #[test]
+    fn auth_browser_output_capture_extracts_oauth_urls_and_skips_local_logins() {
+        // Absent env var (local login) -> capture disabled.
+        assert!(AuthBrowserOutputCapture::from_env_overlays(&[]).is_none());
+
+        let capture_dir = std::env::temp_dir().join(format!(
+            "vibex-acp-auth-capture-test-{}",
+            AgentAuthenticationOperationId::new().as_str()
+        ));
+        std::fs::create_dir_all(&capture_dir).unwrap();
+        let capture = AuthBrowserOutputCapture::from_env_overlays(&[(
+            VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV.to_string(),
+            capture_dir.to_string_lossy().into_owned(),
+        )])
+        .expect("capture should activate when capture dir env is set");
+
+        // Static docs link should be ignored.
+        capture.record_text("See https://docs.anthropic.com/en/docs/claude-code for help.");
+        // OAuth URL split across two lines + JSON notification string.
+        capture.record_text("Open https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&");
+        capture.record_text("redirect_uri=http%3A%2F%2Flocalhost%3A51121%2Foauth-callback");
+        capture.record_json_strings(&json!({
+            "message": "Sign in at https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback"
+        }));
+        // Duplicate should not write another file.
+        capture.record_text(
+            "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback",
+        );
+
+        let mut captured = std::fs::read_dir(&capture_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "url"))
+            .map(|p| std::fs::read_to_string(p).unwrap().trim().to_string())
+            .collect::<Vec<_>>();
+        captured.sort();
+
+        assert!(
+            captured.iter().any(|u| u == "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A51121%2Foauth-callback"),
+            "expected reconstructed wrapped Google OAuth URL in {captured:?}"
+        );
+        assert_eq!(
+            captured
+                .iter()
+                .filter(|u| u.starts_with("https://auth.openai.com/oauth/authorize"))
+                .count(),
+            1,
+            "duplicate OpenAI OAuth URL must be written only once"
+        );
+        assert!(
+            !captured.iter().any(|u| u.contains("docs.anthropic.com")),
+            "static docs URL must not be captured"
+        );
+
+        let _ = std::fs::remove_dir_all(&capture_dir);
     }
 }

@@ -9,9 +9,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use reqwest::header::{HeaderName, HeaderValue};
 use url::{Host, Url};
+#[cfg(target_os = "macos")]
+use vibex_core::VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV;
+pub use vibex_core::extract_loopback_callback_target;
 use vibex_core::{
     AgentAuthBrowserHandoff, AgentAuthCallbackForwardRequest, AgentAuthCallbackForwardResponse,
-    AgentAuthenticationOperationId, VibexError, VibexResult, unix_timestamp_ms,
+    AgentAuthenticationOperationId, VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV, VibexError, VibexResult,
+    extract_oauth_urls_from_text, unix_timestamp_ms,
 };
 
 const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -19,20 +23,21 @@ const MAX_CAPTURED_URL_BYTES: usize = 16 * 1024;
 const MAX_CALLBACK_REQUEST_BODY_BYTES: usize = 512 * 1024;
 const MAX_CALLBACK_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
 const CALLBACK_FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_REDIRECT_EXTRACT_DEPTH: usize = 2;
 
-const REDIRECT_QUERY_KEYS: &[&str] = &[
-    "redirect_uri",
-    "redirect_url",
-    "callback_url",
-    "callback",
-    "return_to",
-    "next",
-    "continue",
-    "continue_url",
-    "login_redirect_uri",
-    "success_url",
-];
+#[cfg(unix)]
+const VIBEX_AUTH_BROWSER_BIN_DIR_ENV: &str = "VIBEX_AUTH_BROWSER_BIN_DIR";
+#[cfg(unix)]
+const VIBEX_AUTH_ORIG_ZDOTDIR_ENV: &str = "VIBEX_AUTH_ORIG_ZDOTDIR";
+#[cfg(unix)]
+const VIBEX_AUTH_MACOS_DYLD_INSERT_ENV: &str = "VIBEX_AUTH_MACOS_DYLD_INSERT";
+#[cfg(target_os = "macos")]
+const VIBEX_AUTH_DISABLE_MACOS_SANDBOX_ENV: &str = "VIBEX_AUTH_DISABLE_MACOS_SANDBOX";
+
+#[cfg(vibex_has_macos_browser_shim_dylib)]
+const MACOS_BROWSER_SHIM_DYLIB_BYTES: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/libvibex_auth_browser_shim.dylib"
+));
 
 const BROWSER_ENV_UNSETS: &[&str] = &[
     "XDG_CURRENT_DESKTOP",
@@ -66,6 +71,7 @@ const UNIX_BROWSER_SHIM_NAMES: &[&str] = &[
 struct ActiveHandoffEntry {
     latest: Option<AgentAuthBrowserHandoff>,
     allowed_callback_ports: BTreeSet<u16>,
+    captured_urls: BTreeSet<String>,
     sequence: u64,
 }
 
@@ -117,9 +123,16 @@ impl BrowserHandoffRegistry {
         if !matches!(parsed.scheme(), "http" | "https") {
             return None;
         }
+        let normalized = parsed.to_string();
         let callback = extract_loopback_callback_target(&parsed);
         let mut entries = self.entries.lock().ok()?;
         let entry = entries.get_mut(operation_id)?;
+        // Multiple interception layers (PATH shim, DYLD interposer, stderr/PTY
+        // scraper) may observe the same OAuth URL for one operation; deduplicate
+        // so the remote client never opens duplicate browser tabs.
+        if !entry.captured_urls.insert(normalized.clone()) {
+            return None;
+        }
         entry.sequence = entry.sequence.saturating_add(1);
         let (callback_port, callback_path) = match callback {
             Some((port, path)) => {
@@ -130,7 +143,7 @@ impl BrowserHandoffRegistry {
         };
         let handoff = AgentAuthBrowserHandoff {
             sequence: entry.sequence,
-            url: parsed.to_string(),
+            url: normalized,
             callback_port,
             callback_path,
             captured_at_ms: unix_timestamp_ms(),
@@ -260,7 +273,7 @@ impl BrowserLaunchInterceptor {
 
         let mut extra_env = vec![
             (
-                "VIBEX_AUTH_BROWSER_CAPTURE_DIR".to_string(),
+                VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV.to_string(),
                 capture_dir.to_string_lossy().into_owned(),
             ),
             (
@@ -269,6 +282,14 @@ impl BrowserLaunchInterceptor {
             ),
             ("PATH".to_string(), path_value),
         ];
+
+        #[cfg(unix)]
+        {
+            extra_env.push((
+                VIBEX_AUTH_BROWSER_BIN_DIR_ENV.to_string(),
+                bin_dir.to_string_lossy().into_owned(),
+            ));
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -281,6 +302,59 @@ impl BrowserLaunchInterceptor {
                 });
             if !has_display {
                 extra_env.push(("DISPLAY".to_string(), ":0".to_string()));
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // Layer 1 (macOS): guard login/interactive zsh and bash against
+            // `/usr/libexec/path_helper` moving `/usr/bin` back ahead of `bin_dir`.
+            let orig_zdotdir = std::env::var("ZDOTDIR")
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+            if let Ok(shell_env) =
+                install_macos_shell_path_guards(&temp_dir, orig_zdotdir.as_deref())
+            {
+                extra_env.extend(shell_env);
+            }
+
+            // Layer 3A (macOS): extract the compiled DYLD interposer dylib for
+            // intercepting hardcoded `/usr/bin/open`, `/usr/bin/osascript`,
+            // LaunchServices (`LSOpenCFURLRef`), and `NSWorkspace` calls.
+            #[allow(unused_mut)]
+            let mut dylib_path: Option<PathBuf> = None;
+            #[cfg(vibex_has_macos_browser_shim_dylib)]
+            {
+                if let Ok(path) = install_macos_browser_shim_dylib(&temp_dir) {
+                    let path_str = path.to_string_lossy().into_owned();
+                    let dyld_value = prepend_colon_env_list("DYLD_INSERT_LIBRARIES", &path_str);
+                    extra_env.push((VIBEX_AUTH_MACOS_DYLD_INSERT_ENV.to_string(), path_str));
+                    extra_env.push(("DYLD_INSERT_LIBRARIES".to_string(), dyld_value));
+                    dylib_path = Some(path);
+                }
+            }
+
+            // Layer 3B (macOS): wrap remote auth commands through a self-probed
+            // Seatbelt profile (`sandbox-exec`) + `vibex-auth-exec` so even
+            // Hardened Runtime binaries (where macOS strips `DYLD_INSERT_LIBRARIES`)
+            // cannot pop open the remote Mac's browser via `/usr/bin/open` or
+            // `NSWorkspace`, while non-Hardened binaries still receive
+            // `DYLD_INSERT_LIBRARIES` restored by `vibex-auth-exec`.
+            if let Ok(exec_wrapper) = install_macos_auth_exec_wrapper(&bin_dir) {
+                let mut command_prefix = Vec::new();
+                if let Some(sandbox_profile) = select_working_macos_sandbox_profile(&temp_dir) {
+                    command_prefix.push("/usr/bin/sandbox-exec".to_string());
+                    command_prefix.push("-f".to_string());
+                    command_prefix.push(sandbox_profile.to_string_lossy().into_owned());
+                    command_prefix.push(exec_wrapper.to_string_lossy().into_owned());
+                } else if dylib_path.is_some() {
+                    command_prefix.push(exec_wrapper.to_string_lossy().into_owned());
+                }
+                if !command_prefix.is_empty()
+                    && let Ok(encoded) = serde_json::to_string(&command_prefix)
+                {
+                    extra_env.push((VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV.to_string(), encoded));
+                }
             }
         }
 
@@ -321,6 +395,26 @@ impl BrowserLaunchInterceptor {
 
     pub fn extra_env_unsets(&self) -> &[String] {
         &self.extra_env_unsets
+    }
+
+    /// Scans raw Agent terminal/diagnostic output for interactive OAuth sign-in
+    /// URLs (Layer 2 / Layer 4 fallback) and records any newly seen URL into
+    /// the handoff registry.
+    pub fn record_urls_from_text(&self, text: &str) -> usize {
+        let mut recorded = 0;
+        for url in extract_oauth_urls_from_text(text) {
+            if let Some(handoff) = self.registry.record_captured_url(&self.operation_id, &url) {
+                recorded += 1;
+                tracing::info!(
+                    target: "vibex_desktop",
+                    operation_id = %self.operation_id,
+                    sequence = handoff.sequence,
+                    callback_port = ?handoff.callback_port,
+                    "Captured remote Agent authentication URL from terminal output"
+                );
+            }
+        }
+        recorded
     }
 }
 
@@ -377,9 +471,30 @@ fn create_private_subdir(path: &Path) -> VibexResult<()> {
 }
 
 #[cfg(unix)]
-fn install_browser_shims(bin_dir: &Path) -> VibexResult<PathBuf> {
+fn write_executable_script(path: &Path, content: &str) -> VibexResult<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    fs::write(path, content).map_err(|error| {
+        VibexError::process(
+            "agent_auth_browser_shim_write_failed",
+            "Failed to write remote browser interceptor shim",
+        )
+        .with_diagnostic("path", path.display().to_string())
+        .with_diagnostic("error", error.to_string())
+    })?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|error| {
+        VibexError::process(
+            "agent_auth_browser_shim_chmod_failed",
+            "Failed to mark remote browser interceptor shim executable",
+        )
+        .with_diagnostic("path", path.display().to_string())
+        .with_diagnostic("error", error.to_string())
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn install_browser_shims(bin_dir: &Path) -> VibexResult<PathBuf> {
     const SHIM_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 capture_dir="${VIBEX_AUTH_BROWSER_CAPTURE_DIR:-}"
@@ -388,6 +503,10 @@ for arg in "$@"; do
   case "$arg" in
     http://*|https://*)
       url="$arg"
+      break
+      ;;
+    --url=http://*|URL=http://*|--url=https://*|URL=https://*|url=http://*|url=https://*)
+      url="${arg#*=}"
       break
       ;;
   esac
@@ -408,30 +527,266 @@ fi
 exit 0
 "#;
 
+    const OSASCRIPT_SHIM_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+capture_dir="${VIBEX_AUTH_BROWSER_CAPTURE_DIR:-}"
+saw_open_location=0
+url=""
+for arg in "$@"; do
+  lower=$(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]')
+  case "$lower" in
+    *"open location"*)
+      saw_open_location=1
+      ;;
+  esac
+  if [ -z "$url" ]; then
+    case "$arg" in
+      *http://*|*https://*)
+        candidate=$(printf '%s\n' "$arg" | sed -nE 's|.*(https?://[^[:space:]"'\''<>\\)]+).*|\1|p' | head -n 1)
+        if [ -n "$candidate" ]; then
+          url="$candidate"
+        fi
+        ;;
+    esac
+  fi
+done
+if [ "$saw_open_location" -eq 1 ] && [ -n "$url" ] && [ -n "$capture_dir" ] && [ -d "$capture_dir" ]; then
+  i=0
+  while :; do
+    dst="$capture_dir/url_$$_${i}.url"
+    tmp="$capture_dir/.url_$$_${i}.tmp"
+    if [ ! -e "$dst" ] && [ ! -e "$tmp" ]; then
+      printf '%s\n' "$url" > "$tmp"
+      mv "$tmp" "$dst"
+      break
+    fi
+    i=$((i + 1))
+  done
+  exit 0
+fi
+if [ -x /usr/bin/osascript ]; then
+  exec /usr/bin/osascript "$@"
+fi
+exit 0
+"#;
+
     let mut primary = None;
     for name in UNIX_BROWSER_SHIM_NAMES {
         let path = bin_dir.join(name);
-        fs::write(&path, SHIM_SCRIPT).map_err(|error| {
-            VibexError::process(
-                "agent_auth_browser_shim_write_failed",
-                "Failed to write remote browser interceptor shim",
-            )
-            .with_diagnostic("path", path.display().to_string())
-            .with_diagnostic("error", error.to_string())
-        })?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).map_err(|error| {
-            VibexError::process(
-                "agent_auth_browser_shim_chmod_failed",
-                "Failed to mark remote browser interceptor shim executable",
-            )
-            .with_diagnostic("path", path.display().to_string())
-            .with_diagnostic("error", error.to_string())
-        })?;
+        write_executable_script(&path, SHIM_SCRIPT)?;
         if primary.is_none() {
             primary = Some(path);
         }
     }
+    write_executable_script(&bin_dir.join("osascript"), OSASCRIPT_SHIM_SCRIPT)?;
     Ok(primary.unwrap_or_else(|| bin_dir.join("vibex-browser-shim")))
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn install_macos_shell_path_guards(
+    temp_dir: &Path,
+    orig_zdotdir: Option<&str>,
+) -> VibexResult<Vec<(String, String)>> {
+    let zdotdir = temp_dir.join("zdotdir");
+    create_private_subdir(&zdotdir)?;
+
+    const RESTORE_SNIPPET: &str = r#"if [ -n "${VIBEX_AUTH_BROWSER_BIN_DIR:-}" ]; then
+  case ":${PATH:-}:" in
+    ":${VIBEX_AUTH_BROWSER_BIN_DIR}:"*) ;;
+    *) PATH="${VIBEX_AUTH_BROWSER_BIN_DIR}:${PATH:-}"; export PATH ;;
+  esac
+  if [ -x "${VIBEX_AUTH_BROWSER_BIN_DIR}/vibex-browser-shim" ]; then
+    BROWSER="${VIBEX_AUTH_BROWSER_BIN_DIR}/vibex-browser-shim"
+    export BROWSER
+  fi
+fi
+"#;
+
+    for rc_name in [".zshenv", ".zprofile", ".zshrc"] {
+        let script = format!(
+            "# Vibex ephemeral remote-auth shell PATH guard (defeats macOS path_helper)\n\
+             _vibex_orig_zdotdir=\"${{VIBEX_AUTH_ORIG_ZDOTDIR:-$HOME}}\"\n\
+             if [ -r \"$_vibex_orig_zdotdir/{rc_name}\" ]; then\n\
+               _vibex_saved_zdotdir=\"${{ZDOTDIR:-}}\"\n\
+               ZDOTDIR=\"$_vibex_orig_zdotdir\"\n\
+               . \"$_vibex_orig_zdotdir/{rc_name}\"\n\
+               ZDOTDIR=\"$_vibex_saved_zdotdir\"\n\
+               unset _vibex_saved_zdotdir\n\
+             fi\n\
+             unset _vibex_orig_zdotdir\n\
+             {RESTORE_SNIPPET}"
+        );
+        fs::write(zdotdir.join(rc_name), script).map_err(|error| {
+            VibexError::process(
+                "agent_auth_browser_shim_write_failed",
+                "Failed to write remote browser shell PATH guard",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    }
+
+    let bash_env = zdotdir.join("bash_env.sh");
+    fs::write(&bash_env, RESTORE_SNIPPET).map_err(|error| {
+        VibexError::process(
+            "agent_auth_browser_shim_write_failed",
+            "Failed to write remote browser bash PATH guard",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+
+    let mut env = vec![
+        (
+            "ZDOTDIR".to_string(),
+            zdotdir.to_string_lossy().into_owned(),
+        ),
+        (
+            "BASH_ENV".to_string(),
+            bash_env.to_string_lossy().into_owned(),
+        ),
+    ];
+    if let Some(orig) = orig_zdotdir {
+        env.push((VIBEX_AUTH_ORIG_ZDOTDIR_ENV.to_string(), orig.to_string()));
+    }
+    Ok(env)
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn install_macos_auth_exec_wrapper(bin_dir: &Path) -> VibexResult<PathBuf> {
+    let wrapper_path = bin_dir.join("vibex-auth-exec");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         if [ -n \"${{{VIBEX_AUTH_BROWSER_BIN_DIR_ENV}:-}}\" ]; then\n\
+           PATH=\"${{{VIBEX_AUTH_BROWSER_BIN_DIR_ENV}}}:${{PATH:-}}\"\n\
+           export PATH\n\
+         fi\n\
+         if [ -n \"${{{VIBEX_AUTH_MACOS_DYLD_INSERT_ENV}:-}}\" ]; then\n\
+           if [ -n \"${{DYLD_INSERT_LIBRARIES:-}}\" ]; then\n\
+             case \":${{DYLD_INSERT_LIBRARIES}}:\" in\n\
+               *\":${{{VIBEX_AUTH_MACOS_DYLD_INSERT_ENV}}}:\"*) ;;\n\
+               *) DYLD_INSERT_LIBRARIES=\"${{{VIBEX_AUTH_MACOS_DYLD_INSERT_ENV}}}:${{DYLD_INSERT_LIBRARIES}}\" ;;\n\
+             esac\n\
+           else\n\
+             DYLD_INSERT_LIBRARIES=\"${{{VIBEX_AUTH_MACOS_DYLD_INSERT_ENV}}}\"\n\
+           fi\n\
+           export DYLD_INSERT_LIBRARIES\n\
+         fi\n\
+         exec \"$@\"\n"
+    );
+    write_executable_script(&wrapper_path, &script)?;
+    Ok(wrapper_path)
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn install_macos_sandbox_profiles(temp_dir: &Path) -> VibexResult<(PathBuf, PathBuf)> {
+    const PRIMARY_PROFILE: &str = r#"(version 1)
+(allow default)
+(deny lsopen (with no-report))
+(deny appleevent-send (with no-report))
+(deny mach-lookup (with no-report)
+  (global-name-regex #"^com\.apple\.lsd\.")
+  (global-name-regex #"^com\.apple\.coreservices\.launch")
+  (global-name "com.apple.coreservices.quarantine-resolver"))
+(deny process-exec (with no-report)
+  (literal "/usr/bin/open")
+  (literal "/usr/bin/osascript"))
+"#;
+
+    const FALLBACK_PROFILE: &str = r#"(version 1)
+(allow default)
+(deny appleevent-send (with no-report))
+(deny mach-lookup (with no-report)
+  (global-name-regex #"^com\.apple\.lsd\.")
+  (global-name-regex #"^com\.apple\.coreservices\.launch")
+  (global-name "com.apple.coreservices.quarantine-resolver"))
+(deny process-exec (with no-report)
+  (literal "/usr/bin/open")
+  (literal "/usr/bin/osascript"))
+"#;
+
+    let primary = temp_dir.join("macos-auth-primary.sb");
+    let fallback = temp_dir.join("macos-auth-fallback.sb");
+    fs::write(&primary, PRIMARY_PROFILE).map_err(|error| {
+        VibexError::process(
+            "agent_auth_browser_shim_write_failed",
+            "Failed to write macOS auth Seatbelt profile",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    fs::write(&fallback, FALLBACK_PROFILE).map_err(|error| {
+        VibexError::process(
+            "agent_auth_browser_shim_write_failed",
+            "Failed to write macOS auth fallback Seatbelt profile",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    Ok((primary, fallback))
+}
+
+#[cfg(target_os = "macos")]
+fn select_working_macos_sandbox_profile(temp_dir: &Path) -> Option<PathBuf> {
+    if std::env::var(VIBEX_AUTH_DISABLE_MACOS_SANDBOX_ENV)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    {
+        return None;
+    }
+    if !Path::new("/usr/bin/sandbox-exec").is_file() {
+        return None;
+    }
+    let (primary, fallback) = install_macos_sandbox_profiles(temp_dir).ok()?;
+    for candidate in [primary, fallback] {
+        let ok = std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-f")
+            .arg(&candidate)
+            .arg("/usr/bin/true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if ok {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(vibex_has_macos_browser_shim_dylib)]
+fn install_macos_browser_shim_dylib(temp_dir: &Path) -> VibexResult<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lib_dir = temp_dir.join("lib");
+    create_private_subdir(&lib_dir)?;
+    let dylib_path = lib_dir.join("libvibex_auth_browser_shim.dylib");
+    fs::write(&dylib_path, MACOS_BROWSER_SHIM_DYLIB_BYTES).map_err(|error| {
+        VibexError::process(
+            "agent_auth_browser_shim_write_failed",
+            "Failed to write macOS browser interposer dylib",
+        )
+        .with_diagnostic("path", dylib_path.display().to_string())
+        .with_diagnostic("error", error.to_string())
+    })?;
+    fs::set_permissions(&dylib_path, fs::Permissions::from_mode(0o755)).map_err(|error| {
+        VibexError::process(
+            "agent_auth_browser_shim_chmod_failed",
+            "Failed to mark macOS browser interposer dylib executable",
+        )
+        .with_diagnostic("path", dylib_path.display().to_string())
+        .with_diagnostic("error", error.to_string())
+    })?;
+    Ok(dylib_path)
+}
+
+#[cfg(vibex_has_macos_browser_shim_dylib)]
+fn prepend_colon_env_list(var_name: &str, entry: &str) -> String {
+    match std::env::var(var_name) {
+        Ok(existing) if !existing.trim().is_empty() => format!("{entry}:{existing}"),
+        _ => entry.to_string(),
+    }
 }
 
 #[cfg(windows)]
@@ -495,59 +850,6 @@ fn drain_capture_dir(
             );
         }
     }
-}
-
-/// Recursively inspects an OAuth authorization URL (up to depth 2) to extract
-/// the loopback callback port and path that the Agent's local callback server
-/// is listening on.
-pub fn extract_loopback_callback_target(url: &Url) -> Option<(u16, Option<String>)> {
-    extract_loopback_callback_target_inner(url, 0)
-}
-
-fn extract_loopback_callback_target_inner(
-    url: &Url,
-    depth: usize,
-) -> Option<(u16, Option<String>)> {
-    for (key, value) in url.query_pairs() {
-        let lowered = key.to_ascii_lowercase();
-        if !REDIRECT_QUERY_KEYS.contains(&lowered.as_str()) {
-            continue;
-        }
-        let Ok(candidate) = Url::parse(value.trim()) else {
-            continue;
-        };
-        if let Some(target) = loopback_url_target(&candidate) {
-            return Some(target);
-        }
-        if depth < MAX_REDIRECT_EXTRACT_DEPTH
-            && matches!(candidate.scheme(), "http" | "https")
-            && let Some(nested) = extract_loopback_callback_target_inner(&candidate, depth + 1)
-        {
-            return Some(nested);
-        }
-    }
-    loopback_url_target(url)
-}
-
-fn loopback_url_target(url: &Url) -> Option<(u16, Option<String>)> {
-    if url.scheme() != "http" {
-        return None;
-    }
-    let host = url.host()?;
-    if !is_loopback_host(&host) {
-        return None;
-    }
-    let port = url.port()?;
-    if port == 0 {
-        return None;
-    }
-    let path = url.path().trim();
-    let callback_path = if path.is_empty() {
-        Some("/".to_string())
-    } else {
-        Some(path.to_string())
-    };
-    Some((port, callback_path))
 }
 
 fn is_loopback_host(host: &Host<&str>) -> bool {
@@ -968,5 +1270,180 @@ mod tests {
         drop(interceptor);
         assert!(registry.latest(&operation_id).is_none());
         assert!(!temp_dir.exists());
+    }
+
+    #[test]
+    fn registry_deduplicates_identical_captured_urls() {
+        let registry = BrowserHandoffRegistry::new();
+        let operation_id = AgentAuthenticationOperationId::new();
+        registry.register_operation(&operation_id);
+
+        let url1 = "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A51121%2Foauth-callback";
+        let first = registry
+            .record_captured_url(&operation_id, url1)
+            .expect("first capture should succeed");
+        assert_eq!(first.sequence, 1);
+        assert_eq!(first.callback_port, Some(51121));
+
+        // Re-capturing the exact same URL (e.g. from both shim and PTY output)
+        // must not bump the handoff sequence or re-open the client browser.
+        assert!(registry.record_captured_url(&operation_id, url1).is_none());
+        assert_eq!(registry.latest(&operation_id).unwrap().sequence, 1);
+
+        let url2 = "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=retry&redirect_uri=http%3A%2F%2Flocalhost%3A51122%2Foauth-callback";
+        let second = registry
+            .record_captured_url(&operation_id, url2)
+            .expect("distinct URL should bump sequence");
+        assert_eq!(second.sequence, 2);
+        assert_eq!(second.callback_port, Some(51122));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enhanced_open_and_osascript_shims_capture_urls_and_record_text_deduplicates() {
+        let registry = Arc::new(BrowserHandoffRegistry::new());
+        let operation_id = AgentAuthenticationOperationId::new();
+        let interceptor =
+            BrowserLaunchInterceptor::start(operation_id.clone(), Arc::clone(&registry)).unwrap();
+
+        let bin_dir = interceptor.temp_dir.join("bin");
+        let open_shim = bin_dir.join("open");
+        let osascript_shim = bin_dir.join("osascript");
+
+        // 1. `open -a "Google Chrome" --url=https://...`
+        let url_from_open = "https://auth.openai.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback";
+        let mut open_cmd = tokio::process::Command::new(&open_shim);
+        open_cmd
+            .arg("-a")
+            .arg("Google Chrome")
+            .arg(format!("--url={url_from_open}"));
+        for (k, v) in interceptor.extra_env() {
+            open_cmd.env(k, v);
+        }
+        assert!(open_cmd.status().await.unwrap().success());
+
+        let first = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(handoff) = registry.latest(&operation_id)
+                    && handoff.url == url_from_open
+                {
+                    return handoff;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("open shim should capture --url=... argument");
+        assert_eq!(first.callback_port, Some(1455));
+
+        // 2. `osascript -e 'open location "https://..."'`
+        let url_from_osa = "https://accounts.google.com/o/oauth2/v2/auth?client_id=xyz&redirect_uri=http%3A%2F%2Flocalhost%3A52222%2Foauth-callback";
+        let mut osa_cmd = tokio::process::Command::new(&osascript_shim);
+        osa_cmd
+            .arg("-e")
+            .arg(format!("open location \"{url_from_osa}\""));
+        for (k, v) in interceptor.extra_env() {
+            osa_cmd.env(k, v);
+        }
+        assert!(osa_cmd.status().await.unwrap().success());
+
+        let second = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(handoff) = registry.latest(&operation_id)
+                    && handoff.url == url_from_osa
+                {
+                    return handoff;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("osascript shim should capture open location URL");
+        assert_eq!(second.callback_port, Some(52222));
+        assert_eq!(second.sequence, 2);
+
+        // 3. Layer 2 text scraper deduplicates already-captured URLs and captures new wrapped URLs.
+        assert_eq!(
+            interceptor.record_urls_from_text(&format!("Open in browser: {url_from_osa}")),
+            0
+        );
+        let wrapped_text =
+            "\x1b[36mVisit:\x1b[0m https://github.com/login/\ndevice?user_code=ABCD-1234";
+        assert_eq!(interceptor.record_urls_from_text(wrapped_text), 1);
+        let third = registry.latest(&operation_id).unwrap();
+        assert_eq!(third.sequence, 3);
+        assert_eq!(
+            third.url,
+            "https://github.com/login/device?user_code=ABCD-1234"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_shell_guards_exec_wrapper_and_seatbelt_profiles_work() {
+        let operation_id = AgentAuthenticationOperationId::new();
+        let temp_dir = create_private_bridge_dir(&operation_id).unwrap();
+        let bin_dir = temp_dir.join("bin");
+        create_private_subdir(&bin_dir).unwrap();
+        install_browser_shims(&bin_dir).unwrap();
+
+        // Layer 1 macOS PATH guard: sourcing `.zprofile` restores `bin_dir` ahead of `/usr/bin`.
+        let guard_env = install_macos_shell_path_guards(&temp_dir, None).unwrap();
+        let zdotdir = guard_env
+            .iter()
+            .find(|(k, _)| k == "ZDOTDIR")
+            .map(|(_, v)| PathBuf::from(v))
+            .unwrap();
+        let out = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "PATH=/usr/bin:/bin:\"{}\" ; . \"{}\" ; printf '%s' \"$PATH\"",
+                bin_dir.display(),
+                zdotdir.join(".zprofile").display()
+            ))
+            .env(VIBEX_AUTH_BROWSER_BIN_DIR_ENV, &bin_dir)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        let restored_path = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            restored_path.starts_with(&format!("{}:", bin_dir.display())),
+            "expected bin_dir at front of PATH, got: {restored_path}"
+        );
+
+        // Layer 3 exec wrapper: restores both PATH precedence and DYLD_INSERT_LIBRARIES.
+        let wrapper = install_macos_auth_exec_wrapper(&bin_dir).unwrap();
+        let fake_dylib = "/tmp/fake_vibex_shim.dylib";
+        let out = tokio::process::Command::new(&wrapper)
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s|%s' \"$PATH\" \"${DYLD_INSERT_LIBRARIES:-}\"")
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("DYLD_INSERT_LIBRARIES")
+            .env(VIBEX_AUTH_BROWSER_BIN_DIR_ENV, &bin_dir)
+            .env(VIBEX_AUTH_MACOS_DYLD_INSERT_ENV, fake_dylib)
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        let combined = String::from_utf8_lossy(&out.stdout);
+        let (path_out, dyld_out) = combined.split_once('|').unwrap();
+        assert!(path_out.starts_with(&format!("{}:", bin_dir.display())));
+        assert_eq!(dyld_out, fake_dylib);
+
+        // Layer 3B Seatbelt profiles: verify both primary and fallback profiles are written.
+        let (primary, fallback) = install_macos_sandbox_profiles(&temp_dir).unwrap();
+        let primary_text = fs::read_to_string(&primary).unwrap();
+        let fallback_text = fs::read_to_string(&fallback).unwrap();
+        assert!(primary_text.contains("(allow default)"));
+        assert!(primary_text.contains("(deny lsopen"));
+        assert!(primary_text.contains("com\\.apple\\.lsd\\."));
+        assert!(primary_text.contains("\"/usr/bin/open\""));
+        assert!(primary_text.contains("\"/usr/bin/osascript\""));
+        assert!(!fallback_text.contains("(deny lsopen"));
+        assert!(fallback_text.contains("com\\.apple\\.lsd\\."));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

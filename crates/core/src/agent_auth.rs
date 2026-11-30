@@ -1,10 +1,38 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
+use std::net::IpAddr;
+use url::{Host, Url};
 
 use crate::{
     AgentAuthContextId, AgentAuthenticationOperationId, AgentId, ProviderProfileId,
     SessionConfigValue, SessionRuntimeFeature, TerminalAuthActionDescriptor, VibexSessionId,
 };
+
+/// Ephemeral environment variable carrying the capture directory for remote
+/// Agent browser-launch handoff during a single authentication operation.
+pub const VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV: &str = "VIBEX_AUTH_BROWSER_CAPTURE_DIR";
+
+/// Internal-only directive passed through `AgentAuthenticateRequest.extra_env`
+/// carrying a JSON-encoded command prefix (for example, macOS `sandbox-exec` +
+/// auth exec wrapper) that `AcpRuntimeClient` strips before process spawn.
+pub const VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV: &str = "VIBEX_AUTH_COMMAND_PREFIX_JSON";
+
+const MAX_REDIRECT_EXTRACT_DEPTH: usize = 2;
+const MAX_EXTRACTED_OAUTH_URL_BYTES: usize = 16 * 1024;
+
+const REDIRECT_QUERY_KEYS: &[&str] = &[
+    "redirect_uri",
+    "redirect_url",
+    "callback_url",
+    "callback",
+    "return_to",
+    "next",
+    "continue",
+    "continue_url",
+    "login_redirect_uri",
+    "success_url",
+];
 
 /// Product-level ACP authentication method. Protocol-specific payloads stay in
 /// the ACP adapter; settings surfaces receive only safe fields they can render.
@@ -479,6 +507,409 @@ pub struct AgentLogoutRequest {
     pub provider_profile_id: Option<ProviderProfileId>,
 }
 
+/// Recursively inspects an OAuth authorization URL (up to depth 2) to extract
+/// the loopback callback port and path that the Agent's local callback server
+/// is listening on.
+pub fn extract_loopback_callback_target(url: &Url) -> Option<(u16, Option<String>)> {
+    extract_loopback_callback_target_inner(url, 0)
+}
+
+fn extract_loopback_callback_target_inner(
+    url: &Url,
+    depth: usize,
+) -> Option<(u16, Option<String>)> {
+    for (key, value) in url.query_pairs() {
+        let lowered = key.to_ascii_lowercase();
+        if !REDIRECT_QUERY_KEYS.contains(&lowered.as_str()) {
+            continue;
+        }
+        let Ok(candidate) = Url::parse(value.trim()) else {
+            continue;
+        };
+        if let Some(target) = loopback_url_target(&candidate) {
+            return Some(target);
+        }
+        if depth < MAX_REDIRECT_EXTRACT_DEPTH
+            && matches!(candidate.scheme(), "http" | "https")
+            && let Some(nested) = extract_loopback_callback_target_inner(&candidate, depth + 1)
+        {
+            return Some(nested);
+        }
+    }
+    loopback_url_target(url)
+}
+
+fn loopback_url_target(url: &Url) -> Option<(u16, Option<String>)> {
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host()?;
+    if !is_loopback_host(&host) {
+        return None;
+    }
+    let port = url.port()?;
+    if port == 0 {
+        return None;
+    }
+    let path = url.path().trim();
+    let callback_path = if path.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(path.to_string())
+    };
+    Some((port, callback_path))
+}
+
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(ipv4) => IpAddr::V4(*ipv4).is_loopback(),
+        Host::Ipv6(ipv6) => IpAddr::V6(*ipv6).is_loopback(),
+    }
+}
+
+/// Returns true when `url` looks like an interactive Agent browser sign-in or
+/// OAuth authorization URL (as opposed to static documentation, issue tracker,
+/// or API-key management links printed in CLI banners).
+pub fn is_interactive_oauth_browser_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if url.as_str().len() > MAX_EXTRACTED_OAUTH_URL_BYTES {
+        return false;
+    }
+    if extract_loopback_callback_target(url).is_some() {
+        return true;
+    }
+
+    let path_lower = url.path().to_ascii_lowercase();
+    if [
+        "/api-key",
+        "/api-keys",
+        "/apikey",
+        "/apikeys",
+        "/docs",
+        "/documentation",
+        "/pricing",
+        "/billing",
+        "/issues",
+        "/releases",
+        "/changelog",
+    ]
+    .iter()
+    .any(|segment| path_lower.contains(segment))
+    {
+        return false;
+    }
+
+    let mut has_client_id = false;
+    let mut has_oauth_param = false;
+    let mut has_device_param = false;
+    for (key, _) in url.query_pairs() {
+        match key.to_ascii_lowercase().as_str() {
+            "client_id" => has_client_id = true,
+            "redirect_uri" | "redirect_url" | "response_type" | "code_challenge" | "state"
+            | "scope" | "auth_code" => has_oauth_param = true,
+            "user_code" | "device_code" => has_device_param = true,
+            _ => {}
+        }
+    }
+    if has_device_param || (has_client_id && has_oauth_param) {
+        return true;
+    }
+
+    let host_lower = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let looks_like_auth_path = [
+        "/oauth",
+        "/authorize",
+        "/login/device",
+        "/device",
+        "/activate",
+        "/auth/login",
+        "/sso/",
+        "/signin",
+    ]
+    .iter()
+    .any(|segment| path_lower.contains(segment));
+    let known_auth_host = host_lower == "accounts.google.com"
+        || host_lower == "auth.openai.com"
+        || host_lower == "claude.ai"
+        || host_lower == "console.anthropic.com"
+        || host_lower == "github.com"
+        || host_lower.starts_with("auth.")
+        || host_lower.starts_with("login.")
+        || host_lower.starts_with("accounts.")
+        || host_lower.starts_with("oauth.");
+
+    looks_like_auth_path && (known_auth_host || has_oauth_param)
+}
+
+/// Extracts interactive OAuth / browser-login URLs from raw Agent stderr,
+/// stdout, or PTY output. Handles OSC 8 terminal hyperlinks, ANSI escape
+/// sequences, and hard-wrapped PTY lines.
+pub fn extract_oauth_urls_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    // 1. Extract intact URLs from OSC 8 hyperlinks before stripping escapes.
+    for candidate in extract_osc8_hyperlink_urls(text) {
+        push_if_oauth_url(&candidate, &mut seen, &mut out);
+    }
+
+    // 2. Strip ANSI escapes, unwrap hard-wrapped PTY URL lines, and scan.
+    let cleaned = strip_ansi_sequences(text);
+    let unwrapped = join_wrapped_url_lines(&cleaned);
+    for candidate in scan_http_urls(&unwrapped) {
+        push_if_oauth_url(candidate, &mut seen, &mut out);
+    }
+
+    out
+}
+
+fn push_if_oauth_url(raw: &str, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
+    let trimmed = trim_trailing_url_punctuation(raw.trim());
+    if trimmed.is_empty() || trimmed.len() > MAX_EXTRACTED_OAUTH_URL_BYTES {
+        return;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return;
+    };
+    if !is_interactive_oauth_browser_url(&parsed) {
+        return;
+    }
+    let normalized = parsed.to_string();
+    if seen.insert(normalized.clone()) {
+        out.push(normalized);
+    }
+}
+
+fn extract_osc8_hyperlink_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b']' && bytes[i + 2] == b'8' && bytes[i + 3] == b';'
+        {
+            // Format: ESC ] 8 ; params ; uri (BEL | ESC \)
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j] != b';' && bytes[j] != 0x07 && bytes[j] != 0x1b {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b';' {
+                let uri_start = j + 1;
+                let mut uri_end = uri_start;
+                while uri_end < bytes.len() {
+                    if bytes[uri_end] == 0x07 {
+                        break;
+                    }
+                    if bytes[uri_end] == 0x1b
+                        && uri_end + 1 < bytes.len()
+                        && bytes[uri_end + 1] == b'\\'
+                    {
+                        break;
+                    }
+                    uri_end += 1;
+                }
+                if uri_end > uri_start
+                    && let Some(uri) = text.get(uri_start..uri_end)
+                    && (uri.starts_with("http://") || uri.starts_with("https://"))
+                {
+                    urls.push(uri.to_string());
+                }
+                i = uri_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    urls
+}
+
+fn strip_ansi_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            match bytes[i + 1] {
+                // CSI: ESC [ ... final byte 0x40..=0x7E
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                // OSC: ESC ] ... (BEL | ESC \)
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                // Other 2-byte escape sequence
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            if ch == '\r' {
+                i += 1;
+                continue;
+            }
+            if !ch.is_control() || ch == '\n' || ch == '\t' {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn join_wrapped_url_lines(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= 1 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0;
+    while idx < lines.len() {
+        let mut current = lines[idx].to_string();
+        while idx + 1 < lines.len() && line_ends_with_active_url(&current) {
+            let next = lines[idx + 1];
+            if is_url_line_continuation(&current, next) {
+                current.push_str(next);
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&current);
+        idx += 1;
+    }
+    out
+}
+
+fn line_ends_with_active_url(line: &str) -> bool {
+    if line.is_empty() || line.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let Some(last_scheme) = line.rfind("https://").or_else(|| line.rfind("http://")) else {
+        return false;
+    };
+    let tail = &line[last_scheme..];
+    !tail.chars().any(char::is_whitespace)
+}
+
+fn is_url_line_continuation(prev: &str, next: &str) -> bool {
+    if next.is_empty()
+        || next.starts_with(char::is_whitespace)
+        || next.starts_with("http://")
+        || next.starts_with("https://")
+    {
+        return false;
+    }
+    let leading_token_end = next
+        .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')'))
+        .unwrap_or(next.len());
+    let leading_token = &next[..leading_token_end];
+    if leading_token.is_empty() || !leading_token.chars().all(is_url_body_char) {
+        return false;
+    }
+    let has_url_query_markers = leading_token
+        .chars()
+        .any(|ch| matches!(ch, '&' | '=' | '%' | '/'));
+    if has_url_query_markers {
+        return true;
+    }
+    let prev_ended_mid_token = prev
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, '%' | '=' | '&' | '?' | '/' | ':' | '-' | '_'));
+    if !next.contains(char::is_whitespace) && prev_ended_mid_token && !leading_token.ends_with('.')
+    {
+        return true;
+    }
+    !next.contains(char::is_whitespace)
+        && prev.len() >= 72
+        && !leading_token.ends_with('.')
+        && (!leading_token
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_uppercase())
+            || leading_token
+                .chars()
+                .any(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '_')))
+}
+
+fn scan_http_urls(text: &str) -> Vec<&str> {
+    let mut urls = Vec::new();
+    let mut offset = 0;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let next_https = rest.find("https://");
+        let next_http = rest.find("http://");
+        let rel = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let start = offset + rel;
+        let tail = &text[start..];
+        let end_rel = tail
+            .find(|ch: char| !is_url_body_char(ch))
+            .unwrap_or(tail.len());
+        let end = start + end_rel;
+        urls.push(&text[start..end]);
+        offset = end.max(start + 7);
+    }
+    urls
+}
+
+fn is_url_body_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !ch.is_control()
+        && !matches!(ch, '"' | '\'' | '<' | '>' | '`' | '{' | '}' | '|')
+}
+
+fn trim_trailing_url_punctuation(mut candidate: &str) -> &str {
+    loop {
+        let trimmed = candidate.trim_end_matches(|ch: char| {
+            matches!(
+                ch,
+                '.' | ',' | ';' | ':' | '!' | ')' | ']' | '}' | '>' | '"' | '\''
+            )
+        });
+        if trimmed.len() == candidate.len() {
+            return candidate;
+        }
+        candidate = trimmed;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +1109,51 @@ mod tests {
         let op: AgentAuthenticationOperation =
             serde_json::from_value(op_json).expect("deserialize operation");
         assert!(op.browser_handoff.is_none());
+    }
+
+    #[test]
+    fn extracts_oauth_urls_from_ansi_wrapped_pty_and_osc8_output() {
+        let wrapped = "\x1b[32mOpen this URL in your browser:\x1b[0m\r\n\
+            https://accounts.google.com/o/oauth2/v2/auth?client_id=antigravity-client&response_type=code&redirect_uri=http\r\n\
+            %3A%2F%2F127.0.0.1%3A43210%2Foauth2callback&scope=openid%20email&state=AbCdEf12345_xyz\r\n\
+            Waiting for callback...\r\n";
+        let extracted = extract_oauth_urls_from_text(wrapped);
+        assert_eq!(
+            extracted,
+            vec![
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=antigravity-client&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Foauth2callback&scope=openid%20email&state=AbCdEf12345_xyz"
+            ]
+        );
+        let parsed = Url::parse(&extracted[0]).unwrap();
+        assert_eq!(
+            extract_loopback_callback_target(&parsed),
+            Some((43210, Some("/oauth2callback".to_string())))
+        );
+
+        let osc8 = "\x1b]8;;https://auth.openai.com/oauth/authorize?client_id=app_1&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&response_type=code\x07Sign in\x1b]8;;\x07";
+        assert_eq!(
+            extract_oauth_urls_from_text(osc8),
+            vec![
+                "https://auth.openai.com/oauth/authorize?client_id=app_1&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&response_type=code"
+            ]
+        );
+    }
+
+    #[test]
+    fn filters_out_static_docs_and_api_key_links_while_keeping_oauth_and_device_flows() {
+        let output = "\
+            Docs: https://docs.anthropic.com/en/docs/claude-code\n\
+            API Keys: https://platform.openai.com/api-keys\n\
+            Issues: https://github.com/openai/codex/issues/123\n\
+            Device login: https://github.com/login/device\n\
+            Claude login: https://claude.ai/oauth/authorize?client_id=abc&response_type=code&redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback.\n";
+        let extracted = extract_oauth_urls_from_text(output);
+        assert_eq!(
+            extracted,
+            vec![
+                "https://github.com/login/device",
+                "https://claude.ai/oauth/authorize?client_id=abc&response_type=code&redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback"
+            ]
+        );
     }
 }

@@ -92,7 +92,9 @@ pub use agent_auth::{
     AgentAuthStatus, AgentAuthenticateRequest, AgentAuthenticateResult,
     AgentAuthenticationCancelRequest, AgentAuthenticationCompleteRequest,
     AgentAuthenticationOperation, AgentAuthenticationOperationState, AgentLogoutRequest,
-    AgentModelDiscoverySource,
+    AgentModelDiscoverySource, VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV,
+    VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV, extract_loopback_callback_target,
+    extract_oauth_urls_from_text, is_interactive_oauth_browser_url,
 };
 pub use agent_config::{
     AgentCatalogListResponse, AgentCommandConfig, AgentConfig, AgentConfigStatus, AgentDefinition,
