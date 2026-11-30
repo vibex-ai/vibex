@@ -14865,7 +14865,7 @@ impl AcpRuntimeClient {
                     .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
                     .collect()
             });
-        for (key, value) in required_launch_env {
+        for (key, value) in &required_launch_env {
             if !env_overlays
                 .iter()
                 .any(|(existing, _)| existing.as_str() == key.as_str())
@@ -14904,6 +14904,19 @@ impl AcpRuntimeClient {
         for (key, value) in &env_overlays {
             command.env(key, value.clone());
         }
+        // ACP adapters frequently connect back to local loopback harnesses or
+        // MCP servers (e.g. Python `websockets` reading macOS SystemConfiguration
+        // SOCKS proxies when `NO_PROXY` is unset). Always preserve user/Direct
+        // bypass entries while guaranteeing loopback hosts bypass any proxy.
+        let effective_no_proxy = resolve_loopback_no_proxy_value(
+            &env_overlays,
+            &runtime_resources.env,
+            &required_launch_env,
+            env_unsets,
+            |key| std::env::var(key).ok(),
+        );
+        command.env("NO_PROXY", &effective_no_proxy);
+        command.env("no_proxy", &effective_no_proxy);
         if agent_id.as_str() == crate::DEEPSEEK_HARNESS_AGENT_ID {
             reap_stale_deepseek_harness_runtime_locks(&env_overlays);
         }
@@ -19868,6 +19881,59 @@ fn wrap_command_with_prefix(
     (first.clone(), wrapped_args)
 }
 
+const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+fn merge_loopback_no_proxy_values<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    for raw in values.into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            return "*".to_string();
+        }
+        for entry in trimmed.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() || entries.iter().any(|seen| seen.eq_ignore_ascii_case(entry)) {
+                continue;
+            }
+            entries.push(entry.to_string());
+        }
+    }
+    for host in LOOPBACK_NO_PROXY_HOSTS {
+        if !entries.iter().any(|seen| seen.eq_ignore_ascii_case(host)) {
+            entries.push(host.to_string());
+        }
+    }
+    entries.join(",")
+}
+
+fn resolve_loopback_no_proxy_value(
+    env_overlays: &[(String, String)],
+    runtime_env: &[(String, String)],
+    required_env: &[(String, String)],
+    env_unsets: &[String],
+    ambient_lookup: impl Fn(&str) -> Option<String>,
+) -> String {
+    let effective_key = |key: &str| -> Option<String> {
+        env_overlays
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .or_else(|| runtime_env.iter().rev().find(|(k, _)| k == key))
+            .or_else(|| required_env.iter().rev().find(|(k, _)| k == key))
+            .map(|(_, value)| value.clone())
+            .or_else(|| {
+                if env_unsets.iter().any(|unset| unset == key) {
+                    None
+                } else {
+                    ambient_lookup(key)
+                }
+            })
+    };
+    let upper = effective_key("NO_PROXY");
+    let lower = effective_key("no_proxy");
+    merge_loopback_no_proxy_values([upper.as_deref(), lower.as_deref()])
+}
+
 async fn launch_agent_auth_process(
     client: &AcpRuntimeClient,
     agent_id: &AgentId,
@@ -20612,6 +20678,23 @@ impl AcpClient for AcpRuntimeClient {
                             &mut terminal.env,
                             &request.extra_env,
                             &request.extra_env_unsets,
+                        );
+                        let effective_no_proxy = resolve_loopback_no_proxy_value(
+                            &terminal.env,
+                            &[],
+                            &[],
+                            &request.extra_env_unsets,
+                            |key| std::env::var(key).ok(),
+                        );
+                        upsert_env_overlay(
+                            &mut terminal.env,
+                            "NO_PROXY".to_string(),
+                            effective_no_proxy.clone(),
+                        );
+                        upsert_env_overlay(
+                            &mut terminal.env,
+                            "no_proxy".to_string(),
+                            effective_no_proxy,
                         );
                         let command_prefix = take_auth_command_prefix(&mut terminal.env);
                         let (command, args) = wrap_command_with_prefix(
@@ -44798,5 +44881,42 @@ for line in sys.stdin:
         );
 
         let _ = std::fs::remove_dir_all(&capture_dir);
+    }
+
+    #[test]
+    fn loopback_no_proxy_preserves_existing_and_direct_wildcard() {
+        // Ambient unset (e.g. macOS system SOCKS proxy with no NO_PROXY env):
+        // loopback hosts must be added so Python/WebSocket harnesses bypass SOCKS.
+        let unset = resolve_loopback_no_proxy_value(&[], &[], &[], &[], |_| None);
+        assert_eq!(unset, "localhost,127.0.0.1,::1");
+
+        // Ambient custom bypass list: preserve order, deduplicate case-insensitively,
+        // and append missing loopback entries.
+        let ambient = resolve_loopback_no_proxy_value(&[], &[], &[], &[], |key| match key {
+            "NO_PROXY" => Some("corp.internal, LOCALHOST".to_string()),
+            "no_proxy" => Some("10.0.0.0/8,corp.internal".to_string()),
+            _ => None,
+        });
+        assert_eq!(ambient, "corp.internal,LOCALHOST,10.0.0.0/8,127.0.0.1,::1");
+
+        // Direct proxy mode uses `*`: keep `*` intact.
+        let direct = resolve_loopback_no_proxy_value(&[], &[], &[], &[], |key| {
+            (key == "NO_PROXY").then(|| "*".to_string())
+        });
+        assert_eq!(direct, "*");
+
+        // Explicit overlay overrides ambient, and env_unsets clears ambient before adding loopback.
+        let overlaid = resolve_loopback_no_proxy_value(
+            &[("NO_PROXY".to_string(), "example.local".to_string())],
+            &[],
+            &[],
+            &["no_proxy".to_string()],
+            |key| match key {
+                "NO_PROXY" => Some("ignored.local".to_string()),
+                "no_proxy" => Some("unset.local".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(overlaid, "example.local,localhost,127.0.0.1,::1");
     }
 }

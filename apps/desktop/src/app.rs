@@ -49361,6 +49361,7 @@ impl VibexWorkbench {
                 .authenticate_agent_context(MutationRequest::new(request))
                 .await
         });
+        let agent_id_for_refresh = state.agent_id.clone();
         self.runtime_authentication_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
@@ -49371,6 +49372,7 @@ impl VibexWorkbench {
                     this.runtime_authentication_handoff_task = None;
                     this.runtime_authentication_callback_bridge = None;
                     let mut authenticated = false;
+                    let mut should_refresh_context = false;
                     if let Some(state) = this.runtime_authentication_menu.as_mut() {
                         state.pending = false;
                         match outcome {
@@ -49391,11 +49393,20 @@ impl VibexWorkbench {
                             }
                             Ok(Err(error)) => {
                                 state.error = Some(format!("{}: {}", error.code, error.message));
+                                should_refresh_context = true;
                             }
                             Err(error) => {
                                 state.error = Some(format!("Authentication task failed: {error}"));
+                                should_refresh_context = true;
                             }
                         }
+                    }
+                    if should_refresh_context {
+                        this.refresh_runtime_authentication_menu_context(
+                            generation,
+                            agent_id_for_refresh,
+                            cx,
+                        );
                     }
                     if authenticated {
                         if this.new_session_runtime_menu_open {
@@ -49441,6 +49452,7 @@ impl VibexWorkbench {
                 }))
                 .await
         });
+        let agent_id_for_refresh = state.agent_id.clone();
         self.runtime_authentication_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
@@ -49449,6 +49461,7 @@ impl VibexWorkbench {
                         return;
                     }
                     let mut verified = false;
+                    let mut should_refresh_context = false;
                     if let Some(state) = this.runtime_authentication_menu.as_mut() {
                         state.pending = false;
                         match outcome {
@@ -49459,11 +49472,20 @@ impl VibexWorkbench {
                             }
                             Ok(Err(error)) => {
                                 state.error = Some(format!("{}: {}", error.code, error.message));
+                                should_refresh_context = true;
                             }
                             Err(error) => {
                                 state.error = Some(format!("Verification task failed: {error}"));
+                                should_refresh_context = true;
                             }
                         }
+                    }
+                    if should_refresh_context {
+                        this.refresh_runtime_authentication_menu_context(
+                            generation,
+                            agent_id_for_refresh,
+                            cx,
+                        );
                     }
                     if verified {
                         if this.new_session_runtime_menu_open {
@@ -49480,6 +49502,42 @@ impl VibexWorkbench {
             },
         ));
         cx.notify();
+    }
+
+    fn refresh_runtime_authentication_menu_context(
+        &mut self,
+        generation: u64,
+        agent_id: AgentId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let agent_id_for_check = agent_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .ensure_default_agent_auth_context(MutationRequest::new(agent_id))
+                .await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.runtime_authentication_generation != generation {
+                        return;
+                    }
+                    if let Ok(Ok(context)) = outcome
+                        && let Some(state) = this.runtime_authentication_menu.as_mut()
+                        && state.agent_id == agent_id_for_check
+                    {
+                        state.context = Some(context);
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
     }
 
     fn open_agent_auth_management(&mut self, agent_id: AgentId, cx: &mut Context<Self>) {

@@ -4355,6 +4355,11 @@ impl ManagementCenter {
                             this.clear_agent_auth_browser_bridge();
                         }
                         this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.refresh_agent_auth_context_preserving_error(
+                            scope_for_callback.clone(),
+                            generation,
+                            cx,
+                        );
                     }
                     Err(error) => {
                         if this.agent_auth_browser_handoff_operation_id.as_ref()
@@ -4370,6 +4375,11 @@ impl ManagementCenter {
                                 "驗證操作失敗",
                             )
                         ));
+                        this.refresh_agent_auth_context_preserving_error(
+                            scope_for_callback.clone(),
+                            generation,
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -4379,6 +4389,56 @@ impl ManagementCenter {
             .retain(|_, existing| !existing.is_ready());
         self.agent_auth_operation_tasks.insert(agent_id_key, task);
         cx.notify();
+    }
+
+    /// Re-fetches the latest `AgentAuthContext` (including any server-side
+    /// revision bump from a failed verification or concurrent mutation) without
+    /// wiping `self.agent_auth_error`, so the next user retry submits the fresh
+    /// revision instead of failing with `agent_auth_context_revision_conflict`.
+    fn refresh_agent_auth_context_preserving_error(
+        &mut self,
+        scope: (String, Option<String>),
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if scope.1.is_some() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(agent_id) = AgentId::parse(scope.0.clone()) else {
+            return;
+        };
+        let entity = cx.weak_entity();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .ensure_default_agent_auth_context(MutationRequest::new(agent_id))
+                .await
+                .map_err(crate::app::remote_error_into_vibex)
+        });
+        cx.spawn(async move |_, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if !agent_auth_scope_matches(
+                    this.agent_auth_generation,
+                    this.agent_auth_scope.as_ref(),
+                    generation,
+                    &scope,
+                ) {
+                    return;
+                }
+                if let Ok(Ok(context)) = outcome {
+                    if context.status != AgentAuthContextStatus::Authenticated {
+                        this.agent_auth_reauthentication = false;
+                    }
+                    this.agent_auth_context = Some(context);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn authenticate_agent(&mut self, method_id: String, cx: &mut Context<Self>) {
@@ -5643,6 +5703,11 @@ impl ManagementCenter {
                         this.agent_auth_terminal_state = Some(AgentAuthTerminalState::Failed);
                         this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
                         this.notice = None;
+                        this.refresh_agent_auth_context_preserving_error(
+                            scope.clone(),
+                            generation,
+                            cx,
+                        );
                     }
                     Ok(Ok(AgentAuthTerminalCompletion::Authenticated { .. })) => {
                         this.agent_auth_terminal_state = Some(AgentAuthTerminalState::Failed);
