@@ -12416,6 +12416,10 @@ pub struct VibexWorkbench {
     open_settings_on_start: bool,
     settings_view: Entity<FoundationSettings>,
     remote_client: Option<DesktopRemoteClient>,
+    /// Monotonic counter incremented on every authority switch so detached
+    /// background submission callbacks from a previous authority never mutate
+    /// the newly installed authority's workbench state.
+    authority_generation: u64,
     /// Background SSH provisioning, its progress snapshots, and the tunnel it
     /// owns after Ready. The tunnel lives here so it survives the service.
     ssh_provisioning: Option<ProvisioningService<SshProvisioningEffects>>,
@@ -14654,6 +14658,7 @@ impl VibexWorkbench {
             open_settings_on_start: settings_open_on_start,
             settings_view,
             remote_client: None,
+            authority_generation: 0,
             ssh_provisioning: None,
             ssh_provisioning_start_task: None,
             ssh_provisioning_resolving: None,
@@ -21906,6 +21911,8 @@ impl VibexWorkbench {
         self.sessions_loaded = false;
         self.selected_session_id = None;
         self.pending_new_session = None;
+        self.pending_new_session_titles.clear();
+        self.authority_generation = self.authority_generation.wrapping_add(1);
         self.new_session_eligibility_error = None;
         self.new_session_workspace.clear(
             RequestId::new().to_string(),
@@ -40243,8 +40250,14 @@ impl VibexWorkbench {
         }
         cx.notify();
         let submit_key = idempotency_key.clone();
+        let authority_generation = self.authority_generation;
+        let remote_disconnect_guard = self
+            .remote_client
+            .as_ref()
+            .map(|client| client.backend.acquire_disconnect_guard());
         let updated_at_ms_before_send = self.session_updated_at_ms(session_id.as_str());
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let _remote_disconnect_guard = remote_disconnect_guard;
             let outcome = backend
                 .agent()
                 .send_message_with_mentions(MutationRequest::new(
@@ -40274,6 +40287,9 @@ impl VibexWorkbench {
         cx.spawn_in(window, async move |entity, cx| {
             let outcome = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
+                if this.authority_generation != authority_generation {
+                    return;
+                }
                 let completed = matches!(&outcome, Ok((Ok(_), _)));
                 if let Ok((_, Some(session))) = &outcome {
                     this.upsert_session_snapshot(session.clone());
@@ -40481,6 +40497,7 @@ impl VibexWorkbench {
             self.start_submission_poll(window, cx);
         }
         let submit_key = idempotency_key.clone();
+        let authority_generation = self.authority_generation;
         let updated_at_ms_before_send = self.session_updated_at_ms(session_id.as_str());
         let reasoning_effort = selection.reasoning_effort.clone();
         let message_backend = self.backend.clone();
@@ -40552,6 +40569,9 @@ impl VibexWorkbench {
         cx.spawn_in(window, async move |entity, cx| {
             let outcome = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
+                if this.authority_generation != authority_generation {
+                    return;
+                }
                 let completed = matches!(&outcome, Ok((Ok(_), _)));
                 if let Ok((_, Some(session))) = &outcome {
                     this.upsert_session_snapshot(session.clone());
@@ -48058,9 +48078,15 @@ impl VibexWorkbench {
         }
         let pending_session_id = optimistic_session_id.clone();
         let backend = self.backend.clone();
+        let authority_generation = self.authority_generation;
+        let remote_disconnect_guard = self
+            .remote_client
+            .as_ref()
+            .map(|client| client.backend.acquire_disconnect_guard());
         let submission_message_idempotency_key = initial_message_idempotency_key;
         let (created_tx, mut created_rx) = mpsc::unbounded_channel();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let _remote_disconnect_guard = remote_disconnect_guard;
             // Every step of new-session creation is an authority operation, so
             // the flow drives the same facade a paired remote runtime fills.
             let backend = backend.ok_or_else(|| {
@@ -48280,6 +48306,9 @@ impl VibexWorkbench {
                 match signal {
                     NewSessionCreateSignal::WorkspaceReady(workspace) => {
                         let _ = entity.update_in(cx, |this, _window, cx| {
+                            if this.authority_generation != authority_generation {
+                                return;
+                            }
                             this.new_session_workspace
                                 .mark_workspace_ready(workspace.clone());
                             this.update_pending_new_session_workspace(&workspace);
@@ -48309,6 +48338,9 @@ impl VibexWorkbench {
                         has_initial_message,
                     ) => {
                         let update = entity.update_in(cx, |this, window, cx| {
+                            if this.authority_generation != authority_generation {
+                                return None;
+                            }
                             if let Some(workspaces) = workspaces {
                                 this.workspaces = workspaces;
                             }
@@ -48370,9 +48402,9 @@ impl VibexWorkbench {
                             }
                             this.refresh_workspace_contexts(cx);
                             cx.notify();
-                            (created_session_id, turn_generation)
+                            Some((created_session_id, turn_generation))
                         });
-                        if let Ok((session_id, generation)) = update {
+                        if let Ok(Some((session_id, generation))) = update {
                             created_session_id = Some(session_id);
                             turn_generation = generation;
                         }
@@ -48392,6 +48424,9 @@ impl VibexWorkbench {
                 this.release_initial_turn_interrupt_lock(initial_turn_interrupted);
                 if has_initial_message && let Some(session_id) = created_session_id.as_ref() {
                     this.set_session_turn_pending(session_id, false);
+                }
+                if this.authority_generation != authority_generation {
+                    return;
                 }
                 match outcome {
                     Ok(Ok((

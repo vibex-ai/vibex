@@ -154,7 +154,40 @@ pub struct WebRemoteBackend {
     transport: Arc<dyn RemoteTransport>,
     capabilities: Arc<Mutex<BackendCapabilitySnapshot>>,
     unknown_mutation_queries: Arc<Mutex<BTreeMap<String, UnknownMutationQuery>>>,
+    disconnect_drain: Arc<Mutex<DisconnectDrainState>>,
     auth: RemoteAuthProof,
+}
+
+#[derive(Default)]
+struct DisconnectDrainState {
+    active: usize,
+    waiters: Vec<futures_channel::oneshot::Sender<()>>,
+}
+
+/// Guard that defers [`WebRemoteBackend::disconnect`] while an in-flight
+/// remote submission sequence (such as `create_session` followed by
+/// `send_message_with_mentions`) finishes delivering to the remote authority.
+pub struct RemoteDisconnectGuard {
+    state: Arc<Mutex<DisconnectDrainState>>,
+}
+
+impl Drop for RemoteDisconnectGuard {
+    fn drop(&mut self) {
+        let waiters = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            state.active = state.active.saturating_sub(1);
+            if state.active == 0 {
+                std::mem::take(&mut state.waiters)
+            } else {
+                Vec::new()
+            }
+        };
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +201,7 @@ impl Clone for WebRemoteBackend {
             transport: self.transport.clone(),
             capabilities: self.capabilities.clone(),
             unknown_mutation_queries: self.unknown_mutation_queries.clone(),
+            disconnect_drain: self.disconnect_drain.clone(),
             auth: self.auth.clone(),
         }
     }
@@ -179,6 +213,7 @@ impl WebRemoteBackend {
             transport,
             capabilities: Arc::new(Mutex::new(remote_capabilities(None))),
             unknown_mutation_queries: Arc::new(Mutex::new(BTreeMap::new())),
+            disconnect_drain: Arc::new(Mutex::new(DisconnectDrainState::default())),
             auth,
         }
     }
@@ -482,7 +517,39 @@ impl WebRemoteBackend {
         Ok(info)
     }
 
+    /// Acquires a guard that keeps the transport open while an in-flight
+    /// remote submission finishes delivering to the remote authority, even if
+    /// the UI switches runtimes and triggers [`Self::disconnect`] before the
+    /// multi-step RPC sequence completes.
+    pub fn acquire_disconnect_guard(&self) -> RemoteDisconnectGuard {
+        if let Ok(mut state) = self.disconnect_drain.lock() {
+            state.active = state.active.saturating_add(1);
+        }
+        RemoteDisconnectGuard {
+            state: Arc::clone(&self.disconnect_drain),
+        }
+    }
+
     pub async fn disconnect(&self) -> BackendResult<()> {
+        let waiter = self.disconnect_drain.lock().ok().and_then(|mut state| {
+            if state.active == 0 {
+                None
+            } else {
+                let (tx, rx) = futures_channel::oneshot::channel();
+                state.waiters.push(tx);
+                Some(rx)
+            }
+        });
+        if let Some(waiter) = waiter {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(90), waiter).await;
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = waiter.await;
+            }
+        }
         self.transport.disconnect().await
     }
 
@@ -9620,6 +9687,58 @@ mod tests {
             !disconnected
                 .agent
                 .supports(BackendOperation::AgentGetTimelineDisplaySettings)
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn disconnect_waits_for_active_disconnect_guards_before_closing_transport() {
+        let transport = Arc::new(MockTransport::new([]));
+        let backend = WebRemoteBackend::new(
+            transport,
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        // No guard held: disconnect reaches the transport immediately.
+        let immediate = backend.disconnect().await;
+        assert!(
+            immediate.is_err(),
+            "mock transport disconnect returns mock_unavailable immediately"
+        );
+
+        // With two guards held: disconnect must wait until BOTH drop.
+        let guard_one = backend.acquire_disconnect_guard();
+        let guard_two = backend.acquire_disconnect_guard();
+        let backend_for_disconnect = backend.clone();
+        let mut disconnect_task =
+            tokio::spawn(async move { backend_for_disconnect.disconnect().await });
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut disconnect_task)
+                .await
+                .is_err(),
+            "disconnect must remain pending while any submission guard is held"
+        );
+
+        drop(guard_one);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut disconnect_task)
+                .await
+                .is_err(),
+            "disconnect must remain pending until the last submission guard drops"
+        );
+
+        drop(guard_two);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), disconnect_task)
+            .await
+            .expect("disconnect should resume immediately after the last guard drops")
+            .expect("disconnect task should not panic");
+        assert!(
+            outcome.is_err(),
+            "disconnect should invoke transport.disconnect once drained"
         );
     }
 }
