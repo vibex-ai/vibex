@@ -70,7 +70,7 @@ const ANTIGRAVITY_ZSTD_COMPRESSION_LEVEL: i32 = 6;
 /// 128 MiB zstd window log (`1 << 27`) so repeated file snapshots spaced > 4 MiB
 /// apart across `steps` rows deduplicate cleanly.
 const ANTIGRAVITY_ZSTD_WINDOW_LOG: u32 = 27;
-const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+pub(crate) const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 const SESSION_CLONE_STAGING_DIR_NAME: &str = "session-clone-staging";
 const SESSION_CLONE_STAGING_TTL: Duration = Duration::from_secs(15 * 60);
@@ -735,7 +735,7 @@ fn normalize_exported_timeline(entries: Vec<ClonedTimelineEntry>) -> Vec<ClonedT
         .collect()
 }
 
-enum NativeArtifactExport {
+pub(crate) enum NativeArtifactExport {
     Exported(NativeSessionCloneArtifact),
     OmittedTooLarge,
     Missing,
@@ -764,22 +764,32 @@ fn export_session_native_artifact(
         return (None, false);
     };
 
+    let workspace_root = Path::new(&session.workspace_root);
     let exported = match session.agent_id.as_str() {
         CLAUDE_AGENT_ID => export_claude_transcript(&native_session_id, provider_profile),
         CODEX_AGENT_ID => export_codex_rollout(
             db_path,
             &session.id,
             &native_session_id,
-            Path::new(&session.workspace_root),
+            workspace_root,
             provider_profile,
         ),
         OPENCODE_AGENT_ID => {
             NativeArtifactExport::from_option(export_opencode_session(&native_session_id))
         }
-        ANTIGRAVITY_AGENT_ID => {
-            export_antigravity_conversation(db_path, &native_session_id, provider_profile)
-        }
-        _ => NativeArtifactExport::Missing,
+        ANTIGRAVITY_AGENT_ID => export_antigravity_conversation(
+            db_path,
+            &native_session_id,
+            workspace_root,
+            provider_profile,
+        ),
+        other => crate::session_clone_agents::export_extended_agent_artifact(
+            db_path,
+            other,
+            &native_session_id,
+            workspace_root,
+            provider_profile,
+        ),
     };
 
     match exported {
@@ -824,14 +834,14 @@ fn select_latest_native_session_id(
         .and_then(|binding| binding.native_session_id.clone())
 }
 
-fn is_safe_native_id(value: &str) -> bool {
+pub(crate) fn is_safe_native_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 160
         && !value.contains("..")
         && !value.contains(['/', '\\', ':', '\0'])
 }
 
-fn profile_literal_env(profile: Option<&ProviderProfile>, key: &str) -> Option<PathBuf> {
+pub(crate) fn profile_literal_env(profile: Option<&ProviderProfile>, key: &str) -> Option<PathBuf> {
     let profile = profile?;
     let raw = profile
         .provider_options
@@ -1195,7 +1205,7 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
     rows.flatten().any(|col| col == column)
 }
 
-fn table_exists(conn: &Connection, table: &str) -> bool {
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> bool {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
         params![table],
@@ -1207,7 +1217,7 @@ fn table_exists(conn: &Connection, table: &str) -> bool {
     .is_some()
 }
 
-struct TempFileCleanup(PathBuf);
+pub(crate) struct TempFileCleanup(pub(crate) PathBuf);
 
 impl Drop for TempFileCleanup {
     fn drop(&mut self) {
@@ -1221,7 +1231,7 @@ impl Drop for TempFileCleanup {
     }
 }
 
-fn expand_leading_tilde(raw: &str) -> Option<PathBuf> {
+pub(crate) fn expand_leading_tilde(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1238,30 +1248,20 @@ fn expand_leading_tilde(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
-fn antigravity_home_candidates(profile: Option<&ProviderProfile>) -> Vec<PathBuf> {
-    let mut homes = Vec::new();
-    let mut push_unique = |path: PathBuf| {
-        if !homes.contains(&path) {
-            homes.push(path);
-        }
-    };
-
-    if let Some(from_profile) = profile_literal_env(profile, GEMINI_HOME_ENV_VAR) {
-        let expanded = from_profile
-            .to_str()
-            .and_then(expand_leading_tilde)
-            .unwrap_or(from_profile);
-        push_unique(expanded);
-    }
-    if let Ok(env_dir) = std::env::var(GEMINI_HOME_ENV_VAR)
-        && let Some(expanded) = expand_leading_tilde(&env_dir)
-    {
-        push_unique(expanded);
-    }
-    if let Some(home) = dirs::home_dir() {
-        push_unique(home.join(DEFAULT_GEMINI_HOME_DIR_NAME));
-    }
-    homes
+fn antigravity_home_candidates(
+    db_path: &Path,
+    workspace_root: &Path,
+    profile: Option<&ProviderProfile>,
+    include_projection_siblings: bool,
+) -> Vec<PathBuf> {
+    crate::session_clone_agents::private_home_candidates(
+        db_path,
+        workspace_root,
+        profile,
+        GEMINI_HOME_ENV_VAR,
+        &[DEFAULT_GEMINI_HOME_DIR_NAME],
+        include_projection_siblings,
+    )
 }
 
 fn antigravity_conversations_dir(gemini_home: &Path) -> PathBuf {
@@ -1286,6 +1286,7 @@ fn open_antigravity_source_connection(db_path: &Path) -> Option<Connection> {
 fn export_antigravity_conversation(
     db_path: &Path,
     native_session_id: &str,
+    workspace_root: &Path,
     profile: Option<&ProviderProfile>,
 ) -> NativeArtifactExport {
     if !is_safe_native_id(native_session_id) {
@@ -1295,7 +1296,7 @@ fn export_antigravity_conversation(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
-    for gemini_home in antigravity_home_candidates(profile) {
+    for gemini_home in antigravity_home_candidates(db_path, workspace_root, profile, true) {
         match export_antigravity_conversation_from_home(
             &scratch_dir,
             &gemini_home,
@@ -1502,12 +1503,30 @@ fn import_native_session_artifact(
                 sidecar_meta_json,
             },
         ) => import_antigravity_conversation(
+            db_path,
             sqlite_zstd_base64,
             sidecar_meta_json.as_deref(),
             target_workspace_root,
             target_profile,
         )
         .map(Some),
+        (
+            expected_agent_id,
+            NativeSessionCloneArtifact::AgentNativePayload {
+                agent_id: artifact_agent_id,
+                format_version,
+                payload_zstd_base64,
+            },
+        ) => crate::session_clone_agents::import_extended_agent_artifact(
+            db_path,
+            expected_agent_id,
+            artifact_agent_id,
+            *format_version,
+            payload_zstd_base64,
+            source_workspace_root,
+            target_workspace_root,
+            target_profile,
+        ),
         _ => Ok(None),
     }
 }
@@ -2004,20 +2023,26 @@ fn rewrite_opencode_json_blob(
 }
 
 fn import_antigravity_conversation(
+    db_path: &Path,
     sqlite_zstd_base64: &str,
     sidecar_meta_json: Option<&str>,
     target_workspace_root: &str,
     target_profile: Option<&ProviderProfile>,
 ) -> VibexResult<String> {
-    let gemini_home = antigravity_home_candidates(target_profile)
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            VibexError::storage(
-                "session_clone_antigravity_home_unavailable",
-                "Antigravity home directory could not be resolved on target instance",
-            )
-        })?;
+    let gemini_home = antigravity_home_candidates(
+        db_path,
+        Path::new(target_workspace_root),
+        target_profile,
+        false,
+    )
+    .into_iter()
+    .next()
+    .ok_or_else(|| {
+        VibexError::storage(
+            "session_clone_antigravity_home_unavailable",
+            "Antigravity home directory could not be resolved on target instance",
+        )
+    })?;
     import_antigravity_conversation_into_home(
         sqlite_zstd_base64,
         sidecar_meta_json,
@@ -2297,7 +2322,7 @@ fn append_private_line(path: &Path, bytes: &[u8]) -> VibexResult<()> {
     })
 }
 
-fn compress_zstd_long(raw: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn compress_zstd_long(raw: &[u8]) -> Option<Vec<u8>> {
     let mut encoder =
         zstd::stream::write::Encoder::new(Vec::new(), ANTIGRAVITY_ZSTD_COMPRESSION_LEVEL).ok()?;
     let _ = encoder.long_distance_matching(true);
@@ -2306,7 +2331,7 @@ fn compress_zstd_long(raw: &[u8]) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
-fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> VibexResult<Vec<u8>> {
+pub(crate) fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> VibexResult<Vec<u8>> {
     let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(|error| {
         VibexError::validation(
             "session_clone_antigravity_zstd_invalid",

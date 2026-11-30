@@ -14,6 +14,7 @@ pub mod runtime_selection;
 pub mod runtime_switch;
 pub mod scheduler;
 pub mod session_clone;
+pub(crate) mod session_clone_agents;
 pub mod session_terminal;
 pub mod smoke_workspace;
 pub mod state_machine;

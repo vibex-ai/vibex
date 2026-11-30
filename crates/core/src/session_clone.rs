@@ -224,6 +224,13 @@ pub enum NativeSessionCloneArtifact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sidecar_meta_json: Option<String>,
     },
+    /// Zstd-compressed, base64-encoded structured JSON payload carrying native
+    /// session state for Agents outside the legacy four-variant schema.
+    AgentNativePayload {
+        agent_id: String,
+        format_version: u32,
+        payload_zstd_base64: String,
+    },
     /// Reference to a large serialized [`NativeSessionCloneArtifact`] staged on
     /// the local/remote runtime for bounded chunked transfer over Relay.
     StagedRef {
@@ -273,6 +280,11 @@ impl NativeSessionCloneArtifact {
                 sqlite_zstd_base64,
                 sidecar_meta_json,
             } => sqlite_zstd_base64.len() + sidecar_meta_json.as_ref().map_or(0, String::len),
+            Self::AgentNativePayload {
+                agent_id,
+                payload_zstd_base64,
+                ..
+            } => agent_id.len() + payload_zstd_base64.len() + 16,
             Self::StagedRef { transfer_id, .. } => transfer_id.len() + 32,
         }
     }
@@ -285,6 +297,7 @@ impl fmt::Debug for NativeSessionCloneArtifact {
             Self::CodexRollout { .. } => "codex_rollout",
             Self::OpenCodeSession { .. } => "opencode_session",
             Self::AntigravityConversation { .. } => "antigravity_conversation",
+            Self::AgentNativePayload { .. } => "agent_native_payload",
             Self::StagedRef { .. } => "staged_ref",
         };
         formatter
@@ -685,5 +698,24 @@ mod tests {
             bad_id.validate().unwrap_err().code,
             "session_clone_transfer_id_invalid"
         );
+    }
+
+    #[test]
+    fn agent_native_payload_roundtrips_and_redacts_debug() {
+        let artifact = NativeSessionCloneArtifact::AgentNativePayload {
+            agent_id: "deepseek-harness".to_string(),
+            format_version: 1,
+            payload_zstd_base64: "c2VjcmV0LXBheWxvYWQ=".to_string(),
+        };
+        let debug_str = format!("{artifact:?}");
+        assert!(debug_str.contains("agent_native_payload"));
+        assert!(!debug_str.contains("c2VjcmV0LXBheWxvYWQ="));
+
+        let serialized = serde_json::to_string(&artifact).expect("serialize payload");
+        assert!(serialized.contains("\"kind\":\"agent_native_payload\""));
+        assert!(serialized.contains("\"agentId\":\"deepseek-harness\""));
+        let decoded: NativeSessionCloneArtifact =
+            serde_json::from_str(&serialized).expect("deserialize payload");
+        assert_eq!(decoded, artifact);
     }
 }
