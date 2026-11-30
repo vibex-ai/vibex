@@ -113,9 +113,10 @@ use vibex_db::{
 };
 
 use crate::antigravity::{
-    ANTIGRAVITY_AGENT_ID, AntigravityOrphanedTaskSettlement, AntigravityTurnBaseline,
-    antigravity_gemini_home, detect_antigravity_orphaned_task_completion,
-    lookup_antigravity_step_description, snapshot_antigravity_turn_baseline,
+    ANTIGRAVITY_AGENT_ID, AntigravityOrphanedTaskOutcome, AntigravityOrphanedTaskSettlement,
+    AntigravityTurnBaseline, antigravity_gemini_home, detect_antigravity_orphaned_task_completion,
+    format_antigravity_orphaned_tasks_prompt_notice, lookup_antigravity_step_description,
+    prepare_antigravity_turn_guard,
 };
 use crate::auth::{append_known_terminal_auth_fallback, parse_initialize_auth_catalog};
 use crate::claude::{claude_config_home, find_claude_transcript};
@@ -295,6 +296,7 @@ const CODEX_STREAM_RECONNECT_EXHAUSTED_CODE: &str = "codex_stream_reconnect_exha
 const CODEX_HTTP_STATUS_ERROR_CODE: &str = "codex_http_status_error";
 const CODEX_UNATTRIBUTED_ERROR_CODE: &str = "codex_unattributed_agent_error";
 const ANTIGRAVITY_EXECUTION_ERROR_CODE: &str = "antigravity_agent_execution_error";
+const ANTIGRAVITY_ORPHANED_TASK_WAIT_ERROR_CODE: &str = "antigravity_waiting_on_orphaned_task";
 const CODEX_RECONNECT_PROGRESS_PREFIX: &str = "Reconnecting... ";
 const ACP_RETRY_EXHAUSTED_ERROR_CODE: &str = "acp_retry_exhausted";
 const ACP_SESSION_FAILURE_ERROR_CODE: &str = "acp_session_failure";
@@ -2719,6 +2721,11 @@ struct AcpSessionAttachment {
     transcript_watcher: Mutex<Option<tokio::task::AbortHandle>>,
     transcript_state: Mutex<Option<ClaudeTranscriptTailWatcher>>,
     registration_barrier: Mutex<Option<AcpRegistrationBarrier>>,
+    /// Highest Antigravity trajectory `steps.idx` observed before this live
+    /// attachment dispatched its first turn. Any `RUNNING` step with
+    /// `idx > baseline` was started by this live process and must never be
+    /// treated as a dead pre-process orphan on later turns.
+    antigravity_process_baseline_max_step_idx: Mutex<Option<i64>>,
 }
 
 struct TerminalCreateWorkGuard {
@@ -3317,6 +3324,7 @@ impl AcpSessionAttachment {
             transcript_watcher: Mutex::new(None),
             transcript_state: Mutex::new(None),
             registration_barrier: Mutex::new(registration_barrier),
+            antigravity_process_baseline_max_step_idx: Mutex::new(None),
         };
         attachment.replay_history(replay_params);
         attachment.publish_profile_config_evidence();
@@ -4644,6 +4652,21 @@ impl AcpSessionAttachment {
             && state.pending_terminal_creates.is_empty()
             && state.terminal_creates_in_flight == 0
             && state.tool_calls.is_empty()
+    }
+
+    fn antigravity_process_baseline_max_step_idx(&self) -> Option<i64> {
+        self.antigravity_process_baseline_max_step_idx
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    fn record_antigravity_process_baseline_if_unset(&self, max_step_idx: i64) {
+        if let Ok(mut guard) = self.antigravity_process_baseline_max_step_idx.lock()
+            && guard.is_none()
+        {
+            *guard = Some(max_step_idx);
+        }
     }
 
     /// Marks the active turn as user-interrupted. Called before the Adapter
@@ -20776,17 +20799,30 @@ impl AcpClient for AcpRuntimeClient {
             .acquire_prompt(attachment.fence())
             .await?;
         let process = payload.process();
+        let mut antigravity_prompt_orphans = Vec::new();
         let antigravity_orphan_guard = if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID {
             match process.antigravity_home.clone() {
                 Some(gemini_home) => {
                     let native_session_id = payload.native_session_id.clone();
-                    let baseline = tokio::task::spawn_blocking({
+                    let cached_process_baseline =
+                        payload.antigravity_process_baseline_max_step_idx();
+                    let (baseline, prompt_orphans) = tokio::task::spawn_blocking({
                         let gemini_home = gemini_home.clone();
                         let native_session_id = native_session_id.clone();
-                        move || snapshot_antigravity_turn_baseline(&gemini_home, &native_session_id)
+                        move || {
+                            prepare_antigravity_turn_guard(
+                                &gemini_home,
+                                &native_session_id,
+                                cached_process_baseline,
+                            )
+                        }
                     })
                     .await
                     .unwrap_or_default();
+                    payload.record_antigravity_process_baseline_if_unset(
+                        baseline.process_max_step_idx,
+                    );
+                    antigravity_prompt_orphans = prompt_orphans;
                     Some((gemini_home, native_session_id, baseline))
                 }
                 None => None,
@@ -20798,7 +20834,17 @@ impl AcpClient for AcpRuntimeClient {
             Some(sender) => TurnSink::Channel(sender),
             None => TurnSink::Buffer(Vec::new()),
         };
-        let prompt = runtime_prompt_content(&request.text, &request.attachments);
+        let wire_text = if !antigravity_prompt_orphans.is_empty()
+            && !request.text.trim().is_empty()
+            && !request.text.trim_start().starts_with('/')
+        {
+            let notice =
+                format_antigravity_orphaned_tasks_prompt_notice(&antigravity_prompt_orphans);
+            format!("{}\n\n{notice}", request.text)
+        } else {
+            request.text.clone()
+        };
+        let prompt = runtime_prompt_content(&wire_text, &request.attachments);
         let started = self.attachment_router.registry.apply_current(
             attachment.fence(),
             |current| -> VibexResult<StartedAcpRequest> {
@@ -20859,7 +20905,29 @@ impl AcpClient for AcpRuntimeClient {
                     response = &mut prompt_future => (response.map(|(response, _)| response), None),
                     settlement = &mut orphan_future => {
                         process.cancel_started_request(started_request_id);
-                        (Ok(json!({ "stopReason": "end_turn" })), Some(settlement))
+                        let synthetic_result = match &settlement.outcome {
+                            AntigravityOrphanedTaskOutcome::Completed => {
+                                Ok(json!({ "stopReason": "end_turn" }))
+                            }
+                            AntigravityOrphanedTaskOutcome::WaitingOnOrphanedTasks(tasks) => {
+                                let task_ids = tasks
+                                    .iter()
+                                    .map(|task| task.task_id.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                Err(VibexError::provider(
+                                    ANTIGRAVITY_ORPHANED_TASK_WAIT_ERROR_CODE,
+                                    format!(
+                                        "Antigravity stopped waiting for orphaned background task(s) from an earlier process ({task_ids}) that will never complete"
+                                    ),
+                                )
+                                .with_recovery_hint(
+                                    "Continue the session so Antigravity can ignore the terminated background task(s) and resume directly.",
+                                )
+                                .with_diagnostic("orphanedTaskIds", task_ids))
+                            }
+                        };
+                        (synthetic_result, Some(settlement))
                     }
                 }
             }
@@ -20874,27 +20942,54 @@ impl AcpClient for AcpRuntimeClient {
                 None,
             ),
         };
-        if let Some(settlement) = antigravity_orphan_settlement {
-            process
-                .log_context
-                .for_operation("prompt")
-                .with_logical_session_id(&request.session_id)
-                .with_binding_id(attachment.binding_id())
-                .with_activation_generation(attachment.fence().activation_generation as i64)
-                .with_native_session_id(&attachment.fence().native_session_id)
-                .emit(
-                    RuntimeLogLevel::Warn,
-                    "acp_runtime_antigravity_orphaned_task_settled",
-                    RuntimeMetricResult::Success,
-                    Some("antigravity_orphaned_running_task_wedge"),
-                    Some(elapsed_ms(prompt_started)),
-                );
-            tracing::warn!(
-                baseline_max_step_idx = settlement.baseline_max_step_idx,
-                latest_step_idx = settlement.latest_step_idx,
-                orphaned_running_step_count = settlement.orphaned_running_step_count,
-                "Settled Antigravity turn wedged on orphaned pre-turn running task(s)"
-            );
+        if let Some(settlement) = antigravity_orphan_settlement.as_ref() {
+            match &settlement.outcome {
+                AntigravityOrphanedTaskOutcome::Completed => {
+                    process
+                        .log_context
+                        .for_operation("prompt")
+                        .with_logical_session_id(&request.session_id)
+                        .with_binding_id(attachment.binding_id())
+                        .with_activation_generation(attachment.fence().activation_generation as i64)
+                        .with_native_session_id(&attachment.fence().native_session_id)
+                        .emit(
+                            RuntimeLogLevel::Warn,
+                            "acp_runtime_antigravity_orphaned_task_settled",
+                            RuntimeMetricResult::Success,
+                            Some("antigravity_orphaned_running_task_wedge"),
+                            Some(elapsed_ms(prompt_started)),
+                        );
+                    tracing::warn!(
+                        baseline_max_step_idx = settlement.baseline_max_step_idx,
+                        latest_step_idx = settlement.latest_step_idx,
+                        orphaned_running_step_count = settlement.orphaned_running_step_count,
+                        "Settled Antigravity turn wedged on orphaned pre-turn running task(s)"
+                    );
+                }
+                AntigravityOrphanedTaskOutcome::WaitingOnOrphanedTasks(tasks) => {
+                    process
+                        .log_context
+                        .for_operation("prompt")
+                        .with_logical_session_id(&request.session_id)
+                        .with_binding_id(attachment.binding_id())
+                        .with_activation_generation(attachment.fence().activation_generation as i64)
+                        .with_native_session_id(&attachment.fence().native_session_id)
+                        .emit(
+                            RuntimeLogLevel::Warn,
+                            "acp_runtime_antigravity_orphaned_task_wait",
+                            RuntimeMetricResult::Failure,
+                            Some(ANTIGRAVITY_ORPHANED_TASK_WAIT_ERROR_CODE),
+                            Some(elapsed_ms(prompt_started)),
+                        );
+                    tracing::warn!(
+                        baseline_max_step_idx = settlement.baseline_max_step_idx,
+                        latest_step_idx = settlement.latest_step_idx,
+                        orphaned_running_step_count = settlement.orphaned_running_step_count,
+                        waited_task_count = tasks.len(),
+                        "Aborted Antigravity turn stalled waiting on orphaned pre-process task(s)"
+                    );
+                }
+            }
         }
         let prompt_result = if result.is_ok() {
             RuntimeMetricResult::Success
@@ -20948,7 +21043,12 @@ impl AcpClient for AcpRuntimeClient {
             }
             Err(err) => {
                 let status = usage_status_for_error(&err);
-                turn_guard.abort(err.code != OPENCODE_MODEL_API_ERROR_CODE, status);
+                let emit_final = err.code != OPENCODE_MODEL_API_ERROR_CODE
+                    && err.code != ANTIGRAVITY_ORPHANED_TASK_WAIT_ERROR_CODE;
+                turn_guard.abort(emit_final, status);
+                if antigravity_orphan_settlement.is_some() {
+                    self.detach_wedged_attachment(attachment.fence()).await;
+                }
                 return Err(err);
             }
         };
@@ -39907,6 +40007,376 @@ for line in sys.stdin:
         assert!(followup.completed);
         assert_eq!(followup.stop_reason.as_deref(), Some("end_turn"));
 
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_waiting_on_orphaned_task_fails_instead_of_completing_and_injects_notice() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-orphan-wait",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("stream_answer_then_stall");
+
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session
+            .native_session_id
+            .clone()
+            .expect("mock ACP create_session should return native_session_id");
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+
+        let db_path = gemini_home
+            .join("antigravity-acp")
+            .join("conversations")
+            .join(format!("{native_session_id}.db"));
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE steps (
+                     idx INTEGER PRIMARY KEY,
+                     step_type INTEGER NOT NULL,
+                     status INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (250, 14, 3), (257, 21, 2), (263, 15, 3)",
+                [],
+            )
+            .unwrap();
+        }
+        let transcript_path = gemini_home
+            .join("antigravity-acp")
+            .join("brain")
+            .join(&native_session_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript_path,
+            "{\"step_index\":263,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[]}\n",
+        )
+        .unwrap();
+
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn_client = Arc::clone(&client);
+        let turn_request = AcpSendTurnRequest {
+            session_id: session_id.clone(),
+            message_submission_id: None,
+            required_runtime: None,
+            text: "continue work".to_string(),
+            attachments: Vec::new(),
+            workspace_root: fixture.workspace.display().to_string(),
+            binding: binding.clone(),
+            runtime_resources: ProviderRuntimeResources::default(),
+            execution_identity: None,
+            event_sender: Some(event_tx),
+            usage_execution_context: None,
+            usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+            usage_event_sender: None,
+        };
+        let turn_handle =
+            tokio::spawn(async move { prepare_and_send_turn(&turn_client, turn_request).await });
+
+        for _ in 0..200 {
+            if logged_request_count(&fixture.request_log(), "session/prompt") >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let prompt_log = fixture
+            .request_log()
+            .into_iter()
+            .filter(|entry| entry.get("method").and_then(Value::as_str) == Some("session/prompt"))
+            .map(|entry| entry.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            prompt_log.contains(&format!("{native_session_id}/task-257")),
+            "wire prompt should append a runtime notice naming the orphaned task: {prompt_log}"
+        );
+        assert!(
+            prompt_log.contains("NEVER send a completion notification"),
+            "wire prompt should warn Antigravity not to wait on orphaned tasks: {prompt_log}"
+        );
+
+        // Simulate Antigravity ignoring the notice, calling manage_task(status)
+        // on the dead orphan task-257, and yielding waiting for it to finish.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (264, 14, 3), (265, 132, 3), (266, 15, 3)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                "{{\"step_index\":264,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{{\"name\":\"manage_task\",\"args\":{{\"Action\":\"\\\"status\\\"\",\"TaskId\":\"\\\"{native_session_id}/task-257\\\"\"}}}}]}}"
+            )
+            .unwrap();
+            writeln!(
+                file,
+                "{{\"step_index\":266,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Waiting for it to complete before committing.\"}}"
+            )
+            .unwrap();
+        }
+
+        let err = tokio::time::timeout(Duration::from_secs(5), turn_handle)
+            .await
+            .expect("wedged orphan-wait turn must terminate promptly")
+            .expect("turn task should not panic")
+            .expect_err(
+                "waiting on an orphaned pre-process task must fail instead of returning end_turn",
+            );
+        assert_eq!(err.code, ANTIGRAVITY_ORPHANED_TASK_WAIT_ERROR_CODE);
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AcpEvent::AssistantMessage { is_final: true, .. })),
+            "orphan-wait failure must not emit a synthetic final assistant message"
+        );
+        assert!(
+            client.current_attachment(&session_id).is_none(),
+            "wedged attachment should be retired after orphan-wait abort"
+        );
+
+        // Slash commands should bypass the dead-task notice and still succeed.
+        fixture.set_prompt_mode("normal");
+        let slash_turn = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "/status".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .expect("follow-up slash command after orphan-wait abort must succeed");
+        assert!(slash_turn.completed);
+        let last_prompt_line = fixture
+            .request_log()
+            .into_iter()
+            .rev()
+            .find(|entry| entry.get("method").and_then(Value::as_str) == Some("session/prompt"))
+            .map(|entry| entry.to_string())
+            .unwrap_or_default();
+        assert!(
+            !last_prompt_line.contains("NEVER send a completion notification"),
+            "slash commands must not receive the orphaned-task runtime notice: {last_prompt_line}"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_same_process_background_task_from_earlier_turn_is_not_treated_as_orphan() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-same-process-bg",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("normal");
+
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session
+            .native_session_id
+            .clone()
+            .expect("mock ACP create_session should return native_session_id");
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+
+        // Turn 1 starts from an empty trajectory DB (process baseline = -1) and
+        // finishes normally while leaving a live background task running at idx = 2.
+        let turn1 = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "start background build".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .expect("turn 1 should complete normally");
+        assert!(turn1.completed);
+
+        let db_path = gemini_home
+            .join("antigravity-acp")
+            .join("conversations")
+            .join(format!("{native_session_id}.db"));
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE steps (
+                     idx INTEGER PRIMARY KEY,
+                     step_type INTEGER NOT NULL,
+                     status INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (1, 14, 3), (2, 21, 2), (3, 15, 3)",
+                [],
+            )
+            .unwrap();
+        }
+        let transcript_path = gemini_home
+            .join("antigravity-acp")
+            .join("brain")
+            .join(&native_session_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript_path,
+            "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[]}\n",
+        )
+        .unwrap();
+
+        // Turn 2 runs on the SAME live attachment. Step 2 was started by this
+        // process (2 > -1), so Turn 2 must neither warn that step 2 is dead nor
+        // settle early while step 2 is still RUNNING.
+        fixture.set_prompt_mode("stream_answer_then_stall");
+        let turn_client = Arc::clone(&client);
+        let turn2_request = AcpSendTurnRequest {
+            session_id: session_id.clone(),
+            message_submission_id: None,
+            required_runtime: None,
+            text: "check status".to_string(),
+            attachments: Vec::new(),
+            workspace_root: fixture.workspace.display().to_string(),
+            binding: binding.clone(),
+            runtime_resources: ProviderRuntimeResources::default(),
+            execution_identity: None,
+            event_sender: None,
+            usage_execution_context: None,
+            usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+            usage_event_sender: None,
+        };
+        let turn2_handle =
+            tokio::spawn(async move { prepare_and_send_turn(&turn_client, turn2_request).await });
+
+        for _ in 0..200 {
+            if logged_request_count(&fixture.request_log(), "session/prompt") >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !fixture
+                .request_log()
+                .into_iter()
+                .map(|entry| entry.to_string())
+                .any(|line| line.contains("NEVER send a completion notification")),
+            "live background task from Turn 1 of the same process must not trigger dead-task notice"
+        );
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (4, 15, 3)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                "{{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[]}}"
+            )
+            .unwrap();
+        }
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !turn2_handle.is_finished(),
+            "same-process live background task from Turn 1 must keep Turn 2 open without orphan settlement"
+        );
+
+        turn2_handle.abort();
+        let _ = turn2_handle.await;
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
     }

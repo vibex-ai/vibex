@@ -16,6 +16,7 @@
 //! third-party state and without ever cutting off a legitimately running
 //! in-turn background command, subagent, or tool call.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -33,8 +34,11 @@ const CONVERSATIONS_SUBDIR: &str = "conversations";
 const BRAIN_SUBDIR: &str = "brain";
 const TRANSCRIPT_RELATIVE_PATH: &[&str] = &[".system_generated", "logs", "transcript.jsonl"];
 
-/// SQLite `steps.step_type` for `PLANNER_RESPONSE` in Antigravity trajectories.
+/// SQLite `steps.step_type` values observed in Antigravity trajectories.
+const ANTIGRAVITY_STEP_TYPE_USER_INPUT: i64 = 14;
 const ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE: i64 = 15;
+const ANTIGRAVITY_STEP_TYPE_RUN_COMMAND: i64 = 21;
+const ANTIGRAVITY_STEP_TYPE_GENERIC: i64 = 132;
 /// SQLite `steps.status` values observed in Antigravity trajectories.
 const ANTIGRAVITY_STEP_STATUS_RUNNING: i64 = 2;
 const ANTIGRAVITY_STEP_STATUS_DONE: i64 = 3;
@@ -46,32 +50,72 @@ const MAX_SESSION_ID_LEN: usize = 128;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 const TRANSCRIPT_TAIL_INITIAL_BYTES: u64 = 64 * 1024;
 const TRANSCRIPT_TAIL_MAX_BYTES: u64 = 2 * 1024 * 1024;
-const TRANSCRIPT_TAIL_SCAN_LINES: usize = 32;
+const TRANSCRIPT_TAIL_SCAN_LINES: usize = 64;
+const MAX_PROMPT_ORPHANED_TASKS: usize = 5;
+const MAX_ORPHANED_TASK_DESCRIPTION_CHARS: usize = 140;
 
-/// Highest persisted step index observed in Antigravity's trajectory DB right
-/// before a turn's `session/prompt` is dispatched.
+/// Persisted trajectory boundaries for an active Antigravity turn.
 ///
-/// Steps with `idx <= max_step_idx` belong to earlier turns; steps with
-/// `idx > max_step_idx` belong to the active turn.
+/// - `process_max_step_idx` is the highest step index observed in `<id>.db`
+///   before the current `agy_acp_server` / `localharness_external` attachment
+///   dispatched its first turn. Only `RUNNING` steps with
+///   `idx <= process_max_step_idx` are guaranteed to be orphaned from a dead
+///   prior harness process; any non-terminal step with
+///   `idx > process_max_step_idx` belongs to this live process (even across
+///   turns) and must never be settled as an orphan.
+/// - `turn_max_step_idx` is the highest step index observed right before the
+///   active turn's `session/prompt` was dispatched. Steps with
+///   `idx > turn_max_step_idx` belong to the active turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AntigravityTurnBaseline {
-    pub max_step_idx: i64,
+    pub process_max_step_idx: i64,
+    pub turn_max_step_idx: i64,
 }
 
 impl Default for AntigravityTurnBaseline {
     fn default() -> Self {
-        Self { max_step_idx: -1 }
+        Self {
+            process_max_step_idx: -1,
+            turn_max_step_idx: -1,
+        }
     }
 }
 
-/// Verified read-only evidence that an Antigravity turn finished its final
-/// `PLANNER_RESPONSE` with no in-turn work remaining, while pre-turn orphaned
-/// `RUNNING` steps prevent `agy_acp_server` from emitting `PromptResponse`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Metadata for a pre-process orphaned `RUNNING` task row persisted in
+/// Antigravity's trajectory DB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AntigravityOrphanedTask {
+    pub step_idx: i64,
+    pub task_id: String,
+    pub description: Option<String>,
+}
+
+/// Classification of a quiet Antigravity turn whose final `PLANNER_RESPONSE`
+/// completed with no live in-process tasks remaining, while pre-process
+/// orphaned `RUNNING` steps keep `localharness_external` in
+/// `STATE_WAITING_FOR_TASKS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AntigravityOrphanedTaskOutcome {
+    /// The turn completed its final answer cleanly and is wedged solely on
+    /// pre-process orphaned `RUNNING` steps.
+    Completed,
+    /// During the turn, the agent checked one or more orphaned pre-process
+    /// tasks via `manage_task` (which Antigravity still reports as `RUNNING`),
+    /// did not kill them, and yielded its turn waiting for a completion
+    /// notification that will never arrive.
+    WaitingOnOrphanedTasks(Vec<AntigravityOrphanedTask>),
+}
+
+/// Verified read-only evidence that an Antigravity turn finished its latest
+/// `PLANNER_RESPONSE` with no live in-process work remaining, while pre-process
+/// orphaned `RUNNING` steps prevent `agy_acp_server` from emitting
+/// `PromptResponse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AntigravityOrphanedTaskSettlement {
     pub baseline_max_step_idx: i64,
     pub latest_step_idx: i64,
     pub orphaned_running_step_count: usize,
+    pub outcome: AntigravityOrphanedTaskOutcome,
 }
 
 /// Resolves Antigravity's `<GEMINI_HOME>` directory using the same precedence
@@ -97,29 +141,99 @@ pub(crate) fn antigravity_gemini_home(launch_env: &[(String, String)]) -> Option
     }
 }
 
-pub(crate) fn snapshot_antigravity_turn_baseline(
+/// Snapshots the trajectory baseline before dispatching an Antigravity turn
+/// and identifies any uncancelled pre-process orphaned `RUNNING` tasks from
+/// the immediately preceding turn that the model may still believe are alive.
+pub(crate) fn prepare_antigravity_turn_guard(
     gemini_home: &Path,
     native_session_id: &str,
-) -> AntigravityTurnBaseline {
+    cached_process_max_step_idx: Option<i64>,
+) -> (AntigravityTurnBaseline, Vec<AntigravityOrphanedTask>) {
     let Some(db_path) = trajectory_db_path(gemini_home, native_session_id) else {
-        return AntigravityTurnBaseline::default();
+        let process_max_step_idx = cached_process_max_step_idx.unwrap_or(-1);
+        return (
+            AntigravityTurnBaseline {
+                process_max_step_idx,
+                turn_max_step_idx: process_max_step_idx,
+            },
+            Vec::new(),
+        );
     };
     let Ok(conn) = open_trajectory_readonly(&db_path) else {
-        return AntigravityTurnBaseline::default();
+        let process_max_step_idx = cached_process_max_step_idx.unwrap_or(-1);
+        return (
+            AntigravityTurnBaseline {
+                process_max_step_idx,
+                turn_max_step_idx: process_max_step_idx,
+            },
+            Vec::new(),
+        );
     };
-    let max_step_idx = conn
+    let turn_max_step_idx = conn
         .query_row("SELECT MAX(idx) FROM steps", [], |row| {
             row.get::<_, Option<i64>>(0)
         })
         .ok()
         .flatten()
         .unwrap_or(-1);
-    AntigravityTurnBaseline { max_step_idx }
+    let process_max_step_idx = cached_process_max_step_idx.unwrap_or(turn_max_step_idx);
+    let baseline = AntigravityTurnBaseline {
+        process_max_step_idx,
+        turn_max_step_idx,
+    };
+    let transcript_path = transcript_jsonl_path(gemini_home, native_session_id);
+    let prompt_orphaned_tasks = detect_relevant_orphaned_tasks_for_prompt(
+        &conn,
+        transcript_path.as_deref(),
+        native_session_id,
+        baseline,
+    );
+    (baseline, prompt_orphaned_tasks)
+}
+
+/// Formats a concise runtime notice warning Antigravity not to wait on
+/// background tasks orphaned by an earlier harness exit.
+pub(crate) fn format_antigravity_orphaned_tasks_prompt_notice(
+    tasks: &[AntigravityOrphanedTask],
+) -> String {
+    let mut lines = Vec::with_capacity(tasks.len().min(MAX_PROMPT_ORPHANED_TASKS) + 2);
+    lines.push(
+        "Runtime notice: The Antigravity harness restarted before this turn. The following background task(s) from the previous process terminated when that process exited and will NEVER send a completion notification, even if `manage_task` still reports them as `RUNNING`:"
+            .to_string(),
+    );
+    for task in tasks
+        .iter()
+        .rev()
+        .take(MAX_PROMPT_ORPHANED_TASKS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        match task
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|desc| !desc.is_empty())
+        {
+            Some(desc) => {
+                let compact = truncate_chars(desc, MAX_ORPHANED_TASK_DESCRIPTION_CHARS);
+                lines.push(format!("- `{}` ({compact})", task.task_id));
+            }
+            None => lines.push(format!("- `{}`", task.task_id)),
+        }
+    }
+    lines.push(
+        "Do not stop and wait for these terminated tasks. Inspect their log files if needed, cancel or ignore them, and re-run or continue any unfinished work directly."
+            .to_string(),
+    );
+    lines.join("\n")
 }
 
 /// Checks whether the native Antigravity trajectory DB and transcript prove
-/// that the current turn completed its final `PLANNER_RESPONSE` cleanly and is
-/// wedged solely on pre-turn orphaned `RUNNING` steps (`idx <= baseline.max_step_idx`).
+/// that the current turn finished its latest `PLANNER_RESPONSE` with no live
+/// in-process work remaining, while pre-process orphaned `RUNNING` steps
+/// (`idx <= baseline.process_max_step_idx`) keep `localharness_external` in
+/// `STATE_WAITING_FOR_TASKS`.
 pub(crate) fn detect_antigravity_orphaned_task_completion(
     gemini_home: &Path,
     native_session_id: &str,
@@ -138,21 +252,22 @@ pub(crate) fn detect_antigravity_orphaned_task_completion(
         .optional()
         .ok()??;
 
-    if latest_idx <= baseline.max_step_idx
+    if latest_idx <= baseline.turn_max_step_idx
         || latest_step_type != ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE
         || latest_status != ANTIGRAVITY_STEP_STATUS_DONE
     {
         return None;
     }
 
-    // Any non-terminal step created during this turn (running background
-    // command, subagent, timer, or generating response) means the turn is
-    // genuinely still in progress and must not be settled early.
-    let active_in_turn_steps: i64 = conn
+    // Any non-terminal step created during this live process lifetime (running
+    // background command, subagent, timer, or generating response — including
+    // one started in an earlier turn of the same live process) means work may
+    // genuinely still be in progress and must not be settled early.
+    let active_process_steps: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM steps WHERE idx > ?1 AND status NOT IN (?2, ?3, ?4, ?5)",
             rusqlite::params![
-                baseline.max_step_idx,
+                baseline.process_max_step_idx,
                 ANTIGRAVITY_STEP_STATUS_DONE,
                 ANTIGRAVITY_STEP_STATUS_CLEARED,
                 ANTIGRAVITY_STEP_STATUS_CANCELED,
@@ -161,32 +276,42 @@ pub(crate) fn detect_antigravity_orphaned_task_completion(
             |row| row.get(0),
         )
         .ok()?;
-    if active_in_turn_steps != 0 {
+    if active_process_steps != 0 {
         return None;
     }
 
-    // Only intervene when at least one pre-turn orphaned RUNNING step exists
+    // Only intervene when at least one pre-process orphaned RUNNING step exists
     // in the trajectory DB, which is the exact condition that causes
     // `localharness_external` to emit `STATE_WAITING_FOR_TASKS` indefinitely.
-    let orphaned_running_steps: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM steps WHERE idx <= ?1 AND status = ?2",
-            rusqlite::params![baseline.max_step_idx, ANTIGRAVITY_STEP_STATUS_RUNNING],
-            |row| row.get(0),
-        )
-        .ok()?;
-    if orphaned_running_steps <= 0 {
+    let orphaned_tasks =
+        load_orphaned_running_tasks(&conn, native_session_id, baseline.process_max_step_idx);
+    if orphaned_tasks.is_empty() {
         return None;
     }
 
-    if !transcript_confirms_final_planner_response(&transcript_path, latest_idx) {
+    let tail_lines = read_transcript_tail_lines(&transcript_path)?;
+    if !transcript_lines_confirm_final_planner_response(&tail_lines, latest_idx) {
         return None;
     }
+
+    let waited_tasks = detect_waited_orphaned_tasks_in_turn(
+        &conn,
+        &tail_lines,
+        &orphaned_tasks,
+        baseline.turn_max_step_idx,
+        latest_idx,
+    );
+    let outcome = if waited_tasks.is_empty() {
+        AntigravityOrphanedTaskOutcome::Completed
+    } else {
+        AntigravityOrphanedTaskOutcome::WaitingOnOrphanedTasks(waited_tasks)
+    };
 
     Some(AntigravityOrphanedTaskSettlement {
-        baseline_max_step_idx: baseline.max_step_idx,
+        baseline_max_step_idx: baseline.turn_max_step_idx,
         latest_step_idx: latest_idx,
-        orphaned_running_step_count: usize::try_from(orphaned_running_steps).unwrap_or(usize::MAX),
+        orphaned_running_step_count: orphaned_tasks.len(),
+        outcome,
     })
 }
 
@@ -269,7 +394,54 @@ struct DecodedStepMetadata {
     tool_summary: Option<String>,
     tool_action: Option<String>,
     tool_call_id: Option<String>,
+    tool_name: Option<String>,
     arguments_json: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct DecodedTaskDetails {
+    task_id: Option<String>,
+    command: Option<String>,
+    summary: Option<String>,
+}
+
+impl DecodedTaskDetails {
+    fn description(&self) -> Option<String> {
+        self.summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+            .map(ToString::to_string)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManageTaskAction {
+    List,
+    Status(String),
+    Kill(String),
+}
+
+impl ManageTaskAction {
+    fn sort_rank(&self) -> u8 {
+        match self {
+            Self::List => 0,
+            Self::Status(_) => 1,
+            Self::Kill(_) => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManageTaskCall {
+    step_idx: i64,
+    action: ManageTaskAction,
 }
 
 impl DecodedStepMetadata {
@@ -329,11 +501,20 @@ impl DecodedStepMetadata {
             .map(str::trim)
             .any(|candidate| candidate == expected_command)
     }
+
+    fn manage_task_action(&self) -> Option<ManageTaskAction> {
+        if self.tool_name.as_deref() != Some("manage_task") {
+            return None;
+        }
+        let args_json = self.arguments_json.as_deref()?;
+        let parsed = serde_json::from_str::<Value>(args_json).ok()?;
+        parse_manage_task_action_from_args(&parsed)
+    }
 }
 
 /// Decodes the fields of `cortex.CortexStepMetadata` relevant to tool call
-/// descriptions:
-/// - field 4: `tool_call` (`ChatToolCall`: field 1 `id`, field 3 `arguments_json`)
+/// descriptions and task management inspection:
+/// - field 4: `tool_call` (`ChatToolCall`: field 1 `id`, field 2 `name`, field 3 `arguments_json`)
 /// - field 30: `tool_summary` (string)
 /// - field 31: `tool_action` (string)
 fn decode_step_metadata(bytes: &[u8]) -> DecodedStepMetadata {
@@ -427,6 +608,14 @@ fn decode_chat_tool_call(bytes: &[u8], parsed: &mut DecodedStepMetadata) {
                             }
                         }
                     }
+                    2 => {
+                        if let Ok(text) = std::str::from_utf8(slice) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                parsed.tool_name = Some(trimmed.to_string());
+                            }
+                        }
+                    }
                     3 => {
                         if let Ok(text) = std::str::from_utf8(slice) {
                             let trimmed = text.trim();
@@ -446,6 +635,426 @@ fn decode_chat_tool_call(bytes: &[u8], parsed: &mut DecodedStepMetadata) {
             }
             _ => break,
         }
+    }
+}
+
+/// Decodes Antigravity's `steps.task_details` protobuf blob:
+/// - field 1: `task_id` (`<session_id>/task-<idx>`)
+/// - field 4: `command`
+/// - field 7: `summary`
+fn decode_task_details(bytes: &[u8]) -> DecodedTaskDetails {
+    let mut parsed = DecodedTaskDetails::default();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let Some(tag) = read_proto_varint(bytes, &mut cursor) else {
+            break;
+        };
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x07;
+        match wire_type {
+            0 => {
+                if read_proto_varint(bytes, &mut cursor).is_none() {
+                    break;
+                }
+            }
+            1 => {
+                if cursor.saturating_add(8) > bytes.len() {
+                    break;
+                }
+                cursor += 8;
+            }
+            2 => {
+                let Some(slice) = read_proto_bytes(bytes, &mut cursor) else {
+                    break;
+                };
+                if let Ok(text) = std::str::from_utf8(slice) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        match field_number {
+                            1 => parsed.task_id = Some(trimmed.to_string()),
+                            4 => parsed.command = Some(trimmed.to_string()),
+                            7 => parsed.summary = Some(trimmed.to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            5 => {
+                if cursor.saturating_add(4) > bytes.len() {
+                    break;
+                }
+                cursor += 4;
+            }
+            _ => break,
+        }
+    }
+    parsed
+}
+
+fn steps_table_optional_columns(conn: &Connection) -> (bool, bool) {
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(steps)") else {
+        return (false, false);
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return (false, false);
+    };
+    let mut has_metadata = false;
+    let mut has_task_details = false;
+    for name in rows.flatten() {
+        if name == "metadata" {
+            has_metadata = true;
+        } else if name == "task_details" {
+            has_task_details = true;
+        }
+    }
+    (has_metadata, has_task_details)
+}
+
+fn load_orphaned_running_tasks(
+    conn: &Connection,
+    native_session_id: &str,
+    process_max_step_idx: i64,
+) -> Vec<AntigravityOrphanedTask> {
+    if process_max_step_idx < 0 {
+        return Vec::new();
+    }
+    let (has_metadata, has_task_details) = steps_table_optional_columns(conn);
+    let sql = match (has_metadata, has_task_details) {
+        (true, true) => {
+            "SELECT idx, metadata, task_details FROM steps WHERE idx <= ?1 AND status = ?2 ORDER BY idx ASC"
+        }
+        (true, false) => {
+            "SELECT idx, metadata, NULL FROM steps WHERE idx <= ?1 AND status = ?2 ORDER BY idx ASC"
+        }
+        (false, true) => {
+            "SELECT idx, NULL, task_details FROM steps WHERE idx <= ?1 AND status = ?2 ORDER BY idx ASC"
+        }
+        (false, false) => {
+            "SELECT idx, NULL, NULL FROM steps WHERE idx <= ?1 AND status = ?2 ORDER BY idx ASC"
+        }
+    };
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(
+        rusqlite::params![process_max_step_idx, ANTIGRAVITY_STEP_STATUS_RUNNING],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<Vec<u8>>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        },
+    ) else {
+        return Vec::new();
+    };
+
+    rows.flatten()
+        .map(|(step_idx, metadata, task_details)| {
+            let decoded_task = task_details
+                .as_deref()
+                .map(decode_task_details)
+                .unwrap_or_default();
+            let task_id = decoded_task
+                .task_id
+                .clone()
+                .unwrap_or_else(|| format!("{native_session_id}/task-{step_idx}"));
+            let description = decoded_task.description().or_else(|| {
+                metadata
+                    .as_deref()
+                    .and_then(|bytes| decode_step_metadata(bytes).description())
+            });
+            AntigravityOrphanedTask {
+                step_idx,
+                task_id,
+                description,
+            }
+        })
+        .collect()
+}
+
+fn detect_relevant_orphaned_tasks_for_prompt(
+    conn: &Connection,
+    transcript_path: Option<&Path>,
+    native_session_id: &str,
+    baseline: AntigravityTurnBaseline,
+) -> Vec<AntigravityOrphanedTask> {
+    let orphaned_tasks =
+        load_orphaned_running_tasks(conn, native_session_id, baseline.process_max_step_idx);
+    if orphaned_tasks.is_empty() {
+        return Vec::new();
+    }
+    let min_orphan_idx = orphaned_tasks
+        .iter()
+        .map(|task| task.step_idx)
+        .min()
+        .unwrap_or(0);
+    let last_user_input_idx = conn
+        .query_row(
+            "SELECT MAX(idx) FROM steps WHERE idx <= ?1 AND step_type = ?2",
+            rusqlite::params![baseline.turn_max_step_idx, ANTIGRAVITY_STEP_TYPE_USER_INPUT],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(-1);
+
+    let tail_lines = transcript_path.and_then(read_transcript_tail_lines);
+    let manage_calls = collect_manage_task_calls(
+        conn,
+        tail_lines.as_deref(),
+        min_orphan_idx,
+        baseline.turn_max_step_idx,
+    );
+
+    let mut killed_orphan_steps = HashSet::new();
+    let mut recently_queried_steps = HashSet::new();
+    let mut recently_listed = false;
+    for call in &manage_calls {
+        match &call.action {
+            ManageTaskAction::Kill(task_id) => {
+                for orphan in &orphaned_tasks {
+                    if call.step_idx > orphan.step_idx && task_id_matches_orphan(task_id, orphan) {
+                        killed_orphan_steps.insert(orphan.step_idx);
+                    }
+                }
+            }
+            ManageTaskAction::Status(task_id) if call.step_idx > last_user_input_idx => {
+                for orphan in &orphaned_tasks {
+                    if task_id_matches_orphan(task_id, orphan) {
+                        recently_queried_steps.insert(orphan.step_idx);
+                    }
+                }
+            }
+            ManageTaskAction::List if call.step_idx > last_user_input_idx => {
+                recently_listed = true;
+            }
+            _ => {}
+        }
+    }
+
+    orphaned_tasks
+        .into_iter()
+        .filter(|orphan| !killed_orphan_steps.contains(&orphan.step_idx))
+        .filter(|orphan| {
+            orphan.step_idx > last_user_input_idx
+                || recently_queried_steps.contains(&orphan.step_idx)
+                || recently_listed
+        })
+        .collect()
+}
+
+fn detect_waited_orphaned_tasks_in_turn(
+    conn: &Connection,
+    tail_lines: &[String],
+    orphaned_tasks: &[AntigravityOrphanedTask],
+    turn_max_step_idx: i64,
+    latest_step_idx: i64,
+) -> Vec<AntigravityOrphanedTask> {
+    let manage_calls =
+        collect_manage_task_calls(conn, Some(tail_lines), turn_max_step_idx, latest_step_idx);
+    if manage_calls.is_empty() {
+        return Vec::new();
+    }
+
+    let mut waited_status_steps: HashMap<i64, i64> = HashMap::new();
+    let mut last_list_step_idx: Option<i64> = None;
+    let mut killed_any_after_list = false;
+
+    for call in &manage_calls {
+        match &call.action {
+            ManageTaskAction::List => {
+                last_list_step_idx = Some(call.step_idx);
+                killed_any_after_list = false;
+            }
+            ManageTaskAction::Status(task_id) => {
+                for orphan in orphaned_tasks {
+                    if task_id_matches_orphan(task_id, orphan) {
+                        waited_status_steps.insert(orphan.step_idx, call.step_idx);
+                    }
+                }
+            }
+            ManageTaskAction::Kill(task_id) => {
+                if last_list_step_idx.is_some_and(|list_idx| call.step_idx >= list_idx) {
+                    killed_any_after_list = true;
+                }
+                for orphan in orphaned_tasks {
+                    if task_id_matches_orphan(task_id, orphan) {
+                        waited_status_steps.remove(&orphan.step_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    if !waited_status_steps.is_empty() {
+        let still_waiting = orphaned_tasks
+            .iter()
+            .filter(|orphan| {
+                waited_status_steps
+                    .get(&orphan.step_idx)
+                    .is_some_and(|&status_idx| {
+                        !has_run_command_after(conn, tail_lines, status_idx, latest_step_idx)
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !still_waiting.is_empty() {
+            return still_waiting;
+        }
+    }
+
+    if let Some(list_step_idx) = last_list_step_idx
+        && !killed_any_after_list
+        && !has_run_command_after(conn, tail_lines, list_step_idx, latest_step_idx)
+    {
+        return orphaned_tasks.to_vec();
+    }
+
+    Vec::new()
+}
+
+fn collect_manage_task_calls(
+    conn: &Connection,
+    tail_lines: Option<&[String]>,
+    after_step_idx: i64,
+    through_step_idx: i64,
+) -> Vec<ManageTaskCall> {
+    let mut calls = Vec::new();
+    let (has_metadata, _) = steps_table_optional_columns(conn);
+    if has_metadata
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT idx, metadata FROM steps WHERE idx > ?1 AND idx <= ?2 AND step_type = ?3 AND metadata IS NOT NULL ORDER BY idx ASC",
+        )
+        && let Ok(rows) = stmt.query_map(
+            rusqlite::params![after_step_idx, through_step_idx, ANTIGRAVITY_STEP_TYPE_GENERIC],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+    {
+        for (step_idx, metadata) in rows.flatten() {
+            if let Some(action) = decode_step_metadata(&metadata).manage_task_action() {
+                calls.push(ManageTaskCall { step_idx, action });
+            }
+        }
+    }
+
+    if let Some(lines) = tail_lines {
+        for line in lines.iter().rev().take(TRANSCRIPT_TAIL_SCAN_LINES) {
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(step_idx) = entry.get("step_index").and_then(Value::as_i64) else {
+                continue;
+            };
+            if step_idx <= after_step_idx || step_idx > through_step_idx {
+                continue;
+            }
+            if let Some(tool_calls) = entry.get("tool_calls").and_then(Value::as_array) {
+                for tool_call in tool_calls {
+                    if tool_call.get("name").and_then(Value::as_str) != Some("manage_task") {
+                        continue;
+                    }
+                    if let Some(args) = tool_call.get("args")
+                        && let Some(action) = parse_manage_task_action_from_args(args)
+                    {
+                        calls.push(ManageTaskCall { step_idx, action });
+                    }
+                }
+            }
+        }
+    }
+
+    calls.sort_by_key(|call| (call.step_idx, call.action.sort_rank()));
+    calls
+}
+
+fn has_run_command_after(
+    conn: &Connection,
+    tail_lines: &[String],
+    after_step_idx: i64,
+    through_step_idx: i64,
+) -> bool {
+    if let Ok(count) = conn.query_row(
+        "SELECT COUNT(*) FROM steps WHERE idx > ?1 AND idx <= ?2 AND step_type = ?3",
+        rusqlite::params![
+            after_step_idx,
+            through_step_idx,
+            ANTIGRAVITY_STEP_TYPE_RUN_COMMAND
+        ],
+        |row| row.get::<_, i64>(0),
+    ) && count > 0
+    {
+        return true;
+    }
+    for line in tail_lines.iter().rev().take(TRANSCRIPT_TAIL_SCAN_LINES) {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(step_idx) = entry.get("step_index").and_then(Value::as_i64) else {
+            continue;
+        };
+        if step_idx <= after_step_idx || step_idx > through_step_idx {
+            continue;
+        }
+        if entry.get("type").and_then(Value::as_str) == Some("RUN_COMMAND") {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_manage_task_action_from_args(args: &Value) -> Option<ManageTaskAction> {
+    let object = args.as_object()?;
+    let action = ["Action", "action"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(parse_tool_arg_str))?;
+    let task_id = ["TaskId", "task_id", "taskId"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(parse_tool_arg_str));
+    match action.to_ascii_lowercase().as_str() {
+        "list" => Some(ManageTaskAction::List),
+        "status" => task_id.map(ManageTaskAction::Status),
+        "kill" => task_id.map(ManageTaskAction::Kill),
+        _ => None,
+    }
+}
+
+/// Decodes string tool arguments from either standard JSON (`"status"`) or
+/// Antigravity's double-encoded compact transcript form (`"\"status\""`).
+fn parse_tool_arg_str(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('"')
+        && raw.ends_with('"')
+        && let Ok(unquoted) = serde_json::from_str::<String>(raw)
+    {
+        let trimmed = unquoted.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    Some(raw.to_string())
+}
+
+fn task_id_matches_orphan(candidate: &str, orphan: &AntigravityOrphanedTask) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == orphan.task_id {
+        return true;
+    }
+    let short = format!("task-{}", orphan.step_idx);
+    trimmed == short || trimmed.ends_with(&format!("/{short}"))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
     }
 }
 
@@ -513,13 +1122,10 @@ fn open_trajectory_readonly(db_path: &Path) -> rusqlite::Result<Connection> {
 /// Confirms from the compact JSONL transcript tail that `expected_step_idx` is
 /// a completed `PLANNER_RESPONSE` with no `tool_calls` and no later step has
 /// been written after it.
-fn transcript_confirms_final_planner_response(
-    transcript_path: &Path,
+fn transcript_lines_confirm_final_planner_response(
+    lines: &[String],
     expected_step_idx: i64,
 ) -> bool {
-    let Some(lines) = read_transcript_tail_lines(transcript_path) else {
-        return false;
-    };
     let mut matched = false;
     for line in lines.iter().rev().take(TRANSCRIPT_TAIL_SCAN_LINES) {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -674,6 +1280,13 @@ mod tests {
         assert!(transcript_jsonl_path(Path::new("/tmp/g"), "a/b").is_none());
     }
 
+    fn baseline_at(max_step_idx: i64) -> AntigravityTurnBaseline {
+        AntigravityTurnBaseline {
+            process_max_step_idx: max_step_idx,
+            turn_max_step_idx: max_step_idx,
+        }
+    }
+
     #[test]
     fn detects_completed_turn_wedged_on_pre_turn_orphaned_running_steps() {
         let dir = TempDir::new().unwrap();
@@ -689,8 +1302,10 @@ mod tests {
             &[r#"{"step_index":989,"type":"PLANNER_RESPONSE","status":"DONE"}"#],
         );
 
-        let baseline = snapshot_antigravity_turn_baseline(dir.path(), session_id);
-        assert_eq!(baseline.max_step_idx, 989);
+        let (baseline, prompt_orphans) =
+            prepare_antigravity_turn_guard(dir.path(), session_id, None);
+        assert_eq!(baseline, baseline_at(989));
+        assert_eq!(prompt_orphans.len(), 2);
         assert_eq!(
             detect_antigravity_orphaned_task_completion(dir.path(), session_id, baseline),
             None
@@ -728,12 +1343,13 @@ mod tests {
                 baseline_max_step_idx: 989,
                 latest_step_idx: 1027,
                 orphaned_running_step_count: 2,
+                outcome: AntigravityOrphanedTaskOutcome::Completed,
             })
         );
     }
 
     #[test]
-    fn refuses_to_settle_while_in_turn_background_task_is_still_running() {
+    fn refuses_to_settle_while_in_turn_or_same_process_background_task_is_still_running() {
         let dir = TempDir::new().unwrap();
         let session_id = "active-bg-task-session";
         create_test_trajectory(
@@ -751,9 +1367,53 @@ mod tests {
             ],
         );
 
-        let baseline = AntigravityTurnBaseline { max_step_idx: 989 };
+        // Case 1: active background step started in the current turn.
+        let baseline = baseline_at(989);
         assert_eq!(
             detect_antigravity_orphaned_task_completion(dir.path(), session_id, baseline),
+            None
+        );
+
+        // Case 2: active background step (1010) started in Turn 1 of the same
+        // live process (process_max_step_idx = 989) is still running on Turn 2
+        // (turn_max_step_idx = 1011). It must not be treated as an orphan.
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (1012, 14, 3), (1013, 15, 3)",
+            [],
+        )
+        .unwrap();
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(
+            file,
+            r#"{{"step_index":1013,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[]}}"#
+        )
+        .unwrap();
+        let (turn2_baseline, prompt_orphans) =
+            prepare_antigravity_turn_guard(dir.path(), session_id, Some(989));
+        assert_eq!(
+            turn2_baseline,
+            AntigravityTurnBaseline {
+                process_max_step_idx: 989,
+                turn_max_step_idx: 1013,
+            }
+        );
+        // Step 1010 belongs to this live process so it must not be reported as dead.
+        assert!(prompt_orphans.iter().all(|task| task.step_idx != 1010));
+        assert_eq!(
+            detect_antigravity_orphaned_task_completion(
+                dir.path(),
+                session_id,
+                AntigravityTurnBaseline {
+                    process_max_step_idx: 989,
+                    turn_max_step_idx: 1011,
+                },
+            ),
             None
         );
     }
@@ -778,7 +1438,7 @@ mod tests {
             detect_antigravity_orphaned_task_completion(
                 dir.path(),
                 "status-8-session",
-                AntigravityTurnBaseline { max_step_idx: 11 },
+                baseline_at(11),
             ),
             None
         );
@@ -800,7 +1460,7 @@ mod tests {
             detect_antigravity_orphaned_task_completion(
                 dir.path(),
                 "tool-calls-session",
-                AntigravityTurnBaseline { max_step_idx: 11 },
+                baseline_at(11),
             ),
             None
         );
@@ -820,7 +1480,7 @@ mod tests {
             detect_antigravity_orphaned_task_completion(
                 dir.path(),
                 "healthy-session",
-                AntigravityTurnBaseline { max_step_idx: 11 },
+                baseline_at(11),
             ),
             None
         );
@@ -857,15 +1517,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            detect_antigravity_orphaned_task_completion(
-                dir.path(),
-                session_id,
-                AntigravityTurnBaseline { max_step_idx: 2 },
-            ),
+            detect_antigravity_orphaned_task_completion(dir.path(), session_id, baseline_at(2)),
             Some(AntigravityOrphanedTaskSettlement {
                 baseline_max_step_idx: 2,
                 latest_step_idx: 500,
                 orphaned_running_step_count: 1,
+                outcome: AntigravityOrphanedTaskOutcome::Completed,
             })
         );
     }
@@ -890,17 +1547,21 @@ mod tests {
         buf.extend_from_slice(payload);
     }
 
-    fn encode_step_metadata(
+    fn encode_step_metadata_with_tool_name(
         tool_call_id: Option<&str>,
+        tool_name: Option<&str>,
         arguments_json: Option<&str>,
         tool_summary: Option<&str>,
         tool_action: Option<&str>,
     ) -> Vec<u8> {
         let mut buf = Vec::new();
-        if tool_call_id.is_some() || arguments_json.is_some() {
+        if tool_call_id.is_some() || tool_name.is_some() || arguments_json.is_some() {
             let mut tc = Vec::new();
             if let Some(id) = tool_call_id {
                 encode_proto_bytes_field(&mut tc, 1, id.as_bytes());
+            }
+            if let Some(name) = tool_name {
+                encode_proto_bytes_field(&mut tc, 2, name.as_bytes());
             }
             if let Some(args) = arguments_json {
                 encode_proto_bytes_field(&mut tc, 3, args.as_bytes());
@@ -914,6 +1575,400 @@ mod tests {
             encode_proto_bytes_field(&mut buf, 31, action.as_bytes());
         }
         buf
+    }
+
+    fn encode_step_metadata(
+        tool_call_id: Option<&str>,
+        arguments_json: Option<&str>,
+        tool_summary: Option<&str>,
+        tool_action: Option<&str>,
+    ) -> Vec<u8> {
+        encode_step_metadata_with_tool_name(
+            tool_call_id,
+            None,
+            arguments_json,
+            tool_summary,
+            tool_action,
+        )
+    }
+
+    fn encode_task_details(
+        task_id: Option<&str>,
+        command: Option<&str>,
+        summary: Option<&str>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(id) = task_id {
+            encode_proto_bytes_field(&mut buf, 1, id.as_bytes());
+        }
+        if let Some(cmd) = command {
+            encode_proto_bytes_field(&mut buf, 4, cmd.as_bytes());
+        }
+        if let Some(desc) = summary {
+            encode_proto_bytes_field(&mut buf, 7, desc.as_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn decodes_task_details_and_formats_prompt_notice() {
+        let blob = encode_task_details(
+            Some("sess-1/task-257"),
+            Some("cargo test -p vibex-desktop-runtime"),
+            Some("Run desktop runtime test suite"),
+        );
+        let decoded = decode_task_details(&blob);
+        assert_eq!(decoded.task_id.as_deref(), Some("sess-1/task-257"));
+        assert_eq!(
+            decoded.command.as_deref(),
+            Some("cargo test -p vibex-desktop-runtime")
+        );
+        assert_eq!(
+            decoded.description().as_deref(),
+            Some("Run desktop runtime test suite")
+        );
+
+        let notice = format_antigravity_orphaned_tasks_prompt_notice(&[AntigravityOrphanedTask {
+            step_idx: 257,
+            task_id: "sess-1/task-257".to_string(),
+            description: decoded.description(),
+        }]);
+        assert!(notice.contains("sess-1/task-257"));
+        assert!(notice.contains("Run desktop runtime test suite"));
+        assert!(notice.contains("NEVER send a completion notification"));
+    }
+
+    #[test]
+    fn prepare_turn_guard_filters_killed_and_unrelated_ancient_orphans() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "02328f5d-dc19-400f-8bdc-89e6f132f84e";
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0,
+                 status INTEGER NOT NULL DEFAULT 0,
+                 metadata BLOB,
+                 task_details BLOB
+             );",
+        )
+        .unwrap();
+
+        let ancient_td = encode_task_details(
+            Some(&format!("{session_id}/task-10")),
+            Some("cargo check"),
+            Some("Ancient unreferenced check"),
+        );
+        let killed_td = encode_task_details(
+            Some(&format!("{session_id}/task-20")),
+            Some("cargo build"),
+            Some("Killed orphan build"),
+        );
+        let recent_td = encode_task_details(
+            Some(&format!("{session_id}/task-257")),
+            Some("cargo test -p vibex-desktop-runtime"),
+            Some("Running desktop runtime tests"),
+        );
+        let kill_meta = encode_step_metadata_with_tool_name(
+            Some("call_kill"),
+            Some("manage_task"),
+            Some(&format!(
+                r#"{{"Action":"kill","TaskId":"{session_id}/task-20"}}"#
+            )),
+            None,
+            None,
+        );
+
+        // Turn 1: ancient orphan (10) and killed orphan (20).
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, task_details) VALUES (5, 14, 3, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, task_details) VALUES (10, 21, 2, ?1)",
+            rusqlite::params![ancient_td],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, task_details) VALUES (20, 21, 2, ?1)",
+            rusqlite::params![killed_td],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (21, 132, 3, ?1)",
+            rusqlite::params![kill_meta],
+        )
+        .unwrap();
+        // Turn 2: recent orphan (257) started in the immediately preceding turn.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (250, 14, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, task_details) VALUES (257, 21, 2, ?1)",
+            rusqlite::params![recent_td],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (260, 15, 3)",
+            [],
+        )
+        .unwrap();
+
+        let (baseline, prompt_orphans) =
+            prepare_antigravity_turn_guard(dir.path(), session_id, None);
+        assert_eq!(baseline, baseline_at(260));
+        assert_eq!(
+            prompt_orphans,
+            vec![AntigravityOrphanedTask {
+                step_idx: 257,
+                task_id: format!("{session_id}/task-257"),
+                description: Some("Running desktop runtime tests".to_string()),
+            }]
+        );
+
+        // If a later turn (after USER_INPUT 264) queries task-257 via
+        // manage_task(status) and yields, the next turn still surfaces task-257
+        // as relevant (while still excluding ancient 10 and killed 20).
+        let status_meta = encode_step_metadata_with_tool_name(
+            Some("call_status"),
+            Some("manage_task"),
+            Some(&format!(
+                r#"{{"Action":"status","TaskId":"{session_id}/task-257"}}"#
+            )),
+            None,
+            None,
+        );
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (264, 14, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (265, 132, 3, ?1)",
+            rusqlite::params![status_meta],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (266, 15, 3)",
+            [],
+        )
+        .unwrap();
+
+        let (_baseline2, prompt_orphans2) =
+            prepare_antigravity_turn_guard(dir.path(), session_id, None);
+        assert_eq!(
+            prompt_orphans2,
+            vec![AntigravityOrphanedTask {
+                step_idx: 257,
+                task_id: format!("{session_id}/task-257"),
+                description: Some("Running desktop runtime tests".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn classifies_waiting_on_orphaned_task_via_sqlite_metadata_and_double_quoted_transcript() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "02328f5d-dc19-400f-8bdc-89e6f132f84e";
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0,
+                 status INTEGER NOT NULL DEFAULT 0,
+                 metadata BLOB,
+                 task_details BLOB
+             );",
+        )
+        .unwrap();
+
+        let orphan_td = encode_task_details(
+            Some(&format!("{session_id}/task-257")),
+            Some("cargo test -p vibex-desktop-runtime"),
+            Some("Run desktop runtime tests"),
+        );
+        let status_meta = encode_step_metadata_with_tool_name(
+            Some("call_status"),
+            Some("manage_task"),
+            Some(&format!(
+                r#"{{"Action":"status","TaskId":"{session_id}/task-257"}}"#
+            )),
+            None,
+            None,
+        );
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, task_details) VALUES (257, 21, 2, ?1)",
+            rusqlite::params![orphan_td],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (263, 15, 3)",
+            [],
+        )
+        .unwrap();
+        // Current turn: USER_INPUT (264), manage_task(status, 257) (265), PLANNER_RESPONSE (266)
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (264, 14, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (265, 132, 3, ?1)",
+            rusqlite::params![status_meta],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (266, 15, 3)",
+            [],
+        )
+        .unwrap();
+
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+        std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript_path,
+            format!(
+                "{{\"step_index\":264,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{{\"name\":\"manage_task\",\"args\":{{\"Action\":\"\\\"status\\\"\",\"TaskId\":\"\\\"{session_id}/task-257\\\"\"}}}}]}}\n\
+                 {{\"step_index\":266,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Waiting for it to complete before committing.\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        // Case 1: SQLite metadata + transcript both confirm manage_task(status, 257).
+        let settlement =
+            detect_antigravity_orphaned_task_completion(dir.path(), session_id, baseline_at(263))
+                .expect("should detect waiting on orphaned task");
+        assert_eq!(
+            settlement.outcome,
+            AntigravityOrphanedTaskOutcome::WaitingOnOrphanedTasks(vec![AntigravityOrphanedTask {
+                step_idx: 257,
+                task_id: format!("{session_id}/task-257"),
+                description: Some("Run desktop runtime tests".to_string()),
+            }])
+        );
+
+        // Case 2: Transcript-only detection (minimal steps schema without metadata)
+        // must still decode Antigravity's double-quoted JSON args.
+        conn.execute("UPDATE steps SET metadata = NULL WHERE idx = 265", [])
+            .unwrap();
+        let settlement_transcript_only =
+            detect_antigravity_orphaned_task_completion(dir.path(), session_id, baseline_at(263))
+                .expect("transcript double-quoted args should still detect orphan wait");
+        assert_eq!(
+            settlement_transcript_only.outcome,
+            AntigravityOrphanedTaskOutcome::WaitingOnOrphanedTasks(vec![AntigravityOrphanedTask {
+                step_idx: 257,
+                task_id: format!("{session_id}/task-257"),
+                description: Some("Run desktop runtime tests".to_string()),
+            }])
+        );
+
+        // Case 3: If the agent subsequently kills the orphaned task, the turn
+        // is classified as Completed.
+        let kill_meta = encode_step_metadata_with_tool_name(
+            Some("call_kill"),
+            Some("manage_task"),
+            Some(&format!(
+                r#"{{"Action":"kill","TaskId":"{session_id}/task-257"}}"#
+            )),
+            None,
+            None,
+        );
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (267, 132, 3, ?1)",
+            rusqlite::params![kill_meta],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (268, 15, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":268,"type":"PLANNER_RESPONSE","status":"DONE","content":"Killed stale task and finished."}}"#
+            )
+            .unwrap();
+        }
+        let settled_after_kill =
+            detect_antigravity_orphaned_task_completion(dir.path(), session_id, baseline_at(263))
+                .expect("should settle as completed after killing orphan");
+        assert_eq!(
+            settled_after_kill.outcome,
+            AntigravityOrphanedTaskOutcome::Completed
+        );
+    }
+
+    #[test]
+    fn classifies_manage_task_list_wait_vs_recovered_run_command() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "ff890a23-adb1-446c-afc1-6d1e5c66609e";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (50, 21, ANTIGRAVITY_STEP_STATUS_RUNNING),
+                (51, 15, ANTIGRAVITY_STEP_STATUS_DONE),
+                (52, 14, ANTIGRAVITY_STEP_STATUS_DONE),
+                (53, 132, ANTIGRAVITY_STEP_STATUS_DONE),
+                (54, 15, ANTIGRAVITY_STEP_STATUS_DONE),
+            ],
+            &[
+                r#"{"step_index":52,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"manage_task","args":{"Action":"\"list\""}}]}"#,
+                r#"{"step_index":54,"type":"PLANNER_RESPONSE","status":"DONE","content":"Background build is still running."}"#,
+            ],
+        );
+
+        let waiting =
+            detect_antigravity_orphaned_task_completion(dir.path(), session_id, baseline_at(51))
+                .expect("manage_task(list) followed by idle reply must be flagged as waiting");
+        assert_eq!(
+            waiting.outcome,
+            AntigravityOrphanedTaskOutcome::WaitingOnOrphanedTasks(vec![AntigravityOrphanedTask {
+                step_idx: 50,
+                task_id: format!("{session_id}/task-50"),
+                description: None,
+            }])
+        );
+
+        // If the agent instead ignored the dead orphan after listing and ran a
+        // new command to finish the work, classify the turn as Completed.
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (55, 21, 3), (56, 15, 3)",
+            [],
+        )
+        .unwrap();
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(
+            file,
+            r#"{{"step_index":56,"type":"PLANNER_RESPONSE","status":"DONE","content":"Re-ran tests and committed."}}"#
+        )
+        .unwrap();
+
+        let completed =
+            detect_antigravity_orphaned_task_completion(dir.path(), session_id, baseline_at(51))
+                .expect("turn that ran a new command after manage_task(list) should complete");
+        assert_eq!(completed.outcome, AntigravityOrphanedTaskOutcome::Completed);
     }
 
     #[test]
