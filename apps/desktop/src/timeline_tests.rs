@@ -182,8 +182,9 @@ fn clearing_the_session_composer_returns_it_from_full_to_slim(cx: &mut TestAppCo
     let slim_height =
         composer_surface_height_for_test(&workbench, "session_composer_full_to_slim", cx);
     assert!(
-        slim_height <= COMPOSER_SLIM_SURFACE_HEIGHT + 1.0
-            && slim_height >= COMPOSER_SLIM_SURFACE_HEIGHT - COMPOSER_SURFACE_HAIRLINE - 1.0,
+        (COMPOSER_SLIM_SURFACE_HEIGHT - COMPOSER_SURFACE_HAIRLINE - 1.0
+            ..=COMPOSER_SLIM_SURFACE_HEIGHT + 1.0)
+            .contains(&slim_height),
         "an empty session composer should start slim, got {slim_height}"
     );
 

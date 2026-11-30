@@ -136,6 +136,7 @@ pub const COMPONENT_TOKENS: &[&str] = &[
     "list_active_border",
     "list_even",
     "list_head",
+    "list_highlight_foreground",
     "magenta",
     "magenta_light",
     "progress_bar",
@@ -339,6 +340,7 @@ pub fn apply_component_palette(theme: &mut Theme, definition: &GpuiThemeDefiniti
         list_active_border = ring;
         list_even = muted;
         list_head = muted;
+        list_highlight_foreground = info;
         table = card;
         table_active = accent;
         table_active_border = ring;

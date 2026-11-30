@@ -811,9 +811,13 @@ impl DirectPublicationProbe for WebPkiDirectPublicationProbe {
 fn webpki_probe_client(no_proxy: bool) -> Option<reqwest::Client> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    let tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .ok()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
         .timeout(DIRECT_PROBE_TIMEOUT)

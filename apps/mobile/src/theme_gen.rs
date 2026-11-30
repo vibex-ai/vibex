@@ -18,6 +18,8 @@
 //! cargo run -p vibex-mobile --bin gen-theme
 //! ```
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 
 /// The token source, relative to this crate's manifest directory.
@@ -64,17 +66,18 @@ pub fn generate(tokens_json: &str) -> Result<String, String> {
         .get(dark_id)
         .ok_or_else(|| format!("token source: theme `{dark_id}` is missing"))?;
 
+    // Keep key order sorted so output stays identical whether `serde_json`
+    // uses `BTreeMap` or workspace feature unification enables `preserve_order`.
     let mut css_vars = Map::new();
-    css_vars.insert("theme".to_owned(), json!({ "radius": RADIUS }));
-    css_vars.insert("light".to_owned(), Value::Object(colors(light)?));
     css_vars.insert("dark".to_owned(), Value::Object(colors(dark)?));
+    css_vars.insert("light".to_owned(), Value::Object(colors(light)?));
+    css_vars.insert("theme".to_owned(), json!({ "radius": RADIUS }));
 
-    let theme = json!({
-        "name": NAME,
-        "cssVars": Value::Object(css_vars),
-    });
-    let mut output =
-        serde_json::to_string_pretty(&theme).map_err(|error| format!("theme file: {error}"))?;
+    let mut theme = Map::new();
+    theme.insert("cssVars".to_owned(), Value::Object(css_vars));
+    theme.insert("name".to_owned(), Value::String(NAME.to_owned()));
+    let mut output = serde_json::to_string_pretty(&Value::Object(theme))
+        .map_err(|error| format!("theme file: {error}"))?;
     output.push('\n');
     Ok(output)
 }
@@ -86,14 +89,14 @@ fn colors(theme: &Value) -> Result<Map<String, Value>, String> {
         .get("semanticColors")
         .and_then(Value::as_object)
         .ok_or_else(|| format!("theme `{theme_name}`: no `semanticColors`"))?;
-    let mut vars = Map::new();
+    let mut sorted = BTreeMap::new();
     for (name, value) in colors {
         let value = value
             .as_str()
             .ok_or_else(|| format!("theme `{theme_name}`: `{name}` is not a string"))?;
-        vars.insert(name.clone(), Value::String(css_color(value)));
+        sorted.insert(name.clone(), Value::String(css_color(value)));
     }
-    Ok(vars)
+    Ok(sorted.into_iter().collect())
 }
 
 /// A token's stored oklch components as a CSS color.

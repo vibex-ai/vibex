@@ -16792,8 +16792,8 @@ impl VibexWorkbench {
                                 attachments,
                                 mentions,
                             } => {
-                                let accepted =
-                                    VibexSessionId::parse(session_id).ok().is_some_and(|session_id| {
+                                let accepted = VibexSessionId::parse(session_id).ok().is_some_and(
+                                    |session_id| {
                                         if self.enqueue_queued_send(
                                             &session_id,
                                             text,
@@ -16816,7 +16816,8 @@ impl VibexWorkbench {
                                         } else {
                                             false
                                         }
-                                    });
+                                    },
+                                );
                                 if !accepted {
                                     request.respond(Err(vibex_core::VibexError::conflict(
                                         "composer_queue_runtime_unavailable",
@@ -57531,7 +57532,7 @@ impl VibexWorkbench {
                     "克隆到其他实例…",
                     "複製到其他執行個體…",
                 ))
-                .icon(sidebar_icon("icons/vibex/copy.svg"))
+                .icon(Icon::new(IconName::Copy))
                 .disabled(deletion_pending || archive_pending)
                 .on_click(move |_, window, cx| {
                     let _ = clone_entity.update(cx, |this, cx| {
@@ -84305,11 +84306,10 @@ impl VibexWorkbench {
                             let loading = hover_agent_id
                                 .as_deref()
                                 .is_some_and(|id| state.agent_quota_loading.contains(id));
-                            let context_map =
-                                Some(crate::context_map::build_session_context_map(
-                                    &state.timeline.items,
-                                    hover_token_usage.as_ref(),
-                                ));
+                            let context_map = Some(crate::context_map::build_session_context_map(
+                                &state.timeline.items,
+                                hover_token_usage.as_ref(),
+                            ));
                             (state.composer_usage_hover_tab, quota, loading, context_map)
                         })
                         .unwrap_or((ComposerUsageHoverTab::Session, None, false, None));

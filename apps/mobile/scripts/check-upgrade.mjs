@@ -25,8 +25,10 @@
 //
 // Run directly or through `pnpm check:mobile-native`.
 
+import console from "node:console";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -46,7 +48,8 @@ const RELEASED_EXTENSION_ID = "ai.vibex.mobile.share";
 /** Version names this app already shipped and the versionCode of each. */
 const RELEASED_VERSION_CODES = new Map([
   ["0.1.0-rc.10", 100510],
-  ["0.1.9", 109999]
+  ["0.1.9", 109999],
+  ["0.1.10", 110999]
 ]);
 
 /** The legacy files the upgrade has to keep reading. */

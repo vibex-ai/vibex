@@ -1854,16 +1854,18 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("vibex.db");
         let dispatcher = RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled());
-        let mut config = RemoteGatewayConfig::default();
-        config.pairing_routes = RemoteGatewayPairingRoutes {
-            direct_candidates: Vec::new(),
-            relay_candidate: Some(RemotePairingCandidate {
-                transport: RemotePairingTransport::SelfHostedRelay,
-                url: "https://relay.example".to_string(),
-                relay_room_id: Some(RelayRoomId::new()),
-                relay_pc_peer_id: Some(RelayPeerId::new()),
-                relay_pc_public_key: Some("pc-relay-public-key".to_string()),
-            }),
+        let config = RemoteGatewayConfig {
+            pairing_routes: RemoteGatewayPairingRoutes {
+                direct_candidates: Vec::new(),
+                relay_candidate: Some(RemotePairingCandidate {
+                    transport: RemotePairingTransport::SelfHostedRelay,
+                    url: "https://relay.example".to_string(),
+                    relay_room_id: Some(RelayRoomId::new()),
+                    relay_pc_peer_id: Some(RelayPeerId::new()),
+                    relay_pc_public_key: Some("pc-relay-public-key".to_string()),
+                }),
+            },
+            ..Default::default()
         };
         let gateway = RemoteGateway::new(
             config,

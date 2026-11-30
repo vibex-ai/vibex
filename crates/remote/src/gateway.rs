@@ -1001,6 +1001,7 @@ impl RemoteGateway {
         config.allowed_hosts = vec![REMOTE_LOCAL_LAN_TLS_HOSTNAME.to_string()];
         config.allowed_origins = vec![route_origin];
         let router = self.router_with_config(config)?;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tls_config = RustlsConfig::from_der(
             vec![tls_identity.certificate_der],
             tls_identity.private_key_der,
@@ -2131,6 +2132,7 @@ impl RemoteGateway {
         // terminated by the operator's own proxy in front of it.
         let tls_config = match tls_policy {
             RemoteGatewayTlsPolicy::ServerCertificate => {
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
                 let identity = tls_identity.ok_or_else(|| {
                     VibexError::validation(
                         "remote_gateway_tls_identity_missing",
@@ -2152,6 +2154,7 @@ impl RemoteGateway {
                 )
             }
             RemoteGatewayTlsPolicy::PinnedCertificate => {
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
                 let identity = self.identity()?;
                 let derived = derive_local_lan_tls_identity(&identity)?;
                 Some(

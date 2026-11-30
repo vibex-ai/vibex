@@ -19852,6 +19852,7 @@ mod tests {
                 "88:agent_session_transport",
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
+                "91:cloned_session_runtime_hints",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -20026,6 +20027,7 @@ mod tests {
                 "88:agent_session_transport",
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
+                "91:cloned_session_runtime_hints",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -20185,6 +20187,7 @@ mod tests {
                 "88:agent_session_transport",
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
+                "91:cloned_session_runtime_hints",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -20378,6 +20381,7 @@ mod tests {
                 "88:agent_session_transport",
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
+                "91:cloned_session_runtime_hints",
             ]
         );
         assert_eq!(
@@ -21840,6 +21844,7 @@ mod tests {
                 "88:agent_session_transport",
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
+                "91:cloned_session_runtime_hints",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)
@@ -24005,7 +24010,6 @@ mod tests {
     /// session onto the tail of a turn: the work and the conclusion are there
     /// but the question that produced them is above the cut.
     #[test]
-    #[test]
     fn a_live_turn_is_not_carried_whole_past_the_byte_budget() {
         let temp = temp_db_path("live-turn-budget");
         let mut conn = open_database(&temp).unwrap();
@@ -24216,6 +24220,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn a_turn_window_carries_the_question_however_many_rows_the_turn_has() {
         let temp = temp_db_path("turn-window-question");
         let mut conn = open_database(&temp).unwrap();
@@ -26802,25 +26807,66 @@ mod tests {
         cleanup_db(temp);
     }
 
-    /// A page never hands a turn over in pieces.
+    /// A backward page aligns to a turn boundary while respecting its byte budget.
     ///
-    /// A reader prepends a page above what it already holds, so a page that
-    /// opens inside a turn adds rows older than the ones on screen: the turn's
-    /// own header moves, and the turn reads as loading instead of read. The
-    /// budget is spent from the anchored end, which is what used to leave the
-    /// cut inside a turn.
+    /// When the byte budget can pay for the turn the page opens in, the page
+    /// finishes that turn whole; when a single turn exceeds the byte budget,
+    /// the page stays inside the budget instead of sending an undeliverable
+    /// frame, and a cold open drops an oversized older turn whole so the
+    /// newest turn still arrives on a clean turn boundary.
     #[test]
     fn a_backward_page_finishes_the_turn_it_opens_in() {
-        // Turn one is short, turn two is long enough to swallow the budget, and
-        // turn three is the newest.
+        // Turn one is short, turn two is long enough to exceed a 2 KiB byte
+        // budget, and turn three is the newest.
         let (conn, session_id, starts, temp) = turn_boundary_fixture(
             "timeline-page-inside-turn",
             &[(4, true), (200, true), (2, true)],
         );
 
-        // The reader sits at the end of the long turn, and the budget runs out
-        // inside it.
+        // When the byte budget can pay for turn two, reading below turn three
+        // opens cleanly at turn two's own first row.
         let page = TimelineRepository::fetch_window(
+            &conn,
+            &session_id,
+            None,
+            Some(starts[2]),
+            500,
+            Some(1),
+            Some(256 * 1024),
+            TimelinePayloadDepth::Detail,
+        )
+        .unwrap();
+        assert_eq!(
+            page.start_sequence,
+            Some(starts[1]),
+            "the page must open at the turn's own first row when it fits the budget"
+        );
+        assert!(page.starts_at_turn_start);
+        assert!(page.has_older, "turn one is still below the page");
+        assert!(
+            page.items.iter().all(|item| item.sequence >= starts[1]),
+            "no row of an older turn may be pulled in"
+        );
+
+        // The next read opens on that turn's boundary and takes turn one whole.
+        let older = TimelineRepository::fetch_window(
+            &conn,
+            &session_id,
+            None,
+            page.start_sequence,
+            500,
+            Some(8),
+            Some(256 * 1024),
+            TimelinePayloadDepth::Detail,
+        )
+        .unwrap();
+        assert_eq!(older.start_sequence, Some(starts[0]));
+        assert!(!older.has_older);
+
+        // When the reader is anchored inside a turn that exceeds the byte
+        // budget, the page falls back to the byte budget rather than exceeding
+        // it to finish the turn.
+        let capped = TimelineRepository::fetch_window(
             &conn,
             &session_id,
             None,
@@ -26831,35 +26877,25 @@ mod tests {
             TimelinePayloadDepth::Detail,
         )
         .unwrap();
-        assert_eq!(
-            page.start_sequence,
-            Some(starts[1]),
-            "the page must open at the turn's own first row"
-        );
-        assert!(page.starts_at_turn_start);
-        assert!(page.has_older, "turn one is still below the page");
+        let capped_bytes = capped
+            .items
+            .iter()
+            .map(page_payload_cost)
+            .fold(0_usize, usize::saturating_add);
         assert!(
-            page.items.iter().all(|item| item.sequence >= starts[1]),
+            capped_bytes <= 2_048,
+            "an oversized turn must stay within the requested byte budget, got {capped_bytes}"
+        );
+        assert!(capped.start_sequence > Some(starts[1]));
+        assert!(!capped.starts_at_turn_start);
+        assert!(capped.has_older);
+        assert!(
+            capped.items.iter().all(|item| item.sequence >= starts[1]),
             "no row of an older turn may be pulled in"
         );
 
-        // The next read opens on that turn's boundary and takes it whole.
-        let older = TimelineRepository::fetch_window(
-            &conn,
-            &session_id,
-            None,
-            page.start_sequence,
-            500,
-            Some(8),
-            Some(2_048),
-            TimelinePayloadDepth::Detail,
-        )
-        .unwrap();
-        assert_eq!(older.start_sequence, Some(starts[0]));
-        assert!(!older.has_older);
-
-        // A cold open ends on the same boundary: the newest turn arrives whole
-        // instead of in the piece its budget could pay for.
+        // A cold open with the same 2 KiB budget delivers the newest turn whole
+        // and leaves the oversized older turn out on its turn boundary.
         let window = TimelineRepository::fetch_window(
             &conn,
             &session_id,
@@ -26871,7 +26907,7 @@ mod tests {
             TimelinePayloadDepth::Detail,
         )
         .unwrap();
-        assert_eq!(window.start_sequence, Some(starts[1]));
+        assert_eq!(window.start_sequence, Some(starts[2]));
         assert!(window.starts_at_turn_start);
         assert!(window.has_older);
 
@@ -26892,7 +26928,9 @@ mod tests {
             "timeline-page-older-turn",
             &[(2, true), (200, true), (2, true), (2, true)],
         );
-        let page = TimelineRepository::fetch_window(
+        // With a 2 KiB budget that cannot pay for turn two, turn two is left
+        // out whole and the page ends cleanly on turn three's boundary.
+        let dropped = TimelineRepository::fetch_window(
             &conn,
             &session_id,
             None,
@@ -26900,6 +26938,22 @@ mod tests {
             500,
             Some(8),
             Some(2_048),
+            TimelinePayloadDepth::Detail,
+        )
+        .unwrap();
+        assert_eq!(dropped.start_sequence, Some(starts[2]));
+        assert!(dropped.starts_at_turn_start);
+        assert!(dropped.has_older);
+
+        // With room to pay for two turns, turn two is finished whole instead.
+        let page = TimelineRepository::fetch_window(
+            &conn,
+            &session_id,
+            None,
+            Some(starts[3]),
+            500,
+            Some(2),
+            Some(256 * 1024),
             TimelinePayloadDepth::Detail,
         )
         .unwrap();

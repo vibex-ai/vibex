@@ -2789,15 +2789,15 @@ fn validate_ref_arg(value: &str) -> VibexResult<()> {
 }
 
 fn run_git_owned(root: &Path, args: &[String]) -> VibexResult<String> {
-    let output = git_command()
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map_err(|err| {
-            VibexError::process("git_spawn_failed", "failed to spawn git")
-                .with_diagnostic("error", err.to_string())
-        })?;
+    let mut command = git_command();
+    command.arg("-C").arg(root).args(args);
+    if args.iter().any(|arg| arg == "core.editor=true") {
+        command.env("GIT_EDITOR", "true");
+    }
+    let output = command.output().map_err(|err| {
+        VibexError::process("git_spawn_failed", "failed to spawn git")
+            .with_diagnostic("error", err.to_string())
+    })?;
 
     if !output.status.success() {
         return Err(

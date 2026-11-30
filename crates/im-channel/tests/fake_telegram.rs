@@ -39,6 +39,10 @@ use vibex_im_channel::{ImAgentPort, ImChannelService, ImChannelServiceConfig};
 /// channel is blocked on it — the condition a lagged subscription reports.
 const SLOW_SEND: Duration = Duration::from_millis(400);
 
+/// `configure_provider_secret_store` is process-global, so integration tests
+/// that point it at different temp directories must not run concurrently.
+static SECRET_STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct FakeTelegram {
     updates: Mutex<VecDeque<Value>>,
     sent: Mutex<Vec<Value>>,
@@ -646,6 +650,7 @@ fn seed_session(conn: &rusqlite::Connection, agent: &MockAgent) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn telegram_pairing_commands_and_approval_round_trip() {
+    let _secret_store_guard = SECRET_STORE_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("temp dir");
     let home = dir.path().to_path_buf();
     let db_path = home.join("vibex.db");
@@ -1403,6 +1408,7 @@ async fn lag_the_subscription(fake: &Arc<FakeTelegram>, agent: &Arc<MockAgent>, 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lagged_subscription_tells_the_chat_once_and_keeps_its_card() {
+    let _secret_store_guard = SECRET_STORE_LOCK.lock().await;
     let dir = tempfile::tempdir().expect("temp dir");
     let home = dir.path().to_path_buf();
     let db_path = home.join("vibex.db");

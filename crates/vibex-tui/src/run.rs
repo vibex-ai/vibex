@@ -7381,7 +7381,8 @@ mod tests {
         let drawer = (0..buffer.area.height)
             .find(|row| row_text(*row).contains("compact"))
             .expect("the drawer is not on screen");
-        for column in [0, buffer.area.width / 2, buffer.area.width - 1] {
+        let hpad = crate::layout::OUTER_HPAD.min(buffer.area.width / 4);
+        for column in [hpad, buffer.area.width / 2, buffer.area.width - hpad - 1] {
             assert_eq!(
                 buffer.cell((column, drawer)).map(|cell| cell.style().bg),
                 Some(Some(surface)),

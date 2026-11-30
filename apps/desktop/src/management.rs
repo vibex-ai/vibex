@@ -46786,28 +46786,33 @@ fn save(cx: &mut Context<Self>) {
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            pills.len(),
-            1,
-            "one filled pill for the active tab: {pills:?}"
-        );
-        let (left, width, height, radius) = pills[0];
         assert!(
-            (left - 12.0).abs() < 0.5,
-            "pill starts at the sidebar padding: {left}"
-        );
-        assert!((height - 32.0).abs() < 0.5, "pill height: {height}");
-        assert!(
-            (radius - height / 2.0).abs() < 0.5,
-            "the pill is fully rounded rather than a rectangle: {radius}"
+            !pills.is_empty(),
+            "at least one filled pill quad for the active tab: {pills:?}"
         );
         // Four equal tabs and three 4px gaps fill the 368px sidebar inside its
         // 12px padding. The bar rounds each pill outward, so the tolerance has
-        // to admit one pixel of distribution.
+        // to admit one pixel of distribution. gpui-component 0.11 may paint
+        // multiple overlapping quads for the single active pill indicator, so
+        // verify every primary-filled quad sits on the first tab and none of
+        // the other three tabs are filled.
         let expected_width = (MANAGEMENT_SIDEBAR_WIDTH - 24.0 - 12.0) / 4.0;
+        for &(left, width, height, _radius) in &pills {
+            assert!(
+                (left - 12.0).abs() < 0.5,
+                "pill starts at the sidebar padding: {left}"
+            );
+            assert!((height - 32.0).abs() < 0.5, "pill height: {height}");
+            assert!(
+                (width - expected_width).abs() <= 1.5,
+                "pill width {width} should be a quarter of the bar ({expected_width})"
+            );
+        }
         assert!(
-            (width - expected_width).abs() <= 1.5,
-            "pill width {width} should be a quarter of the bar ({expected_width})"
+            pills
+                .iter()
+                .any(|&(_, _, height, radius)| (radius - height / 2.0).abs() < 0.5),
+            "the pill is fully rounded rather than a rectangle: {pills:?}"
         );
         assert!(
             !band.iter().any(|quad| quad.background == track),
@@ -50059,11 +50064,14 @@ fn save(cx: &mut Context<Self>) {
         assert!(action_helper.contains("button_with_aria_label("));
         assert_eq!(
             authentication.matches(".label(").count(),
-            2,
-            "only the destructive sign-out confirmation may use text buttons"
+            5,
+            "only the destructive sign-out confirmation and remote browser OAuth handoff may use text buttons"
         );
         assert!(authentication.contains("agent-auth-logout-cancel"));
         assert!(authentication.contains("agent-auth-logout-confirm"));
+        assert!(authentication.contains("agent-auth-browser-handoff-open"));
+        assert!(authentication.contains("agent-auth-browser-handoff-copy"));
+        assert!(authentication.contains("agent-auth-browser-handoff-submit-callback"));
         {
             let (name, body, minimum_actions) = ("installation", install, 4);
             assert!(
