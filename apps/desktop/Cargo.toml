@@ -104,6 +104,10 @@ vibex-terminal = { path = "../../crates/terminal" }
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.19" }
 libc.workspace = true
+# Same version gpui-fast already resolves; needed so the Linux `PlatformWindow`
+# wrapper in `platform::bounded_text` can forward `HasWindowHandle` and
+# `HasDisplayHandle` without adding a new crate to the graph.
+raw-window-handle = "0.6"
 # GTK 3 is still read for the desktop's caption layout and initialized so the
 # AppIndicator-era trays keep working; the crate line is 0.19 so it pulls a
 # glib without the `VariantStrIter` unsoundness (RUSTSEC-2024-0429).
