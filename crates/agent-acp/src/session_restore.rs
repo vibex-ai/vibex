@@ -254,7 +254,30 @@ fn is_explicit_auth_code(code: &str) -> bool {
     )
 }
 
+fn is_local_filesystem_permission_error(text: &str) -> bool {
+    let has_fs_context = [
+        "mkdir ",
+        "failed to create workspace folder",
+        "failed to create directory",
+        "failed to open file",
+        "cannot create directory",
+        "eacces",
+        "os error 13",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    has_fs_context
+        && (text.contains("permission denied")
+            || text.contains("permission_denied")
+            || text.contains("access denied")
+            || text.contains("eacces")
+            || text.contains("os error 13"))
+}
+
 fn is_auth_required_text(text: &str) -> bool {
+    if is_local_filesystem_permission_error(text) {
+        return false;
+    }
     [
         "auth_required",
         "authentication_required",
@@ -699,5 +722,16 @@ mod tests {
             AgentSessionRestoreOutcome::AuthenticationRequired
         );
         assert!(!is_retryable_restore_transient_error(&real_auth));
+
+        let local_mkdir_denied =
+            VibexError::provider("acp_rpc_error", "ACP agent returned a JSON-RPC error")
+                .with_diagnostic(
+                    "rpcMessage",
+                    "Internal error: Failed to create agent: failed to create workspace folder \"file:///home/source/repo\": mkdir /home/source: permission denied",
+                );
+        assert_eq!(
+            classify_restore_error(&local_mkdir_denied),
+            AgentSessionRestoreOutcome::FatalFailure
+        );
     }
 }

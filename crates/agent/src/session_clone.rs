@@ -2177,6 +2177,63 @@ fn import_antigravity_conversation_into_home(
                     })?;
             }
         }
+
+        if table_exists(&conn, "trajectory_metadata_blob")
+            && table_has_column(&conn, "trajectory_metadata_blob", "id")
+            && table_has_column(&conn, "trajectory_metadata_blob", "data")
+        {
+            let target_workspace_uri = antigravity_workspace_file_uri(target_workspace_root);
+            let rows: Vec<(String, Vec<u8>)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, data FROM trajectory_metadata_blob WHERE data IS NOT NULL")
+                    .map_err(|error| {
+                        VibexError::storage(
+                            "session_clone_antigravity_blob_read_failed",
+                            "Failed to read trajectory metadata blob for cloned Antigravity conversation",
+                        )
+                        .with_diagnostic("error", error.to_string())
+                    })?;
+                let iter = stmt
+                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+                    .map_err(|error| {
+                        VibexError::storage(
+                            "session_clone_antigravity_blob_read_failed",
+                            "Failed to read trajectory metadata blob for cloned Antigravity conversation",
+                        )
+                        .with_diagnostic("error", error.to_string())
+                    })?;
+                let mut collected = Vec::new();
+                for row in iter {
+                    collected.push(row.map_err(|error| {
+                        VibexError::storage(
+                            "session_clone_antigravity_blob_read_failed",
+                            "Failed to decode trajectory metadata blob row",
+                        )
+                        .with_diagnostic("error", error.to_string())
+                    })?);
+                }
+                collected
+            };
+            for (row_id, blob) in rows {
+                if let Some(rewritten) = rewrite_antigravity_trajectory_metadata_blob(
+                    &blob,
+                    &new_session_id,
+                    &target_workspace_uri,
+                ) {
+                    conn.execute(
+                        "UPDATE trajectory_metadata_blob SET data = ?1 WHERE id = ?2",
+                        params![rewritten, row_id],
+                    )
+                    .map_err(|error| {
+                        VibexError::storage(
+                            "session_clone_antigravity_blob_rewrite_failed",
+                            "Failed to rewrite trajectory metadata blob for cloned Antigravity conversation",
+                        )
+                        .with_diagnostic("error", error.to_string())
+                    })?;
+                }
+            }
+        }
     }
 
     let target_db_path = conversations_dir.join(format!("{new_session_id}.db"));
@@ -2194,6 +2251,181 @@ fn import_antigravity_conversation_into_home(
     write_private_file_atomic(&target_meta_path, sanitized_meta.as_bytes())?;
 
     Ok(new_session_id)
+}
+
+fn antigravity_workspace_file_uri(workspace_root: &str) -> String {
+    let trimmed = workspace_root.trim();
+    if trimmed.starts_with("file://") {
+        return trimmed.to_string();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let stripped = if normalized.len() > 1 {
+        normalized.trim_end_matches('/')
+    } else {
+        normalized.as_str()
+    };
+    let with_leading_slash = if stripped.starts_with('/') {
+        stripped.to_string()
+    } else {
+        format!("/{stripped}")
+    };
+    let mut uri = String::with_capacity("file://".len() + with_leading_slash.len() + 16);
+    uri.push_str("file://");
+    for &byte in with_leading_slash.as_bytes() {
+        let safe = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'/' | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'~'
+                    | b':'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        if safe {
+            uri.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut uri, "%{byte:02X}");
+        }
+    }
+    uri
+}
+
+fn decode_protobuf_varint(bytes: &[u8], offset: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    while *offset < bytes.len() {
+        let byte = bytes[*offset];
+        *offset += 1;
+        value |= ((byte & 0x7f) as u64) << shift;
+        if (byte & 0x80) == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+fn encode_protobuf_varint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_protobuf_string_field(field_number: u64, value: &str, out: &mut Vec<u8>) {
+    encode_protobuf_varint((field_number << 3) | 2, out);
+    encode_protobuf_varint(value.len() as u64, out);
+    out.extend_from_slice(value.as_bytes());
+}
+
+/// Rewrites Antigravity's `trajectory_metadata_blob` protobuf message for a
+/// cloned conversation:
+/// - Field 6 (length-delimited string): conversation / cascade UUID -> `new_session_id`
+/// - Field 7 (repeated length-delimited string): workspace `file://` URIs -> single `target_workspace_uri`
+///
+/// All other fields are preserved byte-for-byte. Returns `None` if `blob` is
+/// not a valid protobuf wire-format stream.
+fn rewrite_antigravity_trajectory_metadata_blob(
+    blob: &[u8],
+    new_session_id: &str,
+    target_workspace_uri: &str,
+) -> Option<Vec<u8>> {
+    const FIELD_CASCADE_ID: u64 = 6;
+    const FIELD_WORKSPACE_URIS: u64 = 7;
+
+    let mut out = Vec::with_capacity(blob.len() + target_workspace_uri.len() + 64);
+    let mut offset = 0usize;
+    let mut wrote_cascade_id = false;
+    let mut wrote_workspace_uri = false;
+
+    while offset < blob.len() {
+        let field_start = offset;
+        let tag = decode_protobuf_varint(blob, &mut offset)?;
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x7;
+        if field_number == 0 {
+            return None;
+        }
+        match wire_type {
+            0 => {
+                let _ = decode_protobuf_varint(blob, &mut offset)?;
+                out.extend_from_slice(&blob[field_start..offset]);
+            }
+            1 => {
+                let end = offset.checked_add(8)?;
+                if end > blob.len() {
+                    return None;
+                }
+                offset = end;
+                out.extend_from_slice(&blob[field_start..offset]);
+            }
+            2 => {
+                let len = usize::try_from(decode_protobuf_varint(blob, &mut offset)?).ok()?;
+                let end = offset.checked_add(len)?;
+                if end > blob.len() {
+                    return None;
+                }
+                offset = end;
+                if field_number == FIELD_CASCADE_ID {
+                    if !wrote_cascade_id {
+                        encode_protobuf_string_field(FIELD_CASCADE_ID, new_session_id, &mut out);
+                        wrote_cascade_id = true;
+                    }
+                } else if field_number == FIELD_WORKSPACE_URIS {
+                    if !wrote_workspace_uri {
+                        encode_protobuf_string_field(
+                            FIELD_WORKSPACE_URIS,
+                            target_workspace_uri,
+                            &mut out,
+                        );
+                        wrote_workspace_uri = true;
+                    }
+                } else {
+                    out.extend_from_slice(&blob[field_start..offset]);
+                }
+            }
+            5 => {
+                let end = offset.checked_add(4)?;
+                if end > blob.len() {
+                    return None;
+                }
+                offset = end;
+                out.extend_from_slice(&blob[field_start..offset]);
+            }
+            _ => return None,
+        }
+    }
+
+    if !wrote_cascade_id {
+        encode_protobuf_string_field(FIELD_CASCADE_ID, new_session_id, &mut out);
+    }
+    if !wrote_workspace_uri {
+        encode_protobuf_string_field(FIELD_WORKSPACE_URIS, target_workspace_uri, &mut out);
+    }
+    Some(out)
 }
 
 fn sanitize_antigravity_sidecar_meta(
@@ -3036,11 +3268,29 @@ mod tests {
                     gen_idx INTEGER PRIMARY KEY,
                     payload TEXT NOT NULL
                 );
+                CREATE TABLE trajectory_metadata_blob (
+                    id TEXT PRIMARY KEY,
+                    data BLOB
+                );
                 INSERT INTO trajectory_meta (id, trajectory_id, cascade_id)
                 VALUES (1, 'bf0597b0-4537-48bf-9216-b73b0ffecc9a', 'bf0597b0-4537-48bf-9216-b73b0ffecc9a');
                 INSERT INTO steps (step_idx, step_json) VALUES (0, '{\"type\":\"USER_INPUT\",\"text\":\"readme\"}');
                 INSERT INTO steps (step_idx, step_json) VALUES (1, '{\"type\":\"PLANNER_RESPONSE\",\"text\":\"wal-step-body\"}');
                 ",
+            )
+            .unwrap();
+        let mut src_meta_blob = Vec::new();
+        encode_protobuf_string_field(6, source_native_id, &mut src_meta_blob);
+        encode_protobuf_string_field(
+            7,
+            &antigravity_workspace_file_uri(&src_ws.to_string_lossy()),
+            &mut src_meta_blob,
+        );
+        encode_protobuf_string_field(7, "file:///source/extra", &mut src_meta_blob);
+        live_writer
+            .execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                params![src_meta_blob],
             )
             .unwrap();
         let bloated_prompt_dump = "A".repeat(256 * 1024);
@@ -3252,6 +3502,23 @@ mod tests {
         assert_eq!(traj_id, new_native_id);
         assert_eq!(cascade_id, new_native_id);
 
+        let rewritten_blob: Vec<u8> = dst_conv_conn
+            .query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected_dst_uri =
+            antigravity_workspace_file_uri(&dst_ws.canonicalize().unwrap().to_string_lossy());
+        let mut expected_blob = Vec::new();
+        encode_protobuf_string_field(6, new_native_id, &mut expected_blob);
+        encode_protobuf_string_field(7, &expected_dst_uri, &mut expected_blob);
+        assert_eq!(
+            rewritten_blob, expected_blob,
+            "trajectory_metadata_blob must rewrite cascade_id and replace all workspace_uris with target workspace URI"
+        );
+
         let meta_val: Value =
             serde_json::from_str(&fs::read_to_string(&imported_meta).unwrap()).unwrap();
         assert_eq!(
@@ -3280,6 +3547,64 @@ mod tests {
         assert!(meta_val.get("allowed_tools_workspace").is_none());
         assert!(meta_val.get("allowed_tool_calls").is_none());
         assert!(meta_val.get("allowed_tools").is_none());
+    }
+
+    #[test]
+    fn antigravity_trajectory_metadata_blob_rewrites_ids_and_workspace_uris_preserving_other_fields()
+     {
+        assert_eq!(
+            antigravity_workspace_file_uri("/home/ubuntu/tmp/"),
+            "file:///home/ubuntu/tmp"
+        );
+        assert_eq!(
+            antigravity_workspace_file_uri("/home/ubuntu/my project/中文"),
+            "file:///home/ubuntu/my%20project/%E4%B8%AD%E6%96%87"
+        );
+        assert_eq!(
+            antigravity_workspace_file_uri(r"C:\Users\dev\repo"),
+            "file:///C:/Users/dev/repo"
+        );
+
+        // Build a blob with extra fields (field 4 string, field 5 string, field 6 old UUID,
+        // repeated field 7 source URIs, field 17 varint = 1) to mirror real Antigravity DBs.
+        let mut original = Vec::new();
+        encode_protobuf_string_field(4, "subagent-spec", &mut original);
+        encode_protobuf_string_field(5, "parent-uuid", &mut original);
+        encode_protobuf_string_field(6, "96b7449b-4c6c-426d-9771-04b3f163888a", &mut original);
+        encode_protobuf_string_field(
+            7,
+            "file:///home/peatboy/code/peatboy/vibex-dev/vibex",
+            &mut original,
+        );
+        encode_protobuf_string_field(7, "file:///home/peatboy/other", &mut original);
+        encode_protobuf_varint((17 << 3) | 0, &mut original);
+        encode_protobuf_varint(1, &mut original);
+
+        let rewritten = rewrite_antigravity_trajectory_metadata_blob(
+            &original,
+            "e0d807ac-69f3-47a0-92ce-c1d1688a0c7c",
+            "file:///home/ubuntu/tmp",
+        )
+        .expect("valid protobuf blob should rewrite cleanly");
+
+        let mut expected = Vec::new();
+        encode_protobuf_string_field(4, "subagent-spec", &mut expected);
+        encode_protobuf_string_field(5, "parent-uuid", &mut expected);
+        encode_protobuf_string_field(6, "e0d807ac-69f3-47a0-92ce-c1d1688a0c7c", &mut expected);
+        encode_protobuf_string_field(7, "file:///home/ubuntu/tmp", &mut expected);
+        encode_protobuf_varint((17 << 3) | 0, &mut expected);
+        encode_protobuf_varint(1, &mut expected);
+        assert_eq!(rewritten, expected);
+
+        // Malformed wire bytes return None rather than corrupting data.
+        assert!(
+            rewrite_antigravity_trajectory_metadata_blob(
+                &[0x3a, 0xff, 0x01],
+                "new-id",
+                "file:///dst"
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]
