@@ -20,12 +20,12 @@ use vibex_core::{
     RemoteAgentAttachRuntimeResponse, RemoteAgentCancelRuntimeSwitchResponse,
     RemoteAgentCatchUpRequest, RemoteAgentCatchUpResponse, RemoteAgentContinueTurnResponse,
     RemoteAgentCreateSessionResponse, RemoteAgentDeepLinkResolveResponse,
-    RemoteAgentDetachRuntimeResponse, RemoteAgentExecuteCommandResponse,
-    RemoteAgentExportSessionCloneBundleResponse, RemoteAgentForkSessionResponse,
-    RemoteAgentImportSessionCloneBundleResponse, RemoteAgentInterruptResponse,
-    RemoteAgentMessageSubmissionResponse, RemoteAgentProjectionCapabilityResponse,
-    RemoteAgentProjectionPreviewResponse, RemoteAgentRenameSessionResponse,
-    RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
+    RemoteAgentDetachRuntimeResponse, RemoteAgentDownloadSessionCloneArtifactChunkResponse,
+    RemoteAgentExecuteCommandResponse, RemoteAgentExportSessionCloneBundleResponse,
+    RemoteAgentForkSessionResponse, RemoteAgentImportSessionCloneBundleResponse,
+    RemoteAgentInterruptResponse, RemoteAgentMessageSubmissionResponse,
+    RemoteAgentProjectionCapabilityResponse, RemoteAgentProjectionPreviewResponse,
+    RemoteAgentRenameSessionResponse, RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
     RemoteAgentResolveElicitationResponse, RemoteAgentResolvePermissionResponse,
     RemoteAgentRestartTerminalSessionResponse, RemoteAgentRuntimeEventsResponse,
     RemoteAgentRuntimeOptionsResponse, RemoteAgentRuntimeProbeCancelResponse,
@@ -38,9 +38,10 @@ use vibex_core::{
     RemoteAgentTimelineCursor, RemoteAgentTimelineDisplaySettingsResponse,
     RemoteAgentTimelineFetchResponse, RemoteAgentTimelineItemFetchResponse,
     RemoteAgentTurnIndexFetchResponse, RemoteAgentUnarchiveSessionResponse,
-    RemoteAgentUsageStatisticsResponse, RemoteAuditAction, RemoteAuditOutcome, RemoteAuditRecord,
-    RemoteAuditTargetKind, RemoteAuthContext, RemoteAuthProof, RemoteCapabilitySummary,
-    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteCreatePairingCodeRequest,
+    RemoteAgentUploadSessionCloneArtifactChunkResponse, RemoteAgentUsageStatisticsResponse,
+    RemoteAuditAction, RemoteAuditOutcome, RemoteAuditRecord, RemoteAuditTargetKind,
+    RemoteAuthContext, RemoteAuthProof, RemoteCapabilitySummary, RemoteClaimPairingCodeRequest,
+    RemoteClaimPairingCodeResponse, RemoteCreatePairingCodeRequest,
     RemoteCreatePairingCodeResponse, RemoteDeepLinkResolution, RemoteDeepLinkResolutionStatus,
     RemoteDeleteDeviceRequest, RemoteDeviceDetail, RemoteDevicePermissionLevel, RemoteDeviceStatus,
     RemoteFileCopyResponse, RemoteFileCreateDirectoryResponse, RemoteFileDeleteResponse,
@@ -5310,6 +5311,34 @@ async fn dispatch_agent_request(
             )?;
             let result = result?;
             serde_json::to_value(RemoteAgentImportSessionCloneBundleResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::UploadSessionCloneArtifactChunk(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let response = manager
+                .upload_session_clone_artifact_chunk(request.request)
+                .await?;
+            serde_json::to_value(RemoteAgentUploadSessionCloneArtifactChunkResponse { response })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::DownloadSessionCloneArtifactChunk(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let response = manager
+                .download_session_clone_artifact_chunk(request.request)
+                .await?;
+            serde_json::to_value(RemoteAgentDownloadSessionCloneArtifactChunkResponse { response })
                 .map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::RenameSession(request) => {

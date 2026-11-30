@@ -33,7 +33,21 @@ pub const MAX_CLONE_SESSIONS_PER_BUNDLE: usize = 32;
 /// the native artifact and sets [`ExportedCloneSession::native_artifact_omitted`]
 /// so the target instance falls back to `ContextBridgeService` on first prompt
 /// instead of exhausting transport memory.
-pub const MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION: usize = 4 * 1024 * 1024;
+pub const MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION: usize = 16 * 1024 * 1024;
+
+/// Maximum serialized native artifact size carried inline inside a single
+/// remote RPC envelope. Artifacts above this threshold are transferred in
+/// bounded chunks via `UploadSessionCloneArtifactChunk` /
+/// `DownloadSessionCloneArtifactChunk` so Relay WebSocket frames stay below the
+/// 2 MiB default frame ceiling.
+pub const SESSION_CLONE_INLINE_ARTIFACT_MAX_BYTES: usize = 768 * 1024;
+
+/// Maximum raw byte length of a single chunk when transferring a staged native
+/// session clone artifact across a remote RPC connection.
+pub const SESSION_CLONE_ARTIFACT_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Maximum number of chunks permitted for a single staged native artifact.
+pub const MAX_SESSION_CLONE_ARTIFACT_CHUNKS: u32 = 64;
 
 /// Maximum timeline entries exported for a single cloned session.
 pub const MAX_CLONE_TIMELINE_ITEMS_PER_SESSION: usize = 5_000;
@@ -46,12 +60,24 @@ pub const CLONED_SESSION_RESUME_IDENTITY: &str = "acp-session-clone-v1";
 /// cloned session carries a pre-mapped [`SessionRuntimeSelection`] hint.
 pub const CLONED_PREFERRED_RUNTIME_SELECTION_DIAGNOSTIC: &str = "preferredRuntimeSelectionJson";
 
+/// Generates a fresh UUIDv4 transfer identifier for staged session-clone
+/// artifact chunk transfers.
+pub fn new_session_clone_transfer_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCloneExportRequest {
     pub session_ids: Vec<VibexSessionId>,
     #[serde(default = "default_true")]
     pub include_native_artifacts: bool,
+    /// Optional inline size ceiling in bytes for native artifacts. When set
+    /// (for example by remote clients over Relay), artifacts larger than this
+    /// threshold are staged on the exporter runtime and returned as
+    /// [`NativeSessionCloneArtifact::StagedRef`] for chunked download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inline_artifact_bytes: Option<usize>,
 }
 
 const fn default_true() -> bool {
@@ -198,6 +224,13 @@ pub enum NativeSessionCloneArtifact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sidecar_meta_json: Option<String>,
     },
+    /// Reference to a large serialized [`NativeSessionCloneArtifact`] staged on
+    /// the local/remote runtime for bounded chunked transfer over Relay.
+    StagedRef {
+        transfer_id: String,
+        total_bytes: usize,
+        total_chunks: u32,
+    },
 }
 
 impl NativeSessionCloneArtifact {
@@ -240,6 +273,7 @@ impl NativeSessionCloneArtifact {
                 sqlite_zstd_base64,
                 sidecar_meta_json,
             } => sqlite_zstd_base64.len() + sidecar_meta_json.as_ref().map_or(0, String::len),
+            Self::StagedRef { transfer_id, .. } => transfer_id.len() + 32,
         }
     }
 }
@@ -251,6 +285,7 @@ impl fmt::Debug for NativeSessionCloneArtifact {
             Self::CodexRollout { .. } => "codex_rollout",
             Self::OpenCodeSession { .. } => "opencode_session",
             Self::AntigravityConversation { .. } => "antigravity_conversation",
+            Self::StagedRef { .. } => "staged_ref",
         };
         formatter
             .debug_struct("NativeSessionCloneArtifact")
@@ -426,6 +461,114 @@ pub struct SessionCloneImportResult {
     pub imported_sessions: Vec<ImportedCloneSessionMapping>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCloneUploadArtifactChunkRequest {
+    pub transfer_id: String,
+    pub chunk_index: u32,
+    pub total_chunks: u32,
+    pub data_base64: String,
+}
+
+impl SessionCloneUploadArtifactChunkRequest {
+    pub fn validate(&self) -> VibexResult<()> {
+        if uuid::Uuid::parse_str(self.transfer_id.trim()).is_err() {
+            return Err(VibexError::validation(
+                "session_clone_transfer_id_invalid",
+                "Session clone artifact transfer_id must be a valid UUID",
+            ));
+        }
+        if self.total_chunks == 0 || self.total_chunks > MAX_SESSION_CLONE_ARTIFACT_CHUNKS {
+            return Err(VibexError::validation(
+                "session_clone_chunk_count_invalid",
+                format!(
+                    "Session clone artifact chunk count must be between 1 and {MAX_SESSION_CLONE_ARTIFACT_CHUNKS}"
+                ),
+            ));
+        }
+        if self.chunk_index >= self.total_chunks {
+            return Err(VibexError::validation(
+                "session_clone_chunk_index_invalid",
+                "Session clone artifact chunk_index is out of range",
+            ));
+        }
+        let max_base64_len = SESSION_CLONE_ARTIFACT_CHUNK_BYTES.div_ceil(3) * 4 + 4;
+        if self.data_base64.is_empty() || self.data_base64.len() > max_base64_len {
+            return Err(VibexError::validation(
+                "session_clone_chunk_size_invalid",
+                "Session clone artifact chunk payload is empty or exceeds the chunk size limit",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for SessionCloneUploadArtifactChunkRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionCloneUploadArtifactChunkRequest")
+            .field("transfer_id", &self.transfer_id)
+            .field("chunk_index", &self.chunk_index)
+            .field("total_chunks", &self.total_chunks)
+            .field("data_base64_len", &self.data_base64.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCloneUploadArtifactChunkResponse {
+    pub transfer_id: String,
+    pub received_chunks: u32,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCloneDownloadArtifactChunkRequest {
+    pub transfer_id: String,
+    pub chunk_index: u32,
+}
+
+impl SessionCloneDownloadArtifactChunkRequest {
+    pub fn validate(&self) -> VibexResult<()> {
+        if uuid::Uuid::parse_str(self.transfer_id.trim()).is_err() {
+            return Err(VibexError::validation(
+                "session_clone_transfer_id_invalid",
+                "Session clone artifact transfer_id must be a valid UUID",
+            ));
+        }
+        if self.chunk_index >= MAX_SESSION_CLONE_ARTIFACT_CHUNKS {
+            return Err(VibexError::validation(
+                "session_clone_chunk_index_invalid",
+                "Session clone artifact chunk_index is out of range",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCloneDownloadArtifactChunkResponse {
+    pub transfer_id: String,
+    pub chunk_index: u32,
+    pub total_chunks: u32,
+    pub data_base64: String,
+}
+
+impl fmt::Debug for SessionCloneDownloadArtifactChunkResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionCloneDownloadArtifactChunkResponse")
+            .field("transfer_id", &self.transfer_id)
+            .field("chunk_index", &self.chunk_index)
+            .field("total_chunks", &self.total_chunks)
+            .field("data_base64_len", &self.data_base64.len())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +610,7 @@ mod tests {
         let empty = SessionCloneExportRequest {
             session_ids: Vec::new(),
             include_native_artifacts: true,
+            max_inline_artifact_bytes: None,
         };
         assert_eq!(
             empty.validate().unwrap_err().code,
@@ -478,6 +622,7 @@ mod tests {
                 .map(|_| VibexSessionId::new())
                 .collect(),
             include_native_artifacts: true,
+            max_inline_artifact_bytes: None,
         };
         assert_eq!(
             too_many.validate().unwrap_err().code,
@@ -507,5 +652,38 @@ mod tests {
         let decoded: NativeSessionCloneArtifact =
             serde_json::from_str(&serialized).expect("deserialize artifact");
         assert_eq!(decoded, artifact);
+    }
+
+    #[test]
+    fn staged_ref_and_chunk_requests_validate_and_redact_debug() {
+        let transfer_id = new_session_clone_transfer_id();
+        let staged = NativeSessionCloneArtifact::StagedRef {
+            transfer_id: transfer_id.clone(),
+            total_bytes: 2_500_000,
+            total_chunks: 5,
+        };
+        let serialized = serde_json::to_string(&staged).expect("serialize staged ref");
+        assert!(serialized.contains("\"kind\":\"staged_ref\""));
+        let decoded: NativeSessionCloneArtifact =
+            serde_json::from_str(&serialized).expect("deserialize staged ref");
+        assert_eq!(decoded, staged);
+
+        let upload = SessionCloneUploadArtifactChunkRequest {
+            transfer_id: transfer_id.clone(),
+            chunk_index: 0,
+            total_chunks: 2,
+            data_base64: "c2VjcmV0LWNodW5r".to_string(),
+        };
+        assert!(upload.validate().is_ok());
+        assert!(!format!("{upload:?}").contains("c2VjcmV0LWNodW5r"));
+
+        let bad_id = SessionCloneUploadArtifactChunkRequest {
+            transfer_id: "../escape".to_string(),
+            ..upload
+        };
+        assert_eq!(
+            bad_id.validate().unwrap_err().code,
+            "session_clone_transfer_id_invalid"
+        );
     }
 }

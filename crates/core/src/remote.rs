@@ -594,6 +594,8 @@ pub enum RemoteAgentOperationKind {
     MutateSidebarOrganization,
     ExportSessionCloneBundle,
     ImportSessionCloneBundle,
+    UploadSessionCloneArtifactChunk,
+    DownloadSessionCloneArtifactChunk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1473,6 +1475,32 @@ pub struct RemoteAgentImportSessionCloneBundleResponse {
     pub result: crate::SessionCloneImportResult,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUploadSessionCloneArtifactChunkRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::SessionCloneUploadArtifactChunkRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentUploadSessionCloneArtifactChunkResponse {
+    pub response: crate::SessionCloneUploadArtifactChunkResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentDownloadSessionCloneArtifactChunkRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::SessionCloneDownloadArtifactChunkRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentDownloadSessionCloneArtifactChunkResponse {
+    pub response: crate::SessionCloneDownloadArtifactChunkResponse,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RemoteAgentRequest {
@@ -1546,6 +1574,8 @@ pub enum RemoteAgentRequest {
     MutateSidebarOrganization(RemoteSidebarOrganizationMutateRequest),
     ExportSessionCloneBundle(RemoteAgentExportSessionCloneBundleRequest),
     ImportSessionCloneBundle(RemoteAgentImportSessionCloneBundleRequest),
+    UploadSessionCloneArtifactChunk(RemoteAgentUploadSessionCloneArtifactChunkRequest),
+    DownloadSessionCloneArtifactChunk(RemoteAgentDownloadSessionCloneArtifactChunkRequest),
 }
 
 impl RemoteAgentRequest {
@@ -1627,6 +1657,12 @@ impl RemoteAgentRequest {
             }
             Self::ExportSessionCloneBundle(_) => RemoteAgentOperationKind::ExportSessionCloneBundle,
             Self::ImportSessionCloneBundle(_) => RemoteAgentOperationKind::ImportSessionCloneBundle,
+            Self::UploadSessionCloneArtifactChunk(_) => {
+                RemoteAgentOperationKind::UploadSessionCloneArtifactChunk
+            }
+            Self::DownloadSessionCloneArtifactChunk(_) => {
+                RemoteAgentOperationKind::DownloadSessionCloneArtifactChunk
+            }
         }
     }
 }

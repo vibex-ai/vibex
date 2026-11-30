@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -31,13 +32,16 @@ use vibex_core::{
     AgentId, AgentSession, AgentSessionState, BindingState, CLONED_SESSION_RESUME_IDENTITY,
     CloneProviderProfileHint, ClonedTimelineEntry, ExportedCloneSession,
     ImportedCloneSessionMapping, MAX_CLONE_TIMELINE_ITEMS_PER_SESSION,
-    MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION, NativeSessionCloneArtifact, NativeStateHomeId,
-    OpenCodeClonedMessage, OpenCodeClonedPart, ProviderProfile, ProviderProfileId,
-    RuntimeAuthSource, RuntimeBinding, RuntimeBindingId, SessionCloneBundle,
+    MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION, MAX_SESSION_CLONE_ARTIFACT_CHUNKS,
+    NativeSessionCloneArtifact, NativeStateHomeId, OpenCodeClonedMessage, OpenCodeClonedPart,
+    ProviderProfile, ProviderProfileId, RuntimeAuthSource, RuntimeBinding, RuntimeBindingId,
+    SESSION_CLONE_ARTIFACT_CHUNK_BYTES, SessionCloneBundle,
+    SessionCloneDownloadArtifactChunkRequest, SessionCloneDownloadArtifactChunkResponse,
     SessionCloneExportRequest, SessionCloneImportRequest, SessionCloneImportResult,
+    SessionCloneUploadArtifactChunkRequest, SessionCloneUploadArtifactChunkResponse,
     SessionRuntimeConfigState, SessionRuntimeSelection, SessionTransport, TimelinePayload,
     ToolCallStatus, TransportKind, VibexError, VibexResult, VibexSessionId, default_acp_adapter_id,
-    normalize_agent_session_title, unix_timestamp_ms,
+    new_session_clone_transfer_id, normalize_agent_session_title, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentAuthContextRepository, AgentSessionRuntimeRepository, ModelProviderProfileRepository,
@@ -56,9 +60,21 @@ const GEMINI_HOME_ENV_VAR: &str = "GEMINI_HOME";
 const DEFAULT_GEMINI_HOME_DIR_NAME: &str = ".gemini";
 const ANTIGRAVITY_ACP_DIR_NAME: &str = "antigravity-acp";
 const ANTIGRAVITY_CONVERSATIONS_DIR_NAME: &str = "conversations";
-const MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES: usize = 32 * 1024 * 1024;
+/// Antigravity `steps` rows can retain full before/after file snapshots on large
+/// files (for example multi-megabyte edits), so uncompressed SQLite databases
+/// regularly exceed 32 MiB while compressing to ~2–3 MiB with long-distance
+/// zstd matching.
+const MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ANTIGRAVITY_SIDECAR_META_BYTES: usize = 64 * 1024;
+const ANTIGRAVITY_ZSTD_COMPRESSION_LEVEL: i32 = 6;
+/// 128 MiB zstd window log (`1 << 27`) so repeated file snapshots spaced > 4 MiB
+/// apart across `steps` rows deduplicate cleanly.
+const ANTIGRAVITY_ZSTD_WINDOW_LOG: u32 = 27;
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+const SESSION_CLONE_STAGING_DIR_NAME: &str = "session-clone-staging";
+const SESSION_CLONE_STAGING_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_STAGED_ARTIFACT_JSON_BYTES: usize = MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION + 512 * 1024;
 
 impl AgentManager {
     /// Exports a bounded, single-project session clone bundle.
@@ -74,6 +90,44 @@ impl AgentManager {
                 VibexError::process(
                     "session_clone_export_join_failed",
                     "session clone export worker task failed",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?
+    }
+
+    /// Uploads a single chunk of a large native session clone artifact into the
+    /// runtime's private staging directory ahead of `import_session_clone_bundle`.
+    pub async fn upload_session_clone_artifact_chunk(
+        &self,
+        request: SessionCloneUploadArtifactChunkRequest,
+    ) -> VibexResult<SessionCloneUploadArtifactChunkResponse> {
+        request.validate()?;
+        let db_path = self.database_path().to_path_buf();
+        tokio::task::spawn_blocking(move || upload_artifact_chunk_blocking(&db_path, request))
+            .await
+            .map_err(|error| {
+                VibexError::process(
+                    "session_clone_upload_chunk_join_failed",
+                    "session clone artifact chunk upload worker task failed",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?
+    }
+
+    /// Downloads a single chunk of a large native session clone artifact staged
+    /// by `export_session_clone_bundle` (`NativeSessionCloneArtifact::StagedRef`).
+    pub async fn download_session_clone_artifact_chunk(
+        &self,
+        request: SessionCloneDownloadArtifactChunkRequest,
+    ) -> VibexResult<SessionCloneDownloadArtifactChunkResponse> {
+        request.validate()?;
+        let db_path = self.database_path().to_path_buf();
+        tokio::task::spawn_blocking(move || download_artifact_chunk_blocking(&db_path, request))
+            .await
+            .map_err(|error| {
+                VibexError::process(
+                    "session_clone_download_chunk_join_failed",
+                    "session clone artifact chunk download worker task failed",
                 )
                 .with_diagnostic("error", error.to_string())
             })?
@@ -180,11 +234,17 @@ fn export_bundle_blocking(
         )?;
         let timeline_items = normalize_exported_timeline(raw_timeline);
 
-        let (native_artifact, native_artifact_omitted) = if request.include_native_artifacts {
+        let (mut native_artifact, native_artifact_omitted) = if request.include_native_artifacts {
             export_session_native_artifact(&conn, db_path, &session, provider_profile.as_ref())
         } else {
             (None, false)
         };
+        if let (Some(inline_limit), Some(artifact)) =
+            (request.max_inline_artifact_bytes, native_artifact.as_ref())
+            && artifact.approx_byte_len() > inline_limit
+        {
+            native_artifact = Some(stage_exported_native_artifact(db_path, artifact)?);
+        }
 
         exported_sessions.push(ExportedCloneSession {
             source_session_id: session.id,
@@ -310,7 +370,27 @@ fn import_bundle_blocking(
         let timeline_items = normalize_exported_timeline(exported.timeline_items);
         let max_sequence = timeline_items.len() as i64;
 
-        let seeded_binding = if let Some(artifact) = exported.native_artifact.as_ref() {
+        let resolved_artifact = match exported.native_artifact.as_ref() {
+            Some(NativeSessionCloneArtifact::StagedRef {
+                transfer_id,
+                total_chunks,
+                ..
+            }) => match resolve_staged_native_artifact(db_path, transfer_id, *total_chunks) {
+                Ok(artifact) => Some(artifact),
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = new_session_id.as_str(),
+                        agent_id = exported.agent_id.as_str(),
+                        error_code = error.code.as_str(),
+                        "staged native session artifact resolution failed; session will fall back to ContextBridgeService"
+                    );
+                    None
+                }
+            },
+            other => other.cloned(),
+        };
+
+        let seeded_binding = if let Some(artifact) = resolved_artifact.as_ref() {
             match import_native_session_artifact(
                 db_path,
                 &exported.agent_id,
@@ -655,6 +735,21 @@ fn normalize_exported_timeline(entries: Vec<ClonedTimelineEntry>) -> Vec<ClonedT
         .collect()
 }
 
+enum NativeArtifactExport {
+    Exported(NativeSessionCloneArtifact),
+    OmittedTooLarge,
+    Missing,
+}
+
+impl NativeArtifactExport {
+    fn from_option(value: Option<NativeSessionCloneArtifact>) -> Self {
+        match value {
+            Some(artifact) => Self::Exported(artifact),
+            None => Self::Missing,
+        }
+    }
+}
+
 fn export_session_native_artifact(
     conn: &Connection,
     db_path: &Path,
@@ -669,7 +764,7 @@ fn export_session_native_artifact(
         return (None, false);
     };
 
-    let artifact_opt = match session.agent_id.as_str() {
+    let exported = match session.agent_id.as_str() {
         CLAUDE_AGENT_ID => export_claude_transcript(&native_session_id, provider_profile),
         CODEX_AGENT_ID => export_codex_rollout(
             db_path,
@@ -678,19 +773,23 @@ fn export_session_native_artifact(
             Path::new(&session.workspace_root),
             provider_profile,
         ),
-        OPENCODE_AGENT_ID => export_opencode_session(&native_session_id),
+        OPENCODE_AGENT_ID => {
+            NativeArtifactExport::from_option(export_opencode_session(&native_session_id))
+        }
         ANTIGRAVITY_AGENT_ID => {
             export_antigravity_conversation(db_path, &native_session_id, provider_profile)
         }
-        _ => None,
+        _ => NativeArtifactExport::Missing,
     };
 
-    match artifact_opt {
-        Some(artifact) if artifact.approx_byte_len() <= MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION => {
+    match exported {
+        NativeArtifactExport::Exported(artifact)
+            if artifact.approx_byte_len() <= MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION =>
+        {
             (Some(artifact), false)
         }
-        Some(_) => (None, true),
-        None => (None, false),
+        NativeArtifactExport::Exported(_) | NativeArtifactExport::OmittedTooLarge => (None, true),
+        NativeArtifactExport::Missing => (None, false),
     }
 }
 
@@ -790,9 +889,9 @@ fn claude_project_slug(workspace_root: &str) -> String {
 fn export_claude_transcript(
     native_session_id: &str,
     profile: Option<&ProviderProfile>,
-) -> Option<NativeSessionCloneArtifact> {
+) -> NativeArtifactExport {
     if !is_safe_native_id(native_session_id) {
-        return None;
+        return NativeArtifactExport::Missing;
     }
     let file_name = format!("{native_session_id}.jsonl");
     for home in claude_home_candidates(profile) {
@@ -802,20 +901,24 @@ fn export_claude_transcript(
         for entry in projects.flatten() {
             let candidate = entry.path().join(&file_name);
             if candidate.is_file() {
-                let metadata = fs::metadata(&candidate).ok()?;
+                let Ok(metadata) = fs::metadata(&candidate) else {
+                    return NativeArtifactExport::Missing;
+                };
                 if metadata.len() as usize > MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION {
-                    return Some(NativeSessionCloneArtifact::ClaudeTranscript {
-                        jsonl_utf8: "x".repeat(MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION + 1),
-                    });
+                    return NativeArtifactExport::OmittedTooLarge;
                 }
-                let jsonl_utf8 = fs::read_to_string(&candidate).ok()?;
+                let Ok(jsonl_utf8) = fs::read_to_string(&candidate) else {
+                    return NativeArtifactExport::Missing;
+                };
                 if !jsonl_utf8.trim().is_empty() {
-                    return Some(NativeSessionCloneArtifact::ClaudeTranscript { jsonl_utf8 });
+                    return NativeArtifactExport::Exported(
+                        NativeSessionCloneArtifact::ClaudeTranscript { jsonl_utf8 },
+                    );
                 }
             }
         }
     }
-    None
+    NativeArtifactExport::Missing
 }
 
 fn codex_home_candidates_for_export(
@@ -936,9 +1039,9 @@ fn export_codex_rollout(
     native_session_id: &str,
     workspace_root: &Path,
     profile: Option<&ProviderProfile>,
-) -> Option<NativeSessionCloneArtifact> {
+) -> NativeArtifactExport {
     if !is_safe_native_id(native_session_id) {
-        return None;
+        return NativeArtifactExport::Missing;
     }
     for home in codex_home_candidates_for_export(db_path, session_id, workspace_root, profile) {
         let Some((rollout_path, relative_date_dir)) =
@@ -946,26 +1049,26 @@ fn export_codex_rollout(
         else {
             continue;
         };
-        let metadata = fs::metadata(&rollout_path).ok()?;
+        let Ok(metadata) = fs::metadata(&rollout_path) else {
+            return NativeArtifactExport::Missing;
+        };
         if metadata.len() as usize > MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION {
-            return Some(NativeSessionCloneArtifact::CodexRollout {
-                relative_date_dir,
-                rollout_jsonl_utf8: "x".repeat(MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION + 1),
-                thread_title: None,
-            });
+            return NativeArtifactExport::OmittedTooLarge;
         }
-        let rollout_jsonl_utf8 = fs::read_to_string(&rollout_path).ok()?;
+        let Ok(rollout_jsonl_utf8) = fs::read_to_string(&rollout_path) else {
+            return NativeArtifactExport::Missing;
+        };
         if rollout_jsonl_utf8.trim().is_empty() {
             continue;
         }
         let thread_title = lookup_codex_thread_title(&home, native_session_id);
-        return Some(NativeSessionCloneArtifact::CodexRollout {
+        return NativeArtifactExport::Exported(NativeSessionCloneArtifact::CodexRollout {
             relative_date_dir,
             rollout_jsonl_utf8,
             thread_title,
         });
     }
-    None
+    NativeArtifactExport::Missing
 }
 
 fn opencode_database_path() -> Option<PathBuf> {
@@ -1184,58 +1287,70 @@ fn export_antigravity_conversation(
     db_path: &Path,
     native_session_id: &str,
     profile: Option<&ProviderProfile>,
-) -> Option<NativeSessionCloneArtifact> {
+) -> NativeArtifactExport {
     if !is_safe_native_id(native_session_id) {
-        return None;
+        return NativeArtifactExport::Missing;
     }
     let scratch_dir = db_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
     for gemini_home in antigravity_home_candidates(profile) {
-        if let Some(artifact) =
-            export_antigravity_conversation_from_home(&scratch_dir, &gemini_home, native_session_id)
-        {
-            return Some(artifact);
+        match export_antigravity_conversation_from_home(
+            &scratch_dir,
+            &gemini_home,
+            native_session_id,
+        ) {
+            NativeArtifactExport::Missing => continue,
+            other => return other,
         }
     }
-    None
+    NativeArtifactExport::Missing
 }
 
 fn export_antigravity_conversation_from_home(
     scratch_dir: &Path,
     gemini_home: &Path,
     native_session_id: &str,
-) -> Option<NativeSessionCloneArtifact> {
+) -> NativeArtifactExport {
     let conversations_dir = antigravity_conversations_dir(gemini_home);
     let source_db_path = conversations_dir.join(format!("{native_session_id}.db"));
     if !source_db_path.is_file() {
-        return None;
+        return NativeArtifactExport::Missing;
     }
 
-    let src_conn = open_antigravity_source_connection(&source_db_path)?;
+    let Some(src_conn) = open_antigravity_source_connection(&source_db_path) else {
+        return NativeArtifactExport::Missing;
+    };
     if !table_exists(&src_conn, "steps") {
-        return None;
+        return NativeArtifactExport::Missing;
     }
-    let step_count: i64 = src_conn
-        .query_row("SELECT COUNT(*) FROM steps", [], |row| row.get(0))
-        .ok()?;
+    let Ok(step_count) =
+        src_conn.query_row("SELECT COUNT(*) FROM steps", [], |row| row.get::<_, i64>(0))
+    else {
+        return NativeArtifactExport::Missing;
+    };
     if step_count <= 0 {
-        return None;
+        return NativeArtifactExport::Missing;
     }
 
     let _ = fs::create_dir_all(scratch_dir);
     let snapshot_path =
         scratch_dir.join(format!(".agy-clone-export-{}.db", Uuid::new_v4().simple()));
     let _cleanup = TempFileCleanup(snapshot_path.clone());
-    let snapshot_path_str = snapshot_path.to_str()?;
+    let Some(snapshot_path_str) = snapshot_path.to_str() else {
+        return NativeArtifactExport::Missing;
+    };
 
     // Use SQLite `VACUUM INTO` so live WAL-mode conversation databases produce
     // a consistent, self-contained rollback-journal snapshot without touching
     // the source file.
-    src_conn
+    if src_conn
         .execute("VACUUM INTO ?1", params![snapshot_path_str])
-        .ok()?;
+        .is_err()
+    {
+        return NativeArtifactExport::Missing;
+    }
     drop(src_conn);
 
     #[cfg(unix)]
@@ -1247,37 +1362,42 @@ fn export_antigravity_conversation_from_home(
     // Prune `gen_metadata` (ephemeral rendered-prompt debug dumps that can hold
     // multi-megabyte embedded media) and reclaim pages before compressing.
     {
-        let snap_conn = Connection::open_with_flags(
+        let Ok(snap_conn) = Connection::open_with_flags(
             &snapshot_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
+        ) else {
+            return NativeArtifactExport::Missing;
+        };
         let _ = snap_conn.busy_timeout(std::time::Duration::from_secs(3));
         if table_exists(&snap_conn, "gen_metadata") {
             let deleted = snap_conn
                 .execute("DELETE FROM gen_metadata", [])
                 .unwrap_or(0);
-            if deleted > 0 {
-                snap_conn.execute_batch("VACUUM;").ok()?;
+            if deleted > 0 && snap_conn.execute_batch("VACUUM;").is_err() {
+                return NativeArtifactExport::Missing;
             }
         }
     }
 
-    let snapshot_len = fs::metadata(&snapshot_path).ok()?.len() as usize;
+    let Ok(snapshot_meta) = fs::metadata(&snapshot_path) else {
+        return NativeArtifactExport::Missing;
+    };
+    let snapshot_len = snapshot_meta.len() as usize;
     if snapshot_len > MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES {
-        return Some(NativeSessionCloneArtifact::AntigravityConversation {
-            sqlite_zstd_base64: "x".repeat(MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION + 1),
-            sidecar_meta_json: None,
-        });
+        return NativeArtifactExport::OmittedTooLarge;
     }
-    let raw_bytes = fs::read(&snapshot_path).ok()?;
+    let Ok(raw_bytes) = fs::read(&snapshot_path) else {
+        return NativeArtifactExport::Missing;
+    };
     if raw_bytes.len() < SQLITE_HEADER_MAGIC.len()
         || &raw_bytes[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC
     {
-        return None;
+        return NativeArtifactExport::Missing;
     }
 
-    let compressed = zstd::bulk::compress(&raw_bytes, 3).ok()?;
+    let Some(compressed) = compress_zstd_long(&raw_bytes) else {
+        return NativeArtifactExport::Missing;
+    };
     let sqlite_zstd_base64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
 
     let sidecar_meta_path = conversations_dir.join(format!("{native_session_id}.meta"));
@@ -1293,7 +1413,7 @@ fn export_antigravity_conversation_from_home(
                 .unwrap_or(false)
         });
 
-    Some(NativeSessionCloneArtifact::AntigravityConversation {
+    NativeArtifactExport::Exported(NativeSessionCloneArtifact::AntigravityConversation {
         sqlite_zstd_base64,
         sidecar_meta_json,
     })
@@ -1929,28 +2049,7 @@ fn import_antigravity_conversation_into_home(
             .with_diagnostic("error", error.to_string())
         })?;
 
-    let decoder = zstd::stream::read::Decoder::new(compressed.as_slice()).map_err(|error| {
-        VibexError::validation(
-            "session_clone_antigravity_zstd_invalid",
-            "Failed to initialize zstd decoder for Antigravity conversation artifact",
-        )
-        .with_diagnostic("error", error.to_string())
-    })?;
-    let mut limited = decoder.take((MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES + 1) as u64);
-    let mut raw_db = Vec::new();
-    limited.read_to_end(&mut raw_db).map_err(|error| {
-        VibexError::validation(
-            "session_clone_antigravity_decompress_failed",
-            "Failed to decompress Antigravity conversation artifact",
-        )
-        .with_diagnostic("error", error.to_string())
-    })?;
-    if raw_db.len() > MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES {
-        return Err(VibexError::validation(
-            "session_clone_antigravity_db_too_large",
-            "Decompressed Antigravity conversation database exceeds the safety limit",
-        ));
-    }
+    let raw_db = decompress_zstd_bounded(&compressed, MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES)?;
     if raw_db.len() < SQLITE_HEADER_MAGIC.len()
         || &raw_db[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC
     {
@@ -2198,6 +2297,288 @@ fn append_private_line(path: &Path, bytes: &[u8]) -> VibexResult<()> {
     })
 }
 
+fn compress_zstd_long(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder =
+        zstd::stream::write::Encoder::new(Vec::new(), ANTIGRAVITY_ZSTD_COMPRESSION_LEVEL).ok()?;
+    let _ = encoder.long_distance_matching(true);
+    let _ = encoder.window_log(ANTIGRAVITY_ZSTD_WINDOW_LOG);
+    encoder.write_all(raw).ok()?;
+    encoder.finish().ok()
+}
+
+fn decompress_zstd_bounded(compressed: &[u8], max_bytes: usize) -> VibexResult<Vec<u8>> {
+    let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(|error| {
+        VibexError::validation(
+            "session_clone_antigravity_zstd_invalid",
+            "Failed to initialize zstd decoder for Antigravity conversation artifact",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    decoder
+        .window_log_max(ANTIGRAVITY_ZSTD_WINDOW_LOG)
+        .map_err(|error| {
+            VibexError::validation(
+                "session_clone_antigravity_zstd_invalid",
+                "Failed to configure zstd decoder window for Antigravity conversation artifact",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    let mut limited = decoder.take((max_bytes + 1) as u64);
+    let mut raw_db = Vec::new();
+    limited.read_to_end(&mut raw_db).map_err(|error| {
+        VibexError::validation(
+            "session_clone_antigravity_decompress_failed",
+            "Failed to decompress Antigravity conversation artifact",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    if raw_db.len() > max_bytes {
+        return Err(VibexError::validation(
+            "session_clone_antigravity_db_too_large",
+            "Decompressed Antigravity conversation database exceeds the safety limit",
+        ));
+    }
+    Ok(raw_db)
+}
+
+fn session_clone_staging_dir(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(SESSION_CLONE_STAGING_DIR_NAME)
+}
+
+fn validate_transfer_id(raw: &str) -> VibexResult<String> {
+    let parsed = Uuid::parse_str(raw.trim()).map_err(|_| {
+        VibexError::validation(
+            "session_clone_transfer_id_invalid",
+            "Session clone artifact transfer_id must be a valid UUID",
+        )
+    })?;
+    Ok(parsed.to_string())
+}
+
+fn sweep_expired_staging_files(staging_dir: &Path) {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let expired = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > SESSION_CLONE_STAGING_TTL);
+        if expired {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn stage_exported_native_artifact(
+    db_path: &Path,
+    artifact: &NativeSessionCloneArtifact,
+) -> VibexResult<NativeSessionCloneArtifact> {
+    let encoded = serde_json::to_vec(artifact).map_err(|error| {
+        VibexError::storage(
+            "session_clone_stage_serialize_failed",
+            "Failed to serialize native session clone artifact for chunked transfer",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    if encoded.len() > MAX_STAGED_ARTIFACT_JSON_BYTES {
+        return Err(VibexError::validation(
+            "session_clone_native_artifact_too_large",
+            "Serialized native session clone artifact exceeds the staged transfer limit",
+        ));
+    }
+    let total_chunks_usize = encoded.len().div_ceil(SESSION_CLONE_ARTIFACT_CHUNK_BYTES);
+    let total_chunks = u32::try_from(total_chunks_usize).map_err(|_| {
+        VibexError::validation(
+            "session_clone_chunk_count_invalid",
+            "Serialized native session clone artifact requires too many chunks",
+        )
+    })?;
+    if total_chunks == 0 || total_chunks > MAX_SESSION_CLONE_ARTIFACT_CHUNKS {
+        return Err(VibexError::validation(
+            "session_clone_chunk_count_invalid",
+            format!(
+                "Staged native artifact chunk count must be between 1 and {MAX_SESSION_CLONE_ARTIFACT_CHUNKS}"
+            ),
+        ));
+    }
+
+    let staging_dir = session_clone_staging_dir(db_path);
+    ensure_private_dir(&staging_dir)?;
+    sweep_expired_staging_files(&staging_dir);
+
+    let transfer_id = new_session_clone_transfer_id();
+    let export_path = staging_dir.join(format!("{transfer_id}.export.json"));
+    write_private_file_atomic(&export_path, &encoded)?;
+
+    Ok(NativeSessionCloneArtifact::StagedRef {
+        transfer_id,
+        total_bytes: encoded.len(),
+        total_chunks,
+    })
+}
+
+fn download_artifact_chunk_blocking(
+    db_path: &Path,
+    request: SessionCloneDownloadArtifactChunkRequest,
+) -> VibexResult<SessionCloneDownloadArtifactChunkResponse> {
+    let transfer_id = validate_transfer_id(&request.transfer_id)?;
+    let staging_dir = session_clone_staging_dir(db_path);
+    sweep_expired_staging_files(&staging_dir);
+
+    let export_path = staging_dir.join(format!("{transfer_id}.export.json"));
+    let bytes = fs::read(&export_path).map_err(|error| {
+        VibexError::validation(
+            "session_clone_staged_artifact_not_found",
+            "Staged session clone artifact was not found or has expired",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    let total_chunks = u32::try_from(bytes.len().div_ceil(SESSION_CLONE_ARTIFACT_CHUNK_BYTES))
+        .unwrap_or(MAX_SESSION_CLONE_ARTIFACT_CHUNKS + 1);
+    if total_chunks == 0
+        || total_chunks > MAX_SESSION_CLONE_ARTIFACT_CHUNKS
+        || request.chunk_index >= total_chunks
+    {
+        return Err(VibexError::validation(
+            "session_clone_chunk_index_invalid",
+            "Requested session clone artifact chunk index is out of range",
+        ));
+    }
+
+    let start = (request.chunk_index as usize) * SESSION_CLONE_ARTIFACT_CHUNK_BYTES;
+    let end = start
+        .saturating_add(SESSION_CLONE_ARTIFACT_CHUNK_BYTES)
+        .min(bytes.len());
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes[start..end]);
+    Ok(SessionCloneDownloadArtifactChunkResponse {
+        transfer_id,
+        chunk_index: request.chunk_index,
+        total_chunks,
+        data_base64,
+    })
+}
+
+fn upload_artifact_chunk_blocking(
+    db_path: &Path,
+    request: SessionCloneUploadArtifactChunkRequest,
+) -> VibexResult<SessionCloneUploadArtifactChunkResponse> {
+    let transfer_id = validate_transfer_id(&request.transfer_id)?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(request.data_base64.trim())
+        .map_err(|error| {
+            VibexError::validation(
+                "session_clone_chunk_base64_invalid",
+                "Session clone artifact chunk payload is not valid base64",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    if decoded.is_empty() || decoded.len() > SESSION_CLONE_ARTIFACT_CHUNK_BYTES {
+        return Err(VibexError::validation(
+            "session_clone_chunk_size_invalid",
+            "Decoded session clone artifact chunk exceeds the chunk byte limit",
+        ));
+    }
+
+    let staging_dir = session_clone_staging_dir(db_path);
+    ensure_private_dir(&staging_dir)?;
+    sweep_expired_staging_files(&staging_dir);
+
+    let chunk_path = staging_dir.join(format!("{transfer_id}.upload.{}.part", request.chunk_index));
+    write_private_file_atomic(&chunk_path, &decoded)?;
+
+    let mut received_chunks = 0_u32;
+    for idx in 0..request.total_chunks {
+        if staging_dir
+            .join(format!("{transfer_id}.upload.{idx}.part"))
+            .is_file()
+        {
+            received_chunks += 1;
+        }
+    }
+
+    Ok(SessionCloneUploadArtifactChunkResponse {
+        transfer_id,
+        received_chunks,
+        complete: received_chunks == request.total_chunks,
+    })
+}
+
+fn resolve_staged_native_artifact(
+    db_path: &Path,
+    transfer_id: &str,
+    total_chunks: u32,
+) -> VibexResult<NativeSessionCloneArtifact> {
+    let transfer_id = validate_transfer_id(transfer_id)?;
+    if total_chunks == 0 || total_chunks > MAX_SESSION_CLONE_ARTIFACT_CHUNKS {
+        return Err(VibexError::validation(
+            "session_clone_chunk_count_invalid",
+            "Staged native artifact chunk count is out of range",
+        ));
+    }
+    let staging_dir = session_clone_staging_dir(db_path);
+    let chunk_paths: Vec<PathBuf> = (0..total_chunks)
+        .map(|idx| staging_dir.join(format!("{transfer_id}.upload.{idx}.part")))
+        .collect();
+
+    let result = (|| {
+        let mut assembled = Vec::new();
+        for path in &chunk_paths {
+            let chunk = fs::read(path).map_err(|error| {
+                VibexError::validation(
+                    "session_clone_staged_chunk_missing",
+                    "Uploaded session clone artifact chunk is missing",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
+            if assembled.len().saturating_add(chunk.len()) > MAX_STAGED_ARTIFACT_JSON_BYTES {
+                return Err(VibexError::validation(
+                    "session_clone_native_artifact_too_large",
+                    "Reassembled staged native artifact exceeds the safety byte limit",
+                ));
+            }
+            assembled.extend_from_slice(&chunk);
+        }
+
+        let artifact: NativeSessionCloneArtifact =
+            serde_json::from_slice(&assembled).map_err(|error| {
+                VibexError::validation(
+                    "session_clone_staged_artifact_invalid",
+                    "Failed to decode reassembled native session clone artifact",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
+        if matches!(artifact, NativeSessionCloneArtifact::StagedRef { .. }) {
+            return Err(VibexError::validation(
+                "session_clone_staged_artifact_nested",
+                "Nested staged native session clone references are not allowed",
+            ));
+        }
+        if artifact.approx_byte_len() > MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION {
+            return Err(VibexError::validation(
+                "session_clone_native_artifact_too_large",
+                "Cloned native session artifact exceeds the per-session byte limit",
+            ));
+        }
+        Ok(artifact)
+    })();
+
+    for path in &chunk_paths {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2405,6 +2786,7 @@ mod tests {
             .export_session_clone_bundle(SessionCloneExportRequest {
                 session_ids: vec![created.id.clone()],
                 include_native_artifacts: true,
+                max_inline_artifact_bytes: None,
             })
             .await
             .expect("export bundle");
@@ -2760,6 +3142,7 @@ mod tests {
             .export_session_clone_bundle(SessionCloneExportRequest {
                 session_ids: vec![created.id.clone()],
                 include_native_artifacts: true,
+                max_inline_artifact_bytes: None,
             })
             .await
             .expect("export antigravity bundle");
@@ -2902,9 +3285,15 @@ mod tests {
         assert_eq!(bad_magic.code, "session_clone_antigravity_sqlite_invalid");
 
         // A highly compressible payload that expands past MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES
-        // must be stopped by the bounded zstd reader.
-        let bomb_raw = vec![0u8; MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES + 4096];
-        let bomb_compressed = zstd::bulk::compress(&bomb_raw, 3).unwrap();
+        // must be stopped by the bounded zstd reader without allocating the full bomb in memory.
+        let mut bomb_encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        let zero_block = vec![0u8; 64 * 1024];
+        let mut written = 0usize;
+        while written <= MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES {
+            bomb_encoder.write_all(&zero_block).unwrap();
+            written += zero_block.len();
+        }
+        let bomb_compressed = bomb_encoder.finish().unwrap();
         let bomb_b64 = base64::engine::general_purpose::STANDARD.encode(&bomb_compressed);
         let too_large =
             import_antigravity_conversation_into_home(&bomb_b64, None, "/dst/ws", &gemini_home)
@@ -2950,5 +3339,114 @@ mod tests {
             .expect("corrupt native artifact should degrade cleanly without failing import");
         assert_eq!(result.imported_sessions.len(), 1);
         assert!(!result.imported_sessions[0].native_state_restorable);
+    }
+
+    #[test]
+    fn zstd_long_distance_deduplicates_widely_spaced_snapshots() {
+        // Simulate two identical 5 MiB pseudo-random blobs separated by a 4 MiB
+        // distinct block (> default 2-4 MiB zstd window, well within window_log=27).
+        let mut repeated = vec![0u8; 5 * 1024 * 1024];
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        for byte in &mut repeated {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = (state >> 56) as u8;
+        }
+        let mut raw = Vec::with_capacity(14 * 1024 * 1024);
+        raw.extend_from_slice(&repeated);
+        raw.extend(std::iter::repeat_n(0x42u8, 4 * 1024 * 1024));
+        raw.extend_from_slice(&repeated);
+
+        let compressed = compress_zstd_long(&raw).expect("long-distance compress");
+        // Both copies of the incompressible 5 MiB block should deduplicate down
+        // to just over one copy (~5 MiB) instead of ~10 MiB.
+        assert!(
+            compressed.len() < 6 * 1024 * 1024,
+            "expected long-distance match deduplication, got {} bytes",
+            compressed.len()
+        );
+        let decoded =
+            decompress_zstd_bounded(&compressed, 20 * 1024 * 1024).expect("bounded decompress");
+        assert_eq!(decoded, raw);
+    }
+
+    #[tokio::test]
+    async fn staged_chunk_transfer_roundtrips_export_download_upload_and_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_db = dir.path().join("src.db");
+        let dst_db = dir.path().join("dst.db");
+        let manager_src = AgentManager::new(&src_db).unwrap();
+        let manager_dst = AgentManager::new(&dst_db).unwrap();
+
+        // Build an artifact larger than SESSION_CLONE_ARTIFACT_CHUNK_BYTES so
+        // staging spans multiple chunks.
+        let big_line = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"src-1\",\"cwd\":\"/src/ws\",\"text\":\"{}\"}}\n",
+            "a".repeat(SESSION_CLONE_ARTIFACT_CHUNK_BYTES + 12_345)
+        );
+        let original = NativeSessionCloneArtifact::ClaudeTranscript {
+            jsonl_utf8: big_line,
+        };
+
+        let staged_ref =
+            stage_exported_native_artifact(&src_db, &original).expect("stage export artifact");
+        let (export_transfer_id, total_bytes, total_chunks) = match staged_ref {
+            NativeSessionCloneArtifact::StagedRef {
+                transfer_id,
+                total_bytes,
+                total_chunks,
+            } => (transfer_id, total_bytes, total_chunks),
+            other => panic!("expected StagedRef, got {other:?}"),
+        };
+        assert!(total_chunks >= 2);
+        assert!(total_bytes > SESSION_CLONE_ARTIFACT_CHUNK_BYTES);
+
+        // Download every chunk from source and upload it to destination under a
+        // fresh upload transfer_id.
+        let upload_transfer_id = new_session_clone_transfer_id();
+        let mut reassembled_download = Vec::with_capacity(total_bytes);
+        for chunk_index in 0..total_chunks {
+            let chunk = manager_src
+                .download_session_clone_artifact_chunk(SessionCloneDownloadArtifactChunkRequest {
+                    transfer_id: export_transfer_id.clone(),
+                    chunk_index,
+                })
+                .await
+                .expect("download chunk");
+            assert_eq!(chunk.total_chunks, total_chunks);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&chunk.data_base64)
+                .unwrap();
+            reassembled_download.extend_from_slice(&decoded);
+
+            let upload_res = manager_dst
+                .upload_session_clone_artifact_chunk(SessionCloneUploadArtifactChunkRequest {
+                    transfer_id: upload_transfer_id.clone(),
+                    chunk_index,
+                    total_chunks,
+                    data_base64: chunk.data_base64,
+                })
+                .await
+                .expect("upload chunk");
+            assert_eq!(upload_res.received_chunks, chunk_index + 1);
+            assert_eq!(upload_res.complete, chunk_index + 1 == total_chunks);
+        }
+
+        let downloaded_artifact: NativeSessionCloneArtifact =
+            serde_json::from_slice(&reassembled_download).expect("decode downloaded artifact");
+        assert_eq!(downloaded_artifact, original);
+
+        let resolved = resolve_staged_native_artifact(&dst_db, &upload_transfer_id, total_chunks)
+            .expect("resolve uploaded chunks");
+        assert_eq!(resolved, original);
+
+        // Consumed upload chunks must be cleaned up immediately.
+        let staging_dir = session_clone_staging_dir(&dst_db);
+        for chunk_index in 0..total_chunks {
+            assert!(
+                !staging_dir
+                    .join(format!("{upload_transfer_id}.upload.{chunk_index}.part"))
+                    .exists()
+            );
+        }
     }
 }

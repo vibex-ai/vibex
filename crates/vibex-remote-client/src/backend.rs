@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use vibex_backend::{
@@ -73,6 +74,8 @@ use vibex_core::{
     RemoteAgentCancelRuntimeSwitchRequest, RemoteAgentCancelRuntimeSwitchResponse,
     RemoteAgentCreateSessionRequest, RemoteAgentCreateSessionResponse,
     RemoteAgentDeepLinkResolveRequest, RemoteAgentDeepLinkResolveResponse,
+    RemoteAgentDownloadSessionCloneArtifactChunkRequest,
+    RemoteAgentDownloadSessionCloneArtifactChunkResponse,
     RemoteAgentExportSessionCloneBundleRequest, RemoteAgentExportSessionCloneBundleResponse,
     RemoteAgentForkSessionRequest, RemoteAgentForkSessionResponse,
     RemoteAgentForwardAuthCallbackRequest, RemoteAgentForwardAuthCallbackResponse,
@@ -96,9 +99,11 @@ use vibex_core::{
     RemoteAgentTimelineFetchResponse, RemoteAgentTimelineItemFetchRequest,
     RemoteAgentTimelineItemFetchResponse, RemoteAgentTurnIndexFetchRequest,
     RemoteAgentTurnIndexFetchResponse, RemoteAgentUnarchiveSessionResponse,
-    RemoteAgentVerifyAuthContextRequest, RemoteAuditListRequest, RemoteAuditRecord,
-    RemoteAuthProof, RemoteCreatePairingCodeRequest, RemoteCreatePairingCodeResponse,
-    RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeepLinkResolution,
+    RemoteAgentUploadSessionCloneArtifactChunkRequest,
+    RemoteAgentUploadSessionCloneArtifactChunkResponse, RemoteAgentVerifyAuthContextRequest,
+    RemoteAuditListRequest, RemoteAuditRecord, RemoteAuthProof, RemoteCreatePairingCodeRequest,
+    RemoteCreatePairingCodeResponse, RemoteCreatePairingOfferRequest,
+    RemoteCreatePairingOfferResponse, RemoteDeepLinkResolution,
     RemoteDeviceCancelPairingOfferRequest, RemoteDeviceCreatePairingOfferRequest,
     RemoteDeviceDetail, RemoteDeviceListRequest, RemoteDeviceListResponse, RemoteDeviceRequest,
     RemoteDeviceRevokeRequest, RemoteFileCopyResponse, RemoteFileCreateDirectoryResponse,
@@ -1474,10 +1479,14 @@ impl AgentBackend for WebRemoteBackend {
 
     fn export_session_clone_bundle(
         &self,
-        request: vibex_core::SessionCloneExportRequest,
+        mut request: vibex_core::SessionCloneExportRequest,
     ) -> BackendFuture<'_, vibex_core::SessionCloneBundle> {
         let this = self.clone();
         Box::pin(async move {
+            if request.max_inline_artifact_bytes.is_none() {
+                request.max_inline_artifact_bytes =
+                    Some(vibex_core::SESSION_CLONE_INLINE_ARTIFACT_MAX_BYTES);
+            }
             let payload = RemoteAgentRequest::ExportSessionCloneBundle(
                 RemoteAgentExportSessionCloneBundleRequest {
                     auth: this.auth(),
@@ -1493,7 +1502,77 @@ impl AgentBackend for WebRemoteBackend {
                     vibex_core::RemoteTimeoutClass::LongRunning,
                 )
                 .await?;
-            Ok(decode::<RemoteAgentExportSessionCloneBundleResponse>(value)?.bundle)
+            let mut bundle = decode::<RemoteAgentExportSessionCloneBundleResponse>(value)?.bundle;
+
+            let max_staged_bytes = vibex_core::MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION + 512 * 1024;
+            for session in &mut bundle.sessions {
+                let Some(vibex_core::NativeSessionCloneArtifact::StagedRef {
+                    transfer_id,
+                    total_bytes,
+                    total_chunks,
+                }) = session.native_artifact.clone()
+                else {
+                    continue;
+                };
+                if total_chunks == 0 || total_chunks > vibex_core::MAX_SESSION_CLONE_ARTIFACT_CHUNKS
+                {
+                    return Err(BackendError::failed(
+                        "session_clone_chunk_count_invalid",
+                        "Remote server returned an out-of-range staged artifact chunk count",
+                    ));
+                }
+                let mut assembled = Vec::with_capacity(total_bytes.min(max_staged_bytes));
+                for chunk_index in 0..total_chunks {
+                    let chunk_payload = RemoteAgentRequest::DownloadSessionCloneArtifactChunk(
+                        RemoteAgentDownloadSessionCloneArtifactChunkRequest {
+                            auth: this.auth(),
+                            request: vibex_core::SessionCloneDownloadArtifactChunkRequest {
+                                transfer_id: transfer_id.clone(),
+                                chunk_index,
+                            },
+                        },
+                    );
+                    let chunk_value = this
+                        .rpc(
+                            RemoteOperationKind::AgentSession,
+                            chunk_payload,
+                            None,
+                            None,
+                            vibex_core::RemoteTimeoutClass::LongRunning,
+                        )
+                        .await?;
+                    let chunk_resp =
+                        decode::<RemoteAgentDownloadSessionCloneArtifactChunkResponse>(
+                            chunk_value,
+                        )?
+                        .response;
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(chunk_resp.data_base64.trim())
+                        .map_err(|_| {
+                            BackendError::failed(
+                                "session_clone_chunk_base64_invalid",
+                                "Failed to decode downloaded session clone artifact chunk",
+                            )
+                        })?;
+                    if assembled.len().saturating_add(decoded.len()) > max_staged_bytes {
+                        return Err(BackendError::failed(
+                            "session_clone_native_artifact_too_large",
+                            "Downloaded native session clone artifact exceeded safety limit",
+                        ));
+                    }
+                    assembled.extend_from_slice(&decoded);
+                }
+                let artifact: vibex_core::NativeSessionCloneArtifact =
+                    serde_json::from_slice(&assembled).map_err(|_| {
+                        BackendError::failed(
+                            "session_clone_staged_artifact_invalid",
+                            "Failed to decode reassembled native session clone artifact",
+                        )
+                    })?;
+                session.native_artifact = Some(artifact);
+            }
+
+            Ok(bundle)
         })
     }
 
@@ -1505,10 +1584,100 @@ impl AgentBackend for WebRemoteBackend {
         Box::pin(async move {
             request.validate()?;
             let key = Self::mutation_key(&request);
+            let mut import_request = request.payload;
+
+            let mut server_supports_chunk_upload = true;
+            for entry in &mut import_request.sessions {
+                if !server_supports_chunk_upload {
+                    break;
+                }
+                let should_stage = entry.session.native_artifact.as_ref().is_some_and(|a| {
+                    !matches!(a, vibex_core::NativeSessionCloneArtifact::StagedRef { .. })
+                        && a.approx_byte_len() > vibex_core::SESSION_CLONE_INLINE_ARTIFACT_MAX_BYTES
+                });
+                if !should_stage {
+                    continue;
+                }
+                let Some(artifact) = entry.session.native_artifact.as_ref() else {
+                    continue;
+                };
+                let encoded = serde_json::to_vec(artifact).map_err(|_| {
+                    BackendError::failed(
+                        "session_clone_stage_serialize_failed",
+                        "Failed to serialize native session clone artifact for chunked upload",
+                    )
+                })?;
+                let chunks: Vec<&[u8]> = encoded
+                    .chunks(vibex_core::SESSION_CLONE_ARTIFACT_CHUNK_BYTES)
+                    .collect();
+                let total_chunks = u32::try_from(chunks.len()).map_err(|_| {
+                    BackendError::failed(
+                        "session_clone_chunk_count_invalid",
+                        "Native session clone artifact requires too many chunks",
+                    )
+                })?;
+                let transfer_id = vibex_core::new_session_clone_transfer_id();
+
+                let mut staged_ok = true;
+                for (index, chunk_bytes) in chunks.into_iter().enumerate() {
+                    let chunk_index = index as u32;
+                    let data_base64 = base64::engine::general_purpose::STANDARD.encode(chunk_bytes);
+                    let chunk_payload = RemoteAgentRequest::UploadSessionCloneArtifactChunk(
+                        RemoteAgentUploadSessionCloneArtifactChunkRequest {
+                            auth: this.auth(),
+                            request: vibex_core::SessionCloneUploadArtifactChunkRequest {
+                                transfer_id: transfer_id.clone(),
+                                chunk_index,
+                                total_chunks,
+                                data_base64,
+                            },
+                        },
+                    );
+                    match this
+                        .rpc(
+                            RemoteOperationKind::AgentSession,
+                            chunk_payload,
+                            None,
+                            None,
+                            vibex_core::RemoteTimeoutClass::LongRunning,
+                        )
+                        .await
+                    {
+                        Ok(value) => {
+                            let _ = decode::<RemoteAgentUploadSessionCloneArtifactChunkResponse>(
+                                value,
+                            )?;
+                        }
+                        Err(error)
+                            if chunk_index == 0
+                                && error
+                                    .message
+                                    .contains("upload_session_clone_artifact_chunk") =>
+                        {
+                            // Older remote runtime does not implement chunked artifact staging;
+                            // fall back to inline delivery (works on LAN or small artifacts).
+                            server_supports_chunk_upload = false;
+                            staged_ok = false;
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+
+                if staged_ok {
+                    entry.session.native_artifact =
+                        Some(vibex_core::NativeSessionCloneArtifact::StagedRef {
+                            transfer_id,
+                            total_bytes: encoded.len(),
+                            total_chunks,
+                        });
+                }
+            }
+
             let payload = RemoteAgentRequest::ImportSessionCloneBundle(
                 RemoteAgentImportSessionCloneBundleRequest {
                     auth: this.auth(),
-                    request: request.payload,
+                    request: import_request,
                 },
             );
             let value = this

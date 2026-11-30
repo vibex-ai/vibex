@@ -1576,7 +1576,11 @@ async fn connect_target_instance(
 }
 
 const REMOTE_CLONE_EXPORT_CHUNK_SESSIONS: usize = 3;
-const MAX_CLONE_IMPORT_CHUNK_ARTIFACT_BYTES: usize = 6 * 1024 * 1024;
+/// Inline artifact budget per import batch. Individual artifacts larger than
+/// `SESSION_CLONE_INLINE_ARTIFACT_MAX_BYTES` are transparently chunk-uploaded by
+/// `vibex-remote-client`, while smaller inline artifacts stay comfortably below
+/// the 2 MiB default Relay WebSocket frame limit.
+const MAX_CLONE_IMPORT_CHUNK_ARTIFACT_BYTES: usize = 1024 * 1024;
 
 fn chunk_import_entries_by_budget(
     entries: Vec<ImportCloneSessionEntry>,
@@ -1618,8 +1622,8 @@ async fn load_source_clone_data(
 ) -> Result<LoadedSourceCloneData, String> {
     let mut exported_sessions = Vec::with_capacity(scope.session_ids.len());
     let mut source_workspace_root = scope.source_workspace_root.clone();
-    // Remote exports travel over WS/Relay frames (16 MiB cap) and each session
-    // may carry up to 4 MiB of native artifact plus timeline JSON.
+    // Keep remote export batches small so timeline payloads stay well below the
+    // Relay frame ceiling; large native artifacts are chunked automatically.
     let export_chunk_size = if source_is_local {
         MAX_CLONE_SESSIONS_PER_BUNDLE
     } else {
@@ -1631,6 +1635,7 @@ async fn load_source_clone_data(
             .export_session_clone_bundle(SessionCloneExportRequest {
                 session_ids: chunk.to_vec(),
                 include_native_artifacts: true,
+                max_inline_artifact_bytes: None,
             })
             .await
             .map_err(|err| format!("{}: {}", err.code, err.message))?;
@@ -2401,6 +2406,22 @@ impl SessionCloneDialog {
         dialog
     }
 
+    fn install_source_data(
+        &mut self,
+        source_data: Arc<LoadedSourceCloneData>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !source_data.source_workspace_root.is_empty() {
+            self.directory_input.update(cx, |input, cx| {
+                if input.value().trim().is_empty() {
+                    input.set_value(source_data.source_workspace_root.clone(), window, cx);
+                }
+            });
+        }
+        self.source_data = Some(source_data);
+    }
+
     fn start_initial_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let source_backend = self.source_backend.clone();
         let source_is_local = self.source_is_local;
@@ -2412,11 +2433,11 @@ impl SessionCloneDialog {
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let source_data =
                 Arc::new(load_source_clone_data(source_backend, scope, source_is_local).await?);
-            let target_state = match first_target {
-                Some(target) => Some(connect_target_instance(target).await?),
+            let target_result = match first_target {
+                Some(target) => Some(connect_target_instance(target).await),
                 None => None,
             };
-            Ok::<_, String>((source_data, target_state))
+            Ok::<_, String>((source_data, target_result))
         });
 
         self.active_task = Some(cx.spawn_in(
@@ -2425,30 +2446,25 @@ impl SessionCloneDialog {
                 let outcome = runner.await;
                 let _ = entity.update_in(cx, |this, window, cx| {
                     match outcome {
-                        Ok(Ok((source_data, target_state))) => {
-                            if !source_data.source_workspace_root.is_empty() {
-                                this.directory_input.update(cx, |input, cx| {
-                                    if input.value().trim().is_empty() {
-                                        input.set_value(
-                                            source_data.source_workspace_root.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                });
-                            }
-                            this.source_data = Some(source_data);
-                            if let Some(target) = target_state {
-                                this.install_connected_target(target, window, cx);
-                            } else {
-                                this.phase = CloneDialogPhase::Error(
-                                    locale::text(
-                                        "No target runtime instance is available.",
-                                        "没有可用的目标实例。",
-                                        "沒有可用的目標執行個體。",
-                                    )
-                                    .to_string(),
-                                );
+                        Ok(Ok((source_data, target_result))) => {
+                            this.install_source_data(source_data, window, cx);
+                            match target_result {
+                                Some(Ok(target)) => {
+                                    this.install_connected_target(target, window, cx);
+                                }
+                                Some(Err(error)) => {
+                                    this.phase = CloneDialogPhase::Error(error);
+                                }
+                                None => {
+                                    this.phase = CloneDialogPhase::Error(
+                                        locale::text(
+                                            "No target runtime instance is available.",
+                                            "没有可用的目标实例。",
+                                            "沒有可用的目標執行個體。",
+                                        )
+                                        .to_string(),
+                                    );
+                                }
                             }
                         }
                         Ok(Err(error)) => {
@@ -2473,19 +2489,46 @@ impl SessionCloneDialog {
         self.clone_error = None;
         self.missing_provider_actions.clear();
         self.agent_warnings.clear();
-        self.phase = CloneDialogPhase::ConnectingTarget;
+        let needs_source_data = self.source_data.is_none();
+        self.phase = if needs_source_data {
+            CloneDialogPhase::LoadingSource
+        } else {
+            CloneDialogPhase::ConnectingTarget
+        };
         let target = self.targets[index].clone();
+        let source_backend = self.source_backend.clone();
+        let source_is_local = self.source_is_local;
+        let scope = self.scope.clone();
 
-        let runner =
-            gpui_tokio::Tokio::spawn(cx, async move { connect_target_instance(target).await });
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let loaded_source = if needs_source_data {
+                Some(Arc::new(
+                    load_source_clone_data(source_backend, scope, source_is_local).await?,
+                ))
+            } else {
+                None
+            };
+            let target_result = connect_target_instance(target).await;
+            Ok::<_, String>((loaded_source, target_result))
+        });
         self.active_task = Some(cx.spawn_in(
             window,
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext| {
                 let outcome = runner.await;
                 let _ = entity.update_in(cx, |this, window, cx| {
                     match outcome {
-                        Ok(Ok(target_state)) => {
-                            this.install_connected_target(target_state, window, cx);
+                        Ok(Ok((loaded_source, target_result))) => {
+                            if let Some(source_data) = loaded_source {
+                                this.install_source_data(source_data, window, cx);
+                            }
+                            match target_result {
+                                Ok(target_state) => {
+                                    this.install_connected_target(target_state, window, cx);
+                                }
+                                Err(error) => {
+                                    this.phase = CloneDialogPhase::Error(error);
+                                }
+                            }
                         }
                         Ok(Err(error)) => {
                             this.phase = CloneDialogPhase::Error(error);
@@ -2583,7 +2626,18 @@ impl SessionCloneDialog {
         self.clone_error = None;
         self.clone_missing_providers = !self.missing_provider_actions.is_empty();
         self.connected_target = Some(target);
-        self.phase = CloneDialogPhase::Ready;
+        self.phase = if self.source_data.is_some() {
+            CloneDialogPhase::Ready
+        } else {
+            CloneDialogPhase::Error(
+                locale::text(
+                    "Source session data failed to load. Please reopen the clone dialog.",
+                    "源会话数据未加载完成，请重新打开克隆弹窗。",
+                    "來源會話資料未載入完成，請重新開啟複製彈窗。",
+                )
+                .to_string(),
+            )
+        };
     }
 
     fn resolved_target_directory(&self, cx: &App) -> Option<(String, WorkspaceMode)> {
@@ -2919,9 +2973,12 @@ impl SessionCloneDialog {
 
     pub(super) fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let can_submit = self.phase == CloneDialogPhase::Ready
-            && self.connected_target.is_some()
-            && self.resolved_target_directory(cx).is_some();
+        let can_submit = clone_dialog_can_submit(
+            &self.phase,
+            self.source_data.is_some(),
+            self.connected_target.is_some(),
+            self.resolved_target_directory(cx).is_some(),
+        );
 
         match &self.phase {
             CloneDialogPhase::Completed => {
@@ -5038,4 +5095,38 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn clone_dialog_can_submit_requires_loaded_source_data() {
+        assert!(!clone_dialog_can_submit(
+            &CloneDialogPhase::Ready,
+            false,
+            true,
+            true
+        ));
+        assert!(!clone_dialog_can_submit(
+            &CloneDialogPhase::ConnectingTarget,
+            true,
+            true,
+            true
+        ));
+        assert!(clone_dialog_can_submit(
+            &CloneDialogPhase::Ready,
+            true,
+            true,
+            true
+        ));
+    }
+}
+
+fn clone_dialog_can_submit(
+    phase: &CloneDialogPhase,
+    has_source_data: bool,
+    has_connected_target: bool,
+    has_target_directory: bool,
+) -> bool {
+    *phase == CloneDialogPhase::Ready
+        && has_source_data
+        && has_connected_target
+        && has_target_directory
 }
