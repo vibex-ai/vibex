@@ -46312,6 +46312,12 @@ impl VibexWorkbench {
             let preferred_agent = self
                 .selected_runtime_selection()
                 .map(|selection| selection.agent_id)
+                .or_else(|| {
+                    self.selected_session_id
+                        .as_ref()
+                        .and_then(|session_id| self.registered_session(session_id.as_str()))
+                        .map(|session| session.agent_id.clone())
+                })
                 .or_else(|| self.new_session_agent_id.clone());
             self.new_session_agent_id =
                 default_new_session_agent_id(&self.agent_snapshots, preferred_agent.as_ref());
@@ -47281,8 +47287,11 @@ impl VibexWorkbench {
     /// is unsupported. Falling back to the interface mode is what the reader
     /// meant — the page no longer offers them a terminal at all.
     fn reconcile_new_session_transport(&mut self, agent_id: Option<&AgentId>) {
-        let effective =
-            effective_new_session_transport(self.ui_state.session.new_session_transport, agent_id);
+        let remembered = self
+            .ui_state
+            .session
+            .remembered_new_session_transport(agent_id);
+        let effective = effective_new_session_transport(remembered, agent_id);
         if effective != NewSessionTransport::Terminal {
             if self.ui_state.session.new_session_transport.is_terminal() {
                 self.ui_state.session.new_session_transport = NewSessionTransport::Acp;
@@ -47290,24 +47299,8 @@ impl VibexWorkbench {
             }
             return;
         }
-        // Terminal mode also needs a Provider Profile to carry, because the
-        // profile is what becomes the child's environment. An Agent account is a
-        // credential only the ACP adapter holds, so a terminal session under one
-        // would start on the user's own login — a different provider than the
-        // page shows. Falling back keeps the mode the page offers and the mode it
-        // can actually run in agreement.
-        //
-        // The catalog is what answers whether the selection is profile-backed.
-        // Before it arrives the selection is legitimately empty, so keep the
-        // remembered choice and let the catalog load reconcile it rather than
-        // reading "not loaded yet" as "no profile".
-        if self.runtime_catalog.is_some()
-            && !self
-                .new_session_runtime_selection
-                .as_ref()
-                .is_some_and(|selection| selection.provider_profile_id().is_some())
-        {
-            self.ui_state.session.new_session_transport = NewSessionTransport::Acp;
+        if self.ui_state.session.new_session_transport != effective {
+            self.ui_state.session.new_session_transport = effective;
             self.queue_ui_state();
         }
     }
@@ -47643,7 +47636,6 @@ impl VibexWorkbench {
             cx.notify();
             return;
         };
-        let _ = window;
         let selected_workspace = self.new_session_workspace.selected_workspace().cloned();
         let origin_workspace = self
             .new_session_workspace
@@ -47774,14 +47766,14 @@ impl VibexWorkbench {
                 ))
                 .await
         });
-        self.agent_action_task = Some(cx.spawn(async move |_, cx| {
+        self.agent_action_task = Some(cx.spawn_in(window, async move |_, cx| {
             let created = runner.await.unwrap_or_else(|_| {
                 Err(vibex_backend::BackendError::failed(
                     "terminal_session_create_cancelled",
                     "the runtime stopped before the terminal session started",
                 ))
             });
-            let _ = entity.update(cx, |this, cx| {
+            let _ = entity.update_in(cx, |this, window, cx| {
                 this.agent_action_pending = false;
                 this.agent_action_task = None;
                 if this.session_generation != generation {
@@ -47789,11 +47781,17 @@ impl VibexWorkbench {
                 }
                 match created {
                     Ok(session) => {
+                        let session_id = session.id.clone();
+                        this.home_arena.update(cx, |arena, cx| arena.close(cx));
                         this.new_session_open = false;
-                        this.new_session_draft_initialized = false;
-                        this.selected_session_id = Some(session.id.clone());
-                        this.sessions.retain(|existing| existing.id != session.id);
-                        this.sessions.insert(0, session);
+                        this.delegated_sessions.remove(session_id.as_str());
+                        this.upsert_session_snapshot(session);
+                        this.file_new_session_in_folder(&session_id);
+                        this.file_new_session_in_group(&session_id, cx);
+                        this.reconcile_sidebar_state();
+                        this.selected_session_id = Some(session_id.clone());
+                        this.sync_session_group_focus(&session_id);
+                        this.clear_submitted_new_session_draft(window, cx);
                         this.publish_sidebar_invalidation();
                         this.queue_ui_state();
                     }
@@ -47871,12 +47869,33 @@ impl VibexWorkbench {
         // page-level choice and the Agent is chosen beside it, so a state left
         // over from a previous Agent must not route this submission into a
         // launch the runtime will refuse.
+        let effective_transport = effective_new_session_transport(
+            self.ui_state
+                .session
+                .remembered_new_session_transport(Some(&selection.agent_id)),
+            Some(&selection.agent_id),
+        );
+        if self.ui_state.session.new_session_transport != effective_transport {
+            self.ui_state.session.new_session_transport = effective_transport;
+            self.queue_ui_state();
+        }
         if self.ui_state.session.new_session_transport.is_terminal() {
             if vibex_core::terminal_session_support(&selection.agent_id).is_supported() {
+                self.ui_state.session.remember_new_session_transport(
+                    Some(&selection.agent_id),
+                    NewSessionTransport::Terminal,
+                );
+                self.queue_ui_state();
                 self.submit_new_terminal_session(&selection.agent_id, window, cx);
                 return;
             }
             self.ui_state.session.new_session_transport = NewSessionTransport::Acp;
+            self.queue_ui_state();
+        } else if vibex_core::terminal_session_support(&selection.agent_id).is_supported() {
+            self.ui_state.session.remember_new_session_transport(
+                Some(&selection.agent_id),
+                NewSessionTransport::Acp,
+            );
             self.queue_ui_state();
         }
         let selected_workspace = self.new_session_workspace.selected_workspace().cloned();
@@ -55371,7 +55390,9 @@ impl VibexWorkbench {
         // which not every Agent has, so the switch must not offer a panel the
         // terminal session could never run with.
         let terminal = effective_new_session_transport(
-            self.ui_state.session.new_session_transport,
+            self.ui_state
+                .session
+                .remembered_new_session_transport(Some(agent_id)),
             Some(agent_id),
         )
         .is_terminal();
@@ -66716,11 +66737,15 @@ impl VibexWorkbench {
             .new_session_runtime_selection
             .as_ref()
             .is_some_and(|selection| selection.provider_profile_id().is_some());
-        // The remembered transport is global, so it can name a mode this Agent
-        // does not offer. The bar can only raise a segment the page can create,
-        // so the stored mode is read through the effective choice instead.
-        let stored = self.ui_state.session.new_session_transport;
+        // Each Agent remembers its own transport choice. The bar can only raise
+        // a segment the page can create, so the stored mode is read through the
+        // effective choice instead.
+        let stored = self
+            .ui_state
+            .session
+            .remembered_new_session_transport(agent_id);
         let current = effective_new_session_transport(stored, agent_id);
+        let switch_agent_id = agent_id.cloned();
         // Each segment says what the reader gets and what they give up: the
         // interface keeps Vibex's extensions, the Agent's own TUI is complete
         // without them.
@@ -66799,8 +66824,25 @@ impl VibexWorkbench {
                     let Some(mode) = modes.get(*index).copied() else {
                         return;
                     };
-                    if this.ui_state.session.new_session_transport == mode {
+                    let target_agent_id = switch_agent_id
+                        .as_ref()
+                        .or(this.new_session_agent_id.as_ref())
+                        .cloned();
+                    let already_recorded = target_agent_id.as_ref().is_none_or(|agent_id| {
+                        this.ui_state
+                            .session
+                            .new_session_transports_by_agent
+                            .get(agent_id)
+                            == Some(&mode)
+                    });
+                    if this.ui_state.session.new_session_transport == mode && already_recorded {
                         return;
+                    }
+                    if let Some(agent_id) = target_agent_id {
+                        this.ui_state
+                            .session
+                            .new_session_transports_by_agent
+                            .insert(agent_id, mode);
                     }
                     this.ui_state.session.new_session_transport = mode;
                     this.queue_ui_state();
@@ -67219,7 +67261,9 @@ impl VibexWorkbench {
         // that this Agent cannot run is not a terminal mode, so it earns no
         // mark.
         let terminal_transport = effective_new_session_transport(
-            self.ui_state.session.new_session_transport,
+            self.ui_state
+                .session
+                .remembered_new_session_transport(transport_agent_id),
             transport_agent_id,
         )
         .is_terminal();
@@ -126690,6 +126734,75 @@ mod tests {
         // a timeline message this path could never deliver.
         assert!(!terminal.contains("send_message"));
         assert!(!terminal.contains("CreateAgentSessionRequest"));
+    }
+
+    /// Each Agent remembers whether the new-session page last chose the Vibex
+    /// interface or the native terminal, including when running on the CLI's
+    /// own login without a Provider Profile.
+    #[test]
+    fn new_session_transport_is_remembered_per_agent_without_requiring_a_provider_profile() {
+        let source = include_str!("app.rs");
+        let source = source
+            .split("\nmod tests {")
+            .next()
+            .expect("the module has production code");
+        let reconcile = source
+            .split_once("    fn reconcile_new_session_transport(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn choose_new_session_runtime("))
+            .map(|(body, _)| body)
+            .expect("the transport reconciliation should remain inspectable");
+        assert!(
+            reconcile.contains("remembered_new_session_transport(agent_id)"),
+            "switching Agents or reopening the page must restore the Agent's own remembered transport"
+        );
+        assert!(
+            !reconcile.contains("provider_profile_id().is_some()"),
+            "native-login Agents must not be reset to Vibex interface when no Provider Profile is selected"
+        );
+        let switch = source
+            .split_once("    fn render_new_session_transport_switch(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_new_session_runtime_cascade("))
+            .map(|(body, _)| body)
+            .expect("the transport switch should remain inspectable");
+        assert!(switch.contains("remembered_new_session_transport(agent_id)"));
+        assert!(switch.contains("new_session_transports_by_agent"));
+    }
+
+    /// A native terminal session created under a folder or session group is
+    /// filed there and clears the draft just like an ACP session.
+    #[test]
+    fn terminal_session_creation_files_into_the_selected_folder_or_group() {
+        let source = include_str!("app.rs");
+        let source = source
+            .split("\nmod tests {")
+            .next()
+            .expect("the module has production code");
+        let terminal = source
+            .split_once("    fn submit_new_terminal_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn submit_new_session("))
+            .map(|(body, _)| body)
+            .expect("the terminal submission should remain inspectable");
+        let upsert = terminal
+            .find("this.upsert_session_snapshot(session);")
+            .expect("the created terminal session must be registered before filing");
+        let file_folder = terminal
+            .find("this.file_new_session_in_folder(&session_id);")
+            .expect("a folder-targeted terminal session must be filed under its folder");
+        let file_group = terminal
+            .find("this.file_new_session_in_group(&session_id, cx);")
+            .expect("a group-targeted terminal session must join its session group");
+        let reconcile = terminal
+            .find("this.reconcile_sidebar_state();")
+            .expect("the sidebar must reconcile after filing");
+        let clear = terminal
+            .find("this.clear_submitted_new_session_draft(window, cx);")
+            .expect("the submitted draft and filing targets must be cleared after filing");
+        assert!(upsert < file_folder && file_folder < file_group && file_group < reconcile);
+        assert!(reconcile < clear);
+        assert!(
+            terminal.contains("this.sync_session_group_focus(&session_id);"),
+            "a terminal session created in a group must focus its pane in that group"
+        );
     }
 
     #[test]

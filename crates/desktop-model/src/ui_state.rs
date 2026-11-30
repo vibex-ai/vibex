@@ -1706,6 +1706,14 @@ pub struct SessionUiState {
     /// its own transport and never follows this value.
     #[serde(default)]
     pub new_session_transport: NewSessionTransport,
+    /// The last transport the new-session page picked for each Agent.
+    ///
+    /// Kept per Agent so switching between an Agent used in its native terminal
+    /// and one used in Vibex's interface — or visiting an Agent without a
+    /// verified terminal — restores each Agent's own choice when the reader
+    /// returns to it.
+    #[serde(default)]
+    pub new_session_transports_by_agent: BTreeMap<AgentId, NewSessionTransport>,
     #[serde(default)]
     pub reasoning_display_mode: ReasoningDisplayMode,
     #[serde(default)]
@@ -1766,12 +1774,49 @@ pub struct SessionUiState {
     pub auto_archive_after_days: Option<u8>,
 }
 
+impl SessionUiState {
+    /// The transport last chosen on the new-session page for `agent_id`.
+    ///
+    /// Falls back to the legacy single `new_session_transport` field only while
+    /// no per-Agent choices have been recorded yet, so an existing saved state
+    /// carries its choice forward without leaking one Agent's terminal mode onto
+    /// other Agents that were never switched to terminal mode.
+    pub fn remembered_new_session_transport(
+        &self,
+        agent_id: Option<&AgentId>,
+    ) -> NewSessionTransport {
+        if let Some(agent_id) = agent_id
+            && let Some(&transport) = self.new_session_transports_by_agent.get(agent_id)
+        {
+            return transport;
+        }
+        if self.new_session_transports_by_agent.is_empty() {
+            self.new_session_transport
+        } else {
+            NewSessionTransport::Acp
+        }
+    }
+
+    pub fn remember_new_session_transport(
+        &mut self,
+        agent_id: Option<&AgentId>,
+        transport: NewSessionTransport,
+    ) {
+        if let Some(agent_id) = agent_id {
+            self.new_session_transports_by_agent
+                .insert(agent_id.clone(), transport);
+        }
+        self.new_session_transport = transport;
+    }
+}
+
 impl Default for SessionUiState {
     fn default() -> Self {
         Self {
             content_width: SessionContentWidthMode::Standard,
             turn_preview_rail: true,
             new_session_transport: NewSessionTransport::Acp,
+            new_session_transports_by_agent: BTreeMap::new(),
             reasoning_display_mode: ReasoningDisplayMode::LatestAtBottom,
             reasoning_expanded_by_default: false,
             reasoning_expansion_mode: ReasoningExpansionMode::Window,
@@ -2111,6 +2156,11 @@ impl DesktopUiStateV1 {
         self.terminal_preferences.shell =
             bounded_optional(self.terminal_preferences.shell.take(), 4_096);
         self.browser.normalize();
+        self.session.new_session_transports_by_agent =
+            std::mem::take(&mut self.session.new_session_transports_by_agent)
+                .into_iter()
+                .take(64)
+                .collect();
         self.composer.runtime_selections_by_agent =
             std::mem::take(&mut self.composer.runtime_selections_by_agent)
                 .into_iter()
@@ -5229,6 +5279,66 @@ mod tests {
         assert_eq!(
             remapped.member_session_ids,
             vec!["dst_a".to_string(), "dst_b".to_string()]
+        );
+    }
+
+    #[test]
+    fn new_session_transports_by_agent_round_trip_and_fallback_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let claude = AgentId::parse("claude").unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+
+        // A legacy saved state with only the single global field still seeds
+        // the transport until per-Agent choices are recorded.
+        let mut legacy = SessionUiState {
+            new_session_transport: NewSessionTransport::Terminal,
+            ..SessionUiState::default()
+        };
+        assert_eq!(
+            legacy.remembered_new_session_transport(Some(&antigravity)),
+            NewSessionTransport::Terminal
+        );
+
+        // Once an Agent records its own choice, other unrecorded Agents default
+        // to the Vibex interface rather than inheriting another Agent's
+        // terminal setting.
+        legacy.remember_new_session_transport(Some(&antigravity), NewSessionTransport::Terminal);
+        legacy.remember_new_session_transport(Some(&claude), NewSessionTransport::Acp);
+        assert_eq!(
+            legacy.remembered_new_session_transport(Some(&antigravity)),
+            NewSessionTransport::Terminal
+        );
+        assert_eq!(
+            legacy.remembered_new_session_transport(Some(&claude)),
+            NewSessionTransport::Acp
+        );
+        assert_eq!(
+            legacy.remembered_new_session_transport(Some(&codex)),
+            NewSessionTransport::Acp
+        );
+
+        let state = DesktopUiStateV1 {
+            session: legacy,
+            ..DesktopUiStateV1::default()
+        };
+        store.save(&state).unwrap();
+        let loaded = store.load_or_default(1).unwrap();
+        assert_eq!(
+            loaded
+                .state
+                .session
+                .remembered_new_session_transport(Some(&antigravity)),
+            NewSessionTransport::Terminal
+        );
+        assert_eq!(
+            loaded
+                .state
+                .session
+                .remembered_new_session_transport(Some(&claude)),
+            NewSessionTransport::Acp
         );
     }
 }
