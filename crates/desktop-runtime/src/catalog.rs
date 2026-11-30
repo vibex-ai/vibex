@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -12,14 +12,15 @@ use vibex_agent_acp::{
 };
 use vibex_config_switch::ProviderConfigService;
 use vibex_core::{
-    AgentId, AgentListRequest, ProviderKind, ProviderProfile, ProviderProfileId,
-    ProviderProfileStatus, SessionRuntimeOptionCatalog, SessionRuntimeSelection, VibexError,
+    AgentId, AgentInstallStatus, AgentListRequest, ProviderKind, ProviderProfile,
+    ProviderProfileId, ProviderProfileStatus, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
+    VibexError,
 };
 use vibex_db::{
     AgentAuthModelCatalogRepository, AgentConfigRepository, AgentRuntimeOptionSnapshotRecord,
     AgentRuntimeOptionSnapshotRepository, ProviderModelRuntimeOptionSnapshotRecord,
-    ProviderModelRuntimeOptionSnapshotRepository, ProviderProfileRepository, SessionRepository,
-    apply_migrations, open_database,
+    ProviderModelRuntimeOptionSnapshotRepository, ProviderProfileRepository, apply_migrations,
+    open_database,
 };
 use vibex_desktop_model::{AgentOrderEntry, AgentOrdering, UiStateStore, ordered_agent_ids};
 use vibex_remote::RemoteRuntimeOptionCatalogSource;
@@ -137,6 +138,10 @@ impl RuntimeOptionCatalogService {
         self
     }
 
+    pub(crate) fn ui_state_path(&self) -> Option<&Path> {
+        self.ui_state_path.as_deref()
+    }
+
     /// The runtime choices the Desktop has remembered, as the composer needs
     /// them.
     ///
@@ -168,9 +173,40 @@ impl RuntimeOptionCatalogService {
     }
 
     pub async fn list(&self) -> Result<SessionRuntimeOptionCatalog, VibexError> {
-        let mut agents = self.provider_config.list_agents(AgentListRequest {
-            include_disabled: true,
-        })?;
+        self.list_inner(true).await
+    }
+
+    /// Builds the runtime option catalogue using persisted Agent discovery rows
+    /// instead of re-probing `$PATH` and version managers on every read.
+    ///
+    /// Falls back to low-cost discovery once if any enabled Agent has never been
+    /// probed yet (for example in a freshly initialized database).
+    pub async fn list_cached(&self) -> Result<SessionRuntimeOptionCatalog, VibexError> {
+        self.list_inner(false).await
+    }
+
+    async fn list_inner(
+        &self,
+        refresh_agent_discovery: bool,
+    ) -> Result<SessionRuntimeOptionCatalog, VibexError> {
+        let mut agents = if refresh_agent_discovery {
+            self.provider_config.list_agents(AgentListRequest {
+                include_disabled: true,
+            })?
+        } else {
+            let cached = self.provider_config.list_agents_cached(AgentListRequest {
+                include_disabled: true,
+            })?;
+            if cached.agents.iter().any(|agent| {
+                agent.added && agent.enabled && agent.install_status == AgentInstallStatus::Unknown
+            }) {
+                self.provider_config.list_agents(AgentListRequest {
+                    include_disabled: true,
+                })?
+            } else {
+                cached
+            }
+        };
         agents
             .agents
             .retain(|agent| vibex_core::is_user_visible_agent(&agent.id));
@@ -330,14 +366,27 @@ impl RuntimeOptionCatalogService {
         let Ok(connection) = open_database(self.provider_config.database_path()) else {
             return BTreeMap::new();
         };
-        let Ok(sessions) = SessionRepository::list(&connection, true) else {
+        let Ok(mut stmt) = connection.prepare(
+            "SELECT current_agent_id, COUNT(*) \
+             FROM agent_sessions \
+             WHERE deleted_at_ms IS NULL \
+             GROUP BY current_agent_id",
+        ) else {
+            return BTreeMap::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        }) else {
             return BTreeMap::new();
         };
         let mut counts = BTreeMap::new();
-        for session in sessions {
-            *counts
-                .entry(session.agent_id.as_str().to_string())
-                .or_insert(0) += 1;
+        for (raw_agent_id, count) in rows.flatten() {
+            if count <= 0 {
+                continue;
+            }
+            if let Ok(agent_id) = AgentId::parse(&raw_agent_id) {
+                *counts.entry(agent_id.as_str().to_string()).or_insert(0) += count as u64;
+            }
         }
         counts
     }
@@ -1610,7 +1659,7 @@ mod tests {
         )
         .unwrap();
         let now = vibex_core::unix_timestamp_ms();
-        SessionRepository::insert(
+        vibex_db::SessionRepository::insert(
             &connection,
             &vibex_core::AgentSession {
                 id: vibex_core::VibexSessionId::new(),

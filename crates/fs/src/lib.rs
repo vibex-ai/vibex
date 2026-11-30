@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,7 +19,19 @@ const MAX_SEARCH_RESULTS: usize = 200;
 const MAX_SEARCH_SNIPPET_CHARS: usize = 240;
 const MAX_TREE_ENTRIES: usize = 2000;
 pub const MAX_NATIVE_TREE_ENTRIES: usize = 100_000;
+pub const MAX_MENTION_INDEX_ENTRIES: usize = 10_000;
 const FILE_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Lightweight workspace entry for composer `@` file mention indexing and matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionFileEntry {
+    pub path: String,
+    pub name: String,
+    pub path_lower: String,
+    pub name_lower: String,
+    pub is_dir: bool,
+    pub ignored: bool,
+}
 
 static ACTIVE_MUTATIONS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
 static TEMP_FILE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -149,6 +161,10 @@ impl WorkspaceFileService {
         })
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn list_tree(&self, request: &FileTreeRequest) -> VibexResult<Vec<FileTreeEntry>> {
         self.list_tree_with_limit(request, MAX_TREE_ENTRIES)
     }
@@ -173,12 +189,160 @@ impl WorkspaceFileService {
             max_entries,
             &mut entries,
         )?;
+        entries.sort_by_cached_key(|entry| {
+            (
+                entry.kind != FileEntryKind::Directory,
+                entry.path.to_lowercase(),
+            )
+        });
+        Ok(entries)
+    }
+
+    /// Walks the workspace breadth-first for composer `@` file mentions.
+    ///
+    /// Uses `DirEntry::file_type` instead of per-entry `lstat` syscalls, skips
+    /// `.git`, and does not descend into gitignored directories (such as
+    /// `target/` or `node_modules/`) while keeping the ignored directory entry
+    /// itself discoverable so typing `@dir/` can still browse inside it.
+    pub fn list_mention_index(
+        &self,
+        max_depth: u32,
+        max_entries: usize,
+    ) -> VibexResult<Vec<MentionFileEntry>> {
+        let max_depth = max_depth.min(8);
+        let max_entries = max_entries.clamp(1, MAX_NATIVE_TREE_ENTRIES);
+        let mut entries = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back((self.root.clone(), None::<String>, 0_u32));
+
+        while let Some((dir, parent_path, depth)) = queue.pop_front() {
+            if entries.len() >= max_entries {
+                break;
+            }
+            let read_dir = match fs::read_dir(&dir) {
+                Ok(read_dir) => read_dir,
+                Err(err) if depth == 0 => {
+                    return Err(VibexError::storage(
+                        "file_tree_read_failed",
+                        "failed to read directory",
+                    )
+                    .with_diagnostic("path", dir.display().to_string())
+                    .with_diagnostic("error", err.to_string()));
+                }
+                Err(_) => continue,
+            };
+
+            let mut child_dirs = Vec::new();
+            for entry in read_dir {
+                if entries.len() >= max_entries {
+                    break;
+                }
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == ".git" {
+                    continue;
+                }
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                // A Windows directory symlink also reports `is_dir() == true`,
+                // so exclude symlinks before treating an entry as a directory.
+                let is_dir = !file_type.is_symlink() && file_type.is_dir();
+                let relative_path = match parent_path.as_deref() {
+                    Some(parent) => format!("{parent}/{name}"),
+                    None => name.clone(),
+                };
+                let ignored = self
+                    .ignore_matcher
+                    .matched(&relative_path, is_dir)
+                    .is_ignore();
+                let path_lower = relative_path.to_lowercase();
+                let name_lower = name.to_lowercase();
+                if is_dir && !ignored && depth < max_depth {
+                    child_dirs.push((entry.path(), relative_path.clone(), path_lower.clone()));
+                }
+                entries.push(MentionFileEntry {
+                    path: relative_path,
+                    name,
+                    path_lower,
+                    name_lower,
+                    is_dir,
+                    ignored,
+                });
+            }
+
+            if depth < max_depth && !child_dirs.is_empty() {
+                child_dirs.sort_by(|left, right| left.2.cmp(&right.2));
+                for (path, rel, _) in child_dirs {
+                    queue.push_back((path, Some(rel), depth + 1));
+                }
+            }
+        }
+
         entries.sort_by(|left, right| {
-            let left_dir = left.kind == FileEntryKind::Directory;
-            let right_dir = right.kind == FileEntryKind::Directory;
-            right_dir
-                .cmp(&left_dir)
-                .then_with(|| left.path.to_lowercase().cmp(&right.path.to_lowercase()))
+            left.ignored
+                .cmp(&right.ignored)
+                .then_with(|| right.is_dir.cmp(&left.is_dir))
+                .then_with(|| left.path_lower.cmp(&right.path_lower))
+        });
+        Ok(entries)
+    }
+
+    /// Lists direct children of `relative_dir` for scoped `@dir/` mentions.
+    pub fn list_mention_dir(&self, relative_dir: &str) -> VibexResult<Vec<MentionFileEntry>> {
+        let base = self.resolve_existing_dir(relative_dir)?;
+        let base_rel = self.relative_path(&base)?;
+        let read_dir = fs::read_dir(&base).map_err(|err| {
+            VibexError::storage("file_tree_read_failed", "failed to read directory")
+                .with_diagnostic("path", base.display().to_string())
+                .with_diagnostic("error", err.to_string())
+        })?;
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            if entries.len() >= MAX_TREE_ENTRIES {
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == ".git" {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = !file_type.is_symlink() && file_type.is_dir();
+            let relative_path = match base_rel.as_deref() {
+                Some(parent) => format!("{parent}/{name}"),
+                None => name.clone(),
+            };
+            let kind = if is_dir {
+                FileEntryKind::Directory
+            } else if file_type.is_symlink() {
+                FileEntryKind::Symlink
+            } else {
+                FileEntryKind::File
+            };
+            let ignored = self.is_gitignored(&relative_path, kind);
+            let path_lower = relative_path.to_lowercase();
+            let name_lower = name.to_lowercase();
+            entries.push(MentionFileEntry {
+                path: relative_path,
+                name,
+                path_lower,
+                name_lower,
+                is_dir,
+                ignored,
+            });
+        }
+        entries.sort_by(|left, right| {
+            right
+                .is_dir
+                .cmp(&left.is_dir)
+                .then_with(|| left.path_lower.cmp(&right.path_lower))
         });
         Ok(entries)
     }
@@ -565,11 +729,7 @@ impl WorkspaceFileService {
             return Ok(());
         }
 
-        directories.sort_by(|left, right| {
-            left.2
-                .cmp(&right.2)
-                .then_with(|| left.1.to_lowercase().cmp(&right.1.to_lowercase()))
-        });
+        directories.sort_by_cached_key(|(_, rel, ignored)| (*ignored, rel.to_lowercase()));
 
         for (path, rel, _) in directories {
             if entries.len() >= max_entries {
@@ -2409,6 +2569,65 @@ mod tests {
             subtree_entries
                 .iter()
                 .any(|entry| entry.path == "zzz-late/child.rs")
+        );
+        cleanup(root);
+    }
+
+    #[test]
+    fn mention_index_skips_ignored_subtrees_and_uses_bfs_order() {
+        let root = temp_root("mention-index");
+        let ignored_dir = root.join("node_modules");
+        let large_dir = root.join("aaa-large");
+        let sibling_dir = root.join("前端");
+        fs::create_dir_all(&ignored_dir).unwrap();
+        fs::create_dir_all(&large_dir).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::create_dir_all(root.join(".git").join("objects")).unwrap();
+        fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(ignored_dir.join("deep.js"), "ignored\n").unwrap();
+        fs::write(sibling_dir.join("index.ts"), "export {}\n").unwrap();
+        for index in 0..40 {
+            fs::write(large_dir.join(format!("item-{index:02}.txt")), "x\n").unwrap();
+        }
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id).unwrap();
+        let entries = service.list_mention_index(8, 30).unwrap();
+
+        // `.git` is never surfaced; `node_modules` itself is kept as ignored
+        // so `@node_modules/` can still browse inside, while its children are skipped.
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.path != ".git" && !entry.path.starts_with(".git/"))
+        );
+        assert!(entries.iter().any(|entry| entry.path == ".gitignore"));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == "node_modules" && entry.ignored)
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.path != "node_modules/deep.js")
+        );
+        // BFS discovers top-level siblings before exhausting budget in `aaa-large`.
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == "前端" && entry.is_dir)
+        );
+        // Ignored entries sort after non-ignored entries.
+        let first_ignored = entries.iter().position(|entry| entry.ignored).unwrap();
+        assert!(entries[..first_ignored].iter().all(|entry| !entry.ignored));
+
+        // Scoped directory listing still browses inside ignored directories on demand.
+        let ignored_children = service.list_mention_dir("node_modules").unwrap();
+        assert!(
+            ignored_children
+                .iter()
+                .any(|entry| entry.path == "node_modules/deep.js" && entry.ignored)
         );
         cleanup(root);
     }

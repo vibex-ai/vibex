@@ -9,26 +9,132 @@
 //! client instead of each side re-deriving it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
+use rusqlite::{OptionalExtension, params};
 use vibex_config_switch::skills::LocalSkillScanRequest;
 use vibex_core::{
     AgentCommandDiscoverRequest, AgentCommandDiscoverResponse, AgentCommandDiscovery,
     AgentCommandEntry, AgentCommandExecutionBehavior, AgentCommandSelectionBehavior,
-    AgentCommandSourceKind, AgentCommandTrigger, AgentId, AgentModelSourceRef, FileTreeEntry,
-    FileTreeRequest, ProviderBindingMetadata, ProviderDefaultScopeKind, ProviderKind,
-    ProviderProfileDefaultScope, ProviderProfileId, RuntimeOptionAvailability,
-    SessionRuntimeOption, SessionRuntimeSelection, VibexResult, VibexUseRef, WorkspaceId,
+    AgentCommandSourceKind, AgentCommandTrigger, AgentId, AgentModelSourceRef,
+    ProviderBindingMetadata, ProviderDefaultScopeKind, ProviderKind, ProviderProfileDefaultScope,
+    ProviderProfileId, RuntimeOptionAvailability, SessionRuntimeOption, SessionRuntimeSelection,
+    VibexResult, VibexUseRef, WorkspaceId,
 };
-use vibex_db::{
-    AgentModelSourceDefaultRepository, ProviderProfileRepository, SessionRepository, open_database,
-};
+use vibex_db::{AgentModelSourceDefaultRepository, ProviderProfileRepository, open_database};
 use vibex_desktop_model::runtime_selection_use_count;
+use vibex_fs::MentionFileEntry;
 
 use crate::catalog::RuntimeComposerPreferences;
 use crate::runtime_option_ref;
 use crate::vibex_use::VibexUseService;
 use crate::{AgentHandle, FileHandle, ProviderHandle};
+
+const COLLABORATOR_CACHE_TTL: Duration = Duration::from_secs(3);
+const COLLABORATOR_CACHE_MAX_WORKSPACES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CollaboratorStamps {
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
+    ui_state: Option<FileStamp>,
+}
+
+impl CollaboratorStamps {
+    fn of(db_path: &Path, ui_state_path: Option<&Path>) -> Self {
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        Self {
+            db: FileStamp::of(db_path),
+            wal: FileStamp::of(&wal_path),
+            ui_state: ui_state_path.and_then(FileStamp::of),
+        }
+    }
+}
+
+struct CachedCollaborators {
+    stamps: CollaboratorStamps,
+    options: Arc<Vec<SessionRuntimeOption>>,
+    selection: Arc<DelegationSelection>,
+    built_at: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct CollaboratorCache {
+    entries: Mutex<HashMap<Option<WorkspaceId>, CachedCollaborators>>,
+}
+
+impl CollaboratorCache {
+    fn get(
+        &self,
+        workspace_id: &Option<WorkspaceId>,
+        stamps: CollaboratorStamps,
+    ) -> Option<(Arc<Vec<SessionRuntimeOption>>, Arc<DelegationSelection>)> {
+        let cache = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = cache.get(workspace_id)?;
+        if entry.stamps == stamps
+            && Instant::now().saturating_duration_since(entry.built_at) < COLLABORATOR_CACHE_TTL
+        {
+            Some((entry.options.clone(), entry.selection.clone()))
+        } else {
+            None
+        }
+    }
+
+    fn store(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        stamps: CollaboratorStamps,
+        options: Arc<Vec<SessionRuntimeOption>>,
+        selection: Arc<DelegationSelection>,
+    ) {
+        let mut cache = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !cache.contains_key(&workspace_id)
+            && cache.len() >= COLLABORATOR_CACHE_MAX_WORKSPACES
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, cached)| cached.built_at)
+                .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(
+            workspace_id,
+            CachedCollaborators {
+                stamps,
+                options,
+                selection,
+                built_at: Instant::now(),
+            },
+        );
+    }
+}
 
 /// Metadata key carrying the stable collaborator reference of an `@Agent` entry.
 pub const COMPOSER_AGENT_REFERENCE_KEY: &str = "vibexUseAgentReference";
@@ -53,6 +159,31 @@ pub async fn discover_composer_commands(
     mut request: AgentCommandDiscoverRequest,
 ) -> VibexResult<AgentCommandDiscovery> {
     resolve_session_request_scope(files, &mut request);
+    if request.trigger == Some(AgentCommandTrigger::Mention) {
+        // `@` mentions never query provider slash commands, skills, or quick
+        // phrases; skipping those avoids redundant session/profile DB lookups
+        // on every keystroke.
+        let mut response = AgentCommandDiscoverResponse {
+            entries: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        append_file_reference_commands(files, &request, &mut response)?;
+        let (delegation_entries, session_entries) = match vibex_use {
+            Some(vibex_use) => (
+                collaborator_reference_commands(vibex_use, files, &request).await?,
+                session_reference_commands(vibex_use, &request)?,
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        return Ok(AgentCommandDiscovery {
+            response,
+            slash_commands: false,
+            skills: false,
+            quick_phrases: Vec::new(),
+            delegation_entries,
+            session_entries,
+        });
+    }
     let manager = agent.manager();
     let mut response = manager.discover_commands(request.clone()).await?;
     let capabilities = manager.command_discovery_capabilities(&request)?;
@@ -82,7 +213,8 @@ pub async fn discover_composer_commands(
 /// Fills missing workspace and Agent scope from the target session when the
 /// caller only identified a `session_id`.
 fn resolve_session_request_scope(files: &FileHandle, request: &mut AgentCommandDiscoverRequest) {
-    if request.workspace_id.is_some() && request.agent_id.is_some() {
+    let need_agent = request.trigger != Some(AgentCommandTrigger::Mention);
+    if request.workspace_id.is_some() && (!need_agent || request.agent_id.is_some()) {
         return;
     }
     let Some(session_id) = request.session_id.as_ref() else {
@@ -91,14 +223,27 @@ fn resolve_session_request_scope(files: &FileHandle, request: &mut AgentCommandD
     let Ok(connection) = open_database(files.database_path()) else {
         return;
     };
-    let Ok(Some(session)) = SessionRepository::get(&connection, session_id) else {
+    let Ok(Some((workspace_id, agent_id))) = connection
+        .query_row(
+            "SELECT workspace_id, current_agent_id \
+             FROM agent_sessions \
+             WHERE session_id = ?1 AND deleted_at_ms IS NULL",
+            params![session_id.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+    else {
         return;
     };
-    if request.workspace_id.is_none() {
-        request.workspace_id = Some(session.workspace_id);
+    if request.workspace_id.is_none()
+        && let Ok(parsed) = WorkspaceId::parse(workspace_id)
+    {
+        request.workspace_id = Some(parsed);
     }
-    if request.agent_id.is_none() {
-        request.agent_id = Some(session.agent_id);
+    if request.agent_id.is_none()
+        && let Ok(parsed) = AgentId::parse(agent_id)
+    {
+        request.agent_id = Some(parsed);
     }
 }
 
@@ -128,14 +273,27 @@ async fn collaborator_reference_commands(
         return Ok(Vec::new());
     }
     let catalog_service = vibex_use.runtime_option_catalog();
-    let catalog = catalog_service.list().await?;
+    let stamps = CollaboratorStamps::of(files.database_path(), catalog_service.ui_state_path());
+    if let Some((options, selection)) = files.collaborator_cache.get(&request.workspace_id, stamps)
+    {
+        return Ok(runtime_reference_commands(&options, request, &selection));
+    }
+    let catalog = catalog_service.list_cached().await?;
     let preferences = catalog_service.composer_preferences();
-    let selection = DelegationSelection::load(files, &catalog, request, preferences);
-    Ok(runtime_reference_commands(
-        &catalog.options,
+    let selection = Arc::new(DelegationSelection::load(
+        files,
+        &catalog,
         request,
-        &selection,
-    ))
+        preferences,
+    ));
+    let options = Arc::new(catalog.options);
+    files.collaborator_cache.store(
+        request.workspace_id.clone(),
+        stamps,
+        options.clone(),
+        selection.clone(),
+    );
+    Ok(runtime_reference_commands(&options, request, &selection))
 }
 
 /// The entries of the `@` popup's conversation tab.
@@ -160,9 +318,9 @@ fn session_reference_commands(
         .unwrap_or("")
         .to_lowercase();
     Ok(vibex_use
-        .referenceable_sessions(&query, limit)?
+        .referenceable_session_summaries(&query, limit)?
         .iter()
-        .map(|session| session_reference_entry(&session.id, &session.title, &session.agent_id))
+        .map(|(id, title, agent_id)| session_reference_entry(id, title, agent_id))
         .collect())
 }
 
@@ -547,9 +705,14 @@ fn append_file_reference_commands(
     if !mention_references_are_offered(request) {
         return Ok(());
     }
-    let Some(workspace_id) = request.workspace_id.clone() else {
+    let Some(workspace_id) = request.workspace_id.as_ref() else {
         return Ok(());
     };
+    let limit = request.limit.unwrap_or(50) as usize;
+    let remaining = limit.saturating_sub(response.entries.len());
+    if remaining == 0 {
+        return Ok(());
+    }
 
     let query = request.query.as_deref().map(str::trim).unwrap_or("");
     let directory_query = composer_directory_query(query);
@@ -557,68 +720,116 @@ fn append_file_reference_commands(
     // rather than searching for it in the workspace-wide listing: that
     // listing is bounded, and a large sibling subtree can exhaust the bound
     // before the directory the reader named is ever reached.
-    let scoped_entries = directory_query.and_then(|(directory, _)| {
-        files
-            .list_tree(&FileTreeRequest {
-                workspace_id: workspace_id.clone(),
-                path: Some(directory.to_string()),
-                max_depth: Some(1),
-                include_hidden: true,
-            })
-            .ok()
-    });
-    let scoped = scoped_entries.is_some();
-    let entries = match scoped_entries {
-        Some(entries) => entries,
+    let scoped_entries =
+        directory_query.and_then(|(directory, _)| files.mention_dir(workspace_id, directory).ok());
+
+    if let Some(entries) = scoped_entries {
+        // Inside a directory only the final segment is matched: the directory is
+        // already the scope, and matching the whole path would let the parent's
+        // own name answer for every child.
+        let needle = directory_query
+            .map(|(_, fragment)| fragment)
+            .unwrap_or(query)
+            .to_lowercase();
+        let selected = select_mention_file_entries(&entries, &needle, true, remaining);
+        response
+            .entries
+            .extend(selected.into_iter().map(mention_file_command_entry));
+    } else {
         // The named directory does not exist yet — the reader may still be
-        // typing its name. Fall back to the workspace listing so a partial
+        // typing its name. Fall back to the cached workspace index so a partial
         // path keeps narrowing the tree as it did before.
-        None => files.list_tree(&FileTreeRequest {
-            workspace_id,
-            path: None,
-            max_depth: Some(8),
-            include_hidden: true,
-        })?,
-    };
-    // Inside a directory only the final segment is matched: the directory is
-    // already the scope, and matching the whole path would let the parent's
-    // own name answer for every child.
-    let needle = directory_query
-        .map(|(_, fragment)| fragment)
-        .unwrap_or(query)
-        .to_lowercase();
-    let limit = request.limit.unwrap_or(50) as usize;
-    let remaining = limit.saturating_sub(response.entries.len());
-    if remaining == 0 {
-        return Ok(());
+        let entries = files.mention_index(workspace_id)?;
+        let needle = query.to_lowercase();
+        let selected = select_mention_file_entries(&entries, &needle, false, remaining);
+        response
+            .entries
+            .extend(selected.into_iter().map(mention_file_command_entry));
     }
 
-    response.entries.extend(
-        entries
-            .into_iter()
-            .filter_map(|entry: FileTreeEntry| {
-                composer_file_matches_query(&entry, &needle, scoped).then(|| AgentCommandEntry {
-                    id: format!("reference:file:{}", entry.path),
-                    trigger: AgentCommandTrigger::Mention,
-                    source_kind: AgentCommandSourceKind::Reference,
-                    label: format!("@{}", entry.name),
-                    description: None,
-                    insertion_text: format!("@{} ", entry.path),
-                    command_name: None,
-                    provider_kind: Some(ProviderKind::Acp),
-                    prompt_id: None,
-                    skill_id: None,
-                    reference_path: Some(entry.path),
-                    selection_behavior: AgentCommandSelectionBehavior::Insert,
-                    execution_behavior: AgentCommandExecutionBehavior::None,
-                    destructive: false,
-                    metadata: Vec::new(),
-                })
-            })
-            .take(remaining),
-    );
-
     Ok(())
+}
+
+fn mention_file_command_entry(entry: &MentionFileEntry) -> AgentCommandEntry {
+    AgentCommandEntry {
+        id: format!("reference:file:{}", entry.path),
+        trigger: AgentCommandTrigger::Mention,
+        source_kind: AgentCommandSourceKind::Reference,
+        label: format!("@{}", entry.name),
+        description: None,
+        insertion_text: format!("@{} ", entry.path),
+        command_name: None,
+        provider_kind: Some(ProviderKind::Acp),
+        prompt_id: None,
+        skill_id: None,
+        reference_path: Some(entry.path.clone()),
+        selection_behavior: AgentCommandSelectionBehavior::Insert,
+        execution_behavior: AgentCommandExecutionBehavior::None,
+        destructive: false,
+        metadata: Vec::new(),
+    }
+}
+
+fn select_mention_file_entries<'a>(
+    entries: &'a [MentionFileEntry],
+    needle: &str,
+    inside_directory: bool,
+    limit: usize,
+) -> Vec<&'a MentionFileEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    if needle.is_empty() {
+        return entries.iter().take(limit).collect();
+    }
+
+    let mut tiers: [Vec<&'a MentionFileEntry>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+
+    for entry in entries {
+        let tier = if inside_directory {
+            if !entry.name_lower.contains(needle) {
+                continue;
+            }
+            match (entry.ignored, entry.name_lower.starts_with(needle)) {
+                (false, true) => 0,
+                (false, false) => 1,
+                (true, true) => 2,
+                (true, false) => 3,
+            }
+        } else if !entry.ignored {
+            if entry.name_lower.starts_with(needle) {
+                0
+            } else if entry.name_lower.contains(needle) {
+                1
+            } else if entry.path_lower.contains(needle) {
+                2
+            } else {
+                continue;
+            }
+        } else if entry.path_lower.contains(needle) {
+            3
+        } else {
+            continue;
+        };
+
+        if tiers[tier].len() < limit {
+            tiers[tier].push(entry);
+            if tier == 0 && tiers[0].len() >= limit {
+                break;
+            }
+        }
+    }
+
+    let mut selected = Vec::with_capacity(limit.min(entries.len()));
+    for tier in tiers {
+        let space = limit.saturating_sub(selected.len());
+        if space == 0 {
+            break;
+        }
+        selected.extend(tier.into_iter().take(space));
+    }
+    selected
 }
 
 /// The directory a workspace-file query has descended into, and the fragment
@@ -640,8 +851,9 @@ fn composer_directory_query(query: &str) -> Option<(&str, &str)> {
 /// directory is already the scope, and the parent's name must not answer for
 /// every child. The workspace listing matches the whole path, so naming a
 /// directory anywhere in it still finds its files.
+#[cfg_attr(not(test), allow(dead_code))]
 fn composer_file_matches_query(
-    entry: &FileTreeEntry,
+    entry: &MentionFileEntry,
     needle: &str,
     inside_directory: bool,
 ) -> bool {
@@ -649,9 +861,9 @@ fn composer_file_matches_query(
         return true;
     }
     if inside_directory {
-        return entry.name.to_lowercase().contains(needle);
+        return entry.name_lower.contains(needle);
     }
-    entry.path.to_lowercase().contains(needle) || entry.name.to_lowercase().contains(needle)
+    entry.path_lower.contains(needle) || entry.name_lower.contains(needle)
 }
 
 fn append_workspace_skill_commands(
@@ -796,11 +1008,11 @@ impl vibex_remote::RemoteAgentCommandDiscoverySource for ComposerCommandSource {
 mod tests {
     use super::*;
     use vibex_core::{
-        AgentAuthContextId, AgentId, FileEntryKind, ProviderProfileId, RuntimeOptionAvailability,
-        SessionConfigValue, SessionRuntimeOption, SessionRuntimeSelection, VibexSessionId,
-        WorkspaceId,
+        AgentAuthContextId, AgentId, FileMutationRequest, FileWriteRequest, ProviderProfileId,
+        RuntimeOptionAvailability, SessionConfigValue, SessionRuntimeOption,
+        SessionRuntimeSelection, VibexSessionId,
     };
-    use vibex_db::{WorkspaceRepository, apply_migrations, open_database};
+    use vibex_db::{SessionRepository, WorkspaceRepository, apply_migrations, open_database};
 
     /// The row carries the configuration the reader last chose for that Agent.
     ///
@@ -1119,19 +1331,20 @@ mod tests {
         assert_eq!(composer_directory_query("/"), Some(("", "")));
     }
 
+    fn mention_entry(path: &str, name: &str, is_dir: bool, ignored: bool) -> MentionFileEntry {
+        MentionFileEntry {
+            path_lower: path.to_lowercase(),
+            name_lower: name.to_lowercase(),
+            path: path.into(),
+            name: name.into(),
+            is_dir,
+            ignored,
+        }
+    }
+
     #[test]
     fn a_scoped_file_list_matches_the_child_name_not_the_parent_path() {
-        let entry = FileTreeEntry {
-            workspace_id: WorkspaceId::new(),
-            path: "flex-work-ai/docs/file.md".into(),
-            name: "file.md".into(),
-            parent_path: Some("flex-work-ai/docs".into()),
-            kind: FileEntryKind::File,
-            size_bytes: None,
-            modified_at_ms: None,
-            hidden: false,
-            ignored: false,
-        };
+        let entry = mention_entry("flex-work-ai/docs/file.md", "file.md", false, false);
         assert!(composer_file_matches_query(&entry, "", true));
         assert!(composer_file_matches_query(&entry, "file", true));
         // The directory's own name is the scope, not a needle: `docs/` must
@@ -1143,6 +1356,30 @@ mod tests {
             "flex-work-ai/docs/",
             false
         ));
+    }
+
+    #[test]
+    fn mention_file_ranking_prefers_non_ignored_name_matches_before_path_and_ignored() {
+        let entries = vec![
+            mention_entry("target/前端.md", "前端.md", false, true),
+            mention_entry("前端文档/index.md", "index.md", false, false),
+            mention_entry("docs/my-前端-guide.md", "my-前端-guide.md", false, false),
+            mention_entry("docs/前端规范.md", "前端规范.md", false, false),
+        ];
+
+        let selected = select_mention_file_entries(&entries, "前端", false, 10)
+            .into_iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected,
+            vec![
+                "docs/前端规范.md",
+                "docs/my-前端-guide.md",
+                "前端文档/index.md",
+                "target/前端.md",
+            ]
+        );
     }
 
     #[test]
@@ -1168,9 +1405,7 @@ mod tests {
             vibex_core::WorkspaceMode::CurrentCheckout,
         )
         .unwrap();
-        let files = FileHandle {
-            db_path: database_path.clone(),
-        };
+        let files = FileHandle::new(database_path.clone());
         let request = AgentCommandDiscoverRequest {
             agent_id: None,
             provider_profile_id: None,
@@ -1193,6 +1428,79 @@ mod tests {
             .filter_map(|entry| entry.reference_path.as_deref())
             .collect::<Vec<_>>();
         assert_eq!(paths, vec!["flex-work-ai/docs/readme.md"]);
+    }
+
+    #[test]
+    fn mention_index_reuses_cache_and_invalidates_on_file_mutations() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("vibex.db");
+        let workspace_root = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace_root).unwrap();
+        std::fs::write(workspace_root.join("README.md"), "# vibex\n").unwrap();
+
+        let mut connection = open_database(&database_path).unwrap();
+        apply_migrations(&mut connection).unwrap();
+        let (_, workspace) = WorkspaceRepository::ensure(
+            &connection,
+            &workspace_root,
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let files = FileHandle::new(database_path);
+
+        let first = files.mention_index(&workspace.id).unwrap();
+        let second = files.mention_index(&workspace.id).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "fresh repeat mention lookups must reuse the cached Arc without rescanning"
+        );
+
+        files
+            .create_directory(&FileMutationRequest {
+                workspace_id: workspace.id.clone(),
+                path: "frontend".into(),
+                new_path: None,
+                recursive: false,
+                overwrite: false,
+            })
+            .unwrap();
+        let after_mkdir = files.mention_index(&workspace.id).unwrap();
+        assert!(!Arc::ptr_eq(&first, &after_mkdir));
+        assert!(after_mkdir.iter().any(|entry| entry.path == "frontend"));
+
+        files
+            .write(&FileWriteRequest {
+                workspace_id: workspace.id.clone(),
+                path: "frontend/app.rs".into(),
+                content: "fn main() {}\n".into(),
+                create_if_missing: true,
+                expected_revision: None,
+                encoding: None,
+                line_ending: None,
+            })
+            .unwrap();
+        let after_write = files.mention_index(&workspace.id).unwrap();
+        assert!(
+            after_write
+                .iter()
+                .any(|entry| entry.path == "frontend/app.rs")
+        );
+
+        files
+            .delete(&FileMutationRequest {
+                workspace_id: workspace.id.clone(),
+                path: "frontend/app.rs".into(),
+                new_path: None,
+                recursive: false,
+                overwrite: false,
+            })
+            .unwrap();
+        let after_delete = files.mention_index(&workspace.id).unwrap();
+        assert!(
+            !after_delete
+                .iter()
+                .any(|entry| entry.path == "frontend/app.rs")
+        );
     }
 
     #[test]
@@ -1234,9 +1542,7 @@ mod tests {
         };
         SessionRepository::insert(&connection, &session).unwrap();
 
-        let files = FileHandle {
-            db_path: database_path,
-        };
+        let files = FileHandle::new(database_path);
         let mut request = AgentCommandDiscoverRequest {
             agent_id: None,
             provider_profile_id: None,

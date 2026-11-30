@@ -4795,6 +4795,16 @@ impl VibexUseService {
         self.human_referenceable_sessions(query, limit)
     }
 
+    /// Lightweight `(session_id, title, agent_id)` lookup for composer `@`
+    /// conversation references without fetching per-session timeline aggregates.
+    pub fn referenceable_session_summaries(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> VibexResult<Vec<(VibexSessionId, String, AgentId)>> {
+        self.human_referenceable_session_summaries(query, limit)
+    }
+
     /// Grants a caller read or control access to a session it did not create.
     ///
     /// The product calls this when the user references a session or hands one

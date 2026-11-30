@@ -184,6 +184,39 @@ impl VibexUseService {
         Ok(sessions)
     }
 
+    pub(super) fn human_referenceable_session_summaries(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> VibexResult<Vec<(VibexSessionId, String, AgentId)>> {
+        let conn = self.open()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, title, current_agent_id FROM agent_sessions
+                 WHERE deleted_at_ms IS NULL AND archived_at_ms IS NULL
+                   AND (?1 = '' OR instr(lower(title), lower(?1)) > 0
+                        OR instr(lower(session_id), lower(?1)) > 0
+                        OR instr(lower(current_agent_id), lower(?1)) > 0)
+                 ORDER BY updated_at_ms DESC, session_id DESC LIMIT ?2",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![query.trim(), limit.min(TEAM_PAGE_LIMIT)], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(storage_error)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (id, title, agent_id) = row.map_err(storage_error)?;
+            sessions.push((VibexSessionId::parse(id)?, title, AgentId::parse(agent_id)?));
+        }
+        Ok(sessions)
+    }
+
     fn human_actor(
         &self,
         conn: &Connection,

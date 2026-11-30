@@ -1103,9 +1103,19 @@ impl WorkspaceHandle {
 #[derive(Clone)]
 pub struct FileHandle {
     db_path: PathBuf,
+    mention_cache: Arc<workbench::MentionFileIndexCache>,
+    pub(crate) collaborator_cache: Arc<composer::CollaboratorCache>,
 }
 
 impl FileHandle {
+    pub(crate) fn new(db_path: PathBuf) -> Self {
+        Self {
+            db_path,
+            mention_cache: Arc::new(workbench::MentionFileIndexCache::default()),
+            collaborator_cache: Arc::new(composer::CollaboratorCache::default()),
+        }
+    }
+
     pub fn database_path(&self) -> &Path {
         &self.db_path
     }
@@ -3284,6 +3294,7 @@ impl DesktopRuntime {
         manager.install_vibex_use_host(
             &(vibex_use.clone() as Arc<dyn vibex_core::VibexUseToolHost>),
         )?;
+        let files = FileHandle::new(db_path.clone());
         let remote_dispatcher = remote_dispatcher
             // The same service the desktop writes through, listeners and all.
             // Without this a paired client's Provider write lands in the
@@ -3322,9 +3333,7 @@ impl DesktopRuntime {
                     auth_contexts: auth_contexts.clone(),
                     install_service: install_service.clone(),
                 },
-                FileHandle {
-                    db_path: db_path.clone(),
-                },
+                files.clone(),
                 providers.clone(),
                 Some(vibex_use.clone()),
             )))
@@ -3490,9 +3499,7 @@ impl DesktopRuntime {
             workspace: WorkspaceHandle {
                 db_path: db_path.clone(),
             },
-            files: FileHandle {
-                db_path: db_path.clone(),
-            },
+            files,
             git,
             terminals: TerminalHandle {
                 db_path: db_path.clone(),

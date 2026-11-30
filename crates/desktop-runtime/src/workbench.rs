@@ -1,6 +1,8 @@
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use vibex_core::{
     FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
@@ -11,9 +13,124 @@ use vibex_core::{
     GitStageRequest, GitStatusSummary, VibexError, VibexResult, WorkspaceId, WorkspaceRecord,
 };
 use vibex_db::{GitSnapshotRepository, WorkspaceRepository, open_database};
-use vibex_fs::{MAX_NATIVE_TREE_ENTRIES, WorkspaceFileService};
+use vibex_fs::{
+    MAX_MENTION_INDEX_ENTRIES, MAX_NATIVE_TREE_ENTRIES, MentionFileEntry, WorkspaceFileService,
+};
 
 use crate::{FileHandle, GitHandle};
+
+const MENTION_INDEX_FRESH_TTL: Duration = Duration::from_secs(10);
+const MENTION_INDEX_STALE_TTL: Duration = Duration::from_secs(60);
+const MENTION_INDEX_MAX_DEPTH: u32 = 8;
+const MENTION_CACHE_MAX_WORKSPACES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkspaceStamps {
+    root: Option<FileStamp>,
+    gitignore: Option<FileStamp>,
+    exclude: Option<FileStamp>,
+}
+
+impl WorkspaceStamps {
+    fn of(root: &Path) -> Self {
+        Self {
+            root: FileStamp::of(root),
+            gitignore: FileStamp::of(&root.join(".gitignore")),
+            exclude: FileStamp::of(&root.join(".git").join("info").join("exclude")),
+        }
+    }
+
+    fn ignore_matches(&self, other: &Self) -> bool {
+        self.gitignore == other.gitignore && self.exclude == other.exclude
+    }
+}
+
+struct MentionWorkspaceCacheEntry {
+    service: Arc<WorkspaceFileService>,
+    stamps: WorkspaceStamps,
+    entries: Arc<Vec<MentionFileEntry>>,
+    built_at: Instant,
+    refreshing: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct MentionFileIndexCache {
+    workspaces: Mutex<HashMap<WorkspaceId, MentionWorkspaceCacheEntry>>,
+}
+
+impl MentionFileIndexCache {
+    fn invalidate(&self, workspace_id: &WorkspaceId) {
+        let mut cache = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.remove(workspace_id);
+    }
+
+    fn invalidate_if_path_missing(&self, workspace_id: &WorkspaceId, path: &str) {
+        let mut cache = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let missing = cache
+            .get(workspace_id)
+            .is_some_and(|entry| !entry.entries.iter().any(|item| item.path == path));
+        if missing {
+            cache.remove(workspace_id);
+        }
+    }
+
+    fn store(&self, workspace_id: WorkspaceId, entry: MentionWorkspaceCacheEntry) {
+        let mut cache = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !cache.contains_key(&workspace_id)
+            && cache.len() >= MENTION_CACHE_MAX_WORKSPACES
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, cached)| cached.built_at)
+                .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(workspace_id, entry);
+    }
+}
+
+struct RefreshGuard {
+    cache: Arc<MentionFileIndexCache>,
+    workspace_id: WorkspaceId,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let mut cache = self
+            .cache
+            .workspaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get_mut(&self.workspace_id) {
+            entry.refreshing = false;
+        }
+    }
+}
 
 impl FileHandle {
     pub fn list_tree(&self, request: &FileTreeRequest) -> VibexResult<Vec<FileTreeEntry>> {
@@ -23,6 +140,138 @@ impl FileHandle {
     pub fn list_native_tree(&self, request: &FileTreeRequest) -> VibexResult<Vec<FileTreeEntry>> {
         self.service(&request.workspace_id)?
             .list_tree_with_limit(request, MAX_NATIVE_TREE_ENTRIES)
+    }
+
+    /// Returns a cached breadth-first workspace file index for composer `@` mentions.
+    ///
+    /// Fresh hits return in memory without opening SQLite or reading directories.
+    /// Moderately stale entries return immediately while refreshing in the background.
+    pub(crate) fn mention_index(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> VibexResult<Arc<Vec<MentionFileEntry>>> {
+        let cached = {
+            let cache = self
+                .mention_cache
+                .workspaces
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.get(workspace_id).map(|entry| {
+                (
+                    entry.service.clone(),
+                    entry.stamps,
+                    entry.entries.clone(),
+                    entry.built_at,
+                    entry.refreshing,
+                )
+            })
+        };
+
+        if let Some((service, stamps, entries, built_at, refreshing)) = cached {
+            let current_stamps = WorkspaceStamps::of(service.root());
+            if current_stamps == stamps {
+                let age = Instant::now().saturating_duration_since(built_at);
+                if age < MENTION_INDEX_FRESH_TTL {
+                    return Ok(entries);
+                }
+                if age < MENTION_INDEX_STALE_TTL {
+                    if !refreshing {
+                        self.spawn_mention_index_refresh(workspace_id.clone());
+                    }
+                    return Ok(entries);
+                }
+            }
+        }
+
+        self.rebuild_mention_index(workspace_id)
+    }
+
+    /// Lists direct children of `relative_dir` for scoped `@dir/` mentions,
+    /// reusing the cached `WorkspaceFileService` when its ignore rules are unchanged.
+    pub(crate) fn mention_dir(
+        &self,
+        workspace_id: &WorkspaceId,
+        relative_dir: &str,
+    ) -> VibexResult<Vec<MentionFileEntry>> {
+        let cached = {
+            let cache = self
+                .mention_cache
+                .workspaces
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache
+                .get(workspace_id)
+                .map(|entry| (entry.service.clone(), entry.stamps))
+        };
+        if let Some((service, stamps)) = cached
+            && WorkspaceStamps::of(service.root()).ignore_matches(&stamps)
+        {
+            return service.list_mention_dir(relative_dir);
+        }
+        self.service(workspace_id)?.list_mention_dir(relative_dir)
+    }
+
+    fn rebuild_mention_index(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> VibexResult<Arc<Vec<MentionFileEntry>>> {
+        let service = Arc::new(self.service(workspace_id)?);
+        let stamps = WorkspaceStamps::of(service.root());
+        let entries = Arc::new(
+            service.list_mention_index(MENTION_INDEX_MAX_DEPTH, MAX_MENTION_INDEX_ENTRIES)?,
+        );
+        self.mention_cache.store(
+            workspace_id.clone(),
+            MentionWorkspaceCacheEntry {
+                service,
+                stamps,
+                entries: entries.clone(),
+                built_at: Instant::now(),
+                refreshing: false,
+            },
+        );
+        Ok(entries)
+    }
+
+    fn spawn_mention_index_refresh(&self, workspace_id: WorkspaceId) {
+        let should_spawn = {
+            let mut cache = self
+                .mention_cache
+                .workspaces
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match cache.get_mut(&workspace_id) {
+                Some(entry) if !entry.refreshing => {
+                    entry.refreshing = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let handle = self.clone();
+        let thread_workspace_id = workspace_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("vibex-mention-index-refresh".to_string())
+            .spawn(move || {
+                let _guard = RefreshGuard {
+                    cache: handle.mention_cache.clone(),
+                    workspace_id: thread_workspace_id.clone(),
+                };
+                let _ = handle.rebuild_mention_index(&thread_workspace_id);
+            });
+        if spawned.is_err() {
+            let mut cache = self
+                .mention_cache
+                .workspaces
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.get_mut(&workspace_id) {
+                entry.refreshing = false;
+            }
+        }
     }
 
     pub fn read(&self, request: &FileReadRequest) -> VibexResult<FileReadResponse> {
@@ -40,24 +289,38 @@ impl FileHandle {
     }
 
     pub fn write(&self, request: &FileWriteRequest) -> VibexResult<FileReadResponse> {
-        self.service(&request.workspace_id)?.write_file(request)
+        let response = self.service(&request.workspace_id)?.write_file(request)?;
+        if request.create_if_missing {
+            self.mention_cache
+                .invalidate_if_path_missing(&request.workspace_id, &response.path);
+        }
+        Ok(response)
     }
 
     pub fn create_directory(&self, request: &FileMutationRequest) -> VibexResult<FileTreeEntry> {
-        self.service(&request.workspace_id)?
-            .create_directory(request)
+        let entry = self
+            .service(&request.workspace_id)?
+            .create_directory(request)?;
+        self.mention_cache.invalidate(&request.workspace_id);
+        Ok(entry)
     }
 
     pub fn copy(&self, request: &FileMutationRequest) -> VibexResult<FileTreeEntry> {
-        self.service(&request.workspace_id)?.copy_path(request)
+        let entry = self.service(&request.workspace_id)?.copy_path(request)?;
+        self.mention_cache.invalidate(&request.workspace_id);
+        Ok(entry)
     }
 
     pub fn rename(&self, request: &FileMutationRequest) -> VibexResult<FileTreeEntry> {
-        self.service(&request.workspace_id)?.rename_path(request)
+        let entry = self.service(&request.workspace_id)?.rename_path(request)?;
+        self.mention_cache.invalidate(&request.workspace_id);
+        Ok(entry)
     }
 
     pub fn delete(&self, request: &FileMutationRequest) -> VibexResult<()> {
-        self.service(&request.workspace_id)?.delete_path(request)
+        self.service(&request.workspace_id)?.delete_path(request)?;
+        self.mention_cache.invalidate(&request.workspace_id);
+        Ok(())
     }
 
     pub fn search(&self, request: &FileSearchRequest) -> VibexResult<Vec<FileSearchResult>> {
