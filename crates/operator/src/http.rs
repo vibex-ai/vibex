@@ -77,16 +77,13 @@ impl OperatorHttpServerHandle {
     }
 }
 
-pub fn build_operator_router(service: Arc<OperatorService>) -> Router {
-    let mcp_sessions = Arc::new(McpSessionRegistry::new());
-    let state = OperatorHttpState {
-        service,
-        mcp_sessions,
-    };
-
+fn build_operator_router_with_state(state: OperatorHttpState) -> Router {
     Router::new()
+        .route("/operator/v1/health", get(handle_health))
         .route("/operator/health", get(handle_health))
         .route("/health", get(handle_health))
+        .route("/operator/v1/tools", get(handle_http_list_tools))
+        .route("/api/operator/v1/tools", get(handle_http_list_tools))
         .route(
             "/operator/v1/tools/{tool_name}",
             post(handle_http_tool_call),
@@ -107,11 +104,21 @@ pub fn build_operator_router(service: Arc<OperatorService>) -> Router {
                 .get(handle_mcp_sse)
                 .delete(handle_mcp_delete),
         )
+        .fallback(handle_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_http_request_guards,
         ))
         .with_state(state)
+}
+
+pub fn build_operator_router(service: Arc<OperatorService>) -> Router {
+    let mcp_sessions = Arc::new(McpSessionRegistry::new());
+    let state = OperatorHttpState {
+        service,
+        mcp_sessions,
+    };
+    build_operator_router_with_state(state)
 }
 
 /// Starts the Operator HTTP + MCP server when `config.enabled` is true and
@@ -145,34 +152,7 @@ pub async fn start_operator_http_server(
         service: Arc::clone(&service),
         mcp_sessions: Arc::clone(&mcp_sessions),
     };
-    let router = Router::new()
-        .route("/operator/health", get(handle_health))
-        .route("/health", get(handle_health))
-        .route(
-            "/operator/v1/tools/{tool_name}",
-            post(handle_http_tool_call),
-        )
-        .route(
-            "/api/operator/v1/tools/{tool_name}",
-            post(handle_http_tool_call),
-        )
-        .route(
-            "/operator/mcp",
-            post(handle_mcp_post)
-                .get(handle_mcp_sse)
-                .delete(handle_mcp_delete),
-        )
-        .route(
-            "/mcp",
-            post(handle_mcp_post)
-                .get(handle_mcp_sse)
-                .delete(handle_mcp_delete),
-        )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_http_request_guards,
-        ))
-        .with_state(state);
+    let router = build_operator_router_with_state(state);
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -407,6 +387,53 @@ async fn handle_health() -> impl IntoResponse {
         "service": "vibex-operator",
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+async fn handle_http_list_tools(
+    State(state): State<OperatorHttpState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(OperatorHttpEnvelope::err(
+                "operator_token_missing",
+                "missing Authorization: Bearer <token> header",
+                None,
+            )),
+        )
+            .into_response();
+    };
+    let principal = match state.service.authenticate_bearer(token) {
+        Ok(principal) => principal,
+        Err(err) => {
+            return (
+                status_for_error(&err),
+                Json(OperatorHttpEnvelope::err(err.code, err.message, None)),
+            )
+                .into_response();
+        }
+    };
+    let tools = state.service.tools_for_principal(&principal);
+    (
+        StatusCode::OK,
+        Json(OperatorHttpEnvelope::ok(
+            serde_json::json!({ "tools": tools }),
+            None,
+        )),
+    )
+        .into_response()
+}
+
+async fn handle_not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(OperatorHttpEnvelope::err(
+            "operator_route_not_found",
+            "operator endpoint route not found",
+            None,
+        )),
+    )
 }
 
 async fn handle_http_tool_call(

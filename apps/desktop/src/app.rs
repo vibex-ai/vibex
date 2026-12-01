@@ -97556,12 +97556,17 @@ fn settings_section_for_query(query: &str) -> Option<SettingsSection> {
     ]) {
         Some(SettingsSection::Connections)
     } else if matches(&[
+        "external control",
+        "external access",
         "operator",
         "operator access",
+        "api",
         "mcp",
         "headless",
         "token",
         "audit",
+        "外部控制",
+        "外部接入",
         "操作员",
         "操作員",
         "令牌",
@@ -98363,20 +98368,25 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
         ),
         settings_search_candidate(
             SettingsSection::OperatorAccess,
-            locale::text("Operator access", "操作员访问", "操作員存取"),
+            locale::text("External control", "外部控制", "外部控制"),
             locale::text(
-                "Expose authenticated MCP and JSON tool endpoints with scoped tokens and audit logs.",
-                "使用作用域令牌和审计日志开放受认证的 MCP 与 JSON 工具端点。",
-                "使用作用域權杖和稽核日誌開放受驗證的 MCP 與 JSON 工具端點。",
+                "Expose authenticated HTTP API and MCP endpoints with scoped tokens and audit logs.",
+                "使用作用域令牌和审计日志开放受认证的 HTTP API 与 MCP 端点。",
+                "使用作用域權杖和稽核日誌開放受驗證的 HTTP API 與 MCP 端點。",
             ),
             &[
+                "external control",
+                "external access",
                 "operator",
                 "operator access",
+                "api",
                 "mcp",
                 "headless",
                 "token",
                 "audit",
                 "webhook",
+                "外部控制",
+                "外部接入",
                 "操作员",
                 "操作員",
                 "令牌",
@@ -98950,9 +98960,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Connections => {
             locale::text("Remote instances", "远程实例", "遠端執行個體")
         }
-        SettingsSection::OperatorAccess => {
-            locale::text("Operator access", "操作员访问", "操作員存取")
-        }
+        SettingsSection::OperatorAccess => locale::text("External control", "外部控制", "外部控制"),
         SettingsSection::Channels => locale::text("IM channels", "IM 频道", "IM 頻道"),
         SettingsSection::Session => locale::text("Session", "会话", "會話"),
         SettingsSection::Archived => locale::text("Archived sessions", "已归档会话", "已封存會話"),

@@ -122,9 +122,9 @@ impl OperatorAccessView {
 
         let token_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text(
-                "e.g. OpenClaw CI Operator",
-                "例如 OpenClaw CI 操作员",
-                "例如 OpenClaw CI 操作員",
+                "e.g. OpenClaw CI Bot",
+                "例如 OpenClaw CI 机器人",
+                "例如 OpenClaw CI 機器人",
             ))
         });
         let token_ttl_days_input = cx.new(|cx| {
@@ -430,9 +430,9 @@ impl OperatorAccessView {
                             this.hint(
                                 NotificationType::Success,
                                 locale::text(
-                                    "Operator Access configuration saved.",
-                                    "操作员访问配置已保存。",
-                                    "操作員存取設定已儲存。",
+                                    "External control configuration saved.",
+                                    "外部控制配置已保存。",
+                                    "外部控制設定已儲存。",
                                 ),
                             );
                         }
@@ -453,9 +453,9 @@ impl OperatorAccessView {
             self.hint(
                 NotificationType::Error,
                 locale::text(
-                    "Enter a display name for the operator principal.",
-                    "请为操作员主体输入显示名称。",
-                    "請為操作員主體輸入顯示名稱。",
+                    "Enter a display name for the access token.",
+                    "请为访问令牌输入显示名称。",
+                    "請為存取權杖輸入顯示名稱。",
                 ),
             );
             cx.notify();
@@ -607,9 +607,9 @@ impl OperatorAccessView {
             )
         } else {
             locale::text(
-                "Operator token issued. Copy the secret now; it will not be shown again.",
-                "操作员令牌已签发。请立即复制密钥，此后将不再显示。",
-                "操作員權杖已簽發。請立即複製密鑰，此後將不再顯示。",
+                "Access token issued. Copy the secret now; it will not be shown again.",
+                "访问令牌已签发。请立即复制密钥，此后将不再显示。",
+                "存取權杖已簽發。請立即複製密鑰，此後將不再顯示。",
             )
         };
         self.hint_with_copy(NotificationType::Success, message, issued.secret.clone());
@@ -742,9 +742,9 @@ impl OperatorAccessView {
                                 )
                             } else {
                                 locale::text(
-                                    "One-time operator secret (shown once)",
-                                    "一次性操作员密钥（仅显示一次）",
-                                    "一次性操作員密鑰（僅顯示一次）",
+                                    "One-time access secret (shown once)",
+                                    "一次性访问密钥（仅显示一次）",
+                                    "一次性存取密鑰（僅顯示一次）",
                                 )
                             }),
                     )
@@ -916,15 +916,15 @@ impl OperatorAccessView {
                 .justify_between()
                 .child(row_text(
                     locale::text(
-                        "Enable Operator Access",
-                        "启用操作员访问",
-                        "啟用操作員存取",
+                        "Enable external control",
+                        "启用外部控制",
+                        "啟用外部控制",
                     ),
                     Some(
                         locale::text(
-                            "Disabled by default. Exposes authenticated MCP and JSON tool endpoints.",
-                            "默认关闭。启用后将提供带认证的 MCP 与 JSON 工具端点。",
-                            "預設關閉。啟用後將提供帶驗證的 MCP 與 JSON 工具端點。",
+                            "Disabled by default. Exposes authenticated HTTP API and MCP endpoints.",
+                            "默认关闭。启用后将提供带认证的 HTTP API 与 MCP 端点。",
+                            "預設關閉。啟用後將提供帶驗證的 HTTP API 與 MCP 端點。",
                         )
                         .to_string(),
                     ),
@@ -1250,7 +1250,7 @@ impl OperatorAccessView {
                 .into_any_element();
 
         section(
-            locale::text("Issue operator token", "签发操作员令牌", "簽發操作員權杖"),
+            locale::text("Issue access token", "签发访问令牌", "簽發存取權杖"),
             Some(
                 locale::text(
                     "Tokens are hashed with SHA-256 in vibex.db. High-risk scopes (files.write, sessions.delete) require explicit CLI grants.",
@@ -1278,9 +1278,9 @@ impl OperatorAccessView {
                     .w_full()
                     .py_3()
                     .child(div().text_xs().text_color(muted).child(locale::text(
-                        "No operator principals issued yet.",
-                        "尚未签发任何操作员主体。",
-                        "尚未簽發任何操作員主體。",
+                        "No access tokens issued yet.",
+                        "尚未签发任何访问令牌。",
+                        "尚未簽發任何存取權杖。",
                     )))
                     .into_any_element(),
             );
@@ -1468,9 +1468,9 @@ impl OperatorAccessView {
                     .w_full()
                     .py_3()
                     .child(div().text_xs().text_color(muted).child(locale::text(
-                        "No operator tool calls recorded yet.",
-                        "尚未记录任何操作员工具调用。",
-                        "尚未記錄任何操作員工具呼叫。",
+                        "No external tool calls recorded yet.",
+                        "尚未记录任何外部工具调用。",
+                        "尚未記錄任何外部工具呼叫。",
                     )))
                     .into_any_element(),
             );
@@ -1530,9 +1530,9 @@ impl OperatorAccessView {
             Some(format!(
                 "{} ({})",
                 locale::text(
-                    "Latest operator tool calls persisted in vibex.db.",
-                    "保存在 vibex.db 中的最新操作员工具调用记录。",
-                    "儲存在 vibex.db 中的最新操作員工具呼叫記錄。",
+                    "Latest external tool calls persisted in vibex.db.",
+                    "保存在 vibex.db 中的最新外部工具调用记录。",
+                    "儲存在 vibex.db 中的最新外部工具呼叫記錄。",
                 ),
                 self.audit.len()
             )),
@@ -1571,16 +1571,16 @@ impl Render for OperatorAccessView {
                             .font_semibold()
                             .text_color(foreground)
                             .child(locale::text(
-                                "Operator access",
-                                "操作员访问",
-                                "操作員存取",
+                                "External control",
+                                "外部控制",
+                                "外部控制",
                             )),
                     )
                     .child(div().text_xs().whitespace_normal().text_color(muted).child(
                         locale::text(
-                            "Allow external orchestrators and MCP clients to drive Vibex with scoped tokens, approval policies, and audit logs.",
-                            "允许外部编排器和 MCP 客户端使用作用域令牌、审批策略与审计日志控制 Vibex。",
-                            "允許外部編排器與 MCP 用戶端使用作用域權杖、審批策略與稽核日誌控制 Vibex。",
+                            "Allow external scripts, orchestrators, and MCP clients to drive Vibex with scoped tokens, approval policies, and audit logs.",
+                            "允许外部脚本、编排器和 MCP 客户端使用作用域令牌、审批策略与审计日志控制 Vibex。",
+                            "允許外部腳本、編排器與 MCP 用戶端使用作用域權杖、審批策略與稽核日誌控制 Vibex。",
                         ),
                     )),
             )

@@ -577,6 +577,50 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
+        // 0. Health probe, tool listing, and JSON 404 fallback.
+        let health_resp: serde_json::Value = client
+            .get(format!("{base}/operator/v1/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health_resp["ok"], true);
+
+        let tools_unauth = client
+            .get(format!("{base}/operator/v1/tools"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tools_unauth.status().as_u16(), 401);
+
+        let tools_resp: OperatorHttpEnvelope = client
+            .get(format!("{base}/operator/v1/tools"))
+            .bearer_auth(&issued.secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(tools_resp.ok);
+        let tools_arr = tools_resp.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(tools_arr.iter().any(|t| t["name"] == "vibex_list_sessions"));
+
+        let missing_resp = client
+            .get(format!("{base}/operator/v1/does-not-exist"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status().as_u16(), 404);
+        let missing_json: OperatorHttpEnvelope = missing_resp.json().await.unwrap();
+        assert!(!missing_json.ok);
+        assert_eq!(missing_json.error.unwrap().code, "operator_route_not_found");
+
         // 1. Query-string token must be rejected with 400.
         let query_tok_resp = client
             .post(format!(
