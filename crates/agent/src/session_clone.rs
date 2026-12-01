@@ -3577,7 +3577,7 @@ mod tests {
             &mut original,
         );
         encode_protobuf_string_field(7, "file:///home/peatboy/other", &mut original);
-        encode_protobuf_varint((17 << 3) | 0, &mut original);
+        encode_protobuf_varint(17 << 3, &mut original);
         encode_protobuf_varint(1, &mut original);
 
         let rewritten = rewrite_antigravity_trajectory_metadata_blob(
@@ -3592,7 +3592,7 @@ mod tests {
         encode_protobuf_string_field(5, "parent-uuid", &mut expected);
         encode_protobuf_string_field(6, "e0d807ac-69f3-47a0-92ce-c1d1688a0c7c", &mut expected);
         encode_protobuf_string_field(7, "file:///home/ubuntu/tmp", &mut expected);
-        encode_protobuf_varint((17 << 3) | 0, &mut expected);
+        encode_protobuf_varint(17 << 3, &mut expected);
         encode_protobuf_varint(1, &mut expected);
         assert_eq!(rewritten, expected);
 

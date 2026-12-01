@@ -36742,9 +36742,8 @@ impl VibexWorkbench {
             if rows > count {
                 let added = rows - count;
                 let previous = &self.timeline_list_synced_turn_ids;
-                let prepended = count > 0
-                    && previous.len() == count
-                    && turn_ids[added..] == previous[..];
+                let prepended =
+                    count > 0 && previous.len() == count && turn_ids[added..] == previous[..];
                 let hint_slice = if prepended {
                     self.timeline_scroll.splice(0..0, added);
                     &self.timeline_row_sizes[..added]
@@ -36804,16 +36803,16 @@ impl VibexWorkbench {
         if splice_ends {
             let added = rows - count;
             self.timeline_scroll.splice(count..count, added);
-            let seeded = if let Some(hint) = timeline_row_height_hint(&self.timeline_row_sizes[count..])
-            {
-                let _ = self
-                    .timeline_scroll
-                    .clone()
-                    .with_uniform_item_height(hint.max(px(1.0)));
-                true
-            } else {
-                false
-            };
+            let seeded =
+                if let Some(hint) = timeline_row_height_hint(&self.timeline_row_sizes[count..]) {
+                    let _ = self
+                        .timeline_scroll
+                        .clone()
+                        .with_uniform_item_height(hint.max(px(1.0)));
+                    true
+                } else {
+                    false
+                };
             self.timeline_list_synced_turn_ids = turn_ids;
             if !seeded {
                 // The spliced rows carry no hint yet. Mark the hints lost so the
@@ -36842,16 +36841,16 @@ impl VibexWorkbench {
         if splice_head {
             let added = rows - count;
             self.timeline_scroll.splice(0..0, added);
-            let seeded = if let Some(hint) = timeline_row_height_hint(&self.timeline_row_sizes[..added])
-            {
-                let _ = self
-                    .timeline_scroll
-                    .clone()
-                    .with_uniform_item_height(hint.max(px(1.0)));
-                true
-            } else {
-                false
-            };
+            let seeded =
+                if let Some(hint) = timeline_row_height_hint(&self.timeline_row_sizes[..added]) {
+                    let _ = self
+                        .timeline_scroll
+                        .clone()
+                        .with_uniform_item_height(hint.max(px(1.0)));
+                    true
+                } else {
+                    false
+                };
             self.timeline_list_synced_turn_ids = turn_ids;
             if !seeded {
                 self.timeline_list_hint_width = None;
@@ -38323,6 +38322,7 @@ impl VibexWorkbench {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     fn timeline_row_heights(&self) -> Vec<f32> {
         self.timeline_row_sizes
             .iter()
@@ -109841,7 +109841,7 @@ impl FoundationSettings {
             channel,
             std::env::consts::OS,
             std::env::consts::ARCH,
-            option_env!("RUSTC_VERSION").unwrap_or("1.99.1")
+            option_env!("RUSTC_VERSION").unwrap_or("1.100.0")
         );
         let copy_summary = summary.clone();
         // The title stays at the page's left edge like every other settings

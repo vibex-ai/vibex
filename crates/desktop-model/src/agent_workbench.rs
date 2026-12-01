@@ -721,9 +721,8 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
                     previous.body.push_str(&row.body);
                     previous.last_sequence = row.last_sequence.max(previous.last_sequence);
                     previous.streaming = previous.streaming || row.streaming;
-                    for index in 0..row.item_ids.len() {
-                        let item_id = row.item_ids[index].clone();
-                        record_row_item_id(&mut previous.item_ids, &item_id);
+                    for item_id in &row.item_ids {
+                        record_row_item_id(&mut previous.item_ids, item_id);
                     }
                     continue;
                 }

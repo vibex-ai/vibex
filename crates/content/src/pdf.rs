@@ -498,7 +498,7 @@ impl PdfDocumentController {
             .load_pdf_from_byte_slice(&bytes, password)
             .map_err(pdf_load_error)?;
         let mut pages = Vec::with_capacity(end - start + 1);
-        for page_index in start..=end {
+        for (page_index, page_meta) in metadata.pages.iter().enumerate().take(end + 1).skip(start) {
             if cancellation.is_cancelled() {
                 self.cancelled_requests = self.cancelled_requests.saturating_add(1);
                 return Err(pdf_cancelled());
@@ -510,11 +510,7 @@ impl PdfDocumentController {
             let bitmap = if let Some(bitmap) = self.cache.get(key) {
                 bitmap
             } else {
-                validate_render_budget(
-                    metadata.pages[page_index],
-                    request.target_width,
-                    self.cache.budget_bytes,
-                )?;
+                validate_render_budget(*page_meta, request.target_width, self.cache.budget_bytes)?;
                 self.rendered_page_requests = self.rendered_page_requests.saturating_add(1);
                 let page = document.pages().get(page_index as i32).map_err(|_| {
                     VibexError::process("pdf_page_load_failed", "PDF page could not be loaded")

@@ -102,7 +102,7 @@ vibex-ui = { path = "../../crates/vibex-ui" }
 vibex-terminal = { path = "../../crates/terminal" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.19" }
+gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.20" }
 libc.workspace = true
 # Same version gpui-fast already resolves; needed so the Linux `PlatformWindow`
 # wrapper in `platform::bounded_text` can forward `HasWindowHandle` and

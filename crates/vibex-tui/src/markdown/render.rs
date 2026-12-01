@@ -333,10 +333,7 @@ fn is_top_level_block_end(line: &str) -> bool {
     }
     // An ordered list marker: digits followed by `.` or `)`.
     let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
-    if digits > 0 && trimmed[digits..].starts_with(['.', ')']) {
-        return false;
-    }
-    true
+    !(digits > 0 && trimmed[digits..].starts_with(['.', ')']))
 }
 
 /// Render plain text (no markdown syntax) with the same wrapping rules.

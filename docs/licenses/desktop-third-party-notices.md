@@ -15,6 +15,7 @@ This inventory records source and license provenance. The corresponding license 
 | Package | Version | Source | Declared license | Policy selection | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | accesskit | 0.24.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
+| accesskit | 0.25.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | accesskit_atspi_common | 0.19.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | accesskit_consumer | 0.38.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | accesskit_macos | 0.26.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
@@ -260,8 +261,10 @@ This inventory records source and license provenance. The corresponding license 
 | foldhash | 0.1.5 | registry+https://github.com/rust-lang/crates.io-index | Zlib | Zlib | cargo-manifest |
 | foldhash | 0.2.0 | registry+https://github.com/rust-lang/crates.io-index | Zlib | Zlib | cargo-manifest |
 | font-types | 0.11.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
+| font-types | 0.12.7 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | fontconfig-parser | 0.5.8 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | fontdb | 0.23.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
+| fontdb | 0.24.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | foreign-types | 0.5.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | foreign-types-macros | 0.2.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | foreign-types-shared | 0.3.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
@@ -292,7 +295,6 @@ This inventory records source and license provenance. The corresponding license 
 | getrandom | 0.2.17 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | getrandom | 0.3.4 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | getrandom | 0.4.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| gif | 0.13.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | gif | 0.14.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | gimli | 0.32.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | gio | 0.22.10 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
@@ -308,37 +310,37 @@ This inventory records source and license provenance. The corresponding license 
 | glutin_wgl_sys | 0.6.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
 | gobject-sys | 0.22.9 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | gpu-allocator | 0.28.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| gpui-base | 0.11.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-component | 0.11.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-component-macros | 0.11.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast-apple | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast-linux | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast-macos | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast-macros | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast-platform | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast-scheduler | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast-web | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast-wgpu | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fast-windows | 0.1.19 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-fps | 0.11.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-kit-assets | 0.11.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-apple | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-bench-metrics | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-collections | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-derive-refineable | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-http-client | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-ios | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-macros | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-refineable | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-base | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-component | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-component-macros | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast-apple | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast-linux | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast-macos | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast-macros | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast-platform | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast-scheduler | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast-web | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast-wgpu | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fast-windows | 0.1.20 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-fps | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-kit-assets | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-apple | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-bench-metrics | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-collections | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-derive-refineable | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-http-client | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-ios | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-macros | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-refineable | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
 | gpui-pre-reqwest | 0.12.15 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| gpui-pre-scheduler | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-shared-string | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-sum-tree | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-util | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-ztracing | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| gpui-pre-ztracing-macro | 0.3.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-scheduler | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-shared-string | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-sum-tree | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-util | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-ztracing | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| gpui-pre-ztracing-macro | 0.3.15 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
 | gpui-tokio | 0.1.11 | path:crates/gpui-tokio | AGPL-3.0-or-later | AGPL-3.0-or-later | cargo-manifest |
 | granit-parser | 1.3.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | gtk | 0.19.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
@@ -346,6 +348,7 @@ This inventory records source and license provenance. The corresponding license 
 | gtk3-macros | 0.19.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | h2 | 0.4.15 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | half | 2.7.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
+| harfrust | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | harfrust | 0.5.2 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | hash32 | 0.3.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | hashbrown | 0.12.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
@@ -393,8 +396,8 @@ This inventory records source and license provenance. The corresponding license 
 | ignore | 0.4.26 | registry+https://github.com/rust-lang/crates.io-index | Unlicense OR MIT | Unlicense | cargo-manifest |
 | image | 0.25.10 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | image-webp | 0.2.4 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| imagesize | 0.13.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | imagesize | 0.14.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
+| imagesize | 0.15.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | imgref | 1.12.2 | registry+https://github.com/rust-lang/crates.io-index | CC0-1.0 OR Apache-2.0 | CC0-1.0 | cargo-manifest |
 | indexmap | 1.9.3 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | indexmap | 2.14.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
@@ -434,7 +437,6 @@ This inventory records source and license provenance. The corresponding license 
 | kqueue | 1.2.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | kqueue-sys | 1.1.2 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | ksni | 0.3.7 | registry+https://github.com/rust-lang/crates.io-index | Unlicense | Unlicense | cargo-manifest |
-| kurbo | 0.11.3 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | kurbo | 0.13.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | lazy_static | 1.5.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | lebe | 0.5.3 | registry+https://github.com/rust-lang/crates.io-index | BSD-3-Clause | BSD-3-Clause | cargo-manifest |
@@ -499,8 +501,9 @@ This inventory records source and license provenance. The corresponding license 
 | noop_proc_macro | 0.3.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | normpath | 1.5.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | notify | 8.2.0 | registry+https://github.com/rust-lang/crates.io-index | CC0-1.0 | CC0-1.0 | cargo-manifest |
+| notify | 9.0.0 | registry+https://github.com/rust-lang/crates.io-index | CC0-1.0 | CC0-1.0 | cargo-manifest |
 | notify-rust | 4.18.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| notify-types | 2.1.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
+| notify-types | 2.3.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | ntapi | 0.4.3 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | num | 0.4.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | num-bigint | 0.4.8 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
@@ -528,6 +531,7 @@ This inventory records source and license provenance. The corresponding license 
 | objc2-core-graphics | 0.3.2 | registry+https://github.com/rust-lang/crates.io-index | Zlib OR Apache-2.0 OR MIT | Zlib | cargo-manifest |
 | objc2-core-image | 0.2.2 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | objc2-core-image | 0.3.2 | registry+https://github.com/rust-lang/crates.io-index | Zlib OR Apache-2.0 OR MIT | Zlib | cargo-manifest |
+| objc2-core-services | 0.3.2 | registry+https://github.com/rust-lang/crates.io-index | Zlib OR Apache-2.0 OR MIT | Zlib | cargo-manifest |
 | objc2-core-text | 0.3.2 | registry+https://github.com/rust-lang/crates.io-index | Zlib OR Apache-2.0 OR MIT | Zlib | cargo-manifest |
 | objc2-core-video | 0.3.2 | registry+https://github.com/rust-lang/crates.io-index | Zlib OR Apache-2.0 OR MIT | Zlib | cargo-manifest |
 | objc2-encode | 4.1.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
@@ -659,6 +663,7 @@ This inventory records source and license provenance. The corresponding license 
 | rcgen | 0.14.9 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | read-fonts | 0.37.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | read-fonts | 0.39.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
+| read-fonts | 0.41.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | reborrow | 0.5.5 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | redox_syscall | 0.5.18 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | redox_users | 0.4.6 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
@@ -670,8 +675,8 @@ This inventory records source and license provenance. The corresponding license 
 | regex-syntax | 0.8.11 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | renderdoc-sys | 1.1.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | reqwest | 0.13.4 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| resvg | 0.45.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | resvg | 0.46.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
+| resvg | 0.49.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | rfd | 0.17.2 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | rgb | 0.8.53 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | ring | 0.17.14 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 AND ISC | (Apache-2.0 AND ISC) | cargo-manifest |
@@ -757,6 +762,7 @@ This inventory records source and license provenance. The corresponding license 
 | siphasher | 1.0.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | skrifa | 0.40.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | skrifa | 0.42.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
+| skrifa | 0.44.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | slab | 0.4.12 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | slotmap | 1.1.1 | registry+https://github.com/rust-lang/crates.io-index | Zlib | Zlib | cargo-manifest |
 | smallvec | 1.15.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
@@ -781,7 +787,6 @@ This inventory records source and license provenance. The corresponding license 
 | strum_macros | 0.28.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | subtle | 2.6.1 | registry+https://github.com/rust-lang/crates.io-index | BSD-3-Clause | BSD-3-Clause | cargo-manifest |
 | svg_fmt | 0.4.5 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| svgtypes | 0.15.3 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | svgtypes | 0.16.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | swash | 0.2.9 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | syn | 2.0.118 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
@@ -815,7 +820,9 @@ This inventory records source and license provenance. The corresponding license 
 | time-macros | 0.2.32 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | tiny-keccak | 2.0.2 | registry+https://github.com/rust-lang/crates.io-index | CC0-1.0 | CC0-1.0 | cargo-manifest |
 | tiny-skia | 0.11.4 | registry+https://github.com/rust-lang/crates.io-index | BSD-3-Clause | BSD-3-Clause | cargo-manifest |
+| tiny-skia | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | BSD-3-Clause | BSD-3-Clause | cargo-manifest |
 | tiny-skia-path | 0.11.4 | registry+https://github.com/rust-lang/crates.io-index | BSD-3-Clause | BSD-3-Clause | cargo-manifest |
+| tiny-skia-path | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | BSD-3-Clause | BSD-3-Clause | cargo-manifest |
 | tinystr | 0.8.5 | registry+https://github.com/rust-lang/crates.io-index | Unicode-3.0 | Unicode-3.0 | cargo-manifest |
 | tinytemplate | 1.2.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | tinyvec | 1.11.0 | registry+https://github.com/rust-lang/crates.io-index | Zlib OR Apache-2.0 OR MIT | Zlib | cargo-manifest |
@@ -897,8 +904,8 @@ This inventory records source and license provenance. The corresponding license 
 | unsafe-libyaml | 0.2.11 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | untrusted | 0.9.0 | registry+https://github.com/rust-lang/crates.io-index | ISC | ISC | cargo-manifest |
 | url | 2.5.8 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| usvg | 0.45.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | usvg | 0.46.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
+| usvg | 0.49.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | utf-8 | 0.7.6 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | utf16string | 0.2.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | utf8_iter | 1.0.4 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
@@ -984,23 +991,19 @@ This inventory records source and license provenance. The corresponding license 
 | winapi-util | 0.1.11 | registry+https://github.com/rust-lang/crates.io-index | Unlicense OR MIT | Unlicense | cargo-manifest |
 | winapi-x86_64-pc-windows-gnu | 0.4.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows | 0.57.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| windows | 0.58.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows | 0.61.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows | 0.62.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-capture | 1.5.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | windows-collections | 0.2.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-collections | 0.3.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-core | 0.57.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| windows-core | 0.58.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-core | 0.61.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-core | 0.62.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-future | 0.2.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-future | 0.3.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-implement | 0.57.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| windows-implement | 0.58.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-implement | 0.60.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-interface | 0.57.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| windows-interface | 0.58.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-interface | 0.59.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-link | 0.1.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-link | 0.2.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
@@ -1009,10 +1012,8 @@ This inventory records source and license provenance. The corresponding license 
 | windows-registry | 0.4.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-registry | 0.6.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-result | 0.1.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| windows-result | 0.2.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-result | 0.3.4 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-result | 0.4.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| windows-strings | 0.1.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-strings | 0.3.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-strings | 0.4.2 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | windows-strings | 0.5.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
@@ -1073,6 +1074,7 @@ This inventory records source and license provenance. The corresponding license 
 | xml5ever | 0.18.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | xmlwriter | 0.1.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | xpty | 0.3.6 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
+| xxhash-rust | 0.8.21 | registry+https://github.com/rust-lang/crates.io-index | BSL-1.0 | BSL-1.0 | cargo-manifest |
 | y4m | 0.8.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | yasna | 0.6.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | yazi | 0.2.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
@@ -1108,10 +1110,8 @@ This inventory records source and license provenance. The corresponding license 
 | zstd | 0.13.3 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | zstd-safe | 7.2.4 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | zstd-sys | 2.2.0+zstd.1.6.0 | registry+https://github.com/rust-lang/crates.io-index | BSD-3-Clause AND BSD-2-Clause | (BSD-3-Clause AND BSD-2-Clause) | cargo-manifest |
-| zune-core | 0.4.12 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 OR Zlib | MIT | cargo-manifest |
 | zune-core | 0.5.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 OR Zlib | MIT | cargo-manifest |
 | zune-inflate | 0.2.54 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 OR Zlib | MIT | cargo-manifest |
-| zune-jpeg | 0.4.21 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 OR Zlib | MIT | cargo-manifest |
 | zune-jpeg | 0.5.15 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 OR Zlib | MIT | cargo-manifest |
 | zvariant | 4.2.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | zvariant | 5.13.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |

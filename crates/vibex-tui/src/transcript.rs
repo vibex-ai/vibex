@@ -2120,14 +2120,14 @@ impl Transcript {
     /// Plain text of the whole transcript, used by copy and search.
     pub fn plain_text(&mut self) -> String {
         let mut output = String::new();
-        for index in 0..self.blocks.len() {
-            if self.blocks[index].group.is_head() {
+        for block in &self.blocks {
+            if block.group.is_head() {
                 continue;
             }
             if !output.is_empty() {
                 output.push('\n');
             }
-            output.push_str(&block_plain_text(&self.blocks[index]));
+            output.push_str(&block_plain_text(block));
         }
         output
     }

@@ -6453,13 +6453,14 @@ async fn scrolling_up_to_top_loads_older_timeline_pages_through_timeline_surface
         cx.run_until_parked();
     }
 
-    let (viewport, max_offset, initial_distance_to_top) = workbench.read_with(cx, |workbench, _| {
-        (
-            workbench.timeline_scroll.viewport_bounds(),
-            workbench.timeline_scroll.max_offset_for_scrollbar().y,
-            workbench.timeline_distance_to_top(),
-        )
-    });
+    let (viewport, max_offset, initial_distance_to_top) =
+        workbench.read_with(cx, |workbench, _| {
+            (
+                workbench.timeline_scroll.viewport_bounds(),
+                workbench.timeline_scroll.max_offset_for_scrollbar().y,
+                workbench.timeline_distance_to_top(),
+            )
+        });
     assert!(
         max_offset > px(0.0),
         "fixture transcript must overflow the viewport"
@@ -6714,10 +6715,7 @@ fn wheel_scroll_idle_notify_reaches_timeline_view_and_updates_bottom_control(
         .expect("timeline view mounted");
     let composer_view = workbench
         .read_with(cx, |workbench, _| {
-            workbench
-                .composer_views
-                .get(session_id.as_str())
-                .cloned()
+            workbench.composer_views.get(session_id.as_str()).cloned()
         })
         .expect("composer view mounted");
 
@@ -6791,4 +6789,3 @@ fn wheel_scroll_idle_notify_reaches_timeline_view_and_updates_bottom_control(
         "genuine workbench notify after clamped upward wheel scroll must reach ComposerView"
     );
 }
-

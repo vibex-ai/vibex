@@ -4473,6 +4473,18 @@ impl VibexWorkbench {
     }
 }
 
+fn clone_dialog_can_submit(
+    phase: &CloneDialogPhase,
+    has_source_data: bool,
+    has_connected_target: bool,
+    has_target_directory: bool,
+) -> bool {
+    *phase == CloneDialogPhase::Ready
+        && has_source_data
+        && has_connected_target
+        && has_target_directory
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5117,16 +5129,4 @@ mod tests {
             true
         ));
     }
-}
-
-fn clone_dialog_can_submit(
-    phase: &CloneDialogPhase,
-    has_source_data: bool,
-    has_connected_target: bool,
-    has_target_directory: bool,
-) -> bool {
-    *phase == CloneDialogPhase::Ready
-        && has_source_data
-        && has_connected_target
-        && has_target_directory
 }

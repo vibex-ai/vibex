@@ -714,15 +714,12 @@ pub fn rule_matches(rule: &ModelRouteRule, context: &RouteRuleContext) -> bool {
             return false;
         }
     }
-    if rule.except_folders.iter().any(|fragment| {
+    !rule.except_folders.iter().any(|fragment| {
         context
             .workspace_root
             .as_deref()
             .is_some_and(|root| root.contains(fragment.trim()))
-    }) {
-        return false;
-    }
-    true
+    })
 }
 
 /// A reusable composition of model sources.

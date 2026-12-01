@@ -59,7 +59,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
       - name: Resolve and verify release identity
         id: release
         shell: bash
@@ -112,7 +112,7 @@ jobs:
             "mobile-ios"
           ]);
           const tokens = (process.argv[2] ?? "")
-            .split(/[,s]+/u)
+            .split(/[,\s]+/u)
             .map((token) => token.trim().toLowerCase())
             .filter(Boolean);
           const unknown = tokens.filter((token) => !ALLOWED.has(token));
@@ -202,7 +202,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         if: steps.select.outputs.run == 'true'
         with:
           components: rustfmt, clippy
@@ -438,7 +438,7 @@ jobs:
         if: steps.select.outputs.run == 'true'
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         if: steps.select.outputs.run == 'true'
         with:
           targets: ${{ matrix.target }}
@@ -484,7 +484,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           # The published APK is arm64 only, as the GPUI client's release was.
           targets: aarch64-linux-android
@@ -609,7 +609,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
       - name: Verify native mobile contract
@@ -758,7 +758,7 @@ jobs:
           pattern: "*-*-${{ github.sha }}"
           path: target/release-rebuilt
           merge-multiple: false
-      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           components: rustfmt
       - name: Collect immutable release assets
