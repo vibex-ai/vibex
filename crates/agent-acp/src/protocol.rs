@@ -898,6 +898,29 @@ pub(crate) fn build_session_resume_params(
     params
 }
 
+/// Attaches agent-specific `_meta` entries to a session request payload.
+///
+/// Merges top-level keys when both the payload and `meta` are JSON objects so
+/// existing `_meta` namespaces are preserved; otherwise inserts `_meta` as-is.
+pub(crate) fn attach_session_request_meta(params: &mut Value, meta: Option<&Value>) {
+    let Some(meta) = meta else {
+        return;
+    };
+    let Some(params) = params.as_object_mut() else {
+        return;
+    };
+    if let (Some(existing), Some(incoming)) = (
+        params.get_mut("_meta").and_then(Value::as_object_mut),
+        meta.as_object(),
+    ) {
+        for (key, value) in incoming {
+            existing.insert(key.clone(), value.clone());
+        }
+    } else {
+        params.insert("_meta".to_string(), meta.clone());
+    }
+}
+
 /// Build `session/fork` params with the same shape as `session/resume`:
 /// `{ sessionId, cwd, mcpServers }`. Fork is not part of the pinned
 /// agent-client-protocol schema yet, so the params are assembled directly;
@@ -1637,5 +1660,26 @@ mod tests {
             }
             other => panic!("expected malformed payload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn attach_session_request_meta_inserts_and_merges_namespaces() {
+        let mut params = build_session_new_params(Path::new("/tmp/w"), json!([]));
+        attach_session_request_meta(&mut params, None);
+        assert!(params.get("_meta").is_none());
+
+        let first = json!({ "existing": { "flag": true } });
+        attach_session_request_meta(&mut params, Some(&first));
+        assert_eq!(params["_meta"], first);
+
+        let second = json!({ "antigravity": { "disabledTools": ["run_workflow"] } });
+        attach_session_request_meta(&mut params, Some(&second));
+        assert_eq!(
+            params["_meta"],
+            json!({
+                "existing": { "flag": true },
+                "antigravity": { "disabledTools": ["run_workflow"] },
+            })
+        );
     }
 }

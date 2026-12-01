@@ -555,7 +555,7 @@ impl AcpRuntimeClient {
             ));
         }
         let probe_id = record.id.clone();
-        let claude_session_settings = process.claude_session_settings();
+        let session_request_meta = process.session_request_meta();
         let operation = async {
             self.transition_probe_stage(record, AgentRuntimeProbeStage::InitializingAcp)?;
             let initialize = process
@@ -587,9 +587,9 @@ impl AcpRuntimeClient {
             let session = process
                 .request(
                     AcpOperation::SessionNew.method(),
-                    claude_session_request(
+                    with_session_request_meta(
                         build_session_new_params(cwd, json!([])),
-                        claude_session_settings,
+                        session_request_meta,
                     ),
                     timeout_duration.min(ACP_PROBE_TIMEOUT),
                 )
@@ -743,7 +743,7 @@ impl AcpRuntimeClient {
                 _native_session_id_guard,
                 cwd,
                 timeout_duration.min(ACP_PROBE_TIMEOUT),
-                claude_session_settings,
+                session_request_meta,
             )
             .await;
             facts.push(resume_fact);
@@ -1052,9 +1052,10 @@ fn is_probe_environment_key(name: &str) -> bool {
         .any(|protected| name.eq_ignore_ascii_case(protected))
 }
 
-/// Attaches the Claude session settings tier to one probe request.
-fn claude_session_request(mut params: Value, meta: Option<&Value>) -> Value {
-    crate::claude_session::attach_session_settings_meta(&mut params, meta);
+/// Attaches agent-specific session `_meta` (Claude settings or Antigravity
+/// tool filters) to one probe request.
+fn with_session_request_meta(mut params: Value, meta: Option<&Value>) -> Value {
+    crate::protocol::attach_session_request_meta(&mut params, meta);
     params
 }
 
@@ -1064,7 +1065,7 @@ async fn probe_session_resume(
     native_session_id: &str,
     cwd: &Path,
     request_timeout: Duration,
-    claude_session_settings: Option<&Value>,
+    session_request_meta: Option<&Value>,
 ) -> AgentRuntimeProbeFact {
     let Some(capabilities) = initialize.get("agentCapabilities") else {
         return AgentRuntimeProbeFact {
@@ -1102,13 +1103,13 @@ async fn probe_session_resume(
             continue;
         }
         let params = match operation {
-            AcpOperation::SessionResume => claude_session_request(
+            AcpOperation::SessionResume => with_session_request_meta(
                 build_session_resume_params(native_session_id, cwd, json!([])),
-                claude_session_settings,
+                session_request_meta,
             ),
-            AcpOperation::SessionLoad => claude_session_request(
+            AcpOperation::SessionLoad => with_session_request_meta(
                 build_session_load_params(native_session_id, cwd, &[], json!([])),
-                claude_session_settings,
+                session_request_meta,
             ),
             _ => unreachable!("session restore probe only uses restore operations"),
         };

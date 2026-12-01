@@ -194,14 +194,9 @@ pub(crate) fn attach_connection_environment(meta: &mut Option<Value>, env: &[(St
 }
 
 /// Attaches a previously built `_meta` value to a session request payload.
+#[cfg(test)]
 pub(crate) fn attach_session_settings_meta(params: &mut Value, meta: Option<&Value>) {
-    let Some(meta) = meta else {
-        return;
-    };
-    let Some(params) = params.as_object_mut() else {
-        return;
-    };
-    params.insert("_meta".to_string(), meta.clone());
+    crate::protocol::attach_session_request_meta(params, meta);
 }
 
 /// Assigns configured models to distinct Claude Code alias slots.

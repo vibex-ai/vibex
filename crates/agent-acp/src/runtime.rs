@@ -118,7 +118,7 @@ use crate::antigravity::{
     ANTIGRAVITY_AGENT_ID, AntigravityOrphanedTaskOutcome, AntigravityOrphanedTaskSettlement,
     AntigravityTurnBaseline, antigravity_gemini_home, detect_antigravity_orphaned_task_completion,
     format_antigravity_orphaned_tasks_prompt_notice, lookup_antigravity_step_description,
-    prepare_antigravity_turn_guard,
+    prepare_antigravity_turn_guard, session_request_meta as antigravity_session_request_meta,
 };
 use crate::auth::{append_known_terminal_auth_fallback, parse_initialize_auth_catalog};
 use crate::claude::{claude_config_home, find_claude_transcript};
@@ -906,13 +906,23 @@ fn parse_operation_capability(
     (support, encoding)
 }
 
+fn build_agent_session_request_meta(
+    agent_id: &AgentId,
+    config: &AcpProviderConfig,
+) -> Option<Value> {
+    if let Some(meta) = claude_session::session_settings_meta(agent_id, config) {
+        return Some(meta);
+    }
+    antigravity_session_request_meta(agent_id)
+}
+
 fn build_session_new_params(
     cwd: &Path,
     mcp_servers: &[AcpMcpServerDescriptor],
-    session_settings: Option<&Value>,
+    session_request_meta: Option<&Value>,
 ) -> Value {
     let mut params = protocol::build_session_new_params(cwd, mcp_servers_json(mcp_servers));
-    claude_session::attach_session_settings_meta(&mut params, session_settings);
+    protocol::attach_session_request_meta(&mut params, session_request_meta);
     params
 }
 
@@ -943,7 +953,7 @@ fn build_session_load_params(
     cwd: &Path,
     additional_directories: &[PathBuf],
     mcp_servers: &[AcpMcpServerDescriptor],
-    session_settings: Option<&Value>,
+    session_request_meta: Option<&Value>,
 ) -> Value {
     let mut params = protocol::build_session_load_params(
         native_session_id,
@@ -951,7 +961,7 @@ fn build_session_load_params(
         additional_directories,
         mcp_servers_json(mcp_servers),
     );
-    claude_session::attach_session_settings_meta(&mut params, session_settings);
+    protocol::attach_session_request_meta(&mut params, session_request_meta);
     params
 }
 
@@ -959,14 +969,14 @@ fn build_session_resume_params(
     native_session_id: &str,
     cwd: &Path,
     mcp_servers: &[AcpMcpServerDescriptor],
-    session_settings: Option<&Value>,
+    session_request_meta: Option<&Value>,
 ) -> Value {
     let mut params = protocol::build_session_resume_params(
         native_session_id,
         cwd,
         mcp_servers_json(mcp_servers),
     );
-    claude_session::attach_session_settings_meta(&mut params, session_settings);
+    protocol::attach_session_request_meta(&mut params, session_request_meta);
     params
 }
 
@@ -3231,11 +3241,13 @@ pub(crate) struct AcpProcess {
     command_display: String,
     args_display: String,
     startup_model: Option<String>,
-    /// Claude-only `_meta` that carries the Profile's model routing into the
-    /// adapter's programmatic settings tier, which Claude Code applies after
-    /// `~/.claude/settings.json`. Built once per process so the probe and the
-    /// live session cannot disagree about the model catalog.
-    claude_session_settings: Option<Value>,
+    /// Agent-specific `_meta` attached to every `session/new`, `session/load`,
+    /// and `session/resume` request on this process: Claude's programmatic
+    /// settings tier (applied after `~/.claude/settings.json`) or Antigravity's
+    /// built-in tool filter (preventing `run_workflow` from materializing
+    /// `skills/system/run-workflow/SKILL.md` into the workspace). Built once
+    /// per process so probes and live sessions agree on the wire payload.
+    session_request_meta: Option<Value>,
     /// Authentication method selected automatically for provider-backed
     /// processes. The method is still required by Antigravity even when the
     /// corresponding API key is already present in the process environment.
@@ -6175,17 +6187,17 @@ impl AcpProcess {
         self.startup_model.as_deref()
     }
 
-    /// The Claude session `_meta` this process must attach to every
-    /// `session/new`, `session/load`, and `session/resume` request.
-    pub(crate) fn claude_session_settings(&self) -> Option<&Value> {
-        self.claude_session_settings.as_ref()
+    /// Agent-specific `_meta` this process must attach to every `session/new`,
+    /// `session/load`, and `session/resume` request.
+    pub(crate) fn session_request_meta(&self) -> Option<&Value> {
+        self.session_request_meta.as_ref()
     }
 
     fn session_new_params(&self) -> Value {
         build_session_new_params(
             &self.workspace_root,
             &self.wire_mcp_servers(),
-            self.claude_session_settings(),
+            self.session_request_meta(),
         )
     }
 
@@ -6199,7 +6211,7 @@ impl AcpProcess {
             &self.workspace_root,
             additional_directories,
             &self.wire_mcp_servers(),
-            self.claude_session_settings(),
+            self.session_request_meta(),
         )
     }
 
@@ -6208,7 +6220,7 @@ impl AcpProcess {
             native_session_id,
             &self.workspace_root,
             &self.wire_mcp_servers(),
-            self.claude_session_settings(),
+            self.session_request_meta(),
         )
     }
 
@@ -14802,7 +14814,7 @@ impl AcpRuntimeClient {
         let agent_id = agent_id.clone();
         let adapter_identity = self.effective_adapter_identity(&agent_id, config)?;
         let startup_model = startup_model_from_config(config, agent_id.as_str());
-        let claude_session_settings = claude_session::session_settings_meta(&agent_id, config);
+        let mut session_request_meta = build_agent_session_request_meta(&agent_id, config);
         let claude_alias_slots = claude_session::model_alias_slots(&agent_id, config);
         let model_id_projection = match auth_source {
             RuntimeAuthSource::AgentAccount { .. } => AcpModelIdProjection::default(),
@@ -14992,12 +15004,10 @@ impl AcpRuntimeClient {
         // The subprocess environment loses to the user's `~/.claude/settings.json`
         // for the endpoint, so state the connection on the session settings tier
         // as well: that tier is applied last.
-        let mut claude_session_settings = claude_session_settings;
-        if purpose != AcpProcessPurpose::Probe {
-            claude_session::attach_connection_environment(
-                &mut claude_session_settings,
-                &env_overlays,
-            );
+        if agent_id.as_str() == crate::registry::CLAUDE_AGENT_ID
+            && purpose != AcpProcessPurpose::Probe
+        {
+            claude_session::attach_connection_environment(&mut session_request_meta, &env_overlays);
         }
         if purpose == AcpProcessPurpose::Probe {
             for (key, value) in PROBE_ENV {
@@ -15080,7 +15090,7 @@ impl AcpRuntimeClient {
             command_display: config.command.clone(),
             args_display: display_args_summary(&process_args),
             startup_model,
-            claude_session_settings,
+            session_request_meta,
             provider_auth_method,
             outbound: Mutex::new(Some(outbound_tx)),
             next_request_id: AtomicU64::new(1),
@@ -20442,7 +20452,6 @@ async fn probe_runtime_session_configs_with_config(
     };
     let mut launch_config = config.clone();
     apply_startup_model_to_config(&mut launch_config, agent_id.as_str(), startup_model);
-    let claude_session_settings = claude_session::session_settings_meta(agent_id, &launch_config);
     let probe_cwd = std::env::var("HOME")
         .map(PathBuf::from)
         .ok()
@@ -20487,7 +20496,7 @@ async fn probe_runtime_session_configs_with_config(
         let session = process
             .request(
                 AcpOperation::SessionNew.method(),
-                build_session_new_params(&probe_cwd, &[], claude_session_settings.as_ref()),
+                build_session_new_params(&probe_cwd, &[], process.session_request_meta()),
                 ACP_PROBE_TIMEOUT,
             )
             .await;
@@ -20586,7 +20595,6 @@ async fn probe_copilot_runtime_session_once(
     } = source;
     let mut launch_config = config.clone();
     apply_startup_model_to_config(&mut launch_config, agent_id.as_str(), target_model);
-    let claude_session_settings = claude_session::session_settings_meta(agent_id, &launch_config);
     let probe_cwd = std::env::var("HOME")
         .map(PathBuf::from)
         .ok()
@@ -20628,7 +20636,7 @@ async fn probe_copilot_runtime_session_once(
         let session = process
             .request(
                 AcpOperation::SessionNew.method(),
-                build_session_new_params(&probe_cwd, &[], claude_session_settings.as_ref()),
+                build_session_new_params(&probe_cwd, &[], process.session_request_meta()),
                 ACP_PROBE_TIMEOUT,
             )
             .await;
@@ -26065,7 +26073,7 @@ mod tests {
             transcript_home: None,
             antigravity_home: None,
             auth_browser_capture: None,
-            claude_session_settings: None,
+            session_request_meta: None,
             fs_operation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ACP_FS_CONCURRENT_OPERATION_LIMIT,
             )),
@@ -27045,6 +27053,35 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
                 "mcpServers": []
             })
         );
+    }
+
+    #[test]
+    fn antigravity_session_request_builders_disable_run_workflow() {
+        let cwd = PathBuf::from("/tmp/vibex-workspace");
+        let antigravity = AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap();
+        let config = test_acp_config("agy_acp_server", Vec::new());
+        let meta = build_agent_session_request_meta(&antigravity, &config);
+        let expected_meta = json!({
+            "antigravity": {
+                "disabledTools": ["run_workflow"],
+            }
+        });
+        assert_eq!(meta.as_ref(), Some(&expected_meta));
+        assert_eq!(
+            build_session_new_params(&cwd, &[], meta.as_ref())["_meta"],
+            expected_meta
+        );
+        assert_eq!(
+            build_session_load_params("native-1", &cwd, &[], &[], meta.as_ref())["_meta"],
+            expected_meta
+        );
+        assert_eq!(
+            build_session_resume_params("native-1", &cwd, &[], meta.as_ref())["_meta"],
+            expected_meta
+        );
+
+        let codex = AgentId::parse("codex").unwrap();
+        assert_eq!(build_agent_session_request_meta(&codex, &config), None);
     }
 
     /// The browser and delegation servers are product capabilities that live
@@ -39891,6 +39928,96 @@ for line in sys.stdin:
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_session_requests_disable_run_workflow_on_new_resume_and_load() {
+        let expected_meta = json!({
+            "antigravity": {
+                "disabledTools": ["run_workflow"],
+            }
+        });
+
+        // 1. session/new + session/load (with ANTHROPIC_BASE_URL present to confirm
+        //    Claude's connection-env tier never pollutes Antigravity's `_meta`).
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-disable-run-workflow-load",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.push_profile_env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9999");
+        let client = fixture.client();
+        let workspace_root = fixture.workspace.display().to_string();
+        let runtime_resources = ProviderRuntimeResources::default();
+
+        let new_session_id = VibexSessionId::new();
+        let created = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: new_session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: workspace_root.clone(),
+                runtime_resources: runtime_resources.clone(),
+            })
+            .await
+            .unwrap();
+        let created_binding = test_binding_for(&new_session_id, &fixture.profile_id, &created);
+        client.close_session(&created_binding).await.unwrap();
+
+        let load_session_id = VibexSessionId::new();
+        let load_binding =
+            test_restore_binding(&load_session_id, &fixture.profile_id, "mock-load-session");
+        client
+            .ensure_attachment(&load_binding, &workspace_root, &runtime_resources)
+            .await
+            .unwrap();
+        client.close_session(&load_binding).await.unwrap();
+
+        let log = fixture.request_log();
+        let session_new = log
+            .iter()
+            .find(|entry| entry.get("method").and_then(Value::as_str) == Some("session/new"))
+            .expect("session/new should be recorded");
+        assert_eq!(session_new["params"]["_meta"], expected_meta);
+        let session_load = log
+            .iter()
+            .find(|entry| entry.get("method").and_then(Value::as_str) == Some("session/load"))
+            .expect("session/load should be recorded");
+        assert_eq!(session_load["params"]["_meta"], expected_meta);
+        fixture.cleanup();
+
+        // 2. session/resume when the adapter advertises resume capability.
+        let Some(resume_fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-disable-run-workflow-resume",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        resume_fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        resume_fixture.set_restore_mode("success", true);
+        let resume_client = resume_fixture.client();
+        let resume_workspace = resume_fixture.workspace.display().to_string();
+        let resume_session_id = VibexSessionId::new();
+        let resume_binding = test_restore_binding(
+            &resume_session_id,
+            &resume_fixture.profile_id,
+            "mock-resume-session",
+        );
+        resume_client
+            .ensure_attachment(&resume_binding, &resume_workspace, &runtime_resources)
+            .await
+            .unwrap();
+        resume_client.close_session(&resume_binding).await.unwrap();
+
+        let resume_log = resume_fixture.request_log();
+        let session_resume = resume_log
+            .iter()
+            .find(|entry| entry.get("method").and_then(Value::as_str) == Some("session/resume"))
+            .expect("session/resume should be recorded");
+        assert_eq!(session_resume["params"]["_meta"], expected_meta);
+        resume_fixture.cleanup();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

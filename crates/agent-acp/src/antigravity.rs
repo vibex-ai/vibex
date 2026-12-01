@@ -23,9 +23,39 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde_json::Value;
+use serde_json::{Value, json};
+use vibex_core::AgentId;
 
 pub(crate) const ANTIGRAVITY_AGENT_ID: &str = "antigravity";
+
+/// Antigravity `_meta` namespace read by `agy_acp_server`'s `request_meta`.
+const ANTIGRAVITY_SESSION_META_NAMESPACE: &str = "antigravity";
+
+/// Built-in Antigravity tool disabled on every session request to work around
+/// upstream `google-antigravity/antigravity-cli#1330`.
+///
+/// When `run_workflow` remains enabled, `agy_acp_server` omits
+/// `HarnessConfig.skills_config.materialized_skills_dir`, so
+/// `localharness_external` falls back to `<workspace>/skills/system/run-workflow/SKILL.md`
+/// and writes an untracked file into the user's repository on every prompt.
+/// Disabling `run_workflow` keeps `start_subagent`/`invoke_subagent` and all
+/// standard coding tools intact while completely preventing workspace pollution.
+const ANTIGRAVITY_DISABLED_BUILTIN_TOOLS: [&str; 1] = ["run_workflow"];
+
+/// Builds the `_meta` object attached to Antigravity ACP session requests
+/// (`session/new`, `session/load`, `session/resume`).
+///
+/// Returns `None` for any non-Antigravity agent.
+pub(crate) fn session_request_meta(agent_id: &AgentId) -> Option<Value> {
+    if agent_id.as_str() != ANTIGRAVITY_AGENT_ID {
+        return None;
+    }
+    Some(json!({
+        ANTIGRAVITY_SESSION_META_NAMESPACE: {
+            "disabledTools": ANTIGRAVITY_DISABLED_BUILTIN_TOOLS,
+        }
+    }))
+}
 
 const GEMINI_HOME_ENV_VAR: &str = "GEMINI_HOME";
 const DEFAULT_GEMINI_HOME_DIR_NAME: &str = ".gemini";
@@ -2074,5 +2104,23 @@ mod tests {
             decode_step_metadata(&[0xff, 0xff, 0xff]).description(),
             None
         );
+    }
+
+    #[test]
+    fn antigravity_session_request_meta_disables_run_workflow_only_for_antigravity() {
+        let antigravity = AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap();
+        assert_eq!(
+            session_request_meta(&antigravity),
+            Some(json!({
+                "antigravity": {
+                    "disabledTools": ["run_workflow"],
+                }
+            }))
+        );
+
+        let claude = AgentId::parse("claude").unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+        assert_eq!(session_request_meta(&claude), None);
+        assert_eq!(session_request_meta(&codex), None);
     }
 }
