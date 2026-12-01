@@ -4018,7 +4018,7 @@ fn composer_input_defaults_to_a_single_line_and_grows_for_multiline_text() {
         .iter()
         .find(|node| node.id == input_id)
         .expect("composer input node");
-    let card_node = nodes
+    let composer_container = nodes
         .iter()
         .find(|node| node.id == input_node.parent)
         .expect("composer card node");
@@ -4028,10 +4028,10 @@ fn composer_input_defaults_to_a_single_line_and_grows_for_multiline_text() {
         "empty composer input should default to a single line with breathing padding, got {initial_height}pt"
     );
     assert!(
-        input_node.bounds.origin.y.0 >= card_node.bounds.origin.y.0 + 7.5,
+        input_node.bounds.origin.y.0 >= composer_container.bounds.origin.y.0 + 7.5,
         "composer input should have breathing room from the top of the card ({:?} inside {:?})",
         input_node.bounds,
-        card_node.bounds
+        composer_container.bounds
     );
     app.type_text(COMPOSER, "Line one\nLine two\nLine three")
         .unwrap();

@@ -12,5 +12,10 @@ allowBuilds:
 # dependency of ESLint and typescript-eslint, so the fixed line can be forced
 # without touching any shipped artifact. Drop this override once every ESLint
 # dependency accepts minimatch >= 11.0.1 on its own.
+#
+# GHSA-ghv9-86vm-4v8m (CVE-2026-137199): cross-spawn 7.x below 7.1.0 allows
+# command injection on Windows when spawning batch files. ESLint already accepts
+# ^7.0.6, so pinning the fixed 7.x release resolves the lint-time copy cleanly.
 overrides:
   "minimatch@<11.0.1": 11.0.4
+  "cross-spawn@<7.1.0": 7.1.2

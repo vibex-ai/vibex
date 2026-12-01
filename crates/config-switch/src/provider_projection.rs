@@ -10004,12 +10004,13 @@ mod tests {
                 .map(String::as_str),
             Some("models/any/gemini-4-neon")
         );
-        assert!(
-            !direct_plan
+        assert_eq!(
+            direct_plan
                 .non_secret_env
-                .contains_key("AGY_LLM_GATEWAY_URL"),
-            "direct Provider Profiles must not enable gateway mode: {:?}",
-            direct_plan.non_secret_env
+                .get("AGY_LLM_GATEWAY_URL")
+                .map(String::as_str),
+            None,
+            "direct Provider Profiles must not enable gateway mode"
         );
         assert!(
             !direct_plan
@@ -10062,8 +10063,7 @@ mod tests {
                 .get("AGY_LLM_GATEWAY_URL")
                 .map(String::as_str),
             Some("https://provider.example.invalid"),
-            "the gateway origin carries no /v1 suffix: {:?}",
-            gateway_plan.non_secret_env
+            "the gateway origin carries no /v1 suffix"
         );
         assert_eq!(
             gateway_plan
