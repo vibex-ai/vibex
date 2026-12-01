@@ -235,11 +235,13 @@ export function renderDownloads({ version, repository, tag, assetNames }) {
   const names = new Set(assetNames);
   const link = (name) => `https://github.com/${repository}/releases/download/${tag}/${name}`;
   const rows = [];
+  let hasMacosDesktop = false;
   for (const platform of DESKTOP_PLATFORMS) {
     const desktop = desktopArtifacts(version, platform).filter((artifact) => names.has(artifact.name));
     const serverName = `vibex-server-${version}-${platform.os}-${platform.arch}.tar.gz`;
     const hasServer = names.has(serverName);
     if (desktop.length === 0 && !hasServer) continue;
+    if (platform.os === "macos" && desktop.length > 0) hasMacosDesktop = true;
     rows.push({
       platform: platform.label,
       desktop: desktop.length > 0 ? desktop.map((artifact) => `[${artifact.label}](${link(artifact.name)})`).join(" · ") : "—",
@@ -267,7 +269,15 @@ export function renderDownloads({ version, repository, tag, assetNames }) {
     lines.push("### Mobile", "", "| Platform | Package |", "| --- | --- |", ...mobileRows, "");
   }
   if (names.has("SHA256SUMS")) {
-    lines.push(`Every artifact publishes a SHA-256 sidecar; [SHA256SUMS](${link("SHA256SUMS")}) covers the whole release.`);
+    lines.push(`Every artifact publishes a SHA-256 sidecar; [SHA256SUMS](${link("SHA256SUMS")}) covers the whole release.`, "");
+  }
+  if (hasMacosDesktop) {
+    lines.push(
+      "> [!NOTE]",
+      '> **macOS first launch:** The macOS `.dmg` is ad-hoc signed and not yet notarized by Apple, so Gatekeeper blocks the first launch (*"Apple cannot check it for malicious software"*). Click **Done**, then open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** (macOS 14 and earlier: right-click **Vibex** in Applications and choose **Open**).',
+      ">",
+      "> **macOS 首次打开提示：** macOS `.dmg` 目前使用 ad-hoc 签名、尚未经过 Apple 公证，首次打开会提示「无法打开“Vibex”，因为 Apple 无法检查其是否包含恶意软件」。点击 **好 / 完成** 后，前往 **系统设置 → 隐私与安全性** 底部点击 **仍要打开** 即可（macOS 14 及更早版本可在「应用程序」中右键 **Vibex → 打开**）。"
+    );
   }
   return lines.join("\n").trimEnd();
 }

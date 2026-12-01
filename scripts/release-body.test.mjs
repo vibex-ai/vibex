@@ -215,6 +215,28 @@ assert.ok(
   "a missing server tarball must render as a dash"
 );
 assert.ok(downloads.includes("[SHA256SUMS]"), "the aggregate checksum file was not linked");
+assert.ok(
+  downloads.includes("> [!NOTE]") &&
+    downloads.includes("**macOS first launch:**") &&
+    downloads.includes("**macOS 首次打开提示：**"),
+  "the macOS Gatekeeper first-launch note was not rendered under Downloads"
+);
+
+// Releases without a macOS desktop dmg must not show the macOS desktop note.
+const linuxOnlyDownloads = renderDownloads({
+  version: "0.2.0",
+  repository: "vibex-ai/vibex",
+  tag: "v0.2.0",
+  assetNames: [
+    "vibex-0.2.0-linux-x86_64-deb.deb",
+    "vibex-server-0.2.0-macos-aarch64.tar.gz",
+    "SHA256SUMS"
+  ]
+});
+assert.ok(
+  !linuxOnlyDownloads.includes("**macOS first launch:**"),
+  "the macOS desktop note was rendered without a macOS desktop dmg"
+);
 
 // A body without an English section is unreleasable: the About page resolves
 // English first and would otherwise render an empty changelog.
