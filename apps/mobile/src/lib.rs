@@ -488,9 +488,29 @@ fn start_host_poller(services: Signal<Option<Rc<SessionService>>>) {
     });
 }
 
+/// Connection-defining slice of a `ConnectedRuntime`: host, selected route,
+/// auth credentials, keys, and route candidates.
+///
+/// Excludes cosmetic display names so local or server-pushed renames keep the
+/// live `SessionService` intact, while re-pairing the same desktop (which
+/// rotates `auth_token` and merges new routes such as LAN alongside Official
+/// Relay even when `route_selection` remains `Auto`) tears down the stale
+/// service instead of reusing invalidated credentials.
+fn connection_key(
+    bundle: &vibex_mobile_pairing::MobileCredentialBundle,
+    route_selection: &vibex_mobile_pairing::MobileRouteSelection,
+) -> (
+    vibex_mobile_pairing::MobileCredentialBundle,
+    vibex_mobile_pairing::MobileRouteSelection,
+) {
+    let mut normalized = bundle.for_route_selection(route_selection);
+    normalized.display_name = None;
+    (normalized, route_selection.clone())
+}
+
 /// Owns the session service: built once per connected runtime, rebuilt when a
-/// connection attempt failed at construction, resumed when the app returns to
-/// the foreground.
+/// connection attempt failed at construction or credentials/routes change,
+/// resumed when the app returns to the foreground.
 fn install_service_effect(
     pairing: PairingService,
     settings_open: Signal<bool>,
@@ -501,7 +521,12 @@ fn install_service_effect(
     attempt: Signal<u64>,
 ) {
     let last_attempt = stored(0u64);
-    let active_route = stored(None::<vibex_mobile_pairing::MobileRouteSelection>);
+    let active_connection = stored(
+        None::<(
+            vibex_mobile_pairing::MobileCredentialBundle,
+            vibex_mobile_pairing::MobileRouteSelection,
+        )>,
+    );
     // A rename made while connected only retitles the shell; it must not
     // rebuild the session service (and its pager) underneath the reader.
     let connected_label = pairing.connected_label();
@@ -525,18 +550,19 @@ fn install_service_effect(
                 service.shutdown();
                 services.set(None);
             }
-            active_route.replace(None);
+            active_connection.replace(None);
             host::set_connection_service(false);
             service_error.set(None);
             boot_connection.set(ConnectionState::Connecting);
             return;
         };
 
-        let same_route =
-            active_route.with(|route| route.as_ref() == Some(&runtime.route_selection));
+        let next_connection = connection_key(&runtime.bundle, &runtime.route_selection);
+        let same_connection =
+            active_connection.with(|current| current.as_ref() == Some(&next_connection));
         if existing
             .as_ref()
-            .is_some_and(|service| service.host_id() == runtime.bundle.host_id() && same_route)
+            .is_some_and(|service| service.host_id() == runtime.bundle.host_id() && same_connection)
         {
             if let Some(service) = existing {
                 if rebuilt {
@@ -553,7 +579,7 @@ fn install_service_effect(
             service.shutdown();
             services.set(None);
         }
-        active_route.replace(None);
+        active_connection.replace(None);
         host::set_connection_service(false);
         service_error.set(None);
         boot_connection.set(ConnectionState::Connecting);
@@ -612,7 +638,7 @@ fn install_service_effect(
         match built {
             Ok(service) => {
                 service.set_runtime_label(&runtime.label);
-                active_route.replace(Some(runtime.route_selection.clone()));
+                active_connection.replace(Some(next_connection));
                 services.set(Some(Rc::new(service)));
                 host::set_connection_service(true);
             }
@@ -622,4 +648,75 @@ fn install_service_effect(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connection_key;
+    use vibex_core::{DeviceId, RelayPeerId, RelayRoomId, RemoteAuthProof, RemoteClientType};
+    use vibex_mobile_pairing::{
+        MobileCredentialBundle, MobileLocalNetworkCandidate, MobileRelayCandidate,
+        MobileRemoteRouteBundle, MobileRouteSelection,
+    };
+    use vibex_remote_client::RemoteCredentialRecord;
+
+    fn sample_relay_bundle(auth_token: &str) -> MobileCredentialBundle {
+        MobileCredentialBundle {
+            schema_version: "1".to_owned(),
+            record: RemoteCredentialRecord {
+                server_url: "https://relay.peatboy.com".to_owned(),
+                auth: RemoteAuthProof {
+                    device_id: DeviceId::new(),
+                    auth_token: auth_token.to_owned(),
+                },
+                device_identity_public_key: "device-pub".to_owned(),
+                server_identity_public_key: Some("server-pub".to_owned()),
+            },
+            identity_private_key: "device-priv".to_owned(),
+            expected_server_id: "srv_same_desktop".to_owned(),
+            client_type: RemoteClientType::Mobile,
+            allow_insecure_local_dev: false,
+            display_name: Some("Studio".to_owned()),
+            route: Some(MobileRemoteRouteBundle {
+                local_network: None,
+                direct_candidates: Vec::new(),
+                relay: Some(MobileRelayCandidate {
+                    url: "https://relay.peatboy.com".to_owned(),
+                    room_id: RelayRoomId::new(),
+                    local_peer_id: RelayPeerId::new(),
+                    pc_peer_id: RelayPeerId::new(),
+                    pc_public_key: "pc-pub".to_owned(),
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn connection_key_changes_when_repairing_same_host_over_lan_under_auto_route() {
+        let initial = sample_relay_bundle("token-from-relay-pair");
+        let mut repaired = initial.clone();
+        repaired.record.auth.auth_token = "token-from-lan-pair".to_owned();
+        repaired.route.as_mut().unwrap().local_network = Some(MobileLocalNetworkCandidate {
+            url: "https://192.168.1.20:8443".to_owned(),
+            tls_certificate_der: "cert-der".to_owned(),
+        });
+
+        assert_ne!(
+            connection_key(&initial, &MobileRouteSelection::Auto),
+            connection_key(&repaired, &MobileRouteSelection::Auto),
+            "re-pairing the same host rotates auth_token and adds LAN routes, so SessionService must rebuild even when route_selection stays Auto"
+        );
+    }
+
+    #[test]
+    fn connection_key_ignores_cosmetic_display_name_changes() {
+        let initial = sample_relay_bundle("token-1");
+        let mut renamed = initial.clone();
+        renamed.display_name = Some("Renamed Desktop".to_owned());
+
+        assert_eq!(
+            connection_key(&initial, &MobileRouteSelection::Auto),
+            connection_key(&renamed, &MobileRouteSelection::Auto),
+        );
+    }
 }

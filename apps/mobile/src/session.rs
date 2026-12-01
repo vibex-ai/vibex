@@ -2003,6 +2003,9 @@ impl SessionService {
             let connected = crate::runtime::handle()
                 .spawn(async move { web.connect().await })
                 .await;
+            if !self.alive.get() {
+                break;
+            }
             if let Ok(Err(error)) = &connected {
                 log::warn!("session connect failed: {} ({})", error.code, error.message);
             }
@@ -2181,6 +2184,12 @@ impl SessionService {
             };
             self.wait_before_retry(delay).await;
         }
+        // Cleanly close any lingering socket when this SessionService is shut
+        // down (for example during re-pairing, route switch, or runtime switch).
+        let web = self.web.clone();
+        let _ = crate::runtime::handle()
+            .spawn(async move { web.transport().disconnect().await })
+            .await;
     }
 
     /// Sleeps `delay` while listening for a manual retry or shutdown wake.
