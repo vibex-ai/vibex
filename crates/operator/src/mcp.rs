@@ -122,6 +122,52 @@ pub fn format_mcp_event_notification(event: &OperatorEvent) -> serde_json::Value
     })
 }
 
+fn build_mcp_tool_result_content(
+    tool_name: &str,
+    structured: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    if tool_name == vibex_core::tool_names::READ_TIMELINE_ATTACHMENT
+        && let Ok(attachment) = serde_json::from_value::<
+            vibex_core::OperatorTimelineAttachmentContent,
+        >(structured.clone())
+        && !attachment.truncated
+        && attachment
+            .mime_type
+            .to_ascii_lowercase()
+            .starts_with("image/")
+    {
+        let summary = serde_json::json!({
+            "sessionId": attachment.session_id,
+            "sequence": attachment.sequence,
+            "attachmentIndex": attachment.attachment_index,
+            "label": attachment.label,
+            "mimeType": attachment.mime_type,
+            "sizeBytes": attachment.size_bytes,
+            "truncated": attachment.truncated,
+        });
+        let rendered =
+            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string());
+        return vec![
+            serde_json::json!({
+                "type": "image",
+                "data": attachment.data_base64,
+                "mimeType": attachment.mime_type,
+            }),
+            serde_json::json!({
+                "type": "text",
+                "text": rendered,
+            }),
+        ];
+    }
+
+    let rendered =
+        serde_json::to_string_pretty(structured).unwrap_or_else(|_| structured.to_string());
+    vec![serde_json::json!({
+        "type": "text",
+        "text": rendered,
+    })]
+}
+
 /// Processes a single JSON-RPC 2.0 message against `OperatorService` for an
 /// already-authenticated `principal`. Returns `None` for JSON-RPC notifications
 /// (messages without an `id`).
@@ -232,13 +278,9 @@ pub async fn handle_mcp_message(
 
             match outcome.result {
                 Ok(structured) => {
-                    let rendered = serde_json::to_string_pretty(&structured)
-                        .unwrap_or_else(|_| structured.to_string());
+                    let content = build_mcp_tool_result_content(name, &structured);
                     let payload = serde_json::json!({
-                        "content": [{
-                            "type": "text",
-                            "text": rendered,
-                        }],
+                        "content": content,
                         "structuredContent": structured,
                         "isError": false,
                         "_meta": {

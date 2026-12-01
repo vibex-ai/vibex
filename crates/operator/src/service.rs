@@ -1,16 +1,19 @@
 //! Core `OperatorService`: authentication, scope + workspace/agent allowlist
 //! enforcement, payload-fingerprinted idempotency, rate limiting, audit logging,
-//! live event fan-out, and dispatch across all 48 registered Operator tools.
+//! live event fan-out, and dispatch across all 49 registered Operator tools.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use base64::Engine as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::broadcast;
 use vibex_core::{
-    AgentSession, AutomationGraph, AutomationGraphStatus, ErrorCategory,
+    AgentSession, AutomationGraph, AutomationGraphStatus, ErrorCategory, FetchTimelineItemRequest,
     OperatorAckTeamEventsToolRequest, OperatorAuditId, OperatorAuditListRequest,
     OperatorAuditOutcome, OperatorAuditRecord, OperatorAutomationRefRequest,
     OperatorCancelAutomationRunToolRequest, OperatorConfig, OperatorContinueTurnToolRequest,
@@ -25,23 +28,32 @@ use vibex_core::{
     OperatorListRuntimeOptionsRequest, OperatorListScheduledTaskRunsToolRequest,
     OperatorListScheduledTasksToolRequest, OperatorListSessionsRequest,
     OperatorPendingApprovalsResponse, OperatorPollEventsRequest, OperatorPrincipal,
-    OperatorPrincipalId, OperatorReadFileToolRequest, OperatorRenameSessionToolRequest,
-    OperatorResolveElicitationToolRequest, OperatorResolvePermissionToolRequest,
-    OperatorRotateTokenRequest, OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
+    OperatorPrincipalId, OperatorReadFileToolRequest, OperatorReadTimelineAttachmentToolRequest,
+    OperatorRenameSessionToolRequest, OperatorResolveElicitationToolRequest,
+    OperatorResolvePermissionToolRequest, OperatorRotateTokenRequest,
+    OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
     OperatorSearchFilesToolRequest, OperatorSendMessageToolRequest, OperatorSessionRefRequest,
     OperatorSessionTreeToolRequest, OperatorSetRuntimeToolRequest,
     OperatorSetScheduledTaskStatusToolRequest, OperatorStatusSnapshot,
-    OperatorTeamSnapshotToolRequest, OperatorToolDescriptor, OperatorUpdateAutomationToolRequest,
-    OperatorUpdatePrincipalRequest, OperatorUpdateScheduledTaskToolRequest, OperatorUsageResponse,
-    OperatorWorkspaceRefRequest, OperatorWriteFileToolRequest, ScheduledTask, ScheduledTaskStatus,
-    VibexError, VibexResult, VibexSessionId, WorkspaceId, agent_id_for_provider_kind,
-    operator_tool_descriptor, operator_tool_registry, tool_names, unix_timestamp_ms,
+    OperatorTeamSnapshotToolRequest, OperatorTimelineAttachmentContent, OperatorTokenSecret,
+    OperatorToolDescriptor, OperatorUpdateAutomationToolRequest, OperatorUpdatePrincipalRequest,
+    OperatorUpdateScheduledTaskToolRequest, OperatorUsageResponse, OperatorWorkspaceRefRequest,
+    OperatorWriteFileToolRequest, ScheduledTask, ScheduledTaskStatus, TimelineItem, TimelinePage,
+    TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId,
+    agent_id_for_provider_kind, operator_tool_descriptor, operator_tool_registry, tool_names,
+    unix_timestamp_ms,
 };
 use vibex_db::{OperatorDb, OperatorIdempotencyOutcome, fingerprint_operator_payload};
 
 use crate::policy::{evaluate_elicitation_policy, evaluate_permission_policy};
 use crate::port::{OperatorCallContext, OperatorPort};
 use crate::rate_limit::OperatorRateLimiter;
+
+const DEFAULT_ATTACHMENT_MAX_BYTES: usize = 10 * 1024 * 1024;
+const HARD_ATTACHMENT_MAX_BYTES: usize = 20 * 1024 * 1024;
+const MAX_TEXT_DECODE_BYTES: usize = 1024 * 1024;
+const INLINE_ATTACHMENT_PER_ITEM_MAX_BYTES: usize = 4 * 1024 * 1024;
+const INLINE_ATTACHMENTS_TOTAL_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatorCallSurface {
@@ -172,6 +184,73 @@ impl OperatorService {
         let revoked = self.db.revoke_principal(principal_id)?;
         self.notify_external_revocation(principal_id);
         Ok(revoked)
+    }
+
+    pub fn delete_principal(
+        &self,
+        principal_id: &OperatorPrincipalId,
+    ) -> VibexResult<OperatorPrincipal> {
+        let deleted = self.db.delete_principal(principal_id)?;
+        self.notify_external_revocation(principal_id);
+        Ok(deleted)
+    }
+
+    pub fn reveal_token_secret(
+        &self,
+        principal_id: &OperatorPrincipalId,
+    ) -> VibexResult<OperatorTokenSecret> {
+        self.db.reveal_token_secret(principal_id)
+    }
+
+    pub async fn read_timeline_attachment_raw_with_bearer(
+        &self,
+        surface: OperatorCallSurface,
+        bearer_token: Option<&str>,
+        request: OperatorReadTimelineAttachmentToolRequest,
+    ) -> (
+        OperatorAuditId,
+        VibexResult<(OperatorTimelineAttachmentContent, Vec<u8>)>,
+    ) {
+        let args = match serde_json::to_value(&request) {
+            Ok(val) => val,
+            Err(err) => {
+                return (
+                    OperatorAuditId::new(),
+                    Err(VibexError::process(
+                        "operator_serialize_failed",
+                        format!("failed to serialize attachment read request: {err}"),
+                    )),
+                );
+            }
+        };
+        let outcome = self
+            .call_with_bearer(
+                surface,
+                bearer_token,
+                tool_names::READ_TIMELINE_ATTACHMENT,
+                args,
+            )
+            .await;
+        let audit_id = outcome.audit_id;
+        let result = outcome.result.and_then(|value| {
+            let content: OperatorTimelineAttachmentContent = serde_json::from_value(value)
+                .map_err(|err| {
+                    VibexError::process(
+                        "operator_attachment_decode_failed",
+                        format!("failed to decode timeline attachment payload: {err}"),
+                    )
+                })?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&content.data_base64)
+                .map_err(|err| {
+                    VibexError::process(
+                        "operator_attachment_base64_failed",
+                        format!("failed to decode attachment base64: {err}"),
+                    )
+                })?;
+            Ok((content, bytes))
+        });
+        (audit_id, result)
     }
 
     pub fn notify_external_revocation(&self, principal_id: &OperatorPrincipalId) {
@@ -650,8 +729,30 @@ impl OperatorService {
                 let req: OperatorFetchTimelineToolRequest = parse_args(args)?;
                 self.ensure_session_allowed(p, &req.fetch.session_id)
                     .await?;
-                let page = self.port.fetch_timeline(req.fetch).await?;
+                let mut page = self.port.fetch_timeline(req.fetch).await?;
+                if req.inline_attachments {
+                    inline_page_attachments(&mut page).await;
+                }
                 to_json(page)
+            }
+            READ_TIMELINE_ATTACHMENT => {
+                let req: OperatorReadTimelineAttachmentToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.session_id).await?;
+                let sequence_i64 = i64::try_from(req.sequence).map_err(|_| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "timeline sequence exceeds supported i64 range",
+                    )
+                })?;
+                let item = self
+                    .port
+                    .fetch_timeline_item(FetchTimelineItemRequest {
+                        session_id: req.session_id.clone(),
+                        sequence: sequence_i64,
+                    })
+                    .await?;
+                let content = read_timeline_attachment_content(&item, &req).await?;
+                to_json(content)
             }
             CREATE_SESSION => {
                 let req: OperatorCreateSessionToolRequest = parse_args(args)?;
@@ -1395,4 +1496,422 @@ fn extract_session_id_hint(args: &serde_json::Value) -> Option<VibexSessionId> {
         }
     }
     None
+}
+
+struct ResolvedAttachmentSource {
+    label: String,
+    mime_type_hint: Option<String>,
+    uri: String,
+}
+
+fn extract_timeline_attachment_source(
+    item: &TimelineItem,
+    attachment_index: usize,
+) -> VibexResult<ResolvedAttachmentSource> {
+    match &item.payload {
+        TimelinePayload::UserMessage(payload) => {
+            let attachment = payload.attachments.get(attachment_index).ok_or_else(|| {
+                VibexError::validation(
+                    "operator_attachment_not_found",
+                    format!(
+                        "user message at sequence {} has {} attachment(s); index {} is out of range",
+                        item.sequence,
+                        payload.attachments.len(),
+                        attachment_index
+                    ),
+                )
+            })?;
+            let uri = attachment
+                .uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_attachment_uri_missing",
+                        format!(
+                            "attachment {} at sequence {} has no stored URI or local file reference",
+                            attachment_index, item.sequence
+                        ),
+                    )
+                })?
+                .to_string();
+            Ok(ResolvedAttachmentSource {
+                label: attachment.display_label().to_string(),
+                mime_type_hint: attachment
+                    .mime_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string),
+                uri,
+            })
+        }
+        TimelinePayload::ImageGeneration(payload) => {
+            if attachment_index != 0 {
+                return Err(VibexError::validation(
+                    "operator_attachment_not_found",
+                    format!(
+                        "image generation item at sequence {} only has attachment index 0",
+                        item.sequence
+                    ),
+                ));
+            }
+            let uri = payload
+                .image_reference
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_attachment_uri_missing",
+                        format!(
+                            "image generation item at sequence {} has no image reference",
+                            item.sequence
+                        ),
+                    )
+                })?
+                .to_string();
+            let label = if payload.summary.trim().is_empty() {
+                "generated-image".to_string()
+            } else {
+                payload.summary.trim().to_string()
+            };
+            Ok(ResolvedAttachmentSource {
+                label,
+                mime_type_hint: payload
+                    .mime_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string),
+                uri,
+            })
+        }
+        _ => Err(VibexError::validation(
+            "operator_attachment_unsupported_item",
+            format!(
+                "timeline item at sequence {} does not carry readable attachments",
+                item.sequence
+            ),
+        )),
+    }
+}
+
+async fn read_timeline_attachment_content(
+    item: &TimelineItem,
+    req: &OperatorReadTimelineAttachmentToolRequest,
+) -> VibexResult<OperatorTimelineAttachmentContent> {
+    let source = extract_timeline_attachment_source(item, req.attachment_index)?;
+    let max_bytes = req
+        .max_bytes
+        .unwrap_or(DEFAULT_ATTACHMENT_MAX_BYTES)
+        .clamp(1, HARD_ATTACHMENT_MAX_BYTES);
+
+    let (bytes, size_bytes, truncated, mime_type) =
+        read_attachment_bytes(&source.uri, source.mime_type_hint.as_deref(), max_bytes).await?;
+
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let data_uri = (!truncated).then(|| format!("data:{mime_type};base64,{data_base64}"));
+    let text_content = if req.include_text
+        && !truncated
+        && bytes.len() <= MAX_TEXT_DECODE_BYTES
+        && is_text_like_mime(&mime_type)
+    {
+        std::str::from_utf8(&bytes).ok().map(str::to_string)
+    } else {
+        None
+    };
+
+    Ok(OperatorTimelineAttachmentContent {
+        session_id: req.session_id.clone(),
+        sequence: req.sequence,
+        attachment_index: req.attachment_index,
+        label: source.label,
+        mime_type,
+        size_bytes,
+        truncated,
+        data_base64,
+        data_uri,
+        text_content,
+    })
+}
+
+async fn inline_page_attachments(page: &mut TimelinePage) {
+    let mut total_inlined_bytes: usize = 0;
+    for item in &mut page.items {
+        match &mut item.payload {
+            TimelinePayload::UserMessage(payload) => {
+                for attachment in &mut payload.attachments {
+                    let Some(uri) = attachment.uri.as_deref().map(str::trim) else {
+                        continue;
+                    };
+                    if uri.is_empty() || uri.starts_with("data:") {
+                        continue;
+                    }
+                    let remaining =
+                        INLINE_ATTACHMENTS_TOTAL_MAX_BYTES.saturating_sub(total_inlined_bytes);
+                    let limit = INLINE_ATTACHMENT_PER_ITEM_MAX_BYTES.min(remaining);
+                    if limit == 0 {
+                        break;
+                    }
+                    if let Ok((bytes, size_bytes, truncated, mime_type)) =
+                        read_attachment_bytes(uri, attachment.mime_type.as_deref(), limit).await
+                        && !truncated
+                        && size_bytes <= limit as u64
+                    {
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        attachment.uri = Some(format!("data:{mime_type};base64,{encoded}"));
+                        if attachment.mime_type.is_none() {
+                            attachment.mime_type = Some(mime_type);
+                        }
+                        total_inlined_bytes = total_inlined_bytes.saturating_add(bytes.len());
+                    }
+                }
+            }
+            TimelinePayload::ImageGeneration(payload) => {
+                let Some(uri) = payload.image_reference.as_deref().map(str::trim) else {
+                    continue;
+                };
+                if uri.is_empty() || uri.starts_with("data:") {
+                    continue;
+                }
+                let remaining =
+                    INLINE_ATTACHMENTS_TOTAL_MAX_BYTES.saturating_sub(total_inlined_bytes);
+                let limit = INLINE_ATTACHMENT_PER_ITEM_MAX_BYTES.min(remaining);
+                if limit == 0 {
+                    break;
+                }
+                if let Ok((bytes, size_bytes, truncated, mime_type)) =
+                    read_attachment_bytes(uri, payload.mime_type.as_deref(), limit).await
+                    && !truncated
+                    && size_bytes <= limit as u64
+                {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    payload.image_reference = Some(format!("data:{mime_type};base64,{encoded}"));
+                    if payload.mime_type.is_none() {
+                        payload.mime_type = Some(mime_type);
+                    }
+                    total_inlined_bytes = total_inlined_bytes.saturating_add(bytes.len());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn read_attachment_bytes(
+    uri: &str,
+    mime_type_hint: Option<&str>,
+    max_bytes: usize,
+) -> VibexResult<(Vec<u8>, u64, bool, String)> {
+    let trimmed = uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((header, data_part)) = rest.split_once(',') else {
+            return Err(VibexError::validation(
+                "operator_attachment_data_uri_invalid",
+                "malformed data: URI on timeline attachment",
+            ));
+        };
+        let mut header_parts = header.split(';');
+        let data_mime = header_parts
+            .next()
+            .map(str::trim)
+            .filter(|part| !part.is_empty() && part.contains('/'));
+        let is_base64 = header
+            .split(';')
+            .skip(1)
+            .any(|token| token.trim().eq_ignore_ascii_case("base64"));
+
+        let decoded = if is_base64 {
+            let compact: String = data_part
+                .chars()
+                .filter(|ch| !ch.is_ascii_whitespace())
+                .collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(compact.as_bytes())
+                .map_err(|err| {
+                    VibexError::validation(
+                        "operator_attachment_data_uri_invalid",
+                        format!("invalid base64 payload in attachment data URI: {err}"),
+                    )
+                })?
+        } else {
+            percent_decode_bytes(data_part)
+        };
+
+        let total_size = decoded.len() as u64;
+        let truncated = decoded.len() > max_bytes;
+        let bytes = if truncated {
+            decoded[..max_bytes].to_vec()
+        } else {
+            decoded
+        };
+        let mime_type = data_mime
+            .or_else(|| mime_type_hint.map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        return Ok((bytes, total_size, truncated, mime_type));
+    }
+
+    let path = resolve_local_attachment_path(trimmed)?;
+    let metadata = tokio::fs::metadata(&path).await.map_err(|err| {
+        VibexError::validation(
+            "operator_attachment_file_missing",
+            format!(
+                "attachment file `{}` could not be read: {err}",
+                path.display()
+            ),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(VibexError::validation(
+            "operator_attachment_not_file",
+            format!(
+                "attachment reference `{}` is not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    let total_size = metadata.len();
+    let file = tokio::fs::File::open(&path).await.map_err(|err| {
+        VibexError::storage(
+            "operator_attachment_read_failed",
+            format!("failed to open attachment file `{}`: {err}", path.display()),
+        )
+    })?;
+    let mut bytes = Vec::with_capacity((total_size as usize).min(max_bytes));
+    file.take(max_bytes as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| {
+            VibexError::storage(
+                "operator_attachment_read_failed",
+                format!("failed to read attachment file `{}`: {err}", path.display()),
+            )
+        })?;
+    let truncated = total_size > bytes.len() as u64;
+    let mime_type = mime_type_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| infer_mime_from_path(&path))
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    Ok((bytes, total_size, truncated, mime_type))
+}
+
+fn resolve_local_attachment_path(uri: &str) -> VibexResult<PathBuf> {
+    if uri.starts_with("file://") {
+        if let Ok(parsed) = url::Url::parse(uri)
+            && let Ok(path) = parsed.to_file_path()
+        {
+            return Ok(path);
+        }
+        let raw_path = uri.strip_prefix("file://").unwrap_or(uri);
+        let decoded = String::from_utf8_lossy(&percent_decode_bytes(raw_path)).into_owned();
+        let path = PathBuf::from(decoded);
+        if path.is_absolute() {
+            return Ok(path);
+        }
+        return Err(VibexError::validation(
+            "operator_attachment_uri_unsupported",
+            format!("attachment file URI `{uri}` did not resolve to an absolute path"),
+        ));
+    }
+    if let Some((scheme, _)) = uri.split_once("://")
+        && !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return Err(VibexError::validation(
+            "operator_attachment_uri_unsupported",
+            format!("unsupported attachment URI scheme `{scheme}://`"),
+        ));
+    }
+    let path = PathBuf::from(uri);
+    if !path.is_absolute() {
+        return Err(VibexError::validation(
+            "operator_attachment_uri_unsupported",
+            "attachment reference must be a data: URI, file:// URI, or absolute local path",
+        ));
+    }
+    Ok(path)
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn infer_mime_from_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
+        "pdf" => Some("application/pdf"),
+        "json" => Some("application/json"),
+        "md" | "markdown" => Some("text/markdown"),
+        "txt" | "log" => Some("text/plain"),
+        "csv" => Some("text/csv"),
+        "xml" => Some("application/xml"),
+        "html" | "htm" => Some("text/html"),
+        "css" => Some("text/css"),
+        "js" | "mjs" | "cjs" => Some("application/javascript"),
+        "ts" | "tsx" => Some("application/typescript"),
+        "rs" => Some("text/x-rust"),
+        "py" => Some("text/x-python"),
+        "toml" => Some("application/toml"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "sh" | "bash" => Some("application/x-sh"),
+        "sql" => Some("application/sql"),
+        _ => None,
+    }
+}
+
+fn is_text_like_mime(mime: &str) -> bool {
+    let lower = mime.to_ascii_lowercase();
+    lower.starts_with("text/")
+        || matches!(
+            lower.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/typescript"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/sql"
+                | "application/x-sh"
+                | "image/svg+xml"
+        )
 }

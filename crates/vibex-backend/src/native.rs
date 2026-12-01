@@ -5705,6 +5705,37 @@ impl ManagementBackend for NativeBackend {
         })
     }
 
+    fn delete_operator_principal(
+        &self,
+        request: MutationRequest<vibex_core::OperatorPrincipalId>,
+    ) -> BackendFuture<'_, vibex_core::OperatorPrincipal> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .management()
+                .operator()
+                .delete_principal(&request.payload)
+                .map_err(Into::into)
+        })
+    }
+
+    fn reveal_operator_token_secret(
+        &self,
+        principal_id: vibex_core::OperatorPrincipalId,
+    ) -> BackendFuture<'_, vibex_core::OperatorTokenSecret> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .management()
+                .operator()
+                .reveal_token_secret(&principal_id)
+                .map_err(Into::into)
+        })
+    }
+
     fn list_operator_audit(
         &self,
         request: vibex_core::OperatorAuditListRequest,

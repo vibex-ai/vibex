@@ -16,8 +16,8 @@ use vibex_core::{
     OperatorEventPollResponse, OperatorIssueTokenRequest, OperatorIssuedToken,
     OperatorPollEventsRequest, OperatorPrincipal, OperatorPrincipalId, OperatorPrincipalStatus,
     OperatorRotateTokenRequest, OperatorScope, OperatorTokenId, OperatorTokenRecord,
-    OperatorUpdatePrincipalRequest, VibexError, VibexResult, VibexSessionId, operator_token_hash,
-    unix_timestamp_ms,
+    OperatorTokenSecret, OperatorUpdatePrincipalRequest, VibexError, VibexResult, VibexSessionId,
+    mask_operator_token_secret, operator_token_hash, unix_timestamp_ms,
 };
 
 use crate::{
@@ -69,6 +69,7 @@ const OPERATOR_ACCESS_SCHEMA_SQL: &str = r#"
             token_id TEXT PRIMARY KEY,
             principal_id TEXT NOT NULL REFERENCES operator_principals(principal_id) ON DELETE CASCADE,
             token_hash TEXT NOT NULL UNIQUE,
+            token_secret TEXT,
             created_at_ms INTEGER NOT NULL,
             expires_at_ms INTEGER,
             last_used_at_ms INTEGER,
@@ -134,8 +135,39 @@ fn operator_tables_present(conn: &Connection) -> VibexResult<bool> {
     Ok(present as usize == OPERATOR_TABLES.len())
 }
 
+fn operator_tokens_has_secret_column(conn: &Connection) -> VibexResult<bool> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(operator_tokens)")
+        .map_err(storage_err(
+            "operator_schema_probe_failed",
+            "failed to inspect operator_tokens columns",
+        ))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(storage_err(
+            "operator_schema_probe_failed",
+            "failed to read operator_tokens columns",
+        ))?;
+    for col in cols {
+        if col.map_err(storage_err(
+            "operator_schema_probe_failed",
+            "failed to decode operator_tokens column name",
+        ))? == "token_secret"
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn ensure_operator_schema_tables(conn: &mut Connection) -> VibexResult<()> {
-    if operator_tables_present(conn)? {
+    let tables_ok = operator_tables_present(conn)?;
+    let secret_col_ok = if tables_ok {
+        operator_tokens_has_secret_column(conn)?
+    } else {
+        false
+    };
+    if tables_ok && secret_col_ok {
         return Ok(());
     }
     let tx = conn
@@ -144,11 +176,23 @@ fn ensure_operator_schema_tables(conn: &mut Connection) -> VibexResult<()> {
             "migration_transaction_failed",
             "failed to start operator access table setup transaction",
         ))?;
-    tx.execute_batch(OPERATOR_ACCESS_SCHEMA_SQL)
+    if !tables_ok {
+        tx.execute_batch(OPERATOR_ACCESS_SCHEMA_SQL)
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to create operator access tables",
+            ))?;
+    }
+    if !operator_tokens_has_secret_column(&tx)? {
+        tx.execute(
+            "ALTER TABLE operator_tokens ADD COLUMN token_secret TEXT",
+            [],
+        )
         .map_err(storage_err(
             "migration_apply_failed",
-            "failed to create operator access tables",
+            "failed to add token_secret column to operator_tokens",
         ))?;
+    }
     tx.commit().map_err(storage_err(
         "migration_commit_failed",
         "failed to commit operator access tables",
@@ -348,9 +392,21 @@ impl OperatorDb {
             validate_webhook_url(url)?;
         }
 
-        let mut scope_set: BTreeSet<OperatorScope> = request.preset.scopes().into_iter().collect();
-        scope_set.extend(request.extra_scopes.iter().copied());
-        let scopes: Vec<OperatorScope> = scope_set.into_iter().collect();
+        let scopes: Vec<OperatorScope> = if let Some(custom) = request.custom_scopes.as_ref() {
+            let dedup: BTreeSet<OperatorScope> = custom.iter().copied().collect();
+            if dedup.is_empty() {
+                return Err(VibexError::validation(
+                    "operator_scopes_required",
+                    "operator principal scopes must not be empty",
+                ));
+            }
+            dedup.into_iter().collect()
+        } else {
+            let mut scope_set: BTreeSet<OperatorScope> =
+                request.preset.scopes().into_iter().collect();
+            scope_set.extend(request.extra_scopes.iter().copied());
+            scope_set.into_iter().collect()
+        };
 
         let workspace_allowlist = clean_string_list(&request.workspace_allowlist);
         let agent_allowlist = clean_string_list(&request.agent_allowlist);
@@ -424,15 +480,16 @@ impl OperatorDb {
         tx.execute(
             "
             INSERT INTO operator_tokens (
-                token_id, principal_id, token_hash, created_at_ms,
+                token_id, principal_id, token_hash, token_secret, created_at_ms,
                 expires_at_ms, last_used_at_ms, revoked_at_ms
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)
             ",
             params![
                 token_id.as_str(),
                 principal_id.as_str(),
                 token_hash,
+                secret.as_str(),
                 now_ms,
                 expires_at_ms,
             ],
@@ -463,6 +520,8 @@ impl OperatorDb {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             expires_at_ms,
+            token_preview: Some(mask_operator_token_secret(&secret)),
+            can_reveal_secret: true,
         };
         Ok(OperatorIssuedToken {
             principal,
@@ -520,7 +579,7 @@ impl OperatorDb {
             tx.execute(
                 "
                 UPDATE operator_tokens
-                SET revoked_at_ms = ?2
+                SET revoked_at_ms = ?2, token_secret = NULL
                 WHERE principal_id = ?1 AND revoked_at_ms IS NULL
                 ",
                 params![request.principal_id.as_str(), now_ms],
@@ -566,15 +625,16 @@ impl OperatorDb {
         tx.execute(
             "
             INSERT INTO operator_tokens (
-                token_id, principal_id, token_hash, created_at_ms,
+                token_id, principal_id, token_hash, token_secret, created_at_ms,
                 expires_at_ms, last_used_at_ms, revoked_at_ms
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)
             ",
             params![
                 token_id.as_str(),
                 request.principal_id.as_str(),
                 token_hash,
+                secret.as_str(),
                 now_ms,
                 new_expires_at_ms,
             ],
@@ -717,10 +777,12 @@ impl OperatorDb {
             ))?;
         let mut principals = Vec::new();
         for row in rows {
-            principals.push(row.map_err(storage_err(
+            let mut principal = row.map_err(storage_err(
                 "operator_principal_decode_failed",
                 "failed to decode operator principal",
-            ))?);
+            ))?;
+            Self::attach_latest_token_preview(&conn, &mut principal)?;
+            principals.push(principal);
         }
         Ok(principals)
     }
@@ -757,25 +819,70 @@ impl OperatorDb {
         conn: &Connection,
         principal_id: &OperatorPrincipalId,
     ) -> VibexResult<Option<OperatorPrincipal>> {
-        conn.query_row(
-            "
-            SELECT
-                principal_id, display_name, scopes_json, workspace_allowlist_json,
-                agent_allowlist_json, status, approval_policy_json,
-                rate_limit_per_minute, webhook_url, webhook_secret,
-                webhook_failures, last_acked_seq, created_at_ms,
-                updated_at_ms, expires_at_ms
-            FROM operator_principals
-            WHERE principal_id = ?1
-            ",
-            params![principal_id.as_str()],
-            |row| map_principal_from_offset(row, 0),
-        )
-        .optional()
-        .map_err(storage_err(
-            "operator_principal_get_failed",
-            "failed to load operator principal",
-        ))
+        let mut principal = conn
+            .query_row(
+                "
+                SELECT
+                    principal_id, display_name, scopes_json, workspace_allowlist_json,
+                    agent_allowlist_json, status, approval_policy_json,
+                    rate_limit_per_minute, webhook_url, webhook_secret,
+                    webhook_failures, last_acked_seq, created_at_ms,
+                    updated_at_ms, expires_at_ms
+                FROM operator_principals
+                WHERE principal_id = ?1
+                ",
+                params![principal_id.as_str()],
+                |row| map_principal_from_offset(row, 0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "operator_principal_get_failed",
+                "failed to load operator principal",
+            ))?;
+        if let Some(ref mut loaded) = principal {
+            Self::attach_latest_token_preview(conn, loaded)?;
+        }
+        Ok(principal)
+    }
+
+    fn attach_latest_token_preview(
+        conn: &Connection,
+        principal: &mut OperatorPrincipal,
+    ) -> VibexResult<()> {
+        if principal.status != OperatorPrincipalStatus::Active {
+            principal.token_preview = None;
+            principal.can_reveal_secret = false;
+            return Ok(());
+        }
+        let now_ms = unix_timestamp_ms();
+        let secret: Option<String> = conn
+            .query_row(
+                "
+                SELECT token_secret
+                FROM operator_tokens
+                WHERE principal_id = ?1
+                  AND revoked_at_ms IS NULL
+                  AND token_secret IS NOT NULL
+                  AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                ORDER BY created_at_ms DESC
+                LIMIT 1
+                ",
+                params![principal.principal_id.as_str(), now_ms],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "operator_token_preview_failed",
+                "failed to load operator token preview",
+            ))?;
+        if let Some(raw) = secret.filter(|value| !value.trim().is_empty()) {
+            principal.token_preview = Some(mask_operator_token_secret(&raw));
+            principal.can_reveal_secret = true;
+        } else {
+            principal.token_preview = None;
+            principal.can_reveal_secret = false;
+        }
+        Ok(())
     }
 
     pub fn update_principal(
@@ -1001,7 +1108,8 @@ impl OperatorDb {
         tx.execute(
             "
             UPDATE operator_tokens
-            SET revoked_at_ms = COALESCE(revoked_at_ms, ?2)
+            SET revoked_at_ms = COALESCE(revoked_at_ms, ?2),
+                token_secret = NULL
             WHERE principal_id = ?1
             ",
             params![principal_id.as_str(), now_ms],
@@ -1022,6 +1130,104 @@ impl OperatorDb {
             "failed to commit operator principal revocation",
         ))?;
         Ok(principal)
+    }
+
+    pub fn delete_principal(
+        &self,
+        principal_id: &OperatorPrincipalId,
+    ) -> VibexResult<OperatorPrincipal> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err(
+                "operator_delete_tx_failed",
+                "failed to begin operator delete transaction",
+            ))?;
+
+        let existing = Self::get_principal_conn(&tx, principal_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "operator_principal_not_found",
+                "operator principal was not found",
+            )
+        })?;
+        if existing.status != OperatorPrincipalStatus::Revoked {
+            return Err(VibexError::conflict(
+                "operator_principal_must_be_revoked",
+                "revoke the operator principal before deleting it",
+            ));
+        }
+
+        tx.execute(
+            "DELETE FROM operator_principals WHERE principal_id = ?1",
+            params![principal_id.as_str()],
+        )
+        .map_err(storage_err(
+            "operator_principal_delete_failed",
+            "failed to delete operator principal",
+        ))?;
+
+        tx.commit().map_err(storage_err(
+            "operator_delete_commit_failed",
+            "failed to commit operator principal deletion",
+        ))?;
+        Ok(existing)
+    }
+
+    pub fn reveal_token_secret(
+        &self,
+        principal_id: &OperatorPrincipalId,
+    ) -> VibexResult<OperatorTokenSecret> {
+        let conn = self.conn()?;
+        let existing = Self::get_principal_conn(&conn, principal_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "operator_principal_not_found",
+                "operator principal was not found",
+            )
+        })?;
+        if existing.status == OperatorPrincipalStatus::Revoked {
+            return Err(VibexError::conflict(
+                "operator_principal_revoked",
+                "cannot reveal token secret for a revoked operator principal",
+            ));
+        }
+        let now_ms = unix_timestamp_ms();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "
+                SELECT token_id, token_secret
+                FROM operator_tokens
+                WHERE principal_id = ?1
+                  AND revoked_at_ms IS NULL
+                  AND token_secret IS NOT NULL
+                  AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+                ORDER BY created_at_ms DESC
+                LIMIT 1
+                ",
+                params![principal_id.as_str(), now_ms],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_err(
+                "operator_token_reveal_failed",
+                "failed to load operator token secret",
+            ))?;
+        let Some((token_id_raw, secret)) = row.filter(|(_, s)| !s.trim().is_empty()) else {
+            return Err(VibexError::validation(
+                "operator_token_secret_unavailable",
+                "no stored token secret is available for this principal; rotate the token to generate a viewable secret",
+            ));
+        };
+        let token_id = OperatorTokenId::parse(token_id_raw).map_err(|err| {
+            VibexError::storage(
+                "operator_token_id_corrupt",
+                format!("corrupt operator token id: {err}"),
+            )
+        })?;
+        Ok(OperatorTokenSecret {
+            principal_id: principal_id.clone(),
+            token_id,
+            secret,
+        })
     }
 
     pub fn list_tokens_for_principal(
@@ -1884,6 +2090,8 @@ fn map_principal_from_offset(row: &Row<'_>, offset: usize) -> rusqlite::Result<O
         created_at_ms,
         updated_at_ms,
         expires_at_ms,
+        token_preview: None,
+        can_reveal_secret: false,
     })
 }
 
@@ -1970,6 +2178,7 @@ mod tests {
                 display_name: "Build Bot".to_string(),
                 preset: OperatorPreset::Operator,
                 extra_scopes: vec![],
+                custom_scopes: None,
                 ttl_days: 7,
                 workspace_allowlist: vec!["/srv/repo".to_string()],
                 agent_allowlist: vec!["codex".to_string()],
@@ -1985,6 +2194,19 @@ mod tests {
             .authenticate_token(&issued.secret, now)
             .expect("authenticate issued token");
         assert_eq!(authed_p.principal_id, issued.principal.principal_id);
+        assert!(issued.principal.can_reveal_secret);
+        assert!(issued.principal.token_preview.is_some());
+
+        let revealed = db
+            .reveal_token_secret(&issued.principal.principal_id)
+            .expect("reveal issued token secret");
+        assert_eq!(revealed.secret, issued.secret);
+
+        // Active principal cannot be deleted before revocation.
+        let delete_err = db
+            .delete_principal(&issued.principal.principal_id)
+            .expect_err("active principal must be revoked before delete");
+        assert_eq!(delete_err.code, "operator_principal_must_be_revoked");
 
         let rotated = db
             .rotate_token(&OperatorRotateTokenRequest {
@@ -1998,13 +2220,82 @@ mod tests {
         assert!(db.authenticate_token(&issued.secret, now + 10_000).is_err());
         assert!(db.authenticate_token(&rotated.secret, now + 10_000).is_ok());
 
+        let revealed_rotated = db
+            .reveal_token_secret(&issued.principal.principal_id)
+            .expect("reveal rotated token secret");
+        assert_eq!(revealed_rotated.secret, rotated.secret);
+
         db.revoke_principal(&issued.principal.principal_id)
             .expect("revoke principal");
         assert!(
             db.authenticate_token(&rotated.secret, now + 10_000)
                 .is_err()
         );
+        assert!(
+            db.reveal_token_secret(&issued.principal.principal_id)
+                .is_err()
+        );
 
+        db.append_audit(&OperatorAuditRecord {
+            audit_id: OperatorAuditId::new(),
+            principal_id: Some(issued.principal.principal_id.clone()),
+            tool_name: "vibex_list_sessions".to_string(),
+            session_id: None,
+            outcome: OperatorAuditOutcome::Ok,
+            error_code: None,
+            duration_ms: 4,
+            summary: serde_json::json!({}),
+            created_at_ms: now,
+        })
+        .expect("record audit");
+
+        let deleted = db
+            .delete_principal(&issued.principal.principal_id)
+            .expect("delete revoked principal");
+        assert_eq!(deleted.principal_id, issued.principal.principal_id);
+        assert!(
+            db.get_principal(&issued.principal.principal_id)
+                .expect("lookup deleted principal")
+                .is_none()
+        );
+        // Audit history survives principal deletion.
+        let audits = db
+            .list_audit(&OperatorAuditListRequest {
+                principal_id: Some(issued.principal.principal_id.clone()),
+                limit: Some(10),
+            })
+            .expect("list audit logs after delete");
+        assert_eq!(audits.len(), 1);
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn issue_token_accepts_custom_scopes() {
+        let path = temp_db_path("custom_scopes");
+        let db = OperatorDb::open(&path).expect("open operator db");
+        let issued = db
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Custom Scopes Bot".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![],
+                custom_scopes: Some(vec![
+                    OperatorScope::SessionsRead,
+                    OperatorScope::ApprovalsResolve,
+                ]),
+                ttl_days: 7,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue custom scopes token");
+        assert_eq!(
+            issued.principal.scopes,
+            vec![OperatorScope::SessionsRead, OperatorScope::ApprovalsResolve]
+        );
         cleanup(path);
     }
 
@@ -2068,6 +2359,7 @@ mod tests {
                 display_name: "Scoped Reader".to_string(),
                 preset: OperatorPreset::Observer,
                 extra_scopes: vec![],
+                custom_scopes: None,
                 ttl_days: 7,
                 workspace_allowlist: vec!["/srv/allowed".to_string()],
                 agent_allowlist: vec!["codex".to_string()],

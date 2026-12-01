@@ -25,8 +25,8 @@ use axum::{Json, Router};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use vibex_core::{
-    ErrorCategory, OperatorConfig, OperatorHttpEnvelope, OperatorScope, VibexError, VibexResult,
-    unix_timestamp_ms,
+    ErrorCategory, OperatorConfig, OperatorHttpEnvelope, OperatorReadTimelineAttachmentToolRequest,
+    OperatorScope, VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
 };
 use vibex_db::event_visible_to_principal;
 
@@ -91,6 +91,14 @@ fn build_operator_router_with_state(state: OperatorHttpState) -> Router {
         .route(
             "/api/operator/v1/tools/{tool_name}",
             post(handle_http_tool_call),
+        )
+        .route(
+            "/operator/v1/sessions/{session_id}/timeline/{sequence}/attachments/{attachment_index}",
+            get(handle_http_download_timeline_attachment),
+        )
+        .route(
+            "/api/operator/v1/sessions/{session_id}/timeline/{sequence}/attachments/{attachment_index}",
+            get(handle_http_download_timeline_attachment),
         )
         .route(
             "/operator/mcp",
@@ -482,6 +490,99 @@ async fn handle_http_tool_call(
             )),
         )
             .into_response(),
+    }
+}
+
+async fn handle_http_download_timeline_attachment(
+    State(state): State<OperatorHttpState>,
+    Path((session_id_raw, sequence, attachment_index)): Path<(String, u64, usize)>,
+    headers: HeaderMap,
+) -> Response {
+    let session_id = match VibexSessionId::parse(session_id_raw) {
+        Ok(id) => id,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(OperatorHttpEnvelope::err(
+                    "operator_invalid_session_id",
+                    format!("invalid sessionId path parameter: {err}"),
+                    None,
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let bearer = extract_bearer_token(&headers);
+    let (audit_id, result) = state
+        .service
+        .read_timeline_attachment_raw_with_bearer(
+            OperatorCallSurface::Http,
+            bearer,
+            OperatorReadTimelineAttachmentToolRequest {
+                session_id,
+                sequence,
+                attachment_index,
+                max_bytes: None,
+                include_text: false,
+            },
+        )
+        .await;
+
+    match result {
+        Ok((meta, bytes)) => {
+            let mut response = (StatusCode::OK, bytes).into_response();
+            let resp_headers = response.headers_mut();
+            let content_type = HeaderValue::from_str(&meta.mime_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            resp_headers.insert(axum::http::header::CONTENT_TYPE, content_type);
+            let safe_name = sanitize_content_disposition_filename(&meta.label);
+            if let Ok(disposition) =
+                HeaderValue::from_str(&format!("inline; filename=\"{safe_name}\""))
+            {
+                resp_headers.insert(axum::http::header::CONTENT_DISPOSITION, disposition);
+            }
+            resp_headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            if let Ok(audit_val) = HeaderValue::from_str(audit_id.as_str()) {
+                resp_headers.insert("x-vibex-audit-id", audit_val);
+            }
+            resp_headers.insert(
+                "x-vibex-attachment-truncated",
+                HeaderValue::from_static(if meta.truncated { "true" } else { "false" }),
+            );
+            response
+        }
+        Err(err) => (
+            status_for_error(&err),
+            Json(OperatorHttpEnvelope::err(
+                err.code,
+                err.message,
+                Some(audit_id),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+fn sanitize_content_disposition_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.chars().take(96).collect()
     }
 }
 

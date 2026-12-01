@@ -2515,6 +2515,8 @@ pub enum RemoteProviderOperationKind {
     RotateOperatorToken,
     UpdateOperatorPrincipal,
     RevokeOperatorPrincipal,
+    DeleteOperatorPrincipal,
+    RevealOperatorTokenSecret,
     ListOperatorAudit,
 }
 
@@ -4164,6 +4166,33 @@ pub struct RemoteOperatorRevokePrincipalResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorDeletePrincipalRequest {
+    pub auth: RemoteAuthProof,
+    pub principal_id: crate::OperatorPrincipalId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorDeletePrincipalResponse {
+    pub deleted: bool,
+    pub principal: crate::OperatorPrincipal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorRevealTokenSecretRequest {
+    pub auth: RemoteAuthProof,
+    pub principal_id: crate::OperatorPrincipalId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorRevealTokenSecretResponse {
+    pub token: crate::OperatorTokenSecret,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteOperatorAuditListRequest {
     pub auth: RemoteAuthProof,
     pub request: crate::OperatorAuditListRequest,
@@ -4302,6 +4331,8 @@ pub enum RemoteProviderRequest {
     RotateOperatorToken(RemoteOperatorRotateTokenRequest),
     UpdateOperatorPrincipal(RemoteOperatorUpdatePrincipalRequest),
     RevokeOperatorPrincipal(RemoteOperatorRevokePrincipalRequest),
+    DeleteOperatorPrincipal(RemoteOperatorDeletePrincipalRequest),
+    RevealOperatorTokenSecret(RemoteOperatorRevealTokenSecretRequest),
     ListOperatorAudit(RemoteOperatorAuditListRequest),
 }
 
@@ -4349,6 +4380,7 @@ impl RemoteProviderRequest {
                 | Self::RotateOperatorToken(_)
                 | Self::UpdateOperatorPrincipal(_)
                 | Self::RevokeOperatorPrincipal(_)
+                | Self::DeleteOperatorPrincipal(_)
         )
     }
 
@@ -4569,6 +4601,12 @@ impl RemoteProviderRequest {
             }
             Self::RevokeOperatorPrincipal(_) => {
                 RemoteProviderOperationKind::RevokeOperatorPrincipal
+            }
+            Self::DeleteOperatorPrincipal(_) => {
+                RemoteProviderOperationKind::DeleteOperatorPrincipal
+            }
+            Self::RevealOperatorTokenSecret(_) => {
+                RemoteProviderOperationKind::RevealOperatorTokenSecret
             }
             Self::ListOperatorAudit(_) => RemoteProviderOperationKind::ListOperatorAudit,
         }

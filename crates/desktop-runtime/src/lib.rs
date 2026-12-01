@@ -2092,6 +2092,32 @@ impl vibex_remote::RemoteManagementSnapshotSource for ManagementSnapshotSource {
         management.operator().revoke_principal(&principal_id)
     }
 
+    async fn delete_operator_principal(
+        &self,
+        principal_id: vibex_core::OperatorPrincipalId,
+    ) -> VibexResult<vibex_core::OperatorPrincipal> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().delete_principal(&principal_id)
+    }
+
+    async fn reveal_operator_token_secret(
+        &self,
+        principal_id: vibex_core::OperatorPrincipalId,
+    ) -> VibexResult<vibex_core::OperatorTokenSecret> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().reveal_token_secret(&principal_id)
+    }
+
     async fn list_operator_audit(
         &self,
         request: vibex_core::OperatorAuditListRequest,

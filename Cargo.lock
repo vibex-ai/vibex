@@ -11232,6 +11232,7 @@ version = "0.1.12"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "hmac",
  "reqwest",

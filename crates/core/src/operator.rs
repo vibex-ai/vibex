@@ -419,6 +419,12 @@ pub struct OperatorPrincipal {
     #[serde(default)]
     pub updated_at_ms: i64,
     pub expires_at_ms: i64,
+    /// Masked preview of the latest active token secret (e.g. `vbx_op_a554••••5052`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_preview: Option<String>,
+    /// Whether the latest active token secret is stored and can be revealed on demand.
+    #[serde(default)]
+    pub can_reveal_secret: bool,
 }
 
 impl OperatorPrincipal {
@@ -505,6 +511,17 @@ pub fn operator_token_hash(secret: &str) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+pub fn mask_operator_token_secret(secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.len() >= 18 {
+        format!("{}••••{}", &trimmed[..11], &trimmed[trimmed.len() - 4..])
+    } else if trimmed.len() >= 8 {
+        format!("{}••••", &trimmed[..4])
+    } else {
+        "••••".to_string()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorIssueTokenRequest {
@@ -512,6 +529,9 @@ pub struct OperatorIssueTokenRequest {
     pub preset: OperatorPreset,
     #[serde(default)]
     pub extra_scopes: Vec<OperatorScope>,
+    /// Optional explicit scope set overriding `preset + extra_scopes` when non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_scopes: Option<Vec<OperatorScope>>,
     pub ttl_days: u32,
     #[serde(default)]
     pub workspace_allowlist: Vec<String>,
@@ -578,6 +598,24 @@ pub struct OperatorIssuedToken {
     pub secret: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorTokenSecret {
+    pub principal_id: OperatorPrincipalId,
+    pub token_id: OperatorTokenId,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for OperatorTokenSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorTokenSecret")
+            .field("principal_id", &self.principal_id)
+            .field("token_id", &self.token_id)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for OperatorIssueTokenRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OperatorIssueTokenRequest")
@@ -603,6 +641,7 @@ pub mod tool_names {
     pub const LIST_SESSIONS: &str = "vibex_list_sessions";
     pub const GET_SESSION: &str = "vibex_get_session";
     pub const FETCH_TIMELINE: &str = "vibex_fetch_timeline";
+    pub const READ_TIMELINE_ATTACHMENT: &str = "vibex_read_timeline_attachment";
     pub const CREATE_SESSION: &str = "vibex_create_session";
     pub const SEND_MESSAGE: &str = "vibex_send_message";
     pub const CONTINUE_TURN: &str = "vibex_continue_turn";
@@ -697,6 +736,45 @@ pub struct OperatorSessionRefRequest {
 #[serde(rename_all = "camelCase")]
 pub struct OperatorFetchTimelineToolRequest {
     pub fetch: FetchTimelineRequest,
+    /// When true, materialize local file attachments on user messages as bounded `data:<mime>;base64,...` URIs.
+    #[serde(default)]
+    pub inline_attachments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorReadTimelineAttachmentToolRequest {
+    pub session_id: VibexSessionId,
+    pub sequence: u64,
+    #[serde(default)]
+    pub attachment_index: usize,
+    /// Optional maximum byte count to return (default 10 MiB, hard cap 20 MiB).
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    /// When true (default), also include `textContent` for valid UTF-8 text attachments up to 1 MiB.
+    #[serde(default = "default_true")]
+    pub include_text: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorTimelineAttachmentContent {
+    pub session_id: VibexSessionId,
+    pub sequence: u64,
+    pub attachment_index: usize,
+    pub label: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub truncated: bool,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_content: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1476,7 +1554,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: FETCH_TIMELINE,
-            description: "Fetch paginated timeline items for a session.",
+            description: "Fetch paginated timeline items for a session. Pass inlineAttachments=true to embed bounded base64 data URIs for local user-message attachments.",
             required_scope: OperatorScope::SessionsRead,
             mutating: false,
             exempt_from_rate_limit: false,
@@ -1495,7 +1573,26 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                             "maxTurns": { "type": "integer", "minimum": 1 },
                             "maxBytes": { "type": "integer", "minimum": 1 }
                         }
-                    }
+                    },
+                    "inlineAttachments": { "type": "boolean" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: READ_TIMELINE_ATTACHMENT,
+            description: "Read the binary/image or text content of an attachment on a specific timeline item in an authorized session.",
+            required_scope: OperatorScope::SessionsRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["sessionId", "sequence"],
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "sequence": { "type": "integer", "minimum": 1 },
+                    "attachmentIndex": { "type": "integer", "minimum": 0 },
+                    "maxBytes": { "type": "integer", "minimum": 1, "maximum": 20971520 },
+                    "includeText": { "type": "boolean" }
                 }
             }),
         },
@@ -2473,6 +2570,8 @@ mod tests {
             created_at_ms: 100,
             updated_at_ms: 100,
             expires_at_ms: 999_999,
+            token_preview: None,
+            can_reveal_secret: false,
         };
         assert!(principal.allows_workspace("/srv/projects/vibex"));
         assert!(principal.allows_workspace("/srv/projects/vibex/crates/core"));
@@ -2485,7 +2584,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 48);
+        assert_eq!(registry.len(), 49);
 
         let session_id = VibexSessionId::new();
         let continue_sample = serde_json::json!({

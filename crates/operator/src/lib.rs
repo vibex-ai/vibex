@@ -100,6 +100,7 @@ mod tests {
     struct FakeOperatorPort {
         sessions: Vec<AgentSession>,
         permission: PermissionRequest,
+        timeline_items: Vec<TimelineItem>,
     }
 
     impl FakeOperatorPort {
@@ -166,6 +167,7 @@ mod tests {
             Self {
                 sessions: vec![allowed_session, blocked_session],
                 permission,
+                timeline_items: Vec::new(),
             }
         }
     }
@@ -224,8 +226,41 @@ mod tests {
         ) -> VibexResult<Vec<AgentSession>> {
             Ok(self.sessions.clone())
         }
-        async fn fetch_timeline(&self, _req: FetchTimelineRequest) -> VibexResult<TimelinePage> {
-            Err(unimplemented_err())
+        async fn fetch_timeline(&self, req: FetchTimelineRequest) -> VibexResult<TimelinePage> {
+            let items: Vec<TimelineItem> = self
+                .timeline_items
+                .iter()
+                .filter(|item| item.session_id == req.session_id)
+                .cloned()
+                .collect();
+            let start_sequence = items.first().map(|item| item.sequence);
+            let end_sequence = items.last().map(|item| item.sequence);
+            Ok(TimelinePage {
+                session_id: req.session_id,
+                items,
+                start_sequence,
+                end_sequence,
+                has_older: false,
+                has_newer: false,
+                starts_at_turn_start: true,
+                leading_turn_start: None,
+                omitted: None,
+            })
+        }
+        async fn fetch_timeline_item(
+            &self,
+            req: FetchTimelineItemRequest,
+        ) -> VibexResult<TimelineItem> {
+            self.timeline_items
+                .iter()
+                .find(|item| item.session_id == req.session_id && item.sequence == req.sequence)
+                .cloned()
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "timeline_item_not_found",
+                        format!("timeline item {} not found", req.sequence),
+                    )
+                })
         }
         async fn create_session(
             &self,
@@ -565,6 +600,7 @@ mod tests {
                 display_name: "Scoped Approver".to_string(),
                 preset: OperatorPreset::Approver,
                 extra_scopes: vec![OperatorScope::SessionsManage],
+                custom_scopes: None,
                 ttl_days: 7,
                 workspace_allowlist: vec!["/srv/allowed".to_string()],
                 agent_allowlist: vec!["codex".to_string()],
@@ -801,6 +837,256 @@ mod tests {
             .await
             .expect("SSE stream closes promptly after revoke");
         assert!(closed.is_none());
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn operator_reads_timeline_attachments_over_http_and_mcp() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex_operator_attach_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Create a real local PNG file and a UTF-8 markdown file.
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52,
+        ];
+        let png_path = dir.join("screenshot 1.png");
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        let png_uri = url::Url::from_file_path(&png_path).unwrap().to_string();
+
+        let txt_path = dir.join("notes.md");
+        let txt_body = "# Bug report\nImage attached.\n";
+        std::fs::write(&txt_path, txt_body).unwrap();
+
+        let mut port = FakeOperatorPort::sample();
+        let allowed_sid = port.sessions[0].id.clone();
+        let blocked_sid = port.sessions[1].id.clone();
+
+        port.timeline_items.push(TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: allowed_sid.clone(),
+            sequence: 7,
+            timestamp_ms: 1000,
+            source: TimelineSource::User,
+            kind: TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Please check this screenshot and notes".to_string(),
+                attachments: vec![
+                    MessageAttachment {
+                        label: "screenshot 1.png".to_string(),
+                        mime_type: None,
+                        uri: Some(png_uri),
+                        inline_text_offset: None,
+                    },
+                    MessageAttachment {
+                        label: "notes.md".to_string(),
+                        mime_type: Some("text/markdown".to_string()),
+                        uri: Some(txt_path.to_string_lossy().into_owned()),
+                        inline_text_offset: None,
+                    },
+                ],
+                ..UserMessagePayload::default()
+            }),
+        });
+
+        let db = OperatorDb::open(dir.join("vibex.db")).unwrap();
+        let service = OperatorService::new(db, Arc::new(port));
+        let enabled_cfg = service
+            .update_config(&OperatorConfig {
+                enabled: true,
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: 0,
+                ..OperatorConfig::default()
+            })
+            .unwrap();
+        let server = start_operator_http_server(Arc::clone(&service), &enabled_cfg)
+            .await
+            .unwrap()
+            .expect("server starts");
+        let base = server.endpoint_base_url();
+
+        let issued = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Attachment Reader".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                approval_policy: None,
+                rate_limit_per_minute: Some(100),
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Default vibex_fetch_timeline keeps original file URI.
+        let plain_tl: OperatorHttpEnvelope = client
+            .post(format!("{base}/operator/v1/tools/vibex_fetch_timeline"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({
+                "fetch": { "sessionId": allowed_sid, "limit": 20 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(plain_tl.ok);
+        let plain_uri =
+            plain_tl.result.unwrap()["items"][0]["payload"]["data"]["attachments"][0]["uri"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        assert!(plain_uri.starts_with("file://"));
+
+        // 2. vibex_fetch_timeline with inlineAttachments: true materializes data URIs.
+        let inlined_tl: OperatorHttpEnvelope = client
+            .post(format!("{base}/operator/v1/tools/vibex_fetch_timeline"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({
+                "fetch": { "sessionId": allowed_sid, "limit": 20 },
+                "inlineAttachments": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(inlined_tl.ok);
+        let inlined_uri = inlined_tl.result.unwrap()["items"][0]["payload"]["data"]["attachments"]
+            [0]["uri"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(inlined_uri.starts_with("data:image/png;base64,"));
+
+        // 3. vibex_read_timeline_attachment reads image & text attachments.
+        let img_resp: OperatorHttpEnvelope = client
+            .post(format!(
+                "{base}/operator/v1/tools/vibex_read_timeline_attachment"
+            ))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({
+                "sessionId": allowed_sid,
+                "sequence": 7,
+                "attachmentIndex": 0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(img_resp.ok);
+        let img_res = img_resp.result.unwrap();
+        assert_eq!(img_res["mimeType"], "image/png");
+        assert_eq!(img_res["sizeBytes"], png_bytes.len() as u64);
+        assert_eq!(img_res["truncated"], false);
+        assert!(
+            img_res["dataUri"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+
+        let txt_resp: OperatorHttpEnvelope = client
+            .post(format!(
+                "{base}/operator/v1/tools/vibex_read_timeline_attachment"
+            ))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({
+                "sessionId": allowed_sid,
+                "sequence": 7,
+                "attachmentIndex": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(txt_resp.ok);
+        let txt_res = txt_resp.result.unwrap();
+        assert_eq!(txt_res["mimeType"], "text/markdown");
+        assert_eq!(txt_res["textContent"], txt_body);
+
+        // 4. MCP tools/call returns native MCP image content block for image attachments.
+        let mcp_resp: serde_json::Value = client
+            .post(format!("{base}/operator/mcp"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "vibex_read_timeline_attachment",
+                    "arguments": {
+                        "sessionId": allowed_sid,
+                        "sequence": 7,
+                        "attachmentIndex": 0
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mcp_content = mcp_resp["result"]["content"].as_array().unwrap();
+        assert_eq!(mcp_content.len(), 2);
+        assert_eq!(mcp_content[0]["type"], "image");
+        assert_eq!(mcp_content[0]["mimeType"], "image/png");
+        assert_eq!(mcp_content[1]["type"], "text");
+
+        // 5. Raw HTTP GET download returns binary bytes and Content-Type.
+        let raw_resp = client
+            .get(format!(
+                "{base}/operator/v1/sessions/{allowed_sid}/timeline/7/attachments/0"
+            ))
+            .bearer_auth(&issued.secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(raw_resp.status().as_u16(), 200);
+        assert_eq!(
+            raw_resp
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "image/png"
+        );
+        let downloaded = raw_resp.bytes().await.unwrap();
+        assert_eq!(downloaded.as_ref(), png_bytes.as_slice());
+
+        // 6. Blocked session returns 403.
+        let denied = client
+            .get(format!(
+                "{base}/operator/v1/sessions/{blocked_sid}/timeline/7/attachments/0"
+            ))
+            .bearer_auth(&issued.secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status().as_u16(), 403);
 
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

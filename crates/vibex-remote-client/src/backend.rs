@@ -4873,6 +4873,43 @@ impl ManagementBackend for WebRemoteBackend {
         )
     }
 
+    fn delete_operator_principal(
+        &self,
+        request: MutationRequest<vibex_core::OperatorPrincipalId>,
+    ) -> BackendFuture<'_, vibex_core::OperatorPrincipal> {
+        let principal_id = request.payload;
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::DeleteOperatorPrincipal(
+                vibex_core::RemoteOperatorDeletePrincipalRequest {
+                    auth: self.auth(),
+                    principal_id,
+                },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorDeletePrincipalResponse>(value)
+                    .map(|response| response.principal)
+            },
+        )
+    }
+
+    fn reveal_operator_token_secret(
+        &self,
+        principal_id: vibex_core::OperatorPrincipalId,
+    ) -> BackendFuture<'_, vibex_core::OperatorTokenSecret> {
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::RevealOperatorTokenSecret(
+                vibex_core::RemoteOperatorRevealTokenSecretRequest {
+                    auth: self.auth(),
+                    principal_id,
+                },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorRevealTokenSecretResponse>(value)
+                    .map(|response| response.token)
+            },
+        )
+    }
+
     fn list_operator_audit(
         &self,
         request: vibex_core::OperatorAuditListRequest,

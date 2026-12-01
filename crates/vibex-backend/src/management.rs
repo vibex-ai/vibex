@@ -1223,6 +1223,32 @@ pub trait ManagementBackend: BackendBound {
         })
     }
 
+    fn delete_operator_principal(
+        &self,
+        request: MutationRequest<vibex_core::OperatorPrincipalId>,
+    ) -> BackendFuture<'_, vibex_core::OperatorPrincipal> {
+        let _ = request;
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn reveal_operator_token_secret(
+        &self,
+        principal_id: vibex_core::OperatorPrincipalId,
+    ) -> BackendFuture<'_, vibex_core::OperatorTokenSecret> {
+        let _ = principal_id;
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
     fn list_operator_audit(
         &self,
         request: vibex_core::OperatorAuditListRequest,

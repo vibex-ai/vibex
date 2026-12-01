@@ -8,19 +8,20 @@ use vibex_core::{
     AutomationGraphListRequest, AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun,
     AutomationRunCancelRequest, AutomationRunId, AutomationRunListRequest,
     AutomationRunStartRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
-    DelegationTaskView, ElicitationRequest, FetchTimelineRequest, FileReadRequest,
-    FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
-    FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
-    GitHistoryResponse, GitStatusSummary, HumanDelegationRequest, HumanDelegationResult,
-    OperatorAuditId, OperatorCreateSessionResponse, OperatorPendingApprovalsResponse,
-    OperatorPrincipal, OperatorRuntimeOptionsResponse, OperatorSendMessageResponse,
-    OperatorSendMessageToolRequest, PermissionRequest, RenameAgentSessionRequest, RequestId,
-    ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTask, ScheduledTaskCreateRequest,
-    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
-    ScheduledTaskStatus, ScheduledTaskUpdateRequest, SessionTreePage, SessionTreeRequest,
-    SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
-    TeamSnapshotRequest, TeamTaskControlRequest, TimelineItem, TimelinePage, VibexResult,
-    VibexSessionId, VibexUseMention, WorkspaceId, WorkspaceRecord,
+    DelegationTaskView, ElicitationRequest, FetchTimelineItemRequest, FetchTimelineRequest,
+    FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
+    FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest, GitDiffResponse,
+    GitHistoryRequest, GitHistoryResponse, GitStatusSummary, HumanDelegationRequest,
+    HumanDelegationResult, OperatorAuditId, OperatorCreateSessionResponse,
+    OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorRuntimeOptionsResponse,
+    OperatorSendMessageResponse, OperatorSendMessageToolRequest, PermissionRequest,
+    RenameAgentSessionRequest, RequestId, ResolveElicitationRequest, ResolvePermissionRequest,
+    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest,
+    ScheduledTaskRun, ScheduledTaskRunListRequest, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
+    SessionTreePage, SessionTreeRequest, SetDesiredAgentSessionRuntimeRequest,
+    TeamAcknowledgeRequest, TeamSnapshot, TeamSnapshotRequest, TeamTaskControlRequest,
+    TimelineItem, TimelinePage, VibexResult, VibexSessionId, VibexUseMention, WorkspaceId,
+    WorkspaceRecord,
 };
 
 /// Authenticated caller context forwarded into `OperatorPort` methods for
@@ -81,6 +82,11 @@ pub trait OperatorPort: Send + Sync {
     ) -> VibexResult<Vec<AgentSession>>;
 
     async fn fetch_timeline(&self, request: FetchTimelineRequest) -> VibexResult<TimelinePage>;
+
+    async fn fetch_timeline_item(
+        &self,
+        request: FetchTimelineItemRequest,
+    ) -> VibexResult<TimelineItem>;
 
     async fn create_session(
         &self,

@@ -724,6 +724,28 @@ pub trait RemoteManagementSnapshotSource: Send + Sync {
         ))
     }
 
+    /// Permanently deletes a revoked Operator Access principal while preserving audit history.
+    async fn delete_operator_principal(
+        &self,
+        _principal_id: vibex_core::OperatorPrincipalId,
+    ) -> VibexResult<vibex_core::OperatorPrincipal> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
+
+    /// Reveals the stored bearer secret for an active Operator Access principal.
+    async fn reveal_operator_token_secret(
+        &self,
+        _principal_id: vibex_core::OperatorPrincipalId,
+    ) -> VibexResult<vibex_core::OperatorTokenSecret> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
+
     /// Queries the Operator Access structured audit ledger.
     async fn list_operator_audit(
         &self,
@@ -4996,6 +5018,58 @@ async fn dispatch_provider_request(
                 principal,
             })
             .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::DeleteOperatorPrincipal(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let principal_id = request.principal_id.clone();
+            let result = source.delete_operator_principal(request.principal_id).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("operator_principal:{principal_id}"),
+                "Operator Access principal deleted from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let principal = result?;
+            serde_json::to_value(vibex_core::RemoteOperatorDeletePrincipalResponse {
+                deleted: true,
+                principal,
+            })
+            .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::RevealOperatorTokenSecret(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let token = source
+                .reveal_operator_token_secret(request.principal_id)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteOperatorRevealTokenSecretResponse { token })
+                .map_err(remote_payload_encode_error)
         }
         RemoteProviderRequest::ListOperatorAudit(request) => {
             authorize_provider_action(

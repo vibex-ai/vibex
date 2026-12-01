@@ -21,21 +21,21 @@ use vibex_core::{
     AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun, AutomationRunCancelRequest,
     AutomationRunId, AutomationRunListRequest, AutomationRunStartRequest, ContinueAgentTurnRequest,
     CreateAgentSessionRequest, DelegationTaskEventKind, DelegationTaskView, ElicitationRequest,
-    FetchTimelineRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
-    FileTreeEntry, FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest,
-    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitStatusSummary, GoalChangeKind,
-    GoalPhase, HumanAgentMessageRequest, HumanDelegationRequest, HumanDelegationResult,
-    MessageProvenance, MessageSubmissionId, MessageSubmissionState, OperatorAuditListRequest,
-    OperatorAuditRecord, OperatorConfig, OperatorCreateSessionResponse, OperatorEventKind,
-    OperatorIssueTokenRequest, OperatorIssuedToken, OperatorPendingApprovalsResponse,
-    OperatorPrincipal, OperatorPrincipalId, OperatorRotateTokenRequest,
-    OperatorRuntimeOptionsResponse, OperatorSendMessageResponse, OperatorSendMessageToolRequest,
-    OperatorStatusSnapshot, OperatorUpdatePrincipalRequest, PermissionRequest,
-    RenameAgentSessionRequest, RequestId, ResolveElicitationRequest, ResolvePermissionRequest,
-    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest,
-    ScheduledTaskRun, ScheduledTaskRunListRequest, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
-    SendAgentMessageRequest, SessionTreePage, SessionTreeRequest,
-    SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
+    FetchTimelineItemRequest, FetchTimelineRequest, FileReadRequest, FileReadResponse,
+    FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteRequest,
+    ForkAgentSessionRequest, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
+    GitHistoryResponse, GitStatusSummary, GoalChangeKind, GoalPhase, HumanAgentMessageRequest,
+    HumanDelegationRequest, HumanDelegationResult, MessageProvenance, MessageSubmissionId,
+    MessageSubmissionState, OperatorAuditListRequest, OperatorAuditRecord, OperatorConfig,
+    OperatorCreateSessionResponse, OperatorEventKind, OperatorIssueTokenRequest,
+    OperatorIssuedToken, OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorPrincipalId,
+    OperatorRotateTokenRequest, OperatorRuntimeOptionsResponse, OperatorSendMessageResponse,
+    OperatorSendMessageToolRequest, OperatorStatusSnapshot, OperatorTokenSecret,
+    OperatorUpdatePrincipalRequest, PermissionRequest, RenameAgentSessionRequest, RequestId,
+    ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTask, ScheduledTaskCreateRequest,
+    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
+    ScheduledTaskStatus, ScheduledTaskUpdateRequest, SendAgentMessageRequest, SessionTreePage,
+    SessionTreeRequest, SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
     TeamSnapshotRequest, TeamTaskControlRequest, TimelineItem, TimelineLiveEvent, TimelinePage,
     TimelinePayload, UserMessageDelivery, VibexError, VibexResult, VibexSessionId, VibexUseMention,
     WorkspaceId, WorkspaceRecord, unix_timestamp_ms,
@@ -395,6 +395,13 @@ impl OperatorPort for RuntimeOperatorPort {
 
     async fn fetch_timeline(&self, request: FetchTimelineRequest) -> VibexResult<TimelinePage> {
         self.manager.fetch_timeline(request).await
+    }
+
+    async fn fetch_timeline_item(
+        &self,
+        request: FetchTimelineItemRequest,
+    ) -> VibexResult<TimelineItem> {
+        self.manager.fetch_timeline_item(request).await
     }
 
     async fn create_session(
@@ -1022,6 +1029,20 @@ impl OperatorRuntimeController {
         principal_id: &OperatorPrincipalId,
     ) -> VibexResult<OperatorPrincipal> {
         self.service.revoke_principal(principal_id)
+    }
+
+    pub fn delete_principal(
+        &self,
+        principal_id: &OperatorPrincipalId,
+    ) -> VibexResult<OperatorPrincipal> {
+        self.service.delete_principal(principal_id)
+    }
+
+    pub fn reveal_token_secret(
+        &self,
+        principal_id: &OperatorPrincipalId,
+    ) -> VibexResult<OperatorTokenSecret> {
+        self.service.reveal_token_secret(principal_id)
     }
 
     pub fn list_audit(

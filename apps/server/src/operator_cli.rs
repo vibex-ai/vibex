@@ -66,6 +66,14 @@ pub enum OperatorCommand {
         principal_id: OperatorPrincipalId,
         json: bool,
     },
+    TokenDelete {
+        principal_id: OperatorPrincipalId,
+        json: bool,
+    },
+    TokenReveal {
+        principal_id: OperatorPrincipalId,
+        json: bool,
+    },
     PolicySet {
         principal_id: OperatorPrincipalId,
         approval_policy: Option<OperatorApprovalPolicy>,
@@ -360,6 +368,32 @@ impl OperatorCommand {
                     .ok_or_else(|| "token revoke requires <principal-id>".to_string())?;
                 let principal_id = OperatorPrincipalId::parse(raw_id).map_err(|e| e.message)?;
                 Ok(Self::TokenRevoke {
+                    principal_id,
+                    json: has_flag("--json"),
+                })
+            }
+            "delete" | "rm" => {
+                let raw_id = rest
+                    .first()
+                    .filter(|s| !s.starts_with('-'))
+                    .cloned()
+                    .or_else(|| flag("--principal"))
+                    .ok_or_else(|| "token delete requires <principal-id>".to_string())?;
+                let principal_id = OperatorPrincipalId::parse(raw_id).map_err(|e| e.message)?;
+                Ok(Self::TokenDelete {
+                    principal_id,
+                    json: has_flag("--json"),
+                })
+            }
+            "reveal" | "show" => {
+                let raw_id = rest
+                    .first()
+                    .filter(|s| !s.starts_with('-'))
+                    .cloned()
+                    .or_else(|| flag("--principal"))
+                    .ok_or_else(|| "token reveal requires <principal-id>".to_string())?;
+                let principal_id = OperatorPrincipalId::parse(raw_id).map_err(|e| e.message)?;
+                Ok(Self::TokenReveal {
                     principal_id,
                     json: has_flag("--json"),
                 })
@@ -668,6 +702,7 @@ pub async fn run(config: &DesktopRuntimeConfig, command: OperatorCommand) -> Res
                     display_name: name,
                     preset,
                     extra_scopes,
+                    custom_scopes: None,
                     ttl_days,
                     workspace_allowlist: workspaces,
                     agent_allowlist: agents,
@@ -698,7 +733,6 @@ pub async fn run(config: &DesktopRuntimeConfig, command: OperatorCommand) -> Res
                 );
                 println!("expires_at_ms={}", issued.principal.expires_at_ms);
                 println!("token_secret={}", issued.secret);
-                println!("warning=save token_secret now; only its SHA-256 hash is stored");
             }
             Ok(())
         }
@@ -726,7 +760,7 @@ pub async fn run(config: &DesktopRuntimeConfig, command: OperatorCommand) -> Res
                 println!("token_id={}", issued.token_id);
                 println!("overlap_seconds={overlap_seconds}");
                 println!("token_secret={}", issued.secret);
-                println!("warning=save token_secret now; previous token expires after overlap");
+                println!("note=previous token expires after overlap window");
             }
             Ok(())
         }
@@ -778,6 +812,38 @@ pub async fn run(config: &DesktopRuntimeConfig, command: OperatorCommand) -> Res
                 );
             } else {
                 println!("revoked_principal={}", revoked.principal_id);
+            }
+            Ok(())
+        }
+        OperatorCommand::TokenDelete { principal_id, json } => {
+            let db = open_operator_db(config)?;
+            let deleted = db
+                .delete_principal(&principal_id)
+                .map_err(|err| format!("{}: {}", err.code, err.message))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&deleted).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("deleted_principal={}", deleted.principal_id);
+            }
+            Ok(())
+        }
+        OperatorCommand::TokenReveal { principal_id, json } => {
+            let db = open_operator_db(config)?;
+            let revealed = db
+                .reveal_token_secret(&principal_id)
+                .map_err(|err| format!("{}: {}", err.code, err.message))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&revealed).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("principal_id={}", revealed.principal_id);
+                println!("token_id={}", revealed.token_id);
+                println!("token_secret={}", revealed.secret);
             }
             Ok(())
         }
@@ -1092,6 +1158,7 @@ mod tests {
                 display_name: "Ops Bot".to_string(),
                 preset: OperatorPreset::Approver,
                 extra_scopes: Vec::new(),
+                custom_scopes: None,
                 ttl_days: 7,
                 workspace_allowlist: vec!["/srv/app".to_string()],
                 agent_allowlist: vec!["codex".to_string()],

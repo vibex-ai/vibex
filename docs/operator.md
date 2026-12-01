@@ -11,10 +11,10 @@ Vibex Operator Access lets external orchestrators, CI pipelines, and MCP clients
   - `Host` header is validated against `allowedHosts` (or loopback hosts when `allowedHosts` is empty).
   - Any request carrying a browser `Origin` header is rejected unless explicitly listed in `allowedOrigins`.
   - Bearer tokens in query parameters (`?token=...`, `?access_token=...`, `?api_key=...`) are rejected with `400 operator_query_token_forbidden`; pass tokens via `Authorization: Bearer <secret>`.
-- **Hashed tokens, rotation & instant revocation**:
-  - Tokens are stored as SHA-256 digests in `vibex.db`; plaintext secrets are returned once on creation/rotation.
+- **Hashed tokens, viewable secrets, rotation & instant revocation**:
+  - Tokens are authenticated against SHA-256 digests in `vibex.db`. Newly issued/rotated tokens also retain an on-demand viewable secret (`token reveal` / Settings → External Control) while active so users can copy snippets later without regenerating; rotating or revoking clears the superseded secret.
   - Rotating a principal's token preserves the previous token for a configurable grace window (`overlapSeconds`, default `300s`).
-  - Revoking a principal immediately rejects new requests and terminates active SSE streams for that principal.
+  - Revoking a principal immediately rejects new requests and terminates active SSE streams for that principal. Revoked principals can then be deleted cleanly while preserving historical audit records.
 - **Least-privilege enforcement**:
   - Every tool enforces its required `OperatorScope`, canonicalized `workspaceAllowlist`, and `agentAllowlist`.
   - List, event poll, and SSE streams filter results to only workspaces and agents allowed for the caller.
@@ -35,7 +35,7 @@ Vibex Operator Access lets external orchestrators, CI pipelines, and MCP clients
 - Automation & Scheduling: `scheduled.manage`, `automation.manage`
 - Observability: `usage.read`, `events.read`
 
-4 built-in presets (high-risk scopes `files.write` and `sessions.delete` are excluded from all presets and must be granted explicitly via `--scope`):
+4 built-in presets (high-risk scopes `files.write` and `sessions.delete` are excluded from all presets and must be granted explicitly via `--scope` or the Desktop permission matrix):
 
 | Preset | Included Scopes |
 | --- | --- |
@@ -44,16 +44,18 @@ Vibex Operator Access lets external orchestrators, CI pipelines, and MCP clients
 | `approver` | `operator` + `approvals.resolve` |
 | `admin` | `approver` + `workbench.read`, `scheduled.manage`, `automation.manage` |
 
-## Unified 48-Tool Surface
+## Unified 49-Tool Surface
 
-All 48 tools share identical names, JSON schemas, policy checks, and audit records across HTTP JSON, Streamable HTTP MCP, and MCP stdio.
+All 49 tools share identical names, JSON schemas, policy checks, and audit records across HTTP JSON, Streamable HTTP MCP, and MCP stdio.
 
-### Sessions & Turns (12)
-- `vibex_list_sessions`, `vibex_get_session`, `vibex_fetch_timeline`
+### Sessions & Turns (13)
+- `vibex_list_sessions`, `vibex_get_session`, `vibex_fetch_timeline`, `vibex_read_timeline_attachment`
 - `vibex_create_session`, `vibex_send_message`, `vibex_continue_turn`, `vibex_interrupt`
 - `vibex_fork_session`, `vibex_rename_session`, `vibex_archive_session`, `vibex_unarchive_session`, `vibex_delete_session`
 
 `vibex_send_message` and `vibex_continue_turn` enqueue work asynchronously and accept an optional `waitMs` (bounded to `25,000ms`), returning early whenever the turn completes, fails, or pauses for `NeedsInput` / pending permission or elicitation approval.
+
+`vibex_read_timeline_attachment` reads image or file attachment content referenced by a stored `UserMessage` or `ImageGeneration` timeline item (enforcing `sessions.read` plus the session's workspace and agent allowlists, never arbitrary paths). Over MCP `tools/call`, non-truncated `image/*` responses include a native MCP `image` content block alongside metadata. `vibex_fetch_timeline` also accepts `inlineAttachments: true` (default `false`) to materialize local attachment URIs into `data:<mime>;base64,...` within safe per-item and per-page caps.
 
 ### Runtime, Events & Usage (4)
 - `vibex_list_runtime_options`, `vibex_set_runtime`
@@ -86,6 +88,7 @@ All 48 tools share identical names, JSON schemas, policy checks, and audit recor
 - `GET /operator/v1/health` — unauthenticated health probe
 - `GET /operator/v1/tools` (alias `/api/operator/v1/tools`) — list tool descriptors permitted for the bearer principal
 - `POST /operator/v1/tools/{tool}` (alias `/api/operator/v1/tools/{tool}`) — invoke a tool with `Authorization: Bearer <secret>`
+- `GET /operator/v1/sessions/{sessionId}/timeline/{sequence}/attachments/{attachmentIndex}` (alias `/api/operator/v1/...`) — download raw binary bytes of a timeline attachment with `Content-Type`, `Content-Disposition`, `X-Vibex-Audit-Id`, and `X-Vibex-Attachment-Truncated`
 
 Every tool response uses the unified envelope:
 
@@ -146,8 +149,10 @@ vibex-server operator token create \
   --agent codex \
   --rate-limit 120
 vibex-server operator token list --json
+vibex-server operator token reveal <principal_id>
 vibex-server operator token rotate <principal_id> --overlap-seconds 300
 vibex-server operator token revoke <principal_id>
+vibex-server operator token delete <principal_id>
 
 # Approval policy & webhooks
 vibex-server operator policy set <principal_id> --file policy.json
