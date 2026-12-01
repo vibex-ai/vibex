@@ -28,6 +28,7 @@ pub mod local_history;
 pub mod market;
 pub mod model_gateway;
 pub mod model_route;
+pub mod operator;
 pub mod pairing_code_link;
 pub mod permission;
 #[cfg(not(target_family = "wasm"))]
@@ -247,11 +248,12 @@ pub use ids::{
     BrowserSessionId, BrowserTabId, ChannelId, ComputerSessionId, CorrelationId, DeviceId, EventId,
     HookId, ImActionId, ImBindingId, ImChannelId, ImMessageId, ImPairingId, ImPrincipalId,
     McpServerId, MessageSubmissionId, ModelProviderProfileId, ModelRouteId, ModelRouteMemberId,
-    NativeStateHomeId, ProjectId, PromptId, ProviderProfileId, RelayConnectionId, RelayFrameId,
-    RelayPeerId, RelayRoomId, RelaySessionId, RequestId, RuntimeBindingId, RuntimeClientId,
-    RuntimeLeaseId, RuntimeProcessId, RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId,
-    ScheduledTaskId, ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId,
-    UsageExecutionId, VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
+    NativeStateHomeId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, ProjectId, PromptId,
+    ProviderProfileId, RelayConnectionId, RelayFrameId, RelayPeerId, RelayRoomId, RelaySessionId,
+    RequestId, RuntimeBindingId, RuntimeClientId, RuntimeLeaseId, RuntimeProcessId,
+    RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId, ScheduledTaskId,
+    ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId, UsageExecutionId,
+    VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
 };
 pub use im::*;
 pub use local_history::{
@@ -263,6 +265,7 @@ pub use local_history::{
 pub use market::*;
 pub use model_gateway::*;
 pub use model_route::*;
+pub use operator::*;
 pub use pairing_code_link::{
     MAX_PAIRING_CODE_CERTIFICATE_BYTES, MAX_PAIRING_CODE_CHARS, MAX_PAIRING_CODE_LINK_BYTES,
     PAIRING_CODE_FRAGMENT_PREFIX, PAIRING_CODE_LINK_HOST, PAIRING_CODE_LINK_PREFIX,
@@ -510,12 +513,18 @@ pub use remote::{
     RemoteModelProviderProfileListRequest, RemoteModelProviderProfileListResponse,
     RemoteModelProviderProfileResponse, RemoteModelProviderProfileUpdateRequest,
     RemoteModelProviderTestRequest, RemoteModelProviderTestResponse, RemoteOperationKind,
-    RemotePairingCode, RemoteProtocolVersion, RemoteProviderApplyNativeExportRequest,
-    RemoteProviderApplyNativeExportResponse, RemoteProviderCapabilitySummaryListRequest,
-    RemoteProviderCapabilitySummaryListResponse, RemoteProviderCreateProfileFromImportRequest,
-    RemoteProviderCreateProfileFromImportResponse, RemoteProviderCredentialSecretGetRequest,
-    RemoteProviderCredentialSecretGetResponse, RemoteProviderCredentialSecretMutationRequest,
-    RemoteProviderFailoverRecommendationListRequest,
+    RemoteOperatorAuditListRequest, RemoteOperatorAuditListResponse,
+    RemoteOperatorConfigUpdateRequest, RemoteOperatorIssueTokenRequest,
+    RemoteOperatorIssuedTokenResponse, RemoteOperatorPrincipalListRequest,
+    RemoteOperatorPrincipalListResponse, RemoteOperatorPrincipalResponse,
+    RemoteOperatorRevokePrincipalRequest, RemoteOperatorRevokePrincipalResponse,
+    RemoteOperatorRotateTokenRequest, RemoteOperatorStatusRequest, RemoteOperatorStatusResponse,
+    RemoteOperatorUpdatePrincipalRequest, RemotePairingCode, RemoteProtocolVersion,
+    RemoteProviderApplyNativeExportRequest, RemoteProviderApplyNativeExportResponse,
+    RemoteProviderCapabilitySummaryListRequest, RemoteProviderCapabilitySummaryListResponse,
+    RemoteProviderCreateProfileFromImportRequest, RemoteProviderCreateProfileFromImportResponse,
+    RemoteProviderCredentialSecretGetRequest, RemoteProviderCredentialSecretGetResponse,
+    RemoteProviderCredentialSecretMutationRequest, RemoteProviderFailoverRecommendationListRequest,
     RemoteProviderFailoverRecommendationListResponse, RemoteProviderGetAcpProfileConfigRequest,
     RemoteProviderGetAcpProfileConfigResponse, RemoteProviderHealthSummaryListRequest,
     RemoteProviderHealthSummaryListResponse, RemoteProviderHookCreateRequest,

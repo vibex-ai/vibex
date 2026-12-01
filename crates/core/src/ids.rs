@@ -150,6 +150,9 @@ vibex_id!(ImPairingId, "impairing");
 vibex_id!(VibexExecutionId, "execution");
 vibex_id!(VibexOperationId, "operation");
 vibex_id!(SessionGroupId, "group");
+vibex_id!(OperatorPrincipalId, "opprincipal");
+vibex_id!(OperatorTokenId, "optoken");
+vibex_id!(OperatorAuditId, "opaudit");
 
 impl UsageExecutionId {
     pub fn from_message_submission(submission_id: &MessageSubmissionId) -> Self {

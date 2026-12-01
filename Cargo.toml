@@ -26,6 +26,7 @@ members = [
   "crates/installer-env",
   "crates/model-catalog",
   "crates/model-gateway",
+  "crates/operator",
   "crates/relay",
   "crates/remote",
   "crates/terminal",

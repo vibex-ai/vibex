@@ -18,6 +18,7 @@ mod im_channel;
 mod lan_pairing;
 mod management;
 pub mod network_proxy;
+mod operator;
 mod rc_import;
 mod relay;
 mod remote_connectivity;
@@ -115,6 +116,10 @@ pub use lan_pairing::{
 pub use management::{
     BackupProgress, ExternalOpenUrl, ManagementMutationGuard, ProviderManagementFacade,
     validate_external_open_url,
+};
+pub use operator::{
+    MAX_OPERATOR_WAIT_MS, OperatorRuntimeController, RuntimeOperatorPort,
+    apply_operator_env_overrides,
 };
 pub use rc_import::{
     RC_IMPORT_DIRECTORY, RcImportApply, RcImportPromptDecision, RcImportSource, RcImportStage,
@@ -388,6 +393,8 @@ impl DesktopRuntimeConfig {
             );
         }
         let workspace_browse_roots = parse_workspace_browse_roots(&home_dir)?;
+        let mut operator_env_probe = vibex_core::OperatorConfig::default();
+        apply_operator_env_overrides(&mut operator_env_probe)?;
         Ok(Self {
             mode: DesktopRuntimeMode::Headless,
             application_id: environment_string("VIBEX_APPLICATION_ID")
@@ -1999,6 +2006,104 @@ impl vibex_remote::RemoteManagementSnapshotSource for ManagementSnapshotSource {
             .clear_requests()
             .map_err(VibexError::from)
     }
+
+    async fn operator_status(&self) -> VibexResult<vibex_core::OperatorStatusSnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().status()
+    }
+
+    async fn update_operator_config(
+        &self,
+        config: vibex_core::OperatorConfig,
+    ) -> VibexResult<vibex_core::OperatorStatusSnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().update_config(config).await
+    }
+
+    async fn list_operator_principals(&self) -> VibexResult<Vec<vibex_core::OperatorPrincipal>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().list_principals()
+    }
+
+    async fn issue_operator_token(
+        &self,
+        request: vibex_core::OperatorIssueTokenRequest,
+    ) -> VibexResult<vibex_core::OperatorIssuedToken> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().issue_token(&request)
+    }
+
+    async fn rotate_operator_token(
+        &self,
+        request: vibex_core::OperatorRotateTokenRequest,
+    ) -> VibexResult<vibex_core::OperatorIssuedToken> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().rotate_token(&request)
+    }
+
+    async fn update_operator_principal(
+        &self,
+        request: vibex_core::OperatorUpdatePrincipalRequest,
+    ) -> VibexResult<vibex_core::OperatorPrincipal> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().update_principal(&request)
+    }
+
+    async fn revoke_operator_principal(
+        &self,
+        principal_id: vibex_core::OperatorPrincipalId,
+    ) -> VibexResult<vibex_core::OperatorPrincipal> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().revoke_principal(&principal_id)
+    }
+
+    async fn list_operator_audit(
+        &self,
+        request: vibex_core::OperatorAuditListRequest,
+    ) -> VibexResult<Vec<vibex_core::OperatorAuditRecord>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.operator().list_audit(&request)
+    }
 }
 
 /// Serves diagnostic export and database backup to the gateway.
@@ -2672,6 +2777,7 @@ pub struct ManagementHandle {
     model_gateway: Arc<ModelGatewayService>,
     model_catalog: Arc<CatalogCache>,
     im_channels: Arc<vibex_im_channel::ImChannelService>,
+    operator: Arc<OperatorRuntimeController>,
     scheduled: ScheduledHandle,
     automation: AutomationHandle,
     diagnostics: DiagnosticsHandle,
@@ -2693,6 +2799,10 @@ impl ManagementHandle {
 
     pub fn im_channels(&self) -> Arc<vibex_im_channel::ImChannelService> {
         Arc::clone(&self.im_channels)
+    }
+
+    pub fn operator(&self) -> Arc<OperatorRuntimeController> {
+        Arc::clone(&self.operator)
     }
 
     pub fn model_catalog_status(&self) -> vibex_core::ModelCatalogStatus {
@@ -2958,6 +3068,7 @@ pub struct DesktopRuntime {
     /// The advisory model catalogue. Its absence only means "no suggestions".
     model_catalog: Arc<CatalogCache>,
     im_channels: Arc<vibex_im_channel::ImChannelService>,
+    operator: Arc<OperatorRuntimeController>,
     providers: ProviderHandle,
     workspace: WorkspaceHandle,
     files: FileHandle,
@@ -3491,14 +3602,44 @@ impl DesktopRuntime {
             provider_config_service.clone(),
             ModelGatewayLimits::default(),
         );
+        let workspace_handle = WorkspaceHandle {
+            db_path: db_path.clone(),
+        };
+        let scheduled_handle = ScheduledHandle {
+            db_path: db_path.clone(),
+            mutation_guard: ManagementMutationGuard::default(),
+        };
+        let automation_handle = AutomationHandle {
+            db_path: db_path.clone(),
+            manager: manager.clone(),
+            mutation_guard: ManagementMutationGuard::default(),
+        };
+        let operator = OperatorRuntimeController::new(
+            config.home_dir.clone(),
+            db_path.clone(),
+            manager.clone(),
+            RuntimeOperatorPort::new(
+                db_path.clone(),
+                manager.clone(),
+                agent.runtime_selection.clone(),
+                agent.runtime_lifecycle.clone(),
+                agent.message_submission.clone(),
+                agent.runtime_catalog.clone(),
+                vibex_use.clone(),
+                usage.clone(),
+                workspace_handle.clone(),
+                files.clone(),
+                git.clone(),
+                scheduled_handle.clone(),
+                automation_handle.clone(),
+            ),
+        )?;
         let runtime = Arc::new(Self {
             config,
             app_update,
             agent,
             providers,
-            workspace: WorkspaceHandle {
-                db_path: db_path.clone(),
-            },
+            workspace: workspace_handle,
             files,
             git,
             terminals: TerminalHandle {
@@ -3507,15 +3648,8 @@ impl DesktopRuntime {
                 lifecycle: Arc::new(Mutex::new(())),
                 observations: terminal_observations,
             },
-            scheduled: ScheduledHandle {
-                db_path: db_path.clone(),
-                mutation_guard: ManagementMutationGuard::default(),
-            },
-            automation: AutomationHandle {
-                db_path: db_path.clone(),
-                manager: manager.clone(),
-                mutation_guard: ManagementMutationGuard::default(),
-            },
+            scheduled: scheduled_handle,
+            automation: automation_handle,
             diagnostics: DiagnosticsHandle {
                 service: DiagnosticBundleService::new(
                     DiagnosticBundleServiceConfig::new(db_path.clone())
@@ -3541,6 +3675,7 @@ impl DesktopRuntime {
             model_gateway: model_gateway.clone(),
             model_catalog: Arc::clone(&model_catalog),
             im_channels: Arc::clone(&im_channels),
+            operator: Arc::clone(&operator),
             events,
             tasks: Mutex::new(Vec::new()),
             home_lock: Mutex::new(home_lock),
@@ -3555,6 +3690,20 @@ impl DesktopRuntime {
                     target: "vibex_im",
                     error_code = %error.code,
                     "IM channel service could not start; the rest of the runtime is unaffected"
+                );
+            }
+            Ok(())
+        })
+        .await?;
+        startup_stage_async("operator_access_start", async {
+            if let Err(error) = runtime.operator.start().await {
+                if matches!(runtime.config.mode, DesktopRuntimeMode::Headless) {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    target: "vibex_operator",
+                    error_code = %error.code,
+                    "Operator Access listener could not start; desktop runtime continues degraded"
                 );
             }
             Ok(())
@@ -5268,6 +5417,10 @@ impl DesktopRuntime {
         self.relay.clone()
     }
 
+    pub fn operator(&self) -> Arc<OperatorRuntimeController> {
+        Arc::clone(&self.operator)
+    }
+
     /// Returns the typed facade used by the GPUI management center.
     pub fn management(&self) -> ManagementHandle {
         ManagementHandle {
@@ -5276,6 +5429,7 @@ impl DesktopRuntime {
             model_gateway: Arc::clone(&self.model_gateway),
             model_catalog: Arc::clone(&self.model_catalog),
             im_channels: Arc::clone(&self.im_channels),
+            operator: Arc::clone(&self.operator),
             scheduled: self.scheduled.clone(),
             automation: self.automation.clone(),
             diagnostics: self.diagnostics.clone(),
@@ -5317,6 +5471,7 @@ impl DesktopRuntime {
             return Ok(());
         }
         let mut first_error = None;
+        self.operator.stop().await;
         self.im_channels.stop().await;
         if let Err(error) = self.relay.stop().await {
             record_shutdown_error(&mut first_error, error);
@@ -5411,7 +5566,7 @@ impl DesktopRuntime {
     }
 }
 
-fn merge_token_usage_snapshots(
+pub(crate) fn merge_token_usage_snapshots(
     persisted: Option<AgentTokenUsage>,
     live: Option<AgentTokenUsage>,
 ) -> Option<AgentTokenUsage> {

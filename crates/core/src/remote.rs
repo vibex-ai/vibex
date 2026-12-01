@@ -2508,6 +2508,14 @@ pub enum RemoteProviderOperationKind {
     HookUpdate,
     HookDelete,
     HookPreviewInstall,
+    OperatorStatus,
+    UpdateOperatorConfig,
+    ListOperatorPrincipals,
+    IssueOperatorToken,
+    RotateOperatorToken,
+    UpdateOperatorPrincipal,
+    RevokeOperatorPrincipal,
+    ListOperatorAudit,
 }
 
 /// Redacted Agent configuration state for remote management surfaces. Command
@@ -4076,6 +4084,97 @@ pub struct RemoteModelProviderKeyTestResponse {
     pub result: crate::ModelProviderTestResult,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorStatusRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorStatusResponse {
+    pub status: crate::OperatorStatusSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorConfigUpdateRequest {
+    pub auth: RemoteAuthProof,
+    pub config: crate::OperatorConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorPrincipalListRequest {
+    pub auth: RemoteAuthProof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorPrincipalListResponse {
+    pub principals: Vec<crate::OperatorPrincipal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorIssueTokenRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::OperatorIssueTokenRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorIssuedTokenResponse {
+    pub issued: crate::OperatorIssuedToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorRotateTokenRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::OperatorRotateTokenRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorUpdatePrincipalRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::OperatorUpdatePrincipalRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorPrincipalResponse {
+    pub principal: crate::OperatorPrincipal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorRevokePrincipalRequest {
+    pub auth: RemoteAuthProof,
+    pub principal_id: crate::OperatorPrincipalId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorRevokePrincipalResponse {
+    pub revoked: bool,
+    pub principal: crate::OperatorPrincipal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorAuditListRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::OperatorAuditListRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOperatorAuditListResponse {
+    pub records: Vec<crate::OperatorAuditRecord>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RemoteProviderRequest {
@@ -4196,6 +4295,14 @@ pub enum RemoteProviderRequest {
     HookUpdate(RemoteProviderHookUpdateRequest),
     HookDelete(RemoteProviderHookDeleteRequest),
     HookPreviewInstall(RemoteProviderHookPreviewInstallRequest),
+    OperatorStatus(RemoteOperatorStatusRequest),
+    UpdateOperatorConfig(RemoteOperatorConfigUpdateRequest),
+    ListOperatorPrincipals(RemoteOperatorPrincipalListRequest),
+    IssueOperatorToken(RemoteOperatorIssueTokenRequest),
+    RotateOperatorToken(RemoteOperatorRotateTokenRequest),
+    UpdateOperatorPrincipal(RemoteOperatorUpdatePrincipalRequest),
+    RevokeOperatorPrincipal(RemoteOperatorRevokePrincipalRequest),
+    ListOperatorAudit(RemoteOperatorAuditListRequest),
 }
 
 impl RemoteProviderRequest {
@@ -4237,6 +4344,11 @@ impl RemoteProviderRequest {
                 | Self::DeleteAgentAuthCatalog(_)
                 | Self::McpMarketInstall(_)
                 | Self::SkillMarketInstall(_)
+                | Self::UpdateOperatorConfig(_)
+                | Self::IssueOperatorToken(_)
+                | Self::RotateOperatorToken(_)
+                | Self::UpdateOperatorPrincipal(_)
+                | Self::RevokeOperatorPrincipal(_)
         )
     }
 
@@ -4447,6 +4559,18 @@ impl RemoteProviderRequest {
             Self::HookUpdate(_) => RemoteProviderOperationKind::HookUpdate,
             Self::HookDelete(_) => RemoteProviderOperationKind::HookDelete,
             Self::HookPreviewInstall(_) => RemoteProviderOperationKind::HookPreviewInstall,
+            Self::OperatorStatus(_) => RemoteProviderOperationKind::OperatorStatus,
+            Self::UpdateOperatorConfig(_) => RemoteProviderOperationKind::UpdateOperatorConfig,
+            Self::ListOperatorPrincipals(_) => RemoteProviderOperationKind::ListOperatorPrincipals,
+            Self::IssueOperatorToken(_) => RemoteProviderOperationKind::IssueOperatorToken,
+            Self::RotateOperatorToken(_) => RemoteProviderOperationKind::RotateOperatorToken,
+            Self::UpdateOperatorPrincipal(_) => {
+                RemoteProviderOperationKind::UpdateOperatorPrincipal
+            }
+            Self::RevokeOperatorPrincipal(_) => {
+                RemoteProviderOperationKind::RevokeOperatorPrincipal
+            }
+            Self::ListOperatorAudit(_) => RemoteProviderOperationKind::ListOperatorAudit,
         }
     }
 }

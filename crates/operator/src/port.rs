@@ -1,0 +1,327 @@
+//! Runtime port trait implemented by `DesktopRuntime` (and test fakes) for `OperatorService`.
+
+use async_trait::async_trait;
+use vibex_core::{
+    AgentGoalControlRequest, AgentGoalControlResult, AgentSession,
+    AgentSessionRuntimeSelectionState, AgentTokenUsage, AgentUsageStatistics,
+    AgentUsageStatisticsRequest, AutomationGraph, AutomationGraphCreateRequest, AutomationGraphId,
+    AutomationGraphListRequest, AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun,
+    AutomationRunCancelRequest, AutomationRunId, AutomationRunListRequest,
+    AutomationRunStartRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
+    DelegationTaskView, ElicitationRequest, FetchTimelineRequest, FileReadRequest,
+    FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
+    FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
+    GitHistoryResponse, GitStatusSummary, HumanDelegationRequest, HumanDelegationResult,
+    OperatorAuditId, OperatorCreateSessionResponse, OperatorPendingApprovalsResponse,
+    OperatorPrincipal, OperatorRuntimeOptionsResponse, OperatorSendMessageResponse,
+    OperatorSendMessageToolRequest, PermissionRequest, RenameAgentSessionRequest, RequestId,
+    ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTask, ScheduledTaskCreateRequest,
+    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
+    ScheduledTaskStatus, ScheduledTaskUpdateRequest, SessionTreePage, SessionTreeRequest,
+    SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
+    TeamSnapshotRequest, TeamTaskControlRequest, TimelineItem, TimelinePage, VibexResult,
+    VibexSessionId, VibexUseMention, WorkspaceId, WorkspaceRecord,
+};
+
+/// Authenticated caller context forwarded into `OperatorPort` methods for
+/// provenance stamping, responder attribution, and downstream idempotency.
+#[derive(Debug, Clone)]
+pub struct OperatorCallContext {
+    pub principal: OperatorPrincipal,
+    pub audit_id: OperatorAuditId,
+    pub idempotency_key: Option<String>,
+}
+
+impl OperatorCallContext {
+    pub fn effective_idempotency_key(&self) -> String {
+        self.idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.audit_id.as_str().to_string())
+    }
+}
+
+#[async_trait]
+pub trait OperatorPort: Send + Sync {
+    // -----------------------------------------------------------------------
+    // Metadata lookups used for workspace & agent allowlist enforcement
+    // -----------------------------------------------------------------------
+    async fn get_session(&self, session_id: VibexSessionId) -> VibexResult<AgentSession>;
+
+    async fn get_workspace(&self, workspace_id: WorkspaceId) -> VibexResult<WorkspaceRecord>;
+
+    async fn get_permission_request(
+        &self,
+        request_id: RequestId,
+    ) -> VibexResult<Option<PermissionRequest>>;
+
+    async fn get_elicitation_request(
+        &self,
+        request_id: RequestId,
+    ) -> VibexResult<Option<ElicitationRequest>>;
+
+    async fn get_automation_graph(
+        &self,
+        graph_id: AutomationGraphId,
+    ) -> VibexResult<AutomationGraph>;
+
+    async fn get_automation_run(&self, run_id: AutomationRunId) -> VibexResult<AutomationRun>;
+
+    async fn get_scheduled_task(&self, task_id: ScheduledTaskId) -> VibexResult<ScheduledTask>;
+
+    // -----------------------------------------------------------------------
+    // Sessions & turns
+    // -----------------------------------------------------------------------
+    async fn list_sessions(
+        &self,
+        include_archived: bool,
+        timeline_limit: Option<u32>,
+    ) -> VibexResult<Vec<AgentSession>>;
+
+    async fn fetch_timeline(&self, request: FetchTimelineRequest) -> VibexResult<TimelinePage>;
+
+    async fn create_session(
+        &self,
+        ctx: &OperatorCallContext,
+        request: CreateAgentSessionRequest,
+        initial_prompt: Option<String>,
+        mentions: Vec<VibexUseMention>,
+        wait_ms: Option<u64>,
+    ) -> VibexResult<OperatorCreateSessionResponse>;
+
+    async fn send_message(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorSendMessageToolRequest,
+    ) -> VibexResult<OperatorSendMessageResponse>;
+
+    async fn continue_turn(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ContinueAgentTurnRequest,
+    ) -> VibexResult<Vec<TimelineItem>>;
+
+    async fn interrupt_session(
+        &self,
+        ctx: &OperatorCallContext,
+        session_id: VibexSessionId,
+    ) -> VibexResult<AgentSession>;
+
+    async fn fork_session(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ForkAgentSessionRequest,
+    ) -> VibexResult<AgentSession>;
+
+    async fn rename_session(
+        &self,
+        ctx: &OperatorCallContext,
+        request: RenameAgentSessionRequest,
+    ) -> VibexResult<AgentSession>;
+
+    async fn set_session_archived(
+        &self,
+        ctx: &OperatorCallContext,
+        session_id: VibexSessionId,
+        archived: bool,
+    ) -> VibexResult<AgentSession>;
+
+    async fn delete_session(
+        &self,
+        ctx: &OperatorCallContext,
+        session_id: VibexSessionId,
+    ) -> VibexResult<()>;
+
+    // -----------------------------------------------------------------------
+    // Runtime options & usage
+    // -----------------------------------------------------------------------
+    async fn list_runtime_options(
+        &self,
+        session_id: Option<VibexSessionId>,
+    ) -> VibexResult<OperatorRuntimeOptionsResponse>;
+
+    async fn set_desired_runtime(
+        &self,
+        ctx: &OperatorCallContext,
+        request: SetDesiredAgentSessionRuntimeRequest,
+    ) -> VibexResult<AgentSessionRuntimeSelectionState>;
+
+    async fn usage_statistics(
+        &self,
+        request: AgentUsageStatisticsRequest,
+    ) -> VibexResult<AgentUsageStatistics>;
+
+    async fn session_token_usage(
+        &self,
+        session_id: VibexSessionId,
+    ) -> VibexResult<Option<AgentTokenUsage>>;
+
+    // -----------------------------------------------------------------------
+    // Team, delegation, goal & approvals
+    // -----------------------------------------------------------------------
+    async fn delegate_session(
+        &self,
+        ctx: &OperatorCallContext,
+        request: HumanDelegationRequest,
+    ) -> VibexResult<HumanDelegationResult>;
+
+    async fn team_snapshot(
+        &self,
+        ctx: &OperatorCallContext,
+        request: TeamSnapshotRequest,
+    ) -> VibexResult<TeamSnapshot>;
+
+    async fn session_tree(
+        &self,
+        ctx: &OperatorCallContext,
+        request: SessionTreeRequest,
+    ) -> VibexResult<SessionTreePage>;
+
+    async fn control_team_task(
+        &self,
+        ctx: &OperatorCallContext,
+        request: TeamTaskControlRequest,
+    ) -> VibexResult<DelegationTaskView>;
+
+    async fn control_goal(
+        &self,
+        ctx: &OperatorCallContext,
+        request: AgentGoalControlRequest,
+    ) -> VibexResult<AgentGoalControlResult>;
+
+    async fn acknowledge_team_events(
+        &self,
+        ctx: &OperatorCallContext,
+        request: TeamAcknowledgeRequest,
+    ) -> VibexResult<usize>;
+
+    async fn list_pending_approvals(
+        &self,
+        session_id: Option<VibexSessionId>,
+    ) -> VibexResult<OperatorPendingApprovalsResponse>;
+
+    async fn resolve_permission(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ResolvePermissionRequest,
+    ) -> VibexResult<AgentSession>;
+
+    async fn resolve_elicitation(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ResolveElicitationRequest,
+    ) -> VibexResult<AgentSession>;
+
+    // -----------------------------------------------------------------------
+    // Workbench: workspaces, files, git
+    // -----------------------------------------------------------------------
+    async fn list_workspaces(&self) -> VibexResult<Vec<WorkspaceRecord>>;
+
+    async fn list_files(&self, request: FileTreeRequest) -> VibexResult<Vec<FileTreeEntry>>;
+
+    async fn read_file(&self, request: FileReadRequest) -> VibexResult<FileReadResponse>;
+
+    async fn search_files(&self, request: FileSearchRequest) -> VibexResult<Vec<FileSearchResult>>;
+
+    async fn write_file(
+        &self,
+        ctx: &OperatorCallContext,
+        request: FileWriteRequest,
+    ) -> VibexResult<FileReadResponse>;
+
+    async fn git_status(&self, workspace_id: WorkspaceId) -> VibexResult<GitStatusSummary>;
+
+    async fn git_diff(&self, request: GitDiffRequest) -> VibexResult<GitDiffResponse>;
+
+    async fn git_log(&self, request: GitHistoryRequest) -> VibexResult<GitHistoryResponse>;
+
+    // -----------------------------------------------------------------------
+    // Automation graphs & runs
+    // -----------------------------------------------------------------------
+    async fn list_automations(
+        &self,
+        request: AutomationGraphListRequest,
+    ) -> VibexResult<Vec<AutomationGraph>>;
+
+    async fn create_automation(
+        &self,
+        ctx: &OperatorCallContext,
+        request: AutomationGraphCreateRequest,
+    ) -> VibexResult<AutomationGraph>;
+
+    async fn update_automation(
+        &self,
+        ctx: &OperatorCallContext,
+        request: AutomationGraphUpdateRequest,
+    ) -> VibexResult<AutomationGraph>;
+
+    async fn set_automation_status(
+        &self,
+        ctx: &OperatorCallContext,
+        graph_id: AutomationGraphId,
+        status: AutomationGraphStatus,
+    ) -> VibexResult<AutomationGraph>;
+
+    async fn archive_automation(
+        &self,
+        ctx: &OperatorCallContext,
+        graph_id: AutomationGraphId,
+    ) -> VibexResult<AutomationGraph>;
+
+    async fn run_automation(
+        &self,
+        ctx: &OperatorCallContext,
+        request: AutomationRunStartRequest,
+    ) -> VibexResult<AutomationRun>;
+
+    async fn list_automation_runs(
+        &self,
+        request: AutomationRunListRequest,
+    ) -> VibexResult<Vec<AutomationRun>>;
+
+    async fn cancel_automation_run(
+        &self,
+        ctx: &OperatorCallContext,
+        request: AutomationRunCancelRequest,
+    ) -> VibexResult<AutomationRun>;
+
+    // -----------------------------------------------------------------------
+    // Scheduled tasks
+    // -----------------------------------------------------------------------
+    async fn list_scheduled_tasks(
+        &self,
+        request: ScheduledTaskListRequest,
+    ) -> VibexResult<Vec<ScheduledTask>>;
+
+    async fn create_scheduled_task(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ScheduledTaskCreateRequest,
+    ) -> VibexResult<ScheduledTask>;
+
+    async fn update_scheduled_task(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ScheduledTaskUpdateRequest,
+    ) -> VibexResult<ScheduledTask>;
+
+    async fn set_scheduled_task_status(
+        &self,
+        ctx: &OperatorCallContext,
+        task_id: ScheduledTaskId,
+        status: ScheduledTaskStatus,
+    ) -> VibexResult<ScheduledTask>;
+
+    async fn delete_scheduled_task(
+        &self,
+        ctx: &OperatorCallContext,
+        task_id: ScheduledTaskId,
+    ) -> VibexResult<()>;
+
+    async fn list_scheduled_task_runs(
+        &self,
+        request: ScheduledTaskRunListRequest,
+    ) -> VibexResult<Vec<ScheduledTaskRun>>;
+}

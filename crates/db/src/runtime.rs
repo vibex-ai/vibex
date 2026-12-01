@@ -3994,10 +3994,17 @@ impl MessageSubmissionRepository {
         request: &SendAgentMessageRequest,
         granted_by: &str,
     ) -> VibexResult<()> {
-        if !granted_by.starts_with("human:")
+        let valid_actor = (granted_by.starts_with("human:")
+            && request.provenance == vibex_core::MessageProvenance::HumanInput)
+            || (granted_by.starts_with("operator:")
+                && matches!(
+                    request.provenance,
+                    vibex_core::MessageProvenance::OperatorInput { .. }
+                        | vibex_core::MessageProvenance::HumanInput
+                ));
+        if !valid_actor
             || granted_by.len() > 256
             || granted_by.chars().any(char::is_control)
-            || request.provenance != vibex_core::MessageProvenance::HumanInput
             || request.mentions.len() > 32
         {
             return Err(VibexError::validation(

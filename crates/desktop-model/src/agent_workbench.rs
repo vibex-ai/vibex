@@ -1492,6 +1492,15 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
                     Some(vibex_core::ApprovalResponder::ParentAgent { .. }) => {
                         format!("{:?} · answered by the owning Agent", resolution.response)
                     }
+                    Some(vibex_core::ApprovalResponder::Operator {
+                        principal_id,
+                        label,
+                    }) => {
+                        format!(
+                            "{:?} · answered by operator {} ({})",
+                            resolution.response, label, principal_id
+                        )
+                    }
                     Some(vibex_core::ApprovalResponder::Human) | None => {
                         format!("{:?}", resolution.response)
                     }

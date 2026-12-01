@@ -652,6 +652,88 @@ pub trait RemoteManagementSnapshotSource: Send + Sync {
 
     /// Clears the gateway's request ledger.
     async fn clear_model_gateway_requests(&self) -> VibexResult<usize>;
+
+    /// Reads the live Operator Access listener status and active configuration.
+    async fn operator_status(&self) -> VibexResult<vibex_core::OperatorStatusSnapshot> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
+
+    /// Updates Operator Access listener configuration and rebinds dynamically.
+    async fn update_operator_config(
+        &self,
+        _config: vibex_core::OperatorConfig,
+    ) -> VibexResult<vibex_core::OperatorStatusSnapshot> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
+
+    /// Lists Operator Access principals (metadata only; token secrets are never persisted).
+    async fn list_operator_principals(&self) -> VibexResult<Vec<vibex_core::OperatorPrincipal>> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
+
+    /// Issues a new Operator Access principal and one-time bearer token secret.
+    async fn issue_operator_token(
+        &self,
+        _request: vibex_core::OperatorIssueTokenRequest,
+    ) -> VibexResult<vibex_core::OperatorIssuedToken> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
+
+    /// Rotates a principal's bearer token with an overlap grace window.
+    async fn rotate_operator_token(
+        &self,
+        _request: vibex_core::OperatorRotateTokenRequest,
+    ) -> VibexResult<vibex_core::OperatorIssuedToken> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
+
+    /// Updates an Operator Access principal's scopes, allowlists, rate limit, or policy.
+    async fn update_operator_principal(
+        &self,
+        _request: vibex_core::OperatorUpdatePrincipalRequest,
+    ) -> VibexResult<vibex_core::OperatorPrincipal> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
+
+    /// Revokes an Operator Access principal and terminates active tokens/streams.
+    async fn revoke_operator_principal(
+        &self,
+        _principal_id: vibex_core::OperatorPrincipalId,
+    ) -> VibexResult<vibex_core::OperatorPrincipal> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
+
+    /// Queries the Operator Access structured audit ledger.
+    async fn list_operator_audit(
+        &self,
+        _request: vibex_core::OperatorAuditListRequest,
+    ) -> VibexResult<Vec<vibex_core::OperatorAuditRecord>> {
+        Err(VibexError::capability(
+            "remote_operator_unavailable",
+            "operator access management is not available on this service",
+        ))
+    }
 }
 
 /// Managed-worktree lifecycle consumed by the gateway.
@@ -4721,6 +4803,216 @@ async fn dispatch_provider_request(
             })?;
             let cleared = source.clear_model_gateway_requests().await?;
             serde_json::to_value(vibex_core::RemoteModelGatewayClearResponse { cleared })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::OperatorStatus(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let status = source.operator_status().await?;
+            serde_json::to_value(vibex_core::RemoteOperatorStatusResponse { status })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::UpdateOperatorConfig(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let enabled = request.config.enabled;
+            let result = source.update_operator_config(request.config).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                "operator_access:config".to_string(),
+                if enabled {
+                    "Operator Access listener configuration updated (enabled) from a paired device"
+                } else {
+                    "Operator Access listener configuration updated (disabled) from a paired device"
+                },
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let status = result?;
+            serde_json::to_value(vibex_core::RemoteOperatorStatusResponse { status })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ListOperatorPrincipals(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let principals = source.list_operator_principals().await?;
+            serde_json::to_value(vibex_core::RemoteOperatorPrincipalListResponse { principals })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::IssueOperatorToken(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let label = request.request.display_name.clone();
+            let result = source.issue_operator_token(request.request).await;
+            let target_id = result
+                .as_ref()
+                .map(|item| item.principal.principal_id.to_string())
+                .unwrap_or_else(|_| label);
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("operator_principal:{target_id}"),
+                "Operator Access principal token issued from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let issued = result?;
+            serde_json::to_value(vibex_core::RemoteOperatorIssuedTokenResponse { issued })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::RotateOperatorToken(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let principal_id = request.request.principal_id.clone();
+            let result = source.rotate_operator_token(request.request).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("operator_principal:{principal_id}"),
+                "Operator Access principal token rotated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let issued = result?;
+            serde_json::to_value(vibex_core::RemoteOperatorIssuedTokenResponse { issued })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::UpdateOperatorPrincipal(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let principal_id = request.request.principal_id.clone();
+            let result = source.update_operator_principal(request.request).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("operator_principal:{principal_id}"),
+                "Operator Access principal updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let principal = result?;
+            serde_json::to_value(vibex_core::RemoteOperatorPrincipalResponse { principal })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::RevokeOperatorPrincipal(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let principal_id = request.principal_id.clone();
+            let result = source.revoke_operator_principal(request.principal_id).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("operator_principal:{principal_id}"),
+                "Operator Access principal revoked from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let principal = result?;
+            serde_json::to_value(vibex_core::RemoteOperatorRevokePrincipalResponse {
+                revoked: true,
+                principal,
+            })
+            .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ListOperatorAudit(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let source = state.management_snapshot.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_operator_unavailable",
+                    "operator access management is not available on this service",
+                )
+            })?;
+            let records = source.list_operator_audit(request.request).await?;
+            serde_json::to_value(vibex_core::RemoteOperatorAuditListResponse { records })
                 .map_err(remote_payload_encode_error)
         }
         RemoteProviderRequest::MutateProviderCredentialSecret(request) => {

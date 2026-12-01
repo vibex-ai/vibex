@@ -1,0 +1,1398 @@
+//! Core `OperatorService`: authentication, scope + workspace/agent allowlist
+//! enforcement, payload-fingerprinted idempotency, rate limiting, audit logging,
+//! live event fan-out, and dispatch across all 48 registered Operator tools.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::sync::broadcast;
+use vibex_core::{
+    AgentSession, AutomationGraph, AutomationGraphStatus, ErrorCategory,
+    OperatorAckTeamEventsToolRequest, OperatorAuditId, OperatorAuditListRequest,
+    OperatorAuditOutcome, OperatorAuditRecord, OperatorAutomationRefRequest,
+    OperatorCancelAutomationRunToolRequest, OperatorConfig, OperatorContinueTurnToolRequest,
+    OperatorControlGoalToolRequest, OperatorControlTeamTaskToolRequest,
+    OperatorCreateAutomationToolRequest, OperatorCreateScheduledTaskToolRequest,
+    OperatorCreateSessionToolRequest, OperatorDelegateToolRequest, OperatorEmptyRequest,
+    OperatorEvent, OperatorEventKind, OperatorFetchTimelineToolRequest,
+    OperatorForkSessionToolRequest, OperatorGetUsageRequest, OperatorGitDiffToolRequest,
+    OperatorGitLogToolRequest, OperatorIssueTokenRequest, OperatorIssuedToken,
+    OperatorListAutomationRunsToolRequest, OperatorListAutomationsToolRequest,
+    OperatorListFilesToolRequest, OperatorListPendingApprovalsRequest,
+    OperatorListRuntimeOptionsRequest, OperatorListScheduledTaskRunsToolRequest,
+    OperatorListScheduledTasksToolRequest, OperatorListSessionsRequest,
+    OperatorPendingApprovalsResponse, OperatorPollEventsRequest, OperatorPrincipal,
+    OperatorPrincipalId, OperatorReadFileToolRequest, OperatorRenameSessionToolRequest,
+    OperatorResolveElicitationToolRequest, OperatorResolvePermissionToolRequest,
+    OperatorRotateTokenRequest, OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
+    OperatorSearchFilesToolRequest, OperatorSendMessageToolRequest, OperatorSessionRefRequest,
+    OperatorSessionTreeToolRequest, OperatorSetRuntimeToolRequest,
+    OperatorSetScheduledTaskStatusToolRequest, OperatorStatusSnapshot,
+    OperatorTeamSnapshotToolRequest, OperatorToolDescriptor, OperatorUpdateAutomationToolRequest,
+    OperatorUpdatePrincipalRequest, OperatorUpdateScheduledTaskToolRequest, OperatorUsageResponse,
+    OperatorWorkspaceRefRequest, OperatorWriteFileToolRequest, ScheduledTask, ScheduledTaskStatus,
+    VibexError, VibexResult, VibexSessionId, WorkspaceId, agent_id_for_provider_kind,
+    operator_tool_descriptor, operator_tool_registry, tool_names, unix_timestamp_ms,
+};
+use vibex_db::{OperatorDb, OperatorIdempotencyOutcome, fingerprint_operator_payload};
+
+use crate::policy::{evaluate_elicitation_policy, evaluate_permission_policy};
+use crate::port::{OperatorCallContext, OperatorPort};
+use crate::rate_limit::OperatorRateLimiter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorCallSurface {
+    Http,
+    McpHttp,
+    McpStdio,
+    Cli,
+}
+
+impl OperatorCallSurface {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::McpHttp => "mcp_http",
+            Self::McpStdio => "mcp_stdio",
+            Self::Cli => "cli",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OperatorToolInvocationOutcome {
+    pub audit_id: OperatorAuditId,
+    pub result: VibexResult<serde_json::Value>,
+}
+
+pub struct OperatorService {
+    db: OperatorDb,
+    port: Arc<dyn OperatorPort>,
+    rate_limiter: OperatorRateLimiter,
+    live_events_tx: broadcast::Sender<OperatorEvent>,
+    revocations_tx: broadcast::Sender<OperatorPrincipalId>,
+    endpoint_state: RwLock<Option<String>>,
+}
+
+impl OperatorService {
+    pub fn new(db: OperatorDb, port: Arc<dyn OperatorPort>) -> Arc<Self> {
+        let (live_events_tx, _) = broadcast::channel(512);
+        let (revocations_tx, _) = broadcast::channel(64);
+        Arc::new(Self {
+            db,
+            port,
+            rate_limiter: OperatorRateLimiter::new(),
+            live_events_tx,
+            revocations_tx,
+            endpoint_state: RwLock::new(None),
+        })
+    }
+
+    pub fn db(&self) -> &OperatorDb {
+        &self.db
+    }
+
+    pub fn port(&self) -> &Arc<dyn OperatorPort> {
+        &self.port
+    }
+
+    pub fn set_bound_endpoint(&self, endpoint: Option<String>) {
+        if let Ok(mut guard) = self.endpoint_state.write() {
+            *guard = endpoint;
+        }
+    }
+
+    pub fn bound_endpoint(&self) -> Option<String> {
+        self.endpoint_state
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<OperatorEvent> {
+        self.live_events_tx.subscribe()
+    }
+
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<OperatorPrincipalId> {
+        self.revocations_tx.subscribe()
+    }
+
+    // -----------------------------------------------------------------------
+    // Administrative API (Settings UI, Remote RPC, CLI)
+    // -----------------------------------------------------------------------
+
+    pub fn status(&self) -> VibexResult<OperatorStatusSnapshot> {
+        let config = self.db.load_config()?;
+        let endpoint = self.bound_endpoint();
+        let active_principals = self.db.count_active_principals(unix_timestamp_ms())?;
+        Ok(OperatorStatusSnapshot {
+            config,
+            running: endpoint.is_some(),
+            endpoint,
+            active_principals,
+        })
+    }
+
+    pub fn update_config(&self, config: &OperatorConfig) -> VibexResult<OperatorConfig> {
+        self.db.save_config(config)
+    }
+
+    pub fn list_principals(&self) -> VibexResult<Vec<OperatorPrincipal>> {
+        self.db.list_principals()
+    }
+
+    pub fn issue_token(
+        &self,
+        request: &OperatorIssueTokenRequest,
+    ) -> VibexResult<OperatorIssuedToken> {
+        self.db.issue_token(request)
+    }
+
+    pub fn rotate_token(
+        &self,
+        request: &OperatorRotateTokenRequest,
+    ) -> VibexResult<OperatorIssuedToken> {
+        self.db.rotate_token(request)
+    }
+
+    pub fn update_principal(
+        &self,
+        request: &OperatorUpdatePrincipalRequest,
+    ) -> VibexResult<OperatorPrincipal> {
+        self.db.update_principal(request)
+    }
+
+    pub fn revoke_principal(
+        &self,
+        principal_id: &OperatorPrincipalId,
+    ) -> VibexResult<OperatorPrincipal> {
+        let revoked = self.db.revoke_principal(principal_id)?;
+        self.notify_external_revocation(principal_id);
+        Ok(revoked)
+    }
+
+    pub fn notify_external_revocation(&self, principal_id: &OperatorPrincipalId) {
+        self.rate_limiter.clear_principal(principal_id);
+        let _ = self.revocations_tx.send(principal_id.clone());
+    }
+
+    pub fn list_audit(
+        &self,
+        request: &OperatorAuditListRequest,
+    ) -> VibexResult<Vec<OperatorAuditRecord>> {
+        self.db.list_audit(request)
+    }
+
+    pub fn authenticate_bearer(&self, raw_token: &str) -> VibexResult<OperatorPrincipal> {
+        let (principal, _token) = self.db.authenticate_token(raw_token, unix_timestamp_ms())?;
+        Ok(principal)
+    }
+
+    pub fn tool_registry(&self) -> Vec<OperatorToolDescriptor> {
+        operator_tool_registry()
+    }
+
+    pub fn tools_for_principal(
+        &self,
+        principal: &OperatorPrincipal,
+    ) -> Vec<OperatorToolDescriptor> {
+        operator_tool_registry()
+            .into_iter()
+            .filter(|desc| principal.has_scope(desc.required_scope))
+            .collect()
+    }
+
+    pub fn emit_event(
+        &self,
+        kind: OperatorEventKind,
+        session_id: Option<VibexSessionId>,
+        workspace_root: Option<String>,
+        agent_id: Option<String>,
+        payload: serde_json::Value,
+    ) -> VibexResult<OperatorEvent> {
+        let event = self
+            .db
+            .append_event(kind, session_id, workspace_root, agent_id, payload)?;
+        let _ = self.live_events_tx.send(event.clone());
+        Ok(event)
+    }
+
+    // -----------------------------------------------------------------------
+    // Tool invocation entrypoints
+    // -----------------------------------------------------------------------
+
+    pub async fn call_with_bearer(
+        &self,
+        surface: OperatorCallSurface,
+        bearer_token: Option<&str>,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> OperatorToolInvocationOutcome {
+        let started = Instant::now();
+        let audit_id = OperatorAuditId::new();
+        let raw_token = match bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => tok,
+            None => {
+                let err = VibexError::permission(
+                    "operator_token_missing",
+                    "missing Authorization: Bearer <operator-token> header",
+                );
+                self.record_audit(
+                    &audit_id,
+                    None,
+                    tool_name,
+                    surface,
+                    None,
+                    &err_outcome(&err),
+                    Some(&err.code),
+                    started.elapsed().as_millis() as u64,
+                    serde_json::json!({ "surface": surface.as_str(), "stage": "auth" }),
+                );
+                return OperatorToolInvocationOutcome {
+                    audit_id,
+                    result: Err(err),
+                };
+            }
+        };
+
+        let principal = match self.authenticate_bearer(raw_token) {
+            Ok(p) => p,
+            Err(err) => {
+                self.record_audit(
+                    &audit_id,
+                    None,
+                    tool_name,
+                    surface,
+                    None,
+                    &OperatorAuditOutcome::Denied,
+                    Some(&err.code),
+                    started.elapsed().as_millis() as u64,
+                    serde_json::json!({ "surface": surface.as_str(), "stage": "auth" }),
+                );
+                return OperatorToolInvocationOutcome {
+                    audit_id,
+                    result: Err(err),
+                };
+            }
+        };
+
+        self.call_as_principal_with_audit(
+            surface, principal, audit_id, started, tool_name, arguments,
+        )
+        .await
+    }
+
+    pub async fn call_as_principal(
+        &self,
+        surface: OperatorCallSurface,
+        principal: OperatorPrincipal,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> OperatorToolInvocationOutcome {
+        self.call_as_principal_with_audit(
+            surface,
+            principal,
+            OperatorAuditId::new(),
+            Instant::now(),
+            tool_name,
+            arguments,
+        )
+        .await
+    }
+
+    async fn call_as_principal_with_audit(
+        &self,
+        surface: OperatorCallSurface,
+        principal: OperatorPrincipal,
+        audit_id: OperatorAuditId,
+        started: Instant,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> OperatorToolInvocationOutcome {
+        let now_ms = unix_timestamp_ms();
+        let args = if arguments.is_null() {
+            serde_json::Value::Object(serde_json::Map::new())
+        } else {
+            arguments
+        };
+        let extracted_session_id = extract_session_id_hint(&args);
+        let idempotency_key = extract_idempotency_key(&args);
+
+        if !principal.is_usable_at(now_ms) {
+            let err = VibexError::permission(
+                "operator_principal_inactive",
+                "operator principal is revoked or expired",
+            );
+            self.record_audit(
+                &audit_id,
+                Some(&principal.principal_id),
+                tool_name,
+                surface,
+                extracted_session_id.as_ref(),
+                &OperatorAuditOutcome::Denied,
+                Some(&err.code),
+                started.elapsed().as_millis() as u64,
+                serde_json::json!({ "surface": surface.as_str() }),
+            );
+            return OperatorToolInvocationOutcome {
+                audit_id,
+                result: Err(err),
+            };
+        }
+
+        let Some(descriptor) = operator_tool_descriptor(tool_name) else {
+            let err = VibexError::validation(
+                "operator_tool_unknown",
+                format!("unknown operator tool `{tool_name}`"),
+            );
+            self.record_audit(
+                &audit_id,
+                Some(&principal.principal_id),
+                tool_name,
+                surface,
+                extracted_session_id.as_ref(),
+                &OperatorAuditOutcome::Error,
+                Some(&err.code),
+                started.elapsed().as_millis() as u64,
+                serde_json::json!({ "surface": surface.as_str() }),
+            );
+            return OperatorToolInvocationOutcome {
+                audit_id,
+                result: Err(err),
+            };
+        };
+
+        if !principal.has_scope(descriptor.required_scope) {
+            let err = VibexError::permission(
+                "operator_scope_denied",
+                format!(
+                    "operator principal lacks required scope `{}` for `{tool_name}`",
+                    descriptor.required_scope.as_str()
+                ),
+            );
+            self.record_audit(
+                &audit_id,
+                Some(&principal.principal_id),
+                tool_name,
+                surface,
+                extracted_session_id.as_ref(),
+                &OperatorAuditOutcome::Denied,
+                Some(&err.code),
+                started.elapsed().as_millis() as u64,
+                serde_json::json!({
+                    "surface": surface.as_str(),
+                    "requiredScope": descriptor.required_scope.as_str(),
+                }),
+            );
+            return OperatorToolInvocationOutcome {
+                audit_id,
+                result: Err(err),
+            };
+        }
+
+        let default_limit = self
+            .db
+            .load_config()
+            .map(|c| c.rate_limit_per_minute)
+            .unwrap_or(60);
+        let limit = principal.rate_limit_per_minute.unwrap_or(default_limit);
+        if let Err(err) = self.rate_limiter.check_and_record(
+            &principal.principal_id,
+            limit,
+            descriptor.exempt_from_rate_limit,
+            now_ms,
+        ) {
+            self.record_audit(
+                &audit_id,
+                Some(&principal.principal_id),
+                tool_name,
+                surface,
+                extracted_session_id.as_ref(),
+                &OperatorAuditOutcome::Denied,
+                Some(&err.code),
+                started.elapsed().as_millis() as u64,
+                serde_json::json!({ "surface": surface.as_str(), "rateLimited": true }),
+            );
+            return OperatorToolInvocationOutcome {
+                audit_id,
+                result: Err(err),
+            };
+        }
+
+        // Idempotency check for mutating tools carrying `idempotencyKey`.
+        let reserved_key = if descriptor.mutating {
+            if let Some(ref key) = idempotency_key {
+                let fp = fingerprint_operator_payload(tool_name, &args);
+                match self.db.reserve_or_replay_idempotency(
+                    &principal.principal_id,
+                    tool_name,
+                    key,
+                    &fp,
+                    now_ms,
+                ) {
+                    Ok(OperatorIdempotencyOutcome::Replay(cached)) => {
+                        self.record_audit(
+                            &audit_id,
+                            Some(&principal.principal_id),
+                            tool_name,
+                            surface,
+                            extracted_session_id.as_ref(),
+                            &OperatorAuditOutcome::Ok,
+                            None,
+                            started.elapsed().as_millis() as u64,
+                            serde_json::json!({
+                                "surface": surface.as_str(),
+                                "idempotencyKey": key,
+                                "replayed": true,
+                            }),
+                        );
+                        return OperatorToolInvocationOutcome {
+                            audit_id,
+                            result: Ok(cached),
+                        };
+                    }
+                    Ok(OperatorIdempotencyOutcome::Reserved) => Some(key.clone()),
+                    Err(err) => {
+                        self.record_audit(
+                            &audit_id,
+                            Some(&principal.principal_id),
+                            tool_name,
+                            surface,
+                            extracted_session_id.as_ref(),
+                            &err_outcome(&err),
+                            Some(&err.code),
+                            started.elapsed().as_millis() as u64,
+                            serde_json::json!({
+                                "surface": surface.as_str(),
+                                "idempotencyKey": key,
+                            }),
+                        );
+                        return OperatorToolInvocationOutcome {
+                            audit_id,
+                            result: Err(err),
+                        };
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let ctx = OperatorCallContext {
+            principal: principal.clone(),
+            audit_id: audit_id.clone(),
+            idempotency_key: idempotency_key.clone(),
+        };
+
+        let dispatch_result = self.dispatch_tool(&ctx, tool_name, args).await;
+
+        match &dispatch_result {
+            Ok(val) => {
+                if let Some(ref key) = reserved_key {
+                    let _ = self.db.store_idempotency_response(
+                        &principal.principal_id,
+                        tool_name,
+                        key,
+                        val,
+                    );
+                }
+                self.record_audit(
+                    &audit_id,
+                    Some(&principal.principal_id),
+                    tool_name,
+                    surface,
+                    extracted_session_id.as_ref(),
+                    &OperatorAuditOutcome::Ok,
+                    None,
+                    started.elapsed().as_millis() as u64,
+                    serde_json::json!({
+                        "surface": surface.as_str(),
+                        "idempotencyKey": idempotency_key,
+                    }),
+                );
+            }
+            Err(err) => {
+                if let Some(ref key) = reserved_key {
+                    let _ = self.db.release_idempotency_reservation(
+                        &principal.principal_id,
+                        tool_name,
+                        key,
+                    );
+                }
+                self.record_audit(
+                    &audit_id,
+                    Some(&principal.principal_id),
+                    tool_name,
+                    surface,
+                    extracted_session_id.as_ref(),
+                    &err_outcome(err),
+                    Some(&err.code),
+                    started.elapsed().as_millis() as u64,
+                    serde_json::json!({
+                        "surface": surface.as_str(),
+                        "idempotencyKey": idempotency_key,
+                        "message": err.message,
+                    }),
+                );
+            }
+        }
+
+        OperatorToolInvocationOutcome {
+            audit_id,
+            result: dispatch_result,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_audit(
+        &self,
+        audit_id: &OperatorAuditId,
+        principal_id: Option<&OperatorPrincipalId>,
+        tool_name: &str,
+        _surface: OperatorCallSurface,
+        session_id: Option<&VibexSessionId>,
+        outcome: &OperatorAuditOutcome,
+        error_code: Option<&str>,
+        duration_ms: u64,
+        summary: serde_json::Value,
+    ) {
+        let record = OperatorAuditRecord {
+            audit_id: audit_id.clone(),
+            principal_id: principal_id.cloned(),
+            tool_name: tool_name.to_string(),
+            session_id: session_id.cloned(),
+            outcome: *outcome,
+            error_code: error_code.map(str::to_string),
+            duration_ms,
+            summary,
+            created_at_ms: unix_timestamp_ms(),
+        };
+        if let Err(err) = self.db.append_audit(&record) {
+            tracing::warn!(error = %err, tool_name, "failed to persist operator audit record");
+        }
+    }
+
+    async fn ensure_session_allowed(
+        &self,
+        principal: &OperatorPrincipal,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<AgentSession> {
+        let session = self.port.get_session(session_id.clone()).await?;
+        check_session_allowed(principal, &session)?;
+        Ok(session)
+    }
+
+    async fn ensure_workspace_id_allowed(
+        &self,
+        principal: &OperatorPrincipal,
+        workspace_id: &WorkspaceId,
+    ) -> VibexResult<()> {
+        if principal.workspace_allowlist.is_empty() {
+            return Ok(());
+        }
+        let ws = self.port.get_workspace(workspace_id.clone()).await?;
+        check_workspace_allowed(principal, &ws.root_path)
+    }
+
+    async fn ensure_graph_allowed(
+        &self,
+        principal: &OperatorPrincipal,
+        graph_id: &vibex_core::AutomationGraphId,
+    ) -> VibexResult<AutomationGraph> {
+        let graph = self.port.get_automation_graph(graph_id.clone()).await?;
+        check_graph_allowed(principal, &graph)?;
+        Ok(graph)
+    }
+
+    async fn ensure_scheduled_task_allowed(
+        &self,
+        principal: &OperatorPrincipal,
+        task_id: &vibex_core::ScheduledTaskId,
+    ) -> VibexResult<ScheduledTask> {
+        let task = self.port.get_scheduled_task(task_id.clone()).await?;
+        check_scheduled_task_allowed(principal, &task)?;
+        Ok(task)
+    }
+
+    async fn dispatch_tool(
+        &self,
+        ctx: &OperatorCallContext,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        use tool_names::*;
+        let p = &ctx.principal;
+
+        match tool_name {
+            LIST_SESSIONS => {
+                let req: OperatorListSessionsRequest = parse_args(args)?;
+                let sessions = self
+                    .port
+                    .list_sessions(req.include_archived, req.timeline_limit)
+                    .await?;
+                let filtered: Vec<AgentSession> = sessions
+                    .into_iter()
+                    .filter(|s| check_session_allowed(p, s).is_ok())
+                    .collect();
+                to_json(filtered)
+            }
+            GET_SESSION => {
+                let req: OperatorSessionRefRequest = parse_args(args)?;
+                let session = self.ensure_session_allowed(p, &req.session_id).await?;
+                to_json(session)
+            }
+            FETCH_TIMELINE => {
+                let req: OperatorFetchTimelineToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.fetch.session_id)
+                    .await?;
+                let page = self.port.fetch_timeline(req.fetch).await?;
+                to_json(page)
+            }
+            CREATE_SESSION => {
+                let req: OperatorCreateSessionToolRequest = parse_args(args)?;
+                check_workspace_allowed(p, &req.create.workspace_root)?;
+                check_agent_allowed(p, req.create.runtime.agent_id.as_str())?;
+                for mention in &req.mentions {
+                    self.ensure_mention_allowed(p, mention).await?;
+                }
+                let created = self
+                    .port
+                    .create_session(
+                        ctx,
+                        req.create,
+                        req.initial_prompt,
+                        req.mentions,
+                        req.wait_ms,
+                    )
+                    .await?;
+                to_json(created)
+            }
+            SEND_MESSAGE => {
+                let req: OperatorSendMessageToolRequest = parse_args(args)?;
+                let sid = req.target_session_id().cloned().ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "sessionId (or send.sessionId) is required",
+                    )
+                })?;
+                self.ensure_session_allowed(p, &sid).await?;
+                if let Some(ref rt) = req.desired_runtime {
+                    check_agent_allowed(p, rt.agent_id.as_str())?;
+                }
+                if let Some(ref inner) = req.send {
+                    check_agent_allowed(p, inner.desired_runtime.agent_id.as_str())?;
+                }
+                for mention in &req.mentions {
+                    self.ensure_mention_allowed(p, mention).await?;
+                }
+                let resp = self.port.send_message(ctx, req).await?;
+                to_json(resp)
+            }
+            CONTINUE_TURN => {
+                let req: OperatorContinueTurnToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.continue_turn.session_id)
+                    .await?;
+                let items = self.port.continue_turn(ctx, req.continue_turn).await?;
+                to_json(items)
+            }
+            INTERRUPT => {
+                let req: OperatorSessionRefRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.session_id).await?;
+                let session = self.port.interrupt_session(ctx, req.session_id).await?;
+                to_json(session)
+            }
+            FORK_SESSION => {
+                let req: OperatorForkSessionToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.fork.source_session_id)
+                    .await?;
+                let forked = self.port.fork_session(ctx, req.fork).await?;
+                to_json(forked)
+            }
+            RENAME_SESSION => {
+                let req: OperatorRenameSessionToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.rename.session_id)
+                    .await?;
+                let renamed = self.port.rename_session(ctx, req.rename).await?;
+                to_json(renamed)
+            }
+            ARCHIVE_SESSION => {
+                let req: OperatorSessionRefRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.session_id).await?;
+                let updated = self
+                    .port
+                    .set_session_archived(ctx, req.session_id, true)
+                    .await?;
+                to_json(updated)
+            }
+            UNARCHIVE_SESSION => {
+                let req: OperatorSessionRefRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.session_id).await?;
+                let updated = self
+                    .port
+                    .set_session_archived(ctx, req.session_id, false)
+                    .await?;
+                to_json(updated)
+            }
+            DELETE_SESSION => {
+                let req: OperatorSessionRefRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.session_id).await?;
+                self.port
+                    .delete_session(ctx, req.session_id.clone())
+                    .await?;
+                to_json(serde_json::json!({ "deleted": true, "sessionId": req.session_id }))
+            }
+            LIST_RUNTIME_OPTIONS => {
+                let req: OperatorListRuntimeOptionsRequest = parse_args(args)?;
+                if let Some(ref sid) = req.session_id {
+                    self.ensure_session_allowed(p, sid).await?;
+                }
+                let mut resp = self.port.list_runtime_options(req.session_id).await?;
+                if !p.agent_allowlist.is_empty() {
+                    resp.catalog
+                        .agents
+                        .retain(|a| p.allows_agent(a.agent_id.as_str()));
+                    resp.catalog
+                        .auth_sources
+                        .retain(|s| p.allows_agent(s.agent_id.as_str()));
+                    resp.catalog
+                        .options
+                        .retain(|o| p.allows_agent(o.selection.agent_id.as_str()));
+                }
+                to_json(resp)
+            }
+            SET_RUNTIME => {
+                let req: OperatorSetRuntimeToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.session_id).await?;
+                check_agent_allowed(p, req.desired.agent_id.as_str())?;
+                let rt_req = req.into_runtime_request(ctx.effective_idempotency_key());
+                let state = self.port.set_desired_runtime(ctx, rt_req).await?;
+                to_json(state)
+            }
+            POLL_EVENTS => {
+                let req: OperatorPollEventsRequest = parse_args(args)?;
+                let page = self.db.poll_events(p, &req)?;
+                to_json(page)
+            }
+            GET_USAGE => {
+                let req: OperatorGetUsageRequest = parse_args(args)?;
+                if let Some(ref sid) = req.session_id {
+                    self.ensure_session_allowed(p, sid).await?;
+                }
+                let raw_stat_req = match req.statistics {
+                    Some(stat_req) => Some(stat_req),
+                    None if req.session_id.is_none() => {
+                        Some(vibex_core::AgentUsageStatisticsRequest::default())
+                    }
+                    None => None,
+                };
+                let statistics = match raw_stat_req {
+                    Some(mut stat_req) => {
+                        for agent_id in &stat_req.agent_ids {
+                            check_agent_allowed(p, agent_id.as_str())?;
+                        }
+                        for sid in &stat_req.session_ids {
+                            self.ensure_session_allowed(p, sid).await?;
+                        }
+                        if !p.agent_allowlist.is_empty() && stat_req.agent_ids.is_empty() {
+                            for allowed_agent in &p.agent_allowlist {
+                                if let Ok(aid) = vibex_core::AgentId::parse(allowed_agent.clone()) {
+                                    stat_req.agent_ids.push(aid);
+                                }
+                            }
+                        }
+                        if !p.workspace_allowlist.is_empty() && stat_req.session_ids.is_empty() {
+                            let sessions = self.port.list_sessions(true, None).await?;
+                            let allowed_sids: Vec<VibexSessionId> = sessions
+                                .into_iter()
+                                .filter(|s| check_session_allowed(p, s).is_ok())
+                                .map(|s| s.id)
+                                .collect();
+                            if allowed_sids.is_empty() {
+                                None
+                            } else {
+                                stat_req.session_ids = allowed_sids;
+                                Some(self.port.usage_statistics(stat_req).await?)
+                            }
+                        } else {
+                            Some(self.port.usage_statistics(stat_req).await?)
+                        }
+                    }
+                    None => None,
+                };
+                let session_token_usage = match req.session_id {
+                    Some(sid) => self.port.session_token_usage(sid).await?,
+                    None => None,
+                };
+                to_json(OperatorUsageResponse {
+                    statistics,
+                    session_token_usage,
+                })
+            }
+            DELEGATE_SESSION => {
+                let req: OperatorDelegateToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.delegate.parent_session_id)
+                    .await?;
+                if let Some(ref existing_sid) = req.delegate.existing_session_id {
+                    self.ensure_session_allowed(p, existing_sid).await?;
+                }
+                for ctx_ref in &req.delegate.context_refs {
+                    self.ensure_session_allowed(p, &ctx_ref.session_id).await?;
+                }
+                for mention in &req.delegate.mentions {
+                    self.ensure_mention_allowed(p, mention).await?;
+                }
+                let result = self.port.delegate_session(ctx, req.delegate).await?;
+                to_json(result)
+            }
+            GET_TEAM_SNAPSHOT => {
+                let req: OperatorTeamSnapshotToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.snapshot.session_id)
+                    .await?;
+                let snapshot = self.port.team_snapshot(ctx, req.snapshot).await?;
+                to_json(snapshot)
+            }
+            GET_SESSION_TREE => {
+                let req: OperatorSessionTreeToolRequest = parse_args(args)?;
+                if let Some(ref parent) = req.tree.parent_session_id {
+                    self.ensure_session_allowed(p, parent).await?;
+                }
+                let mut page = self.port.session_tree(ctx, req.tree).await?;
+                if !p.workspace_allowlist.is_empty() || !p.agent_allowlist.is_empty() {
+                    page.registry
+                        .retain(|s| check_session_allowed(p, s).is_ok());
+                    let allowed_ids: std::collections::HashSet<&str> =
+                        page.registry.iter().map(|s| s.id.as_str()).collect();
+                    page.nodes
+                        .retain(|n| allowed_ids.contains(n.session_ref.id.as_str()));
+                    page.ancestors
+                        .retain(|n| allowed_ids.contains(n.session_ref.id.as_str()));
+                }
+                to_json(page)
+            }
+            CONTROL_TEAM_TASK => {
+                let req: OperatorControlTeamTaskToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.control.session_id)
+                    .await?;
+                let view = self.port.control_team_task(ctx, req.control).await?;
+                to_json(view)
+            }
+            CONTROL_GOAL => {
+                let req: OperatorControlGoalToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.goal.session_id).await?;
+                let res = self.port.control_goal(ctx, req.goal).await?;
+                to_json(res)
+            }
+            ACKNOWLEDGE_TEAM_EVENTS => {
+                let req: OperatorAckTeamEventsToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.ack.session_id).await?;
+                let count = self.port.acknowledge_team_events(ctx, req.ack).await?;
+                to_json(serde_json::json!({ "acknowledged": count }))
+            }
+            LIST_PENDING_APPROVALS => {
+                let req: OperatorListPendingApprovalsRequest = parse_args(args)?;
+                if let Some(ref sid) = req.session_id {
+                    self.ensure_session_allowed(p, sid).await?;
+                }
+                let raw = self.port.list_pending_approvals(req.session_id).await?;
+                let filtered = self.filter_pending_approvals(p, raw).await?;
+                to_json(filtered)
+            }
+            RESOLVE_PERMISSION => {
+                let req: OperatorResolvePermissionToolRequest = parse_args(args)?;
+                let resolve_req = req.into_resolve_request(unix_timestamp_ms(), p)?;
+                let session = self
+                    .ensure_session_allowed(p, &resolve_req.session_id)
+                    .await?;
+                let perm = self
+                    .port
+                    .get_permission_request(resolve_req.request_id.clone())
+                    .await?
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            "permission_request_not_found",
+                            "permission request was not found",
+                        )
+                    })?;
+                if perm.session_id != resolve_req.session_id {
+                    return Err(VibexError::validation(
+                        "permission_session_mismatch",
+                        "permission request does not belong to the specified sessionId",
+                    ));
+                }
+                evaluate_permission_policy(
+                    p.approval_policy.as_ref(),
+                    &perm,
+                    resolve_req.resolution.response,
+                    &session.workspace_root,
+                    session.agent_id.as_str(),
+                )?;
+                let updated = self.port.resolve_permission(ctx, resolve_req).await?;
+                to_json(updated)
+            }
+            RESOLVE_ELICITATION => {
+                let req: OperatorResolveElicitationToolRequest = parse_args(args)?;
+                let resolve_req = req.into_resolve_request(unix_timestamp_ms())?;
+                self.ensure_session_allowed(p, &resolve_req.session_id)
+                    .await?;
+                let elicitation = self
+                    .port
+                    .get_elicitation_request(resolve_req.request_id.clone())
+                    .await?
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            "elicitation_request_not_found",
+                            "elicitation request was not found",
+                        )
+                    })?;
+                if elicitation.session_id != resolve_req.session_id {
+                    return Err(VibexError::validation(
+                        "elicitation_session_mismatch",
+                        "elicitation request does not belong to the specified sessionId",
+                    ));
+                }
+                evaluate_elicitation_policy(
+                    p.approval_policy.as_ref(),
+                    resolve_req.resolution.action,
+                )?;
+                let updated = self.port.resolve_elicitation(ctx, resolve_req).await?;
+                to_json(updated)
+            }
+            LIST_WORKSPACES => {
+                let _: OperatorEmptyRequest = parse_args(args)?;
+                let workspaces = self.port.list_workspaces().await?;
+                let filtered: Vec<_> = workspaces
+                    .into_iter()
+                    .filter(|w| p.allows_workspace(&w.root_path))
+                    .collect();
+                to_json(filtered)
+            }
+            LIST_FILES => {
+                let req: OperatorListFilesToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.tree.workspace_id)
+                    .await?;
+                to_json(self.port.list_files(req.tree).await?)
+            }
+            READ_FILE => {
+                let req: OperatorReadFileToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.read.workspace_id)
+                    .await?;
+                to_json(self.port.read_file(req.read).await?)
+            }
+            SEARCH_FILES => {
+                let req: OperatorSearchFilesToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.search.workspace_id)
+                    .await?;
+                to_json(self.port.search_files(req.search).await?)
+            }
+            WRITE_FILE => {
+                let req: OperatorWriteFileToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.write.workspace_id)
+                    .await?;
+                to_json(self.port.write_file(ctx, req.write).await?)
+            }
+            GIT_STATUS => {
+                let req: OperatorWorkspaceRefRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                to_json(self.port.git_status(req.workspace_id).await?)
+            }
+            GIT_DIFF => {
+                let req: OperatorGitDiffToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.diff.workspace_id)
+                    .await?;
+                to_json(self.port.git_diff(req.diff).await?)
+            }
+            GIT_LOG => {
+                let req: OperatorGitLogToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.history.workspace_id)
+                    .await?;
+                to_json(self.port.git_log(req.history).await?)
+            }
+            LIST_AUTOMATIONS => {
+                let req: OperatorListAutomationsToolRequest = parse_args(args)?;
+                if let Some(ref ws_id) = req.list.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                let graphs = self.port.list_automations(req.list).await?;
+                let filtered: Vec<_> = graphs
+                    .into_iter()
+                    .filter(|g| check_graph_allowed(p, g).is_ok())
+                    .collect();
+                to_json(filtered)
+            }
+            CREATE_AUTOMATION => {
+                let req: OperatorCreateAutomationToolRequest = parse_args(args)?;
+                check_workspace_allowed(p, &req.create.workspace_root)?;
+                if let Some(kind) = req.create.provider_kind {
+                    check_agent_allowed(p, agent_id_for_provider_kind(kind).as_str())?;
+                }
+                to_json(self.port.create_automation(ctx, req.create).await?)
+            }
+            UPDATE_AUTOMATION => {
+                let req: OperatorUpdateAutomationToolRequest = parse_args(args)?;
+                self.ensure_graph_allowed(p, &req.update.id).await?;
+                if let Some(ref next_ws) = req.update.workspace_root {
+                    check_workspace_allowed(p, next_ws)?;
+                }
+                if let Some(kind) = req.update.provider_kind {
+                    check_agent_allowed(p, agent_id_for_provider_kind(kind).as_str())?;
+                }
+                to_json(self.port.update_automation(ctx, req.update).await?)
+            }
+            PAUSE_AUTOMATION => {
+                let req: OperatorAutomationRefRequest = parse_args(args)?;
+                self.ensure_graph_allowed(p, &req.graph_id).await?;
+                to_json(
+                    self.port
+                        .set_automation_status(ctx, req.graph_id, AutomationGraphStatus::Paused)
+                        .await?,
+                )
+            }
+            RESUME_AUTOMATION => {
+                let req: OperatorAutomationRefRequest = parse_args(args)?;
+                self.ensure_graph_allowed(p, &req.graph_id).await?;
+                to_json(
+                    self.port
+                        .set_automation_status(ctx, req.graph_id, AutomationGraphStatus::Active)
+                        .await?,
+                )
+            }
+            ARCHIVE_AUTOMATION => {
+                let req: OperatorAutomationRefRequest = parse_args(args)?;
+                self.ensure_graph_allowed(p, &req.graph_id).await?;
+                to_json(self.port.archive_automation(ctx, req.graph_id).await?)
+            }
+            RUN_AUTOMATION => {
+                let req: OperatorRunAutomationToolRequest = parse_args(args)?;
+                self.ensure_graph_allowed(p, &req.start.graph_id).await?;
+                to_json(self.port.run_automation(ctx, req.start).await?)
+            }
+            LIST_AUTOMATION_RUNS => {
+                let req: OperatorListAutomationRunsToolRequest = parse_args(args)?;
+                if let Some(ref gid) = req.list.graph_id {
+                    self.ensure_graph_allowed(p, gid).await?;
+                }
+                let runs = self.port.list_automation_runs(req.list).await?;
+                if p.workspace_allowlist.is_empty() && p.agent_allowlist.is_empty() {
+                    return to_json(runs);
+                }
+                let mut cache: HashMap<vibex_core::AutomationGraphId, bool> = HashMap::new();
+                let mut filtered = Vec::new();
+                for run in runs {
+                    let ok = if let Some(&cached) = cache.get(&run.graph_id) {
+                        cached
+                    } else {
+                        let allowed = self.ensure_graph_allowed(p, &run.graph_id).await.is_ok();
+                        cache.insert(run.graph_id.clone(), allowed);
+                        allowed
+                    };
+                    if ok {
+                        filtered.push(run);
+                    }
+                }
+                to_json(filtered)
+            }
+            CANCEL_AUTOMATION_RUN => {
+                let req: OperatorCancelAutomationRunToolRequest = parse_args(args)?;
+                let run = self
+                    .port
+                    .get_automation_run(req.cancel.run_id.clone())
+                    .await?;
+                self.ensure_graph_allowed(p, &run.graph_id).await?;
+                to_json(self.port.cancel_automation_run(ctx, req.cancel).await?)
+            }
+            LIST_SCHEDULED_TASKS => {
+                let req: OperatorListScheduledTasksToolRequest = parse_args(args)?;
+                if let Some(ref ws_id) = req.list.workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                let tasks = self.port.list_scheduled_tasks(req.list).await?;
+                let filtered: Vec<_> = tasks
+                    .into_iter()
+                    .filter(|t| check_scheduled_task_allowed(p, t).is_ok())
+                    .collect();
+                to_json(filtered)
+            }
+            CREATE_SCHEDULED_TASK => {
+                let req: OperatorCreateScheduledTaskToolRequest = parse_args(args)?;
+                check_workspace_allowed(p, &req.create.workspace_root)?;
+                check_agent_allowed(
+                    p,
+                    agent_id_for_provider_kind(req.create.provider_kind).as_str(),
+                )?;
+                to_json(self.port.create_scheduled_task(ctx, req.create).await?)
+            }
+            UPDATE_SCHEDULED_TASK => {
+                let req: OperatorUpdateScheduledTaskToolRequest = parse_args(args)?;
+                self.ensure_scheduled_task_allowed(p, &req.update.id)
+                    .await?;
+                if let Some(ref ws) = req.update.workspace_root {
+                    check_workspace_allowed(p, ws)?;
+                }
+                if let Some(kind) = req.update.provider_kind {
+                    check_agent_allowed(p, agent_id_for_provider_kind(kind).as_str())?;
+                }
+                to_json(self.port.update_scheduled_task(ctx, req.update).await?)
+            }
+            SET_SCHEDULED_TASK_STATUS => {
+                let req: OperatorSetScheduledTaskStatusToolRequest = parse_args(args)?;
+                if !matches!(
+                    req.status,
+                    ScheduledTaskStatus::Active | ScheduledTaskStatus::Paused
+                ) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "scheduled task status must be `active` or `paused`",
+                    ));
+                }
+                self.ensure_scheduled_task_allowed(p, &req.task_id).await?;
+                to_json(
+                    self.port
+                        .set_scheduled_task_status(ctx, req.task_id, req.status)
+                        .await?,
+                )
+            }
+            DELETE_SCHEDULED_TASK => {
+                let req: OperatorScheduledTaskRefRequest = parse_args(args)?;
+                self.ensure_scheduled_task_allowed(p, &req.task_id).await?;
+                self.port
+                    .delete_scheduled_task(ctx, req.task_id.clone())
+                    .await?;
+                to_json(serde_json::json!({ "deleted": true, "taskId": req.task_id }))
+            }
+            LIST_SCHEDULED_TASK_RUNS => {
+                let req: OperatorListScheduledTaskRunsToolRequest = parse_args(args)?;
+                if let Some(ref tid) = req.list.task_id {
+                    self.ensure_scheduled_task_allowed(p, tid).await?;
+                }
+                if let Some(ref sid) = req.list.session_id {
+                    self.ensure_session_allowed(p, sid).await?;
+                }
+                let runs = self.port.list_scheduled_task_runs(req.list).await?;
+                if p.workspace_allowlist.is_empty() && p.agent_allowlist.is_empty() {
+                    return to_json(runs);
+                }
+                let mut cache: HashMap<vibex_core::ScheduledTaskId, bool> = HashMap::new();
+                let mut filtered = Vec::new();
+                for run in runs {
+                    let ok = if let Some(&cached) = cache.get(&run.task_id) {
+                        cached
+                    } else {
+                        let allowed = self
+                            .ensure_scheduled_task_allowed(p, &run.task_id)
+                            .await
+                            .is_ok();
+                        cache.insert(run.task_id.clone(), allowed);
+                        allowed
+                    };
+                    if ok {
+                        filtered.push(run);
+                    }
+                }
+                to_json(filtered)
+            }
+            other => Err(VibexError::validation(
+                "operator_tool_unknown",
+                format!("unknown operator tool `{other}`"),
+            )),
+        }
+    }
+
+    async fn ensure_mention_allowed(
+        &self,
+        principal: &OperatorPrincipal,
+        mention: &vibex_core::VibexUseMention,
+    ) -> VibexResult<()> {
+        if principal.workspace_allowlist.is_empty() && principal.agent_allowlist.is_empty() {
+            return Ok(());
+        }
+        if mention.reference.kind == vibex_core::VibexUseResourceKind::Session
+            && let Ok(sid) = VibexSessionId::parse(mention.reference.id.clone())
+        {
+            self.ensure_session_allowed(principal, &sid).await?;
+        }
+        Ok(())
+    }
+
+    async fn filter_pending_approvals(
+        &self,
+        principal: &OperatorPrincipal,
+        raw: OperatorPendingApprovalsResponse,
+    ) -> VibexResult<OperatorPendingApprovalsResponse> {
+        if principal.workspace_allowlist.is_empty() && principal.agent_allowlist.is_empty() {
+            return Ok(raw);
+        }
+        let mut session_cache: HashMap<VibexSessionId, bool> = HashMap::new();
+        let mut permissions = Vec::new();
+        for perm in raw.permissions {
+            let ok = if let Some(&cached) = session_cache.get(&perm.session_id) {
+                cached
+            } else {
+                let allowed = self
+                    .ensure_session_allowed(principal, &perm.session_id)
+                    .await
+                    .is_ok();
+                session_cache.insert(perm.session_id.clone(), allowed);
+                allowed
+            };
+            if ok {
+                permissions.push(perm);
+            }
+        }
+        let mut elicitations = Vec::new();
+        for el in raw.elicitations {
+            let ok = if let Some(&cached) = session_cache.get(&el.session_id) {
+                cached
+            } else {
+                let allowed = self
+                    .ensure_session_allowed(principal, &el.session_id)
+                    .await
+                    .is_ok();
+                session_cache.insert(el.session_id.clone(), allowed);
+                allowed
+            };
+            if ok {
+                elicitations.push(el);
+            }
+        }
+        Ok(OperatorPendingApprovalsResponse {
+            permissions,
+            elicitations,
+        })
+    }
+}
+
+fn check_workspace_allowed(principal: &OperatorPrincipal, workspace_root: &str) -> VibexResult<()> {
+    if !principal.allows_workspace(workspace_root) {
+        return Err(VibexError::permission(
+            "operator_workspace_denied",
+            format!("workspace `{workspace_root}` is outside this operator's workspaceAllowlist"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_agent_allowed(principal: &OperatorPrincipal, agent_id: &str) -> VibexResult<()> {
+    if !principal.allows_agent(agent_id) {
+        return Err(VibexError::permission(
+            "operator_agent_denied",
+            format!("agent `{agent_id}` is outside this operator's agentAllowlist"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_session_allowed(principal: &OperatorPrincipal, session: &AgentSession) -> VibexResult<()> {
+    check_workspace_allowed(principal, &session.workspace_root)?;
+    check_agent_allowed(principal, session.agent_id.as_str())
+}
+
+fn check_graph_allowed(principal: &OperatorPrincipal, graph: &AutomationGraph) -> VibexResult<()> {
+    check_workspace_allowed(principal, &graph.workspace_root)?;
+    if let Some(kind) = graph.provider_kind {
+        check_agent_allowed(principal, agent_id_for_provider_kind(kind).as_str())?;
+    }
+    Ok(())
+}
+
+fn check_scheduled_task_allowed(
+    principal: &OperatorPrincipal,
+    task: &ScheduledTask,
+) -> VibexResult<()> {
+    check_workspace_allowed(principal, &task.workspace_root)?;
+    check_agent_allowed(
+        principal,
+        agent_id_for_provider_kind(task.provider_kind).as_str(),
+    )
+}
+
+fn parse_args<T: DeserializeOwned>(args: serde_json::Value) -> VibexResult<T> {
+    serde_json::from_value(args).map_err(|err| {
+        VibexError::validation(
+            "operator_invalid_arguments",
+            format!("invalid tool arguments: {err}"),
+        )
+    })
+}
+
+fn to_json<T: Serialize>(value: T) -> VibexResult<serde_json::Value> {
+    serde_json::to_value(value).map_err(|err| {
+        VibexError::storage(
+            "operator_response_serialize_failed",
+            format!("failed to serialize tool response: {err}"),
+        )
+    })
+}
+
+fn err_outcome(err: &VibexError) -> OperatorAuditOutcome {
+    match err.category {
+        ErrorCategory::Permission => OperatorAuditOutcome::Denied,
+        _ => OperatorAuditOutcome::Error,
+    }
+}
+
+fn extract_idempotency_key(args: &serde_json::Value) -> Option<String> {
+    args.get("idempotencyKey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            args.get("send")
+                .and_then(|s| s.get("idempotencyKey"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
+fn extract_session_id_hint(args: &serde_json::Value) -> Option<VibexSessionId> {
+    let candidates = [
+        args.get("sessionId").and_then(|v| v.as_str()),
+        args.get("fetch")
+            .and_then(|o| o.get("sessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("send")
+            .and_then(|o| o.get("sessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("continueTurn")
+            .and_then(|o| o.get("sessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("fork")
+            .and_then(|o| o.get("sourceSessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("rename")
+            .and_then(|o| o.get("sessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("delegate")
+            .and_then(|o| o.get("parentSessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("snapshot")
+            .and_then(|o| o.get("sessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("control")
+            .and_then(|o| o.get("sessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("goal")
+            .and_then(|o| o.get("sessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("ack")
+            .and_then(|o| o.get("sessionId"))
+            .and_then(|v| v.as_str()),
+        args.get("resolve")
+            .and_then(|o| o.get("sessionId"))
+            .and_then(|v| v.as_str()),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Ok(parsed) = VibexSessionId::parse(candidate.to_string()) {
+            return Some(parsed);
+        }
+    }
+    None
+}

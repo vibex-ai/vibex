@@ -21,14 +21,14 @@ fn visible_session(conn: &Connection, id: &VibexSessionId) -> VibexResult<AgentS
 }
 
 fn human_identity(identity: &str) -> VibexResult<()> {
-    if !identity.starts_with("human:")
+    if !(identity.starts_with("human:") || identity.starts_with("operator:"))
         || identity.len() > 256
         || identity.chars().any(char::is_control)
     {
         return Err(VibexError::new(
             ErrorCategory::Permission,
             "team_human_identity_required",
-            "a trusted human identity is required",
+            "a trusted human or operator identity is required",
         ));
     }
     Ok(())
@@ -415,7 +415,14 @@ impl VibexUseService {
     ) -> VibexResult<Vec<TimelineItem>> {
         human_identity(&granted_by)?;
         visible_session(&self.open()?, &request.message.session_id)?;
-        request.message.provenance = MessageProvenance::HumanInput;
+        if !(granted_by.starts_with("operator:")
+            && matches!(
+                request.message.provenance,
+                MessageProvenance::OperatorInput { .. }
+            ))
+        {
+            request.message.provenance = MessageProvenance::HumanInput;
+        }
         // The runtime constructs routing instructions from the typed selection.
         // Text, history and arbitrary client-supplied prompt context do not
         // become an authorization credential.
@@ -427,6 +434,30 @@ impl VibexUseService {
             &granted_by,
         )?;
         coordinator.wait_for_submission(&submission_id).await
+    }
+
+    pub fn human_enqueue_message_with_mentions(
+        &self,
+        mut request: HumanAgentMessageRequest,
+        granted_by: String,
+    ) -> VibexResult<MessageSubmissionId> {
+        human_identity(&granted_by)?;
+        visible_session(&self.open()?, &request.message.session_id)?;
+        if !(granted_by.starts_with("operator:")
+            && matches!(
+                request.message.provenance,
+                MessageProvenance::OperatorInput { .. }
+            ))
+        {
+            request.message.provenance = MessageProvenance::HumanInput;
+        }
+        request.message.prompt_context = vibex_core::vibex_use_route_note(&request.mentions);
+        let coordinator = self.require_coordinator()?;
+        coordinator.submit_in_background_with_mentions(
+            request.message,
+            request.mentions,
+            &granted_by,
+        )
     }
 
     pub async fn human_replace_user_message(

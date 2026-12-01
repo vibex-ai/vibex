@@ -62,6 +62,16 @@ services:
 
       # Delegation sidecar (optional; must exist inside the image to start).
       VIBEX_DELEGATION_SIDECAR_COMMAND: ${VIBEX_DELEGATION_SIDECAR_COMMAND:-}
+
+      # Operator Access (disabled by default; explicit opt-in).
+      # Keep VIBEX_OPERATOR_HOST on loopback (127.0.0.1) behind Caddy/tailnet,
+      # or set VIBEX_OPERATOR_PUBLIC_MODE=true together with VIBEX_OPERATOR_ALLOWED_HOSTS.
+      VIBEX_OPERATOR_ENABLED: ${VIBEX_OPERATOR_ENABLED:-false}
+      VIBEX_OPERATOR_HOST: ${VIBEX_OPERATOR_HOST:-127.0.0.1}
+      VIBEX_OPERATOR_PORT: ${VIBEX_OPERATOR_PORT:-8766}
+      VIBEX_OPERATOR_PUBLIC_MODE: ${VIBEX_OPERATOR_PUBLIC_MODE:-false}
+      VIBEX_OPERATOR_ALLOWED_HOSTS: ${VIBEX_OPERATOR_ALLOWED_HOSTS:-}
+      VIBEX_OPERATOR_ALLOWED_ORIGINS: ${VIBEX_OPERATOR_ALLOWED_ORIGINS:-}
     volumes:
       - vibex-server-data:/data
     # Health probe. Follows VIBEX_TLS_MODE through VIBEX_HEALTHCHECK_URL:

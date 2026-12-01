@@ -20,6 +20,7 @@ use vibex_desktop_runtime::{
 use vibex_remote::{RemoteIdentity, RemoteIdentityStore, RemoteTrustService};
 
 mod im_cli;
+mod operator_cli;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVER_STATE_FILE: &str = "server-state.json";
@@ -233,6 +234,35 @@ fn main() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "operator")
+    {
+        if arguments[1..]
+            .iter()
+            .any(|arg| arg == "--help" || arg == "-h")
+        {
+            operator_cli::print_help();
+            return Ok(());
+        }
+        let command = match operator_cli::OperatorCommand::parse(&arguments[1..]) {
+            Ok(command) => command,
+            Err(message) => {
+                eprintln!("error: {message}");
+                eprintln!("run vibex-server --help for the operator command list");
+                std::process::exit(2);
+            }
+        };
+        let config = headless_config()?;
+        config_check(&config)?;
+        return run_async(async move {
+            if let Err(message) = operator_cli::run(&config, command).await {
+                eprintln!("error: {message}");
+                std::process::exit(2);
+            }
+            Ok(())
+        });
+    }
     let command = Command::parse(arguments)?;
     match command {
         Command::Help => print_help(),
@@ -388,6 +418,11 @@ async fn serve(print_pairing: bool) -> Result<(), Box<dyn Error>> {
         identity.public_key_base64()
     );
     print_bound_endpoint(&config, status.bound_addr);
+    if let Ok(op_status) = runtime.operator().status()
+        && let Some(op_endpoint) = op_status.endpoint
+    {
+        println!("operator_endpoint={op_endpoint}");
+    }
     if print_pairing {
         match create_pairing_code(&config, RemoteDevicePermissionLevel::FullControl, None) {
             Ok(response) => {
@@ -1075,6 +1110,14 @@ fn print_config_summary(config: &DesktopRuntimeConfig) {
         config.remote_gateway.deployment_mode.wire_name()
     );
     println!("tls={}", config.remote_gateway.tls_policy.wire_name());
+    let mut operator_cfg = vibex_core::OperatorConfig::default();
+    if vibex_desktop_runtime::apply_operator_env_overrides(&mut operator_cfg).is_ok() {
+        println!("operator_enabled={}", operator_cfg.enabled);
+        println!(
+            "operator_bind={}:{}",
+            operator_cfg.listen_host, operator_cfg.listen_port
+        );
+    }
 }
 
 fn print_bound_endpoint(config: &DesktopRuntimeConfig, bound: Option<SocketAddr>) {
@@ -1139,6 +1182,7 @@ fn print_help() {
     println!("  stop                                 stop the runtime owned by this home");
     println!("  revoke DEVICE_ID [--reason TEXT]     revoke a paired device");
     im_cli::print_help();
+    operator_cli::print_help();
     println!("  config-check                          validate VIBEX_* deployment settings");
     println!("  tui [--local]                        run the terminal client; attaches to a");
     println!(
@@ -1146,7 +1190,9 @@ fn print_help() {
     );
     println!("Environment: VIBEX_HOME, VIBEX_DB_PATH, VIBEX_BIND_ADDR, VIBEX_DEPLOYMENT_MODE,");
     println!("  VIBEX_PUBLIC_HOST, VIBEX_ALLOWED_HOSTS, VIBEX_ALLOWED_ORIGINS, VIBEX_TLS_MODE,");
-    println!("  VIBEX_TLS_CERT_FILE, VIBEX_TLS_KEY_FILE and VIBEX_*_LIMIT settings.");
+    println!(
+        "  VIBEX_TLS_CERT_FILE, VIBEX_TLS_KEY_FILE, VIBEX_OPERATOR_*, and VIBEX_*_LIMIT settings."
+    );
     println!("VIBEX_TLS_MODE=pinned_certificate serves a self-signed certificate derived from the");
     println!("  runtime identity, so no CA is needed on the client; VIBEX_PUBLIC_HOST should then");
     println!("  name the address clients reach, for example 192.168.1.10:8765.");

@@ -1,0 +1,764 @@
+//! Vibex Operator Access — headless MCP, HTTP, policy, audit, and webhook runtime.
+
+pub mod http;
+pub mod mcp;
+pub mod policy;
+pub mod port;
+pub mod rate_limit;
+pub mod service;
+pub mod webhook;
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use vibex_core::{VibexError, VibexResult, unix_timestamp_ms};
+
+pub use http::{OperatorHttpServerHandle, build_operator_router, start_operator_http_server};
+pub use mcp::{
+    JsonRpcErrorObject, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION, McpSessionRegistry,
+    format_mcp_event_notification, handle_mcp_message, run_mcp_stdio_http_bridge,
+    run_mcp_stdio_in_process,
+};
+pub use policy::{evaluate_elicitation_policy, evaluate_permission_policy};
+pub use port::{OperatorCallContext, OperatorPort};
+pub use rate_limit::OperatorRateLimiter;
+pub use service::{OperatorCallSurface, OperatorService, OperatorToolInvocationOutcome};
+pub use webhook::{
+    WEBHOOK_DISABLE_AFTER_FAILURES, compute_webhook_signature, spawn_operator_webhook_worker,
+};
+
+pub const OPERATOR_ENDPOINT_FILENAME: &str = "operator-endpoint.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorEndpointRecord {
+    pub endpoint: String,
+    pub pid: u32,
+    pub started_at_ms: i64,
+}
+
+pub fn operator_endpoint_file_path(vibex_home: &Path) -> PathBuf {
+    vibex_home.join(OPERATOR_ENDPOINT_FILENAME)
+}
+
+pub fn write_operator_endpoint_file(vibex_home: &Path, endpoint: &str) -> VibexResult<PathBuf> {
+    std::fs::create_dir_all(vibex_home).map_err(|err| {
+        VibexError::storage(
+            "operator_endpoint_dir_failed",
+            format!("failed to create vibex home directory: {err}"),
+        )
+    })?;
+    let path = operator_endpoint_file_path(vibex_home);
+    let record = OperatorEndpointRecord {
+        endpoint: endpoint.to_string(),
+        pid: std::process::id(),
+        started_at_ms: unix_timestamp_ms(),
+    };
+    let bytes = serde_json::to_vec_pretty(&record).map_err(|err| {
+        VibexError::storage(
+            "operator_endpoint_encode_failed",
+            format!("failed to encode operator endpoint file: {err}"),
+        )
+    })?;
+    std::fs::write(&path, bytes).map_err(|err| {
+        VibexError::storage(
+            "operator_endpoint_write_failed",
+            format!("failed to write operator endpoint file: {err}"),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+pub fn read_operator_endpoint_file(vibex_home: &Path) -> Option<OperatorEndpointRecord> {
+    let path = operator_endpoint_file_path(vibex_home);
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn remove_operator_endpoint_file(vibex_home: &Path) {
+    let path = operator_endpoint_file_path(vibex_home);
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use futures_util::StreamExt;
+    use vibex_core::*;
+    use vibex_db::OperatorDb;
+
+    use super::*;
+
+    struct FakeOperatorPort {
+        sessions: Vec<AgentSession>,
+        permission: PermissionRequest,
+    }
+
+    impl FakeOperatorPort {
+        fn sample() -> Self {
+            let ws_allowed = WorkspaceId::new();
+            let ws_blocked = WorkspaceId::new();
+            let proj = ProjectId::new();
+            let allowed_session = AgentSession {
+                id: VibexSessionId::new(),
+                title: "Allowed Session".to_string(),
+                project_id: proj.clone(),
+                workspace_id: ws_allowed.clone(),
+                workspace_root: "/srv/allowed/project".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("codex").unwrap(),
+                state: AgentSessionState::NeedsInput,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                last_message_at_ms: 100,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: SessionToolSettings::default(),
+                transport: SessionTransport::default(),
+                terminal: None,
+            };
+            let blocked_session = AgentSession {
+                id: VibexSessionId::new(),
+                title: "Blocked Session".to_string(),
+                project_id: proj.clone(),
+                workspace_id: ws_blocked,
+                workspace_root: "/srv/secret/project".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("claude-code").unwrap(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                last_message_at_ms: 100,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: SessionToolSettings::default(),
+                transport: SessionTransport::default(),
+                terminal: None,
+            };
+            let permission = PermissionRequest {
+                id: RequestId::new(),
+                session_id: allowed_session.id.clone(),
+                project_id: Some(proj),
+                workspace_id: Some(ws_allowed),
+                provider_request_id: Some("prov-1".to_string()),
+                risk_category: PermissionRiskCategory::FileWrite,
+                title: "Write file".to_string(),
+                details: vec![],
+                allowed_responses: vec![
+                    PermissionResponseKind::Approve,
+                    PermissionResponseKind::Deny,
+                ],
+                response_options: vec![],
+                status: PermissionRequestStatus::Pending,
+                requested_at_ms: 100,
+                expires_at_ms: None,
+            };
+            Self {
+                sessions: vec![allowed_session, blocked_session],
+                permission,
+            }
+        }
+    }
+
+    fn unimplemented_err() -> VibexError {
+        VibexError::capability("not_stubbed", "not stubbed in fake")
+    }
+
+    #[async_trait]
+    impl OperatorPort for FakeOperatorPort {
+        async fn get_session(&self, session_id: VibexSessionId) -> VibexResult<AgentSession> {
+            self.sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .cloned()
+                .ok_or_else(|| VibexError::validation("session_not_found", "session not found"))
+        }
+        async fn get_workspace(&self, _id: WorkspaceId) -> VibexResult<WorkspaceRecord> {
+            Err(unimplemented_err())
+        }
+        async fn get_permission_request(
+            &self,
+            request_id: RequestId,
+        ) -> VibexResult<Option<PermissionRequest>> {
+            if self.permission.id == request_id {
+                Ok(Some(self.permission.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        async fn get_elicitation_request(
+            &self,
+            _request_id: RequestId,
+        ) -> VibexResult<Option<ElicitationRequest>> {
+            Ok(None)
+        }
+        async fn get_automation_graph(
+            &self,
+            _graph_id: AutomationGraphId,
+        ) -> VibexResult<AutomationGraph> {
+            Err(unimplemented_err())
+        }
+        async fn get_automation_run(&self, _run_id: AutomationRunId) -> VibexResult<AutomationRun> {
+            Err(unimplemented_err())
+        }
+        async fn get_scheduled_task(
+            &self,
+            _task_id: ScheduledTaskId,
+        ) -> VibexResult<ScheduledTask> {
+            Err(unimplemented_err())
+        }
+        async fn list_sessions(
+            &self,
+            _include_archived: bool,
+            _timeline_limit: Option<u32>,
+        ) -> VibexResult<Vec<AgentSession>> {
+            Ok(self.sessions.clone())
+        }
+        async fn fetch_timeline(&self, _req: FetchTimelineRequest) -> VibexResult<TimelinePage> {
+            Err(unimplemented_err())
+        }
+        async fn create_session(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: CreateAgentSessionRequest,
+            _initial_prompt: Option<String>,
+            _mentions: Vec<VibexUseMention>,
+            _wait_ms: Option<u64>,
+        ) -> VibexResult<OperatorCreateSessionResponse> {
+            Err(unimplemented_err())
+        }
+        async fn send_message(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: OperatorSendMessageToolRequest,
+        ) -> VibexResult<OperatorSendMessageResponse> {
+            Err(unimplemented_err())
+        }
+        async fn continue_turn(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: ContinueAgentTurnRequest,
+        ) -> VibexResult<Vec<TimelineItem>> {
+            Err(unimplemented_err())
+        }
+        async fn interrupt_session(
+            &self,
+            _ctx: &OperatorCallContext,
+            session_id: VibexSessionId,
+        ) -> VibexResult<AgentSession> {
+            self.get_session(session_id).await
+        }
+        async fn fork_session(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: ForkAgentSessionRequest,
+        ) -> VibexResult<AgentSession> {
+            Err(unimplemented_err())
+        }
+        async fn rename_session(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: RenameAgentSessionRequest,
+        ) -> VibexResult<AgentSession> {
+            let mut s = self.get_session(req.session_id).await?;
+            s.title = req.title;
+            Ok(s)
+        }
+        async fn set_session_archived(
+            &self,
+            _ctx: &OperatorCallContext,
+            session_id: VibexSessionId,
+            _archived: bool,
+        ) -> VibexResult<AgentSession> {
+            self.get_session(session_id).await
+        }
+        async fn delete_session(
+            &self,
+            _ctx: &OperatorCallContext,
+            _session_id: VibexSessionId,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+        async fn list_runtime_options(
+            &self,
+            _session_id: Option<VibexSessionId>,
+        ) -> VibexResult<OperatorRuntimeOptionsResponse> {
+            Err(unimplemented_err())
+        }
+        async fn set_desired_runtime(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: SetDesiredAgentSessionRuntimeRequest,
+        ) -> VibexResult<AgentSessionRuntimeSelectionState> {
+            Err(unimplemented_err())
+        }
+        async fn usage_statistics(
+            &self,
+            _req: AgentUsageStatisticsRequest,
+        ) -> VibexResult<AgentUsageStatistics> {
+            Err(unimplemented_err())
+        }
+        async fn session_token_usage(
+            &self,
+            _session_id: VibexSessionId,
+        ) -> VibexResult<Option<AgentTokenUsage>> {
+            Ok(None)
+        }
+        async fn delegate_session(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: HumanDelegationRequest,
+        ) -> VibexResult<HumanDelegationResult> {
+            Err(unimplemented_err())
+        }
+        async fn team_snapshot(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: TeamSnapshotRequest,
+        ) -> VibexResult<TeamSnapshot> {
+            Err(unimplemented_err())
+        }
+        async fn session_tree(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: SessionTreeRequest,
+        ) -> VibexResult<SessionTreePage> {
+            Err(unimplemented_err())
+        }
+        async fn control_team_task(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: TeamTaskControlRequest,
+        ) -> VibexResult<DelegationTaskView> {
+            Err(unimplemented_err())
+        }
+        async fn control_goal(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: AgentGoalControlRequest,
+        ) -> VibexResult<AgentGoalControlResult> {
+            Err(unimplemented_err())
+        }
+        async fn acknowledge_team_events(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: TeamAcknowledgeRequest,
+        ) -> VibexResult<usize> {
+            Ok(0)
+        }
+        async fn list_pending_approvals(
+            &self,
+            _session_id: Option<VibexSessionId>,
+        ) -> VibexResult<OperatorPendingApprovalsResponse> {
+            Ok(OperatorPendingApprovalsResponse {
+                permissions: vec![self.permission.clone()],
+                elicitations: vec![],
+            })
+        }
+        async fn resolve_permission(
+            &self,
+            ctx: &OperatorCallContext,
+            req: ResolvePermissionRequest,
+        ) -> VibexResult<AgentSession> {
+            assert_eq!(
+                req.resolution.responder,
+                Some(ApprovalResponder::Operator {
+                    principal_id: ctx.principal.principal_id.clone(),
+                    label: ctx.principal.display_name.clone(),
+                })
+            );
+            self.get_session(req.session_id).await
+        }
+        async fn resolve_elicitation(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: ResolveElicitationRequest,
+        ) -> VibexResult<AgentSession> {
+            self.get_session(req.session_id).await
+        }
+        async fn list_workspaces(&self) -> VibexResult<Vec<WorkspaceRecord>> {
+            Ok(vec![])
+        }
+        async fn list_files(&self, _req: FileTreeRequest) -> VibexResult<Vec<FileTreeEntry>> {
+            Ok(vec![])
+        }
+        async fn read_file(&self, _req: FileReadRequest) -> VibexResult<FileReadResponse> {
+            Err(unimplemented_err())
+        }
+        async fn search_files(
+            &self,
+            _req: FileSearchRequest,
+        ) -> VibexResult<Vec<FileSearchResult>> {
+            Ok(vec![])
+        }
+        async fn write_file(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: FileWriteRequest,
+        ) -> VibexResult<FileReadResponse> {
+            Err(unimplemented_err())
+        }
+        async fn git_status(&self, _ws: WorkspaceId) -> VibexResult<GitStatusSummary> {
+            Err(unimplemented_err())
+        }
+        async fn git_diff(&self, _req: GitDiffRequest) -> VibexResult<GitDiffResponse> {
+            Err(unimplemented_err())
+        }
+        async fn git_log(&self, _req: GitHistoryRequest) -> VibexResult<GitHistoryResponse> {
+            Err(unimplemented_err())
+        }
+        async fn list_automations(
+            &self,
+            _req: AutomationGraphListRequest,
+        ) -> VibexResult<Vec<AutomationGraph>> {
+            Ok(vec![])
+        }
+        async fn create_automation(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: AutomationGraphCreateRequest,
+        ) -> VibexResult<AutomationGraph> {
+            Err(unimplemented_err())
+        }
+        async fn update_automation(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: AutomationGraphUpdateRequest,
+        ) -> VibexResult<AutomationGraph> {
+            Err(unimplemented_err())
+        }
+        async fn set_automation_status(
+            &self,
+            _ctx: &OperatorCallContext,
+            _graph_id: AutomationGraphId,
+            _status: AutomationGraphStatus,
+        ) -> VibexResult<AutomationGraph> {
+            Err(unimplemented_err())
+        }
+        async fn archive_automation(
+            &self,
+            _ctx: &OperatorCallContext,
+            _graph_id: AutomationGraphId,
+        ) -> VibexResult<AutomationGraph> {
+            Err(unimplemented_err())
+        }
+        async fn run_automation(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: AutomationRunStartRequest,
+        ) -> VibexResult<AutomationRun> {
+            Err(unimplemented_err())
+        }
+        async fn list_automation_runs(
+            &self,
+            _req: AutomationRunListRequest,
+        ) -> VibexResult<Vec<AutomationRun>> {
+            Ok(vec![])
+        }
+        async fn cancel_automation_run(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: AutomationRunCancelRequest,
+        ) -> VibexResult<AutomationRun> {
+            Err(unimplemented_err())
+        }
+        async fn list_scheduled_tasks(
+            &self,
+            _req: ScheduledTaskListRequest,
+        ) -> VibexResult<Vec<ScheduledTask>> {
+            Ok(vec![])
+        }
+        async fn create_scheduled_task(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: ScheduledTaskCreateRequest,
+        ) -> VibexResult<ScheduledTask> {
+            Err(unimplemented_err())
+        }
+        async fn update_scheduled_task(
+            &self,
+            _ctx: &OperatorCallContext,
+            _req: ScheduledTaskUpdateRequest,
+        ) -> VibexResult<ScheduledTask> {
+            Err(unimplemented_err())
+        }
+        async fn set_scheduled_task_status(
+            &self,
+            _ctx: &OperatorCallContext,
+            _task_id: ScheduledTaskId,
+            _status: ScheduledTaskStatus,
+        ) -> VibexResult<ScheduledTask> {
+            Err(unimplemented_err())
+        }
+        async fn delete_scheduled_task(
+            &self,
+            _ctx: &OperatorCallContext,
+            _task_id: ScheduledTaskId,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+        async fn list_scheduled_task_runs(
+            &self,
+            _req: ScheduledTaskRunListRequest,
+        ) -> VibexResult<Vec<ScheduledTaskRun>> {
+            Ok(vec![])
+        }
+    }
+
+    fn temp_db(label: &str) -> (PathBuf, OperatorDb) {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex_op_test_{label}_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vibex.db");
+        let db = OperatorDb::open(&db_path).unwrap();
+        (dir, db)
+    }
+
+    #[tokio::test]
+    async fn http_mcp_allowlist_rate_limit_exemption_and_sse_revocation() {
+        let (dir, db) = temp_db("e2e");
+        let fake = FakeOperatorPort::sample();
+        let allowed_sid = fake.sessions[0].id.clone();
+        let blocked_sid = fake.sessions[1].id.clone();
+        let perm_id = fake.permission.id.clone();
+
+        let service = OperatorService::new(db, Arc::new(fake));
+
+        // Disabled by default -> start_operator_http_server returns None.
+        let default_cfg = service.db().load_config().unwrap();
+        assert!(!default_cfg.enabled);
+        assert!(
+            start_operator_http_server(Arc::clone(&service), &default_cfg)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let enabled_cfg = service
+            .update_config(&OperatorConfig {
+                enabled: true,
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: 0,
+                ..OperatorConfig::default()
+            })
+            .unwrap();
+        let server = start_operator_http_server(Arc::clone(&service), &enabled_cfg)
+            .await
+            .unwrap()
+            .expect("server starts when enabled");
+        let base = server.endpoint_base_url();
+
+        let issued = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Scoped Approver".to_string(),
+                preset: OperatorPreset::Approver,
+                extra_scopes: vec![OperatorScope::SessionsManage],
+                ttl_days: 7,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                approval_policy: None,
+                rate_limit_per_minute: Some(1),
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Query-string token must be rejected with 400.
+        let query_tok_resp = client
+            .post(format!(
+                "{base}/operator/v1/tools/vibex_list_sessions?token={}",
+                issued.secret
+            ))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(query_tok_resp.status().as_u16(), 400);
+
+        // 2. Browser Origin header must be rejected with 403 by default.
+        let origin_resp = client
+            .post(format!("{base}/operator/v1/tools/vibex_list_sessions"))
+            .bearer_auth(&issued.secret)
+            .header("Origin", "https://evil.example")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(origin_resp.status().as_u16(), 403);
+
+        // 3. List sessions filters out blocked workspace/agent AND consumes the 1/min rate budget.
+        let list_resp: OperatorHttpEnvelope = client
+            .post(format!("{base}/operator/v1/tools/vibex_list_sessions"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(list_resp.ok);
+        let arr = list_resp.result.unwrap().as_array().unwrap().clone();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], allowed_sid.as_str());
+
+        // 4. Second non-exempt request hits 429 rate limit.
+        let limited_resp = client
+            .post(format!("{base}/operator/v1/tools/vibex_get_session"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({ "sessionId": allowed_sid }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited_resp.status().as_u16(), 429);
+
+        // 5. Approval resolution IS exempt from rate limit and succeeds with Operator attribution!
+        let approve_resp: OperatorHttpEnvelope = client
+            .post(format!("{base}/operator/v1/tools/vibex_resolve_permission"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({
+                "sessionId": allowed_sid,
+                "requestId": perm_id,
+                "response": "approve"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(approve_resp.ok);
+
+        // Raise rate limit to test allowlist denial, idempotency conflict, MCP, and SSE revocation.
+        service
+            .update_principal(&OperatorUpdatePrincipalRequest {
+                principal_id: issued.principal.principal_id.clone(),
+                display_name: None,
+                scopes: None,
+                workspace_allowlist: None,
+                agent_allowlist: None,
+                approval_policy: None,
+                clear_approval_policy: false,
+                rate_limit_per_minute: Some(100),
+                clear_rate_limit: false,
+                webhook_url: None,
+                clear_webhook: false,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        // 6. Accessing blocked session returns 403.
+        let blocked_resp = client
+            .post(format!("{base}/operator/v1/tools/vibex_get_session"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({ "sessionId": blocked_sid }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_resp.status().as_u16(), 403);
+
+        // 7. Idempotency replays identical payload and rejects conflicting payload with 409.
+        let r1: OperatorHttpEnvelope = client
+            .post(format!("{base}/operator/v1/tools/vibex_rename_session"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({
+                "rename": { "sessionId": allowed_sid, "title": "Title A" },
+                "idempotencyKey": "idem-1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(r1.ok);
+
+        let conflict = client
+            .post(format!("{base}/operator/v1/tools/vibex_rename_session"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({
+                "rename": { "sessionId": allowed_sid, "title": "Title B" },
+                "idempotencyKey": "idem-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status().as_u16(), 409);
+
+        // 8. MCP initialize + tools/list + SSE live event + immediate SSE termination on revoke.
+        let init_resp = client
+            .post(format!("{base}/operator/mcp"))
+            .bearer_auth(&issued.secret)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status().as_u16(), 200);
+        let mcp_sid = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let sse_resp = client
+            .get(format!("{base}/operator/mcp"))
+            .bearer_auth(&issued.secret)
+            .header("Mcp-Session-Id", &mcp_sid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status().as_u16(), 200);
+        let mut sse_stream = sse_resp.bytes_stream();
+
+        service
+            .emit_event(
+                OperatorEventKind::TurnCompleted,
+                Some(allowed_sid),
+                Some("/srv/allowed/project".to_string()),
+                Some("codex".to_string()),
+                serde_json::json!({"ok": true}),
+            )
+            .unwrap();
+
+        let first_chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+            .await
+            .expect("SSE event arrives")
+            .expect("stream item")
+            .expect("bytes");
+        let chunk_str = String::from_utf8_lossy(&first_chunk);
+        assert!(chunk_str.contains("notifications/vibex/event"));
+
+        // Revoking principal immediately closes active SSE stream!
+        service
+            .revoke_principal(&issued.principal.principal_id)
+            .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+            .await
+            .expect("SSE stream closes promptly after revoke");
+        assert!(closed.is_none());
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

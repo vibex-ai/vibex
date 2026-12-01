@@ -233,7 +233,12 @@ pub fn authorize_vibex_use_submission(
         operation_ref,
     } = &request.provenance
     else {
-        if !dispatch && matches!(request.provenance, MessageProvenance::HumanInput) {
+        if !dispatch
+            && matches!(
+                request.provenance,
+                MessageProvenance::HumanInput | MessageProvenance::OperatorInput { .. }
+            )
+        {
             SessionControllerRepository::take_over_for_human_input(conn, &request.session_id)?;
         }
         return Ok(());
@@ -2454,6 +2459,34 @@ impl VibexUseEventRepository {
             .map_err(storage_err(
                 "vibex_use_event_list_failed",
                 "failed to list delegation task events",
+            ))?;
+        collect_rows(
+            rows,
+            "vibex_use_event_decode_failed",
+            "failed to decode a delegation task event",
+        )
+    }
+
+    pub fn list_all_after(
+        conn: &Connection,
+        after_cursor: i64,
+        limit: usize,
+    ) -> VibexResult<Vec<DelegationTaskEvent>> {
+        let limit = i64::try_from(limit.min(500)).unwrap_or(500);
+        let mut statement = conn
+            .prepare(&format!(
+                "{} ORDER BY sequence ASC LIMIT ?2",
+                event_select_sql("WHERE sequence > ?1")
+            ))
+            .map_err(storage_err(
+                "vibex_use_event_list_failed",
+                "failed to prepare a global delegation task event list",
+            ))?;
+        let rows = statement
+            .query_map(params![after_cursor, limit], map_event)
+            .map_err(storage_err(
+                "vibex_use_event_list_failed",
+                "failed to list global delegation task events",
             ))?;
         collect_rows(
             rows,

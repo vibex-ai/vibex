@@ -4754,6 +4754,143 @@ impl ManagementBackend for WebRemoteBackend {
         )
     }
 
+    fn operator_status(&self) -> BackendFuture<'_, vibex_core::OperatorStatusSnapshot> {
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::OperatorStatus(
+                vibex_core::RemoteOperatorStatusRequest { auth: self.auth() },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorStatusResponse>(value)
+                    .map(|response| response.status)
+            },
+        )
+    }
+
+    fn update_operator_config(
+        &self,
+        request: MutationRequest<vibex_core::OperatorConfig>,
+    ) -> BackendFuture<'_, vibex_core::OperatorStatusSnapshot> {
+        let config = request.payload;
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::UpdateOperatorConfig(
+                vibex_core::RemoteOperatorConfigUpdateRequest {
+                    auth: self.auth(),
+                    config,
+                },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorStatusResponse>(value)
+                    .map(|response| response.status)
+            },
+        )
+    }
+
+    fn list_operator_principals(&self) -> BackendFuture<'_, Vec<vibex_core::OperatorPrincipal>> {
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::ListOperatorPrincipals(
+                vibex_core::RemoteOperatorPrincipalListRequest { auth: self.auth() },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorPrincipalListResponse>(value)
+                    .map(|response| response.principals)
+            },
+        )
+    }
+
+    fn issue_operator_token(
+        &self,
+        request: MutationRequest<vibex_core::OperatorIssueTokenRequest>,
+    ) -> BackendFuture<'_, vibex_core::OperatorIssuedToken> {
+        let request = request.payload;
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::IssueOperatorToken(
+                vibex_core::RemoteOperatorIssueTokenRequest {
+                    auth: self.auth(),
+                    request,
+                },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorIssuedTokenResponse>(value)
+                    .map(|response| response.issued)
+            },
+        )
+    }
+
+    fn rotate_operator_token(
+        &self,
+        request: MutationRequest<vibex_core::OperatorRotateTokenRequest>,
+    ) -> BackendFuture<'_, vibex_core::OperatorIssuedToken> {
+        let request = request.payload;
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::RotateOperatorToken(
+                vibex_core::RemoteOperatorRotateTokenRequest {
+                    auth: self.auth(),
+                    request,
+                },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorIssuedTokenResponse>(value)
+                    .map(|response| response.issued)
+            },
+        )
+    }
+
+    fn update_operator_principal(
+        &self,
+        request: MutationRequest<vibex_core::OperatorUpdatePrincipalRequest>,
+    ) -> BackendFuture<'_, vibex_core::OperatorPrincipal> {
+        let request = request.payload;
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::UpdateOperatorPrincipal(
+                vibex_core::RemoteOperatorUpdatePrincipalRequest {
+                    auth: self.auth(),
+                    request,
+                },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorPrincipalResponse>(value)
+                    .map(|response| response.principal)
+            },
+        )
+    }
+
+    fn revoke_operator_principal(
+        &self,
+        request: MutationRequest<vibex_core::OperatorPrincipalId>,
+    ) -> BackendFuture<'_, vibex_core::OperatorPrincipal> {
+        let principal_id = request.payload;
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::RevokeOperatorPrincipal(
+                vibex_core::RemoteOperatorRevokePrincipalRequest {
+                    auth: self.auth(),
+                    principal_id,
+                },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorRevokePrincipalResponse>(value)
+                    .map(|response| response.principal)
+            },
+        )
+    }
+
+    fn list_operator_audit(
+        &self,
+        request: vibex_core::OperatorAuditListRequest,
+    ) -> BackendFuture<'_, Vec<vibex_core::OperatorAuditRecord>> {
+        self.gateway_rpc(
+            vibex_core::RemoteProviderRequest::ListOperatorAudit(
+                vibex_core::RemoteOperatorAuditListRequest {
+                    auth: self.auth(),
+                    request,
+                },
+            ),
+            |value| {
+                decode::<vibex_core::RemoteOperatorAuditListResponse>(value)
+                    .map(|response| response.records)
+            },
+        )
+    }
+
     fn list_model_provider_profiles(
         &self,
     ) -> BackendFuture<'_, Vec<vibex_core::ModelProviderProfile>> {

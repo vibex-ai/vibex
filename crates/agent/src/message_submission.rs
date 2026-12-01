@@ -391,7 +391,14 @@ impl MessageSubmissionCoordinator {
         granted_by: &str,
     ) -> VibexResult<MessageSubmissionId> {
         request.mentions = mentions;
-        request.provenance = vibex_core::MessageProvenance::HumanInput;
+        if !(granted_by.starts_with("operator:")
+            && matches!(
+                request.provenance,
+                vibex_core::MessageProvenance::OperatorInput { .. }
+            ))
+        {
+            request.provenance = vibex_core::MessageProvenance::HumanInput;
+        }
         self.prepare_submission_inner(request, Some(granted_by))
     }
 
@@ -476,6 +483,25 @@ impl MessageSubmissionCoordinator {
         let record = self.required_submission(&submission_id)?;
         self.start_session_worker(record.session_id)?;
         Ok(submission_id)
+    }
+
+    pub fn submit_in_background_with_mentions(
+        self: &Arc<Self>,
+        request: SendAgentMessageRequest,
+        mentions: Vec<vibex_core::VibexUseMention>,
+        granted_by: &str,
+    ) -> VibexResult<MessageSubmissionId> {
+        let submission_id = self.prepare_submission_with_mentions(request, mentions, granted_by)?;
+        let record = self.required_submission(&submission_id)?;
+        self.start_session_worker(record.session_id)?;
+        Ok(submission_id)
+    }
+
+    pub fn get_submission_by_id(
+        &self,
+        submission_id: &MessageSubmissionId,
+    ) -> VibexResult<MessageSubmissionState> {
+        Ok(self.required_submission(submission_id)?.state())
     }
 
     pub async fn wait_for_submission(

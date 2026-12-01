@@ -1,0 +1,175 @@
+# Vibex Operator Access
+
+Vibex Operator Access lets external orchestrators, CI pipelines, and MCP clients drive a running Vibex runtime (`vibex-desktop` or `vibex-server`) safely through a unified, audited, scoped tool surface.
+
+## Architecture & Security Model
+
+- **Single authoritative runtime**: Operator Access runs inside `DesktopRuntime` (`crates/desktop-runtime`), backed by `crates/operator` and SQLite tables in `<VIBEX_HOME>/vibex.db` (migration `92:operator_access`). It is never a second state authority.
+- **Disabled by default**: `OperatorConfig::default()` sets `enabled: false`, `listenHost: "127.0.0.1"`, `listenPort: 8766`, `publicMode: false`. You must opt in explicitly via Settings → Operator Access, `vibex-server operator enable`, or `VIBEX_OPERATOR_ENABLED=true`.
+- **Non-loopback guard**: Binding to any non-loopback address (such as `0.0.0.0`) is refused unless **both** `publicMode: true` (`VIBEX_OPERATOR_PUBLIC_MODE=true`) **and** a non-empty `allowedHosts` list (`VIBEX_OPERATOR_ALLOWED_HOSTS`) are configured.
+- **HTTP transport protections**:
+  - `Host` header is validated against `allowedHosts` (or loopback hosts when `allowedHosts` is empty).
+  - Any request carrying a browser `Origin` header is rejected unless explicitly listed in `allowedOrigins`.
+  - Bearer tokens in query parameters (`?token=...`, `?access_token=...`, `?api_key=...`) are rejected with `400 operator_query_token_forbidden`; pass tokens via `Authorization: Bearer <secret>`.
+- **Hashed tokens, rotation & instant revocation**:
+  - Tokens are stored as SHA-256 digests in `vibex.db`; plaintext secrets are returned once on creation/rotation.
+  - Rotating a principal's token preserves the previous token for a configurable grace window (`overlapSeconds`, default `300s`).
+  - Revoking a principal immediately rejects new requests and terminates active SSE streams for that principal.
+- **Least-privilege enforcement**:
+  - Every tool enforces its required `OperatorScope`, canonicalized `workspaceAllowlist`, and `agentAllowlist`.
+  - List, event poll, and SSE streams filter results to only workspaces and agents allowed for the caller.
+  - Per-principal sliding-window rate limiting applies to normal tools; approval tools (`vibex_list_pending_approvals`, `vibex_resolve_permission`, `vibex_resolve_elicitation`) are exempt so approval recovery is never starved.
+- **Honest attribution & durable audit**:
+  - Messages submitted by an operator are tagged with `MessageProvenance::OperatorInput { principal_id, label }`.
+  - Permission resolutions are tagged with `ApprovalResponder::Operator { principal_id, label }`.
+  - Every tool invocation writes an `OperatorAuditRecord` in `vibex.db` with outcome, error code, duration, and redacted summary.
+
+## Scopes & Presets
+
+17 fine-grained scopes:
+
+- Sessions: `sessions.read`, `sessions.write`, `sessions.manage`, `sessions.delete`, `sessions.prompt`, `sessions.interrupt`
+- Runtime & Team: `runtime.select`, `delegation.manage`, `team.read`
+- Approvals: `approvals.read`, `approvals.resolve`
+- Workbench: `workbench.read`, `files.write`
+- Automation & Scheduling: `scheduled.manage`, `automation.manage`
+- Observability: `usage.read`, `events.read`
+
+4 built-in presets (high-risk scopes `files.write` and `sessions.delete` are excluded from all presets and must be granted explicitly via `--scope`):
+
+| Preset | Included Scopes |
+| --- | --- |
+| `observer` | `sessions.read`, `team.read`, `approvals.read`, `usage.read`, `events.read` |
+| `operator` | `observer` + `sessions.write`, `sessions.manage`, `sessions.prompt`, `sessions.interrupt`, `runtime.select`, `delegation.manage` |
+| `approver` | `operator` + `approvals.resolve` |
+| `admin` | `approver` + `workbench.read`, `scheduled.manage`, `automation.manage` |
+
+## Unified 48-Tool Surface
+
+All 48 tools share identical names, JSON schemas, policy checks, and audit records across HTTP JSON, Streamable HTTP MCP, and MCP stdio.
+
+### Sessions & Turns (12)
+- `vibex_list_sessions`, `vibex_get_session`, `vibex_fetch_timeline`
+- `vibex_create_session`, `vibex_send_message`, `vibex_continue_turn`, `vibex_interrupt`
+- `vibex_fork_session`, `vibex_rename_session`, `vibex_archive_session`, `vibex_unarchive_session`, `vibex_delete_session`
+
+`vibex_send_message` and `vibex_continue_turn` enqueue work asynchronously and accept an optional `waitMs` (bounded to `25,000ms`), returning early whenever the turn completes, fails, or pauses for `NeedsInput` / pending permission or elicitation approval.
+
+### Runtime, Events & Usage (4)
+- `vibex_list_runtime_options`, `vibex_set_runtime`
+- `vibex_poll_events`, `vibex_get_usage`
+
+### Team, Delegation, Goal & Approvals (9)
+- `vibex_delegate_session`, `vibex_get_team_snapshot`, `vibex_get_session_tree`
+- `vibex_control_team_task`, `vibex_control_goal`, `vibex_acknowledge_team_events`
+- `vibex_list_pending_approvals`, `vibex_resolve_permission`, `vibex_resolve_elicitation`
+
+`OperatorApprovalPolicy` evaluates ordered `OperatorApprovalRule` entries matching `workspaces`, `agents`, and `PermissionRiskCategory`, checks `allowSessionGrant` before permitting `AlwaysAllowForSession`, and applies `elicitationDecision` to `vibex_resolve_elicitation`.
+
+### Workbench: Workspaces, Files & Git (8)
+- `vibex_list_workspaces`, `vibex_list_files`, `vibex_read_file`, `vibex_search_files`, `vibex_write_file`
+- `vibex_git_status`, `vibex_git_diff`, `vibex_git_log`
+
+### Automation Graphs (9)
+- `vibex_list_automations`, `vibex_create_automation`, `vibex_update_automation`
+- `vibex_pause_automation`, `vibex_resume_automation`, `vibex_archive_automation`
+- `vibex_run_automation`, `vibex_list_automation_runs`, `vibex_cancel_automation_run`
+
+### Scheduled Tasks (6)
+- `vibex_list_scheduled_tasks`, `vibex_create_scheduled_task`, `vibex_update_scheduled_task`
+- `vibex_set_scheduled_task_status`, `vibex_delete_scheduled_task`, `vibex_list_scheduled_task_runs`
+
+## Three Transport Surfaces
+
+### 1. HTTP JSON API
+
+- `GET /operator/v1/health` — unauthenticated health probe
+- `GET /operator/v1/tools` (alias `/api/operator/v1/tools`) — list tool descriptors permitted for the bearer principal
+- `POST /operator/v1/tools/{tool}` (alias `/api/operator/v1/tools/{tool}`) — invoke a tool with `Authorization: Bearer <secret>`
+
+Every tool response uses the unified envelope:
+
+```json
+{
+  "ok": true,
+  "result": { "...": "..." },
+  "auditId": "opaudit_..."
+}
+```
+
+Or on failure:
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "operator_scope_denied",
+    "message": "principal lacks required scope approvals.resolve"
+  },
+  "auditId": "opaudit_..."
+}
+```
+
+Mutating calls support payload-fingerprinted `idempotencyKey` (SHA-256 over canonical JSON arguments excluding `idempotencyKey`). Reusing an `idempotencyKey` with different arguments returns `409 operator_idempotency_payload_conflict`.
+
+### 2. Streamable HTTP MCP
+
+- `POST /operator/mcp` (alias `/mcp`) — JSON-RPC 2.0 (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`), returning `Mcp-Session-Id`.
+- `GET /operator/mcp` (alias `/mcp`) — SSE stream pushing `notifications/vibex/event` envelopes (filtered by workspace/agent allowlist and terminated immediately on principal revocation).
+- `DELETE /operator/mcp` (alias `/mcp`) — terminate the MCP session.
+
+### 3. MCP Stdio
+
+```bash
+VIBEX_OPERATOR_TOKEN="<secret>" vibex-server operator mcp-stdio
+```
+
+When a running `vibex-desktop` or `vibex-server serve` already owns `<VIBEX_HOME>`, `mcp-stdio` bridges transparently over HTTP to the bound endpoint in `<VIBEX_HOME>/operator-endpoint.json`. When no daemon holds the home lock, it starts an embedded headless runtime for the lifetime of the stdio session.
+
+## CLI Reference (`vibex-server operator`)
+
+Administrative commands read and write `<VIBEX_HOME>/vibex.db` directly without conflicting with the live daemon lock; a running runtime picks up config and revocation changes automatically.
+
+```bash
+# Enable / disable listener
+vibex-server operator enable --host 127.0.0.1 --port 8766
+vibex-server operator disable
+vibex-server operator status --json
+vibex-server operator endpoint
+
+# Token lifecycle
+vibex-server operator token create \
+  --name "CI Bot" \
+  --preset approver \
+  --ttl-days 30 \
+  --workspace /srv/repos/app \
+  --agent codex \
+  --rate-limit 120
+vibex-server operator token list --json
+vibex-server operator token rotate <principal_id> --overlap-seconds 300
+vibex-server operator token revoke <principal_id>
+
+# Approval policy & webhooks
+vibex-server operator policy set <principal_id> --file policy.json
+vibex-server operator policy set <principal_id> \
+  --webhook-url https://hooks.example.com/vibex \
+  --webhook-secret "whsec_..."
+
+# Audit log & direct tool call
+vibex-server operator audit --limit 50 --json
+vibex-server operator audit tail --interval-ms 1000
+vibex-server operator call vibex_list_sessions --token "$VIBEX_OPERATOR_TOKEN" --args '{}'
+```
+
+## Events & Webhooks
+
+- **Durable cursor polling**: Call `vibex_poll_events` with `afterSeq`, `limit`, and optional `ackSeq`. Event kinds include `session_created`, `session_state_changed`, `turn_completed`, `turn_failed`, `permission_requested`, `elicitation_requested`, `delegation_completed`, `goal_blocked`, and `team_task_changed`.
+- **Optional webhooks**: Principals configured with `webhookUrl` receive event JSON `POST`s with retries and a failure circuit breaker. When `webhookSecret` is set, deliveries include `X-Vibex-Signature: sha256=<hex>` computed with HMAC-SHA256 over the raw body.
+
+## Deployment (`deploy/server/`)
+
+In `deploy/server/docker-compose.yml`, Operator Access defaults to `VIBEX_OPERATOR_ENABLED=false`. To expose it behind Caddy over HTTPS:
+
+1. Set `VIBEX_OPERATOR_ENABLED=true`, keep `VIBEX_OPERATOR_HOST=127.0.0.1`, and set `VIBEX_OPERATOR_ALLOWED_HOSTS=<your-public-host>`.
+2. Uncomment the `@operator` reverse-proxy block in `deploy/server/Caddyfile` (keeping `flush_interval -1` for SSE).
+3. Validate settings with `vibex-server config-check` and issue scoped tokens with `vibex-server operator token create`.

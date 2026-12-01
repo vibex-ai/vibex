@@ -97074,6 +97074,7 @@ enum SettingsSection {
     Appearance,
     Workbench,
     Connections,
+    OperatorAccess,
     Channels,
     Session,
     Archived,
@@ -97548,6 +97549,19 @@ fn settings_section_for_query(query: &str) -> Option<SettingsSection> {
         "主機",
     ]) {
         Some(SettingsSection::Connections)
+    } else if matches(&[
+        "operator",
+        "operator access",
+        "mcp",
+        "headless",
+        "token",
+        "audit",
+        "操作员",
+        "操作員",
+        "令牌",
+        "權杖",
+    ]) {
+        Some(SettingsSection::OperatorAccess)
     } else if matches(&[
         "im channel",
         "im channels",
@@ -98342,6 +98356,30 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
             ],
         ),
         settings_search_candidate(
+            SettingsSection::OperatorAccess,
+            locale::text("Operator access", "操作员访问", "操作員存取"),
+            locale::text(
+                "Expose authenticated MCP and JSON tool endpoints with scoped tokens and audit logs.",
+                "使用作用域令牌和审计日志开放受认证的 MCP 与 JSON 工具端点。",
+                "使用作用域權杖和稽核日誌開放受驗證的 MCP 與 JSON 工具端點。",
+            ),
+            &[
+                "operator",
+                "operator access",
+                "mcp",
+                "headless",
+                "token",
+                "audit",
+                "webhook",
+                "操作员",
+                "操作員",
+                "令牌",
+                "權杖",
+                "审计",
+                "稽核",
+            ],
+        ),
+        settings_search_candidate(
             SettingsSection::Channels,
             locale::text("IM channels", "IM 频道", "IM 頻道"),
             locale::text(
@@ -98905,6 +98943,9 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Workbench => locale::text("Workbench", "工作台", "工作台"),
         SettingsSection::Connections => {
             locale::text("Remote instances", "远程实例", "遠端執行個體")
+        }
+        SettingsSection::OperatorAccess => {
+            locale::text("Operator access", "操作员访问", "操作員存取")
         }
         SettingsSection::Channels => locale::text("IM channels", "IM 频道", "IM 頻道"),
         SettingsSection::Session => locale::text("Session", "会话", "會話"),
@@ -99944,6 +99985,7 @@ struct FoundationSettings {
     bootstrap_error: Option<String>,
     active_section: SettingsSection,
     im_channels_view: Entity<crate::im_channels::ImChannelsView>,
+    operator_access_view: Entity<crate::operator_access::OperatorAccessView>,
     /// Release notes selected for the About page, kept across frames so the
     /// Markdown source is not re-selected and re-compared on every render.
     about_notes: Option<AboutReleaseNotes>,
@@ -100408,6 +100450,9 @@ impl FoundationSettings {
             .detach();
             let im_channels_view =
                 cx.new(|cx| crate::im_channels::ImChannelsView::new(workbench.clone(), window, cx));
+            let operator_access_view = cx.new(|cx| {
+                crate::operator_access::OperatorAccessView::new(workbench.clone(), window, cx)
+            });
             Self {
                 workbench,
                 home_dir,
@@ -100486,6 +100531,7 @@ impl FoundationSettings {
                 bootstrap_error: None,
                 active_section: SettingsSection::General,
                 im_channels_view,
+                operator_access_view,
                 about_notes: None,
                 about_notes_scroll: ScrollHandle::new(),
             }
@@ -100516,6 +100562,10 @@ impl FoundationSettings {
         }
         if section == SettingsSection::Connections {
             self.reload_connections_profiles();
+        }
+        if section == SettingsSection::OperatorAccess {
+            self.operator_access_view
+                .update(cx, |view, cx| view.reload_public(cx));
         }
         if section == SettingsSection::Channels {
             self.im_channels_view
@@ -102654,6 +102704,7 @@ impl FoundationSettings {
                 &[
                     (SettingsSection::Workbench, IconName::LayoutDashboard),
                     (SettingsSection::Connections, IconName::Network),
+                    (SettingsSection::OperatorAccess, IconName::ExternalLink),
                     (SettingsSection::Channels, IconName::Bot),
                     (SettingsSection::Session, IconName::Bot),
                     (SettingsSection::Archived, IconName::Inbox),
@@ -110315,6 +110366,7 @@ impl Render for FoundationSettings {
             SettingsSection::Archived => self.render_archived_page(stacked_rows, cx),
             SettingsSection::Workbench => self.render_workbench_page(&workbench, stacked_rows, cx),
             SettingsSection::Connections => self.render_connections_page(stacked_rows, cx),
+            SettingsSection::OperatorAccess => self.operator_access_view.clone().into_any_element(),
             SettingsSection::Channels => self.im_channels_view.clone().into_any_element(),
             SettingsSection::Terminal => self.render_terminal_page(&terminal, stacked_rows, cx),
             SettingsSection::Browser => self.render_browser_page(stacked_rows, cx),

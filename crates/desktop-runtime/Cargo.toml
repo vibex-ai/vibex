@@ -52,6 +52,7 @@ vibex-git = { path = "../git" }
 vibex-im-channel = { path = "../im-channel" }
 vibex-model-catalog = { path = "../model-catalog" }
 vibex-model-gateway = { path = "../model-gateway" }
+vibex-operator = { path = "../operator" }
 vibex-relay = { path = "../relay" }
 vibex-remote = { path = "../remote" }
 vibex-terminal = { path = "../terminal" }

@@ -115,6 +115,11 @@ pub enum ApprovalResponder {
         /// The task whose child asked.
         task_id: crate::AgentDelegationId,
     },
+    /// An external authenticated Operator Access principal.
+    Operator {
+        principal_id: crate::ids::OperatorPrincipalId,
+        label: String,
+    },
 }
 
 impl ApprovalResponder {
@@ -123,6 +128,7 @@ impl ApprovalResponder {
         match self {
             Self::Human => "human",
             Self::ParentAgent { .. } => "parent_agent",
+            Self::Operator { .. } => "operator",
         }
     }
 }

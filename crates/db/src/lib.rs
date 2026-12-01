@@ -88,6 +88,8 @@ mod model_source;
 pub use model_source::*;
 mod session_clone;
 pub use session_clone::*;
+mod operator;
+pub use operator::*;
 
 pub type DbConnection = Connection;
 
@@ -102,7 +104,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 91;
+pub const CURRENT_SCHEMA_VERSION: i64 = 92;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -10456,6 +10458,39 @@ impl PermissionRepository {
         }
         Ok(requests)
     }
+
+    pub fn list_all_pending(conn: &Connection) -> VibexResult<Vec<PermissionRequest>> {
+        let pending = enum_to_db(&PermissionRequestStatus::Pending)?;
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT request_id, session_id, project_id, workspace_id, provider_request_id,
+                    risk_category, title, details_json, allowed_responses_json, status,
+                    requested_at_ms, expires_at_ms, response_options_json
+                FROM permission_requests
+                WHERE status = ?1
+                ORDER BY requested_at_ms ASC
+                ",
+            )
+            .map_err(storage_err(
+                "permission_request_list_failed",
+                "failed to list pending permission requests",
+            ))?;
+        let rows = stmt
+            .query_map(params![pending], map_permission_request)
+            .map_err(storage_err(
+                "permission_request_list_failed",
+                "failed to list pending permission requests",
+            ))?;
+        let mut requests = Vec::new();
+        for row in rows {
+            requests.push(row.map_err(storage_err(
+                "permission_request_decode_failed",
+                "failed to decode permission request",
+            ))?);
+        }
+        Ok(requests)
+    }
 }
 
 impl ElicitationRepository {
@@ -10568,6 +10603,37 @@ impl ElicitationRepository {
             .map_err(storage_err(
                 "elicitation_request_list_failed",
                 "failed to list elicitation requests",
+            ))?;
+        let mut requests = Vec::new();
+        for row in rows {
+            requests.push(row.map_err(storage_err(
+                "elicitation_request_decode_failed",
+                "failed to decode elicitation request",
+            ))?);
+        }
+        Ok(requests)
+    }
+
+    pub fn list_all_pending(conn: &Connection) -> VibexResult<Vec<ElicitationRequest>> {
+        let pending = enum_to_db(&ElicitationRequestStatus::Pending)?;
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT request_json, status
+                FROM elicitation_requests
+                WHERE status = ?1
+                ORDER BY requested_at_ms ASC
+                ",
+            )
+            .map_err(storage_err(
+                "elicitation_request_list_failed",
+                "failed to list pending elicitation requests",
+            ))?;
+        let rows = stmt
+            .query_map(params![pending], map_elicitation_request)
+            .map_err(storage_err(
+                "elicitation_request_list_failed",
+                "failed to list pending elicitation requests",
             ))?;
         let mut requests = Vec::new();
         for row in rows {
@@ -12943,6 +13009,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     // migrations made possible.
     apply_session_title_instruction_echo(conn, &mut applied)?;
     apply_cloned_session_runtime_hints(conn, &mut applied)?;
+    apply_operator_access(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -19853,6 +19920,7 @@ mod tests {
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
+                "92:operator_access",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -20028,6 +20096,7 @@ mod tests {
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
+                "92:operator_access",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -20188,6 +20257,7 @@ mod tests {
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
+                "92:operator_access",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -20382,6 +20452,7 @@ mod tests {
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
+                "92:operator_access",
             ]
         );
         assert_eq!(
@@ -21845,6 +21916,7 @@ mod tests {
                 "89:im_chat_channels",
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
+                "92:operator_access",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 qrcode.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -19,6 +20,7 @@ vibex-core = { path = "../../crates/core" }
 vibex-db = { path = "../../crates/db" }
 vibex-desktop-runtime = { path = "../../crates/desktop-runtime", default-features = false }
 vibex-im-channel = { path = "../../crates/im-channel" }
+vibex-operator = { path = "../../crates/operator" }
 vibex-remote = { path = "../../crates/remote" }
 vibex-client = { path = "../tui", default-features = false }
 vibex-tui = { path = "../../crates/vibex-tui" }

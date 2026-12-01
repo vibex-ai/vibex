@@ -18,5 +18,12 @@
 	@websocket path /ws/v2
 	reverse_proxy @websocket 127.0.0.1:8765
 
+	# Optional Operator Access (disabled by default; enable with VIBEX_OPERATOR_ENABLED=true
+	# and set VIBEX_OPERATOR_ALLOWED_HOSTS to match VIBEX_SERVER_SITE_ADDRESS):
+	# @operator path /operator/* /api/operator/* /mcp
+	# reverse_proxy @operator 127.0.0.1:8766 {
+	#     flush_interval -1
+	# }
+
 	reverse_proxy 127.0.0.1:8765
 }

@@ -33317,6 +33317,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-operator@0.1.12:00a27b49ec568a47",
+      "name": "vibex-operator",
+      "version": "0.1.12",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-operator@0.1.12",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/operator"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-relay@0.1.12:0c0a0267098c7864",
       "name": "vibex-relay",
       "version": "0.1.12",
@@ -48002,7 +48038,9 @@
         "cargo:rusqlite@0.37.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
         "cargo:tracing@0.1.44:c19b7c6f923b580a",
+        "cargo:uuid@1.23.3:c19b7c6f923b580a",
         "cargo:vibex-core@0.1.12:a1f32ad3e304847a"
       ]
     },
@@ -48060,6 +48098,7 @@
         "cargo:vibex-im-channel@0.1.12:d789618ce93dd90b",
         "cargo:vibex-model-catalog@0.1.12:1bc02d71b534700b",
         "cargo:vibex-model-gateway@0.1.12:5811db0c4b687e85",
+        "cargo:vibex-operator@0.1.12:00a27b49ec568a47",
         "cargo:vibex-relay@0.1.12:0c0a0267098c7864",
         "cargo:vibex-remote@0.1.12:b2402acf3d0333d8",
         "cargo:vibex-terminal-ui@0.1.12:81e25774d4aead5f",
@@ -48231,6 +48270,25 @@
         "cargo:tracing@0.1.44:c19b7c6f923b580a",
         "cargo:url@2.5.8:c19b7c6f923b580a",
         "cargo:vibex-config-switch@0.1.12:15ba9694989d1411",
+        "cargo:vibex-core@0.1.12:a1f32ad3e304847a",
+        "cargo:vibex-db@0.1.12:b0d5d96e1f6cacc2"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-operator@0.1.12:00a27b49ec568a47",
+      "dependsOn": [
+        "cargo:async-trait@0.1.92:c19b7c6f923b580a",
+        "cargo:axum@0.8.9:c19b7c6f923b580a",
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:hmac@0.12.1:c19b7c6f923b580a",
+        "cargo:reqwest@0.13.4:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:tokio@1.52.3:c19b7c6f923b580a",
+        "cargo:tracing@0.1.44:c19b7c6f923b580a",
+        "cargo:url@2.5.8:c19b7c6f923b580a",
+        "cargo:uuid@1.23.3:c19b7c6f923b580a",
         "cargo:vibex-core@0.1.12:a1f32ad3e304847a",
         "cargo:vibex-db@0.1.12:b0d5d96e1f6cacc2"
       ]

@@ -1799,6 +1799,10 @@ impl ExecutionOutcome {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageProvenance {
     HumanInput,
+    OperatorInput {
+        principal_id: crate::OperatorPrincipalId,
+        label: String,
+    },
     DelegatedInput {
         actor_session_ref: VibexUseRef,
         /// The task the message belongs to. A session an Agent created is not
@@ -1833,6 +1837,7 @@ impl MessageProvenance {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::HumanInput => "human_input",
+            Self::OperatorInput { .. } => "operator_input",
             Self::DelegatedInput { .. } => "delegated_input",
             Self::TeamResultInput { .. } => "team_result_input",
             Self::SystemContinuation { .. } => "system_continuation",

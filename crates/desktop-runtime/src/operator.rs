@@ -1,0 +1,1435 @@
+//! Authoritative `DesktopRuntime` integration for Vibex Operator Access:
+//! implements `OperatorPort` over the runtime's session, team, approval,
+//! workbench, scheduled-task, and automation subsystems, and manages the
+//! dynamic HTTP/MCP listener, runtime event bridge, webhook delivery worker,
+//! `operator-endpoint.json` discovery file, and retention pruning lifecycle.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+use tokio::task::JoinHandle;
+use vibex_agent::{AgentManager, MessageSubmissionCoordinator, RuntimeSelectionService};
+use vibex_core::{
+    AgentGoalControlRequest, AgentGoalControlResult, AgentNotificationIntent,
+    AgentNotificationKind, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState,
+    AgentTokenUsage, AgentUsageStatistics, AgentUsageStatisticsRequest, AutomationGraph,
+    AutomationGraphCreateRequest, AutomationGraphId, AutomationGraphListRequest,
+    AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun, AutomationRunCancelRequest,
+    AutomationRunId, AutomationRunListRequest, AutomationRunStartRequest, ContinueAgentTurnRequest,
+    CreateAgentSessionRequest, DelegationTaskEventKind, DelegationTaskView, ElicitationRequest,
+    FetchTimelineRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
+    FileTreeEntry, FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest,
+    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitStatusSummary, GoalChangeKind,
+    GoalPhase, HumanAgentMessageRequest, HumanDelegationRequest, HumanDelegationResult,
+    MessageProvenance, MessageSubmissionId, MessageSubmissionState, OperatorAuditListRequest,
+    OperatorAuditRecord, OperatorConfig, OperatorCreateSessionResponse, OperatorEventKind,
+    OperatorIssueTokenRequest, OperatorIssuedToken, OperatorPendingApprovalsResponse,
+    OperatorPrincipal, OperatorPrincipalId, OperatorRotateTokenRequest,
+    OperatorRuntimeOptionsResponse, OperatorSendMessageResponse, OperatorSendMessageToolRequest,
+    OperatorStatusSnapshot, OperatorUpdatePrincipalRequest, PermissionRequest,
+    RenameAgentSessionRequest, RequestId, ResolveElicitationRequest, ResolvePermissionRequest,
+    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest,
+    ScheduledTaskRun, ScheduledTaskRunListRequest, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
+    SendAgentMessageRequest, SessionTreePage, SessionTreeRequest,
+    SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
+    TeamSnapshotRequest, TeamTaskControlRequest, TimelineItem, TimelineLiveEvent, TimelinePage,
+    TimelinePayload, UserMessageDelivery, VibexError, VibexResult, VibexSessionId, VibexUseMention,
+    WorkspaceId, WorkspaceRecord, unix_timestamp_ms,
+};
+use vibex_db::{
+    AutomationGraphRepository, ElicitationRepository, OperatorDb, PermissionRepository,
+    ScheduledTaskRepository, VibexUseEventRepository, apply_migrations, database_is_current,
+    open_database,
+};
+use vibex_operator::{
+    OperatorCallContext, OperatorHttpServerHandle, OperatorPort, OperatorService,
+    remove_operator_endpoint_file, spawn_operator_webhook_worker, start_operator_http_server,
+    write_operator_endpoint_file,
+};
+
+use crate::catalog::RuntimeOptionCatalogService;
+use crate::usage::AgentUsageService;
+use crate::vibex_use::VibexUseService;
+use crate::{
+    AutomationHandle, FileHandle, GitHandle, RuntimeLifecycleService, ScheduledHandle,
+    WorkspaceHandle, merge_token_usage_snapshots,
+};
+
+pub const MAX_OPERATOR_WAIT_MS: u64 = 25_000;
+const RETENTION_PRUNE_INTERVAL: Duration = Duration::from_secs(3_600);
+const BRIDGE_TASK_POLL_INTERVAL: Duration = Duration::from_millis(750);
+
+/// Parses optional `VIBEX_OPERATOR_*` environment overrides onto `config`.
+/// Returns `Ok(true)` when at least one environment variable modified `config`.
+pub fn apply_operator_env_overrides(config: &mut OperatorConfig) -> VibexResult<bool> {
+    let mut changed = false;
+
+    if let Ok(raw) = std::env::var("VIBEX_OPERATOR_ENABLED") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            config.enabled = parse_env_bool("VIBEX_OPERATOR_ENABLED", trimmed)?;
+            changed = true;
+        }
+    }
+    if let Ok(raw) = std::env::var("VIBEX_OPERATOR_HOST") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            config.listen_host = trimmed.to_string();
+            changed = true;
+        }
+    }
+    if let Ok(raw) = std::env::var("VIBEX_OPERATOR_PORT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            config.listen_port = trimmed.parse::<u16>().map_err(|_| {
+                VibexError::validation(
+                    "operator_env_port_invalid",
+                    format!("VIBEX_OPERATOR_PORT `{trimmed}` is not a valid TCP port"),
+                )
+            })?;
+            changed = true;
+        }
+    }
+    if let Ok(raw) = std::env::var("VIBEX_OPERATOR_PUBLIC_MODE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            config.public_mode = parse_env_bool("VIBEX_OPERATOR_PUBLIC_MODE", trimmed)?;
+            changed = true;
+        }
+    }
+    if let Ok(raw) = std::env::var("VIBEX_OPERATOR_ALLOWED_HOSTS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            config.allowed_hosts = split_csv_list(trimmed);
+            changed = true;
+        }
+    }
+    if let Ok(raw) = std::env::var("VIBEX_OPERATOR_ALLOWED_ORIGINS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            config.allowed_origins = split_csv_list(trimmed);
+            changed = true;
+        }
+    }
+
+    if changed {
+        config.validate()?;
+    }
+    Ok(changed)
+}
+
+fn parse_env_bool(var_name: &str, value: &str) -> VibexResult<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(VibexError::validation(
+            "operator_env_bool_invalid",
+            format!("{var_name} must be a boolean (`true`/`false`/`1`/`0`), got `{value}`"),
+        )),
+    }
+}
+
+fn split_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn open_migrated_db(db_path: &Path) -> VibexResult<rusqlite::Connection> {
+    let mut conn = open_database(db_path)?;
+    if !database_is_current(&conn)? {
+        apply_migrations(&mut conn)?;
+    }
+    Ok(conn)
+}
+
+pub struct RuntimeOperatorPort {
+    db_path: PathBuf,
+    manager: Arc<AgentManager>,
+    runtime_selection: Arc<RuntimeSelectionService>,
+    runtime_lifecycle: Arc<RuntimeLifecycleService>,
+    message_submission: Arc<MessageSubmissionCoordinator>,
+    runtime_catalog: Arc<RuntimeOptionCatalogService>,
+    vibex_use: Arc<VibexUseService>,
+    usage: AgentUsageService,
+    workspace: WorkspaceHandle,
+    files: FileHandle,
+    git: GitHandle,
+    scheduled: ScheduledHandle,
+    automation: AutomationHandle,
+}
+
+impl RuntimeOperatorPort {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        db_path: PathBuf,
+        manager: Arc<AgentManager>,
+        runtime_selection: Arc<RuntimeSelectionService>,
+        runtime_lifecycle: Arc<RuntimeLifecycleService>,
+        message_submission: Arc<MessageSubmissionCoordinator>,
+        runtime_catalog: Arc<RuntimeOptionCatalogService>,
+        vibex_use: Arc<VibexUseService>,
+        usage: AgentUsageService,
+        workspace: WorkspaceHandle,
+        files: FileHandle,
+        git: GitHandle,
+        scheduled: ScheduledHandle,
+        automation: AutomationHandle,
+    ) -> Self {
+        Self {
+            db_path,
+            manager,
+            runtime_selection,
+            runtime_lifecycle,
+            message_submission,
+            runtime_catalog,
+            vibex_use,
+            usage,
+            workspace,
+            files,
+            git,
+            scheduled,
+            automation,
+        }
+    }
+
+    fn operator_identity(ctx: &OperatorCallContext) -> String {
+        format!("operator:{}", ctx.principal.principal_id)
+    }
+
+    fn operator_provenance(ctx: &OperatorCallContext) -> MessageProvenance {
+        MessageProvenance::OperatorInput {
+            principal_id: ctx.principal.principal_id.clone(),
+            label: ctx.principal.display_name.clone(),
+        }
+    }
+
+    fn session_has_pending_interaction(&self, session_id: &VibexSessionId) -> bool {
+        let Ok(conn) = open_migrated_db(&self.db_path) else {
+            return false;
+        };
+        let has_perm = PermissionRepository::pending_for_session(&conn, session_id)
+            .map(|items| !items.is_empty())
+            .unwrap_or(false);
+        if has_perm {
+            return true;
+        }
+        ElicitationRepository::pending_for_session(&conn, session_id)
+            .map(|items| !items.is_empty())
+            .unwrap_or(false)
+    }
+
+    async fn enqueue_and_optionally_wait(
+        &self,
+        ctx: &OperatorCallContext,
+        mut send_req: SendAgentMessageRequest,
+        mentions: Vec<VibexUseMention>,
+        wait_ms: Option<u64>,
+    ) -> VibexResult<(MessageSubmissionState, AgentSession)> {
+        let session_id = send_req.session_id.clone();
+        send_req.provenance = Self::operator_provenance(ctx);
+        if send_req.message_idempotency_key.trim().is_empty() {
+            send_req.message_idempotency_key = ctx.effective_idempotency_key();
+        }
+        if send_req.reasoning_effort != send_req.desired_runtime.reasoning_effort {
+            send_req.desired_runtime.reasoning_effort = send_req.reasoning_effort.clone();
+        }
+
+        let mut session_updates = self.manager.subscribe_session_updates();
+        let mut notifications = self.manager.subscribe_notifications();
+
+        let effective_mentions = if !mentions.is_empty() {
+            mentions
+        } else {
+            std::mem::take(&mut send_req.mentions)
+        };
+
+        let submission_id: MessageSubmissionId = if !effective_mentions.is_empty() {
+            self.vibex_use.human_enqueue_message_with_mentions(
+                HumanAgentMessageRequest {
+                    message: send_req,
+                    mentions: effective_mentions,
+                },
+                Self::operator_identity(ctx),
+            )?
+        } else {
+            self.message_submission.submit_in_background(send_req)?
+        };
+
+        let clamped_wait_ms = wait_ms.unwrap_or(0).min(MAX_OPERATOR_WAIT_MS);
+        if clamped_wait_ms > 0 {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_wait_ms);
+            loop {
+                let sub = self
+                    .message_submission
+                    .get_submission_by_id(&submission_id)?;
+                let session = self.manager.get_session(&session_id).await?;
+                if sub.status.is_terminal()
+                    || matches!(
+                        session.state,
+                        AgentSessionState::NeedsInput
+                            | AgentSessionState::Error
+                            | AgentSessionState::Closed
+                            | AgentSessionState::Archived
+                    )
+                    || self.session_has_pending_interaction(&session_id)
+                {
+                    return Ok((sub, session));
+                }
+
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Ok((sub, session));
+                }
+                let remaining = (deadline - now).min(Duration::from_millis(150));
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => {}
+                    update = session_updates.recv() => {
+                        if let Ok(updated) = update
+                            && updated.id == session_id
+                            && matches!(
+                                updated.state,
+                                AgentSessionState::Idle
+                                    | AgentSessionState::NeedsInput
+                                    | AgentSessionState::Error
+                                    | AgentSessionState::Closed
+                                    | AgentSessionState::Archived
+                            )
+                        {
+                            let latest_sub = self.message_submission.get_submission_by_id(&submission_id)?;
+                            if latest_sub.status.is_terminal()
+                                || updated.state != AgentSessionState::Idle
+                                || self.session_has_pending_interaction(&session_id)
+                            {
+                                return Ok((latest_sub, updated));
+                            }
+                        }
+                    }
+                    notif = notifications.recv() => {
+                        if let Ok(intent) = notif
+                            && intent.session_id == session_id
+                        {
+                            let latest_sub = self.message_submission.get_submission_by_id(&submission_id)?;
+                            let latest_session = self.manager.get_session(&session_id).await?;
+                            return Ok((latest_sub, latest_session));
+                        }
+                    }
+                }
+            }
+        }
+
+        let sub = self
+            .message_submission
+            .get_submission_by_id(&submission_id)?;
+        let session = self.manager.get_session(&session_id).await?;
+        Ok((sub, session))
+    }
+}
+
+#[async_trait]
+impl OperatorPort for RuntimeOperatorPort {
+    async fn get_session(&self, session_id: VibexSessionId) -> VibexResult<AgentSession> {
+        self.manager.get_session(&session_id).await
+    }
+
+    async fn get_workspace(&self, workspace_id: WorkspaceId) -> VibexResult<WorkspaceRecord> {
+        Ok(self.workspace.get(&workspace_id)?.1)
+    }
+
+    async fn get_permission_request(
+        &self,
+        request_id: RequestId,
+    ) -> VibexResult<Option<PermissionRequest>> {
+        let conn = open_migrated_db(&self.db_path)?;
+        PermissionRepository::get_request(&conn, &request_id)
+    }
+
+    async fn get_elicitation_request(
+        &self,
+        request_id: RequestId,
+    ) -> VibexResult<Option<ElicitationRequest>> {
+        let conn = open_migrated_db(&self.db_path)?;
+        ElicitationRepository::get_request(&conn, &request_id)
+    }
+
+    async fn get_automation_graph(
+        &self,
+        graph_id: AutomationGraphId,
+    ) -> VibexResult<AutomationGraph> {
+        let conn = open_migrated_db(&self.db_path)?;
+        AutomationGraphRepository::get(&conn, &graph_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "automation_graph_not_found",
+                "automation graph was not found",
+            )
+        })
+    }
+
+    async fn get_automation_run(&self, run_id: AutomationRunId) -> VibexResult<AutomationRun> {
+        let conn = open_migrated_db(&self.db_path)?;
+        AutomationGraphRepository::get_run(&conn, &run_id)?.ok_or_else(|| {
+            VibexError::validation("automation_run_not_found", "automation run was not found")
+        })
+    }
+
+    async fn get_scheduled_task(&self, task_id: ScheduledTaskId) -> VibexResult<ScheduledTask> {
+        let conn = open_migrated_db(&self.db_path)?;
+        ScheduledTaskRepository::get(&conn, &task_id)?.ok_or_else(|| {
+            VibexError::validation("scheduled_task_not_found", "scheduled task was not found")
+        })
+    }
+
+    async fn list_sessions(
+        &self,
+        include_archived: bool,
+        _timeline_limit: Option<u32>,
+    ) -> VibexResult<Vec<AgentSession>> {
+        self.manager.list_sessions(include_archived).await
+    }
+
+    async fn fetch_timeline(&self, request: FetchTimelineRequest) -> VibexResult<TimelinePage> {
+        self.manager.fetch_timeline(request).await
+    }
+
+    async fn create_session(
+        &self,
+        ctx: &OperatorCallContext,
+        mut request: CreateAgentSessionRequest,
+        initial_prompt: Option<String>,
+        mentions: Vec<VibexUseMention>,
+        wait_ms: Option<u64>,
+    ) -> VibexResult<OperatorCreateSessionResponse> {
+        let has_prompt = initial_prompt
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+        if has_prompt {
+            request.defer_runtime_materialization = true;
+        }
+        let desired_runtime = request.runtime.clone();
+        let session = self.manager.create_session(request).await?;
+        if let Some(prompt_text) = initial_prompt.filter(|text| !text.trim().is_empty()) {
+            let send_req = SendAgentMessageRequest {
+                session_id: session.id.clone(),
+                message_idempotency_key: format!("{}:initial", ctx.effective_idempotency_key()),
+                desired_runtime: desired_runtime.clone(),
+                text: prompt_text,
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                reasoning_effort: desired_runtime.reasoning_effort.clone(),
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: Self::operator_provenance(ctx),
+            };
+            let (submission, latest_session) = self
+                .enqueue_and_optionally_wait(ctx, send_req, mentions, wait_ms)
+                .await?;
+            return Ok(OperatorCreateSessionResponse {
+                session: latest_session,
+                submission: Some(submission),
+            });
+        }
+
+        Ok(OperatorCreateSessionResponse {
+            session,
+            submission: None,
+        })
+    }
+
+    async fn send_message(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorSendMessageToolRequest,
+    ) -> VibexResult<OperatorSendMessageResponse> {
+        let wait_ms = request.wait_ms;
+        let mentions = request.mentions;
+        let send_req = if let Some(mut inner) = request.send {
+            if inner.message_idempotency_key.trim().is_empty() {
+                inner.message_idempotency_key = ctx.effective_idempotency_key();
+            }
+            inner
+        } else {
+            let session_id = request.session_id.ok_or_else(|| {
+                VibexError::validation(
+                    "operator_invalid_arguments",
+                    "sessionId (or send.sessionId) is required",
+                )
+            })?;
+            let text = request.text.unwrap_or_default();
+            if text.trim().is_empty() && request.attachments.is_empty() {
+                return Err(VibexError::validation(
+                    "empty_agent_message",
+                    "text or attachments must not be empty",
+                ));
+            }
+            let mut desired_runtime = match request.desired_runtime {
+                Some(rt) => rt,
+                None => {
+                    self.runtime_selection
+                        .get_selection_state(&session_id)?
+                        .desired
+                }
+            };
+            if let Some(ref effort) = request.reasoning_effort {
+                desired_runtime.reasoning_effort = Some(effort.clone());
+            }
+            let reasoning_effort = desired_runtime.reasoning_effort.clone();
+            SendAgentMessageRequest {
+                session_id,
+                message_idempotency_key: ctx.effective_idempotency_key(),
+                desired_runtime,
+                text,
+                attachments: request.attachments,
+                mentions: Vec::new(),
+                reasoning_effort,
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: Self::operator_provenance(ctx),
+            }
+        };
+
+        let (submission, session) = self
+            .enqueue_and_optionally_wait(ctx, send_req, mentions, wait_ms)
+            .await?;
+        Ok(OperatorSendMessageResponse {
+            submission,
+            session,
+        })
+    }
+
+    async fn continue_turn(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ContinueAgentTurnRequest,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        self.manager.continue_turn(request).await
+    }
+
+    async fn interrupt_session(
+        &self,
+        _ctx: &OperatorCallContext,
+        session_id: VibexSessionId,
+    ) -> VibexResult<AgentSession> {
+        self.manager.interrupt(&session_id).await?;
+        self.manager.get_session(&session_id).await
+    }
+
+    async fn fork_session(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ForkAgentSessionRequest,
+    ) -> VibexResult<AgentSession> {
+        self.manager.fork_session(request).await
+    }
+
+    async fn rename_session(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: RenameAgentSessionRequest,
+    ) -> VibexResult<AgentSession> {
+        self.manager.rename_session(request).await
+    }
+
+    async fn set_session_archived(
+        &self,
+        _ctx: &OperatorCallContext,
+        session_id: VibexSessionId,
+        archived: bool,
+    ) -> VibexResult<AgentSession> {
+        if archived {
+            self.manager.archive_session(&session_id).await?;
+            self.manager.get_session(&session_id).await
+        } else {
+            self.manager.unarchive_session(&session_id).await
+        }
+    }
+
+    async fn delete_session(
+        &self,
+        _ctx: &OperatorCallContext,
+        session_id: VibexSessionId,
+    ) -> VibexResult<()> {
+        self.manager.delete_session(&session_id).await
+    }
+
+    async fn list_runtime_options(
+        &self,
+        session_id: Option<VibexSessionId>,
+    ) -> VibexResult<OperatorRuntimeOptionsResponse> {
+        let catalog = self.runtime_catalog.list().await?;
+        let session_selection = match session_id {
+            Some(sid) => Some(self.runtime_selection.get_selection_state(&sid)?),
+            None => None,
+        };
+        Ok(OperatorRuntimeOptionsResponse {
+            catalog,
+            session_selection,
+        })
+    }
+
+    async fn set_desired_runtime(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: SetDesiredAgentSessionRuntimeRequest,
+    ) -> VibexResult<AgentSessionRuntimeSelectionState> {
+        self.runtime_selection.set_desired_runtime(request).await
+    }
+
+    async fn usage_statistics(
+        &self,
+        request: AgentUsageStatisticsRequest,
+    ) -> VibexResult<AgentUsageStatistics> {
+        self.usage.query_statistics(request)
+    }
+
+    async fn session_token_usage(
+        &self,
+        session_id: VibexSessionId,
+    ) -> VibexResult<Option<AgentTokenUsage>> {
+        let attachment = self
+            .runtime_lifecycle
+            .get_session_attachment_snapshot(&session_id)?
+            .attachment;
+        let binding_id = attachment.as_ref().map(|att| &att.binding_id);
+        let persisted = self.usage.latest_token_usage(&session_id, binding_id)?;
+        Ok(merge_token_usage_snapshots(
+            persisted,
+            attachment.and_then(|att| att.usage),
+        ))
+    }
+
+    async fn delegate_session(
+        &self,
+        ctx: &OperatorCallContext,
+        request: HumanDelegationRequest,
+    ) -> VibexResult<HumanDelegationResult> {
+        self.vibex_use
+            .human_delegate_session(
+                request,
+                ctx.effective_idempotency_key(),
+                Self::operator_identity(ctx),
+            )
+            .await
+    }
+
+    async fn team_snapshot(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: TeamSnapshotRequest,
+    ) -> VibexResult<TeamSnapshot> {
+        self.vibex_use.human_team_snapshot(request).await
+    }
+
+    async fn session_tree(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: SessionTreeRequest,
+    ) -> VibexResult<SessionTreePage> {
+        self.vibex_use.human_session_tree(request).await
+    }
+
+    async fn control_team_task(
+        &self,
+        ctx: &OperatorCallContext,
+        request: TeamTaskControlRequest,
+    ) -> VibexResult<DelegationTaskView> {
+        self.vibex_use
+            .human_control_team_task(
+                request,
+                ctx.effective_idempotency_key(),
+                Self::operator_identity(ctx),
+            )
+            .await
+    }
+
+    async fn control_goal(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: AgentGoalControlRequest,
+    ) -> VibexResult<AgentGoalControlResult> {
+        self.manager.control_goal(request).await
+    }
+
+    async fn acknowledge_team_events(
+        &self,
+        ctx: &OperatorCallContext,
+        request: TeamAcknowledgeRequest,
+    ) -> VibexResult<usize> {
+        self.vibex_use
+            .human_acknowledge_team_events(request, Self::operator_identity(ctx))
+            .await
+    }
+
+    async fn list_pending_approvals(
+        &self,
+        session_id: Option<VibexSessionId>,
+    ) -> VibexResult<OperatorPendingApprovalsResponse> {
+        let conn = open_migrated_db(&self.db_path)?;
+        let (permissions, elicitations) = match session_id {
+            Some(ref sid) => (
+                PermissionRepository::pending_for_session(&conn, sid)?,
+                ElicitationRepository::pending_for_session(&conn, sid)?,
+            ),
+            None => (
+                PermissionRepository::list_all_pending(&conn)?,
+                ElicitationRepository::list_all_pending(&conn)?,
+            ),
+        };
+        Ok(OperatorPendingApprovalsResponse {
+            permissions,
+            elicitations,
+        })
+    }
+
+    async fn resolve_permission(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ResolvePermissionRequest,
+    ) -> VibexResult<AgentSession> {
+        let session_id = request.session_id.clone();
+        self.manager.resolve_permission(request).await?;
+        self.manager.get_session(&session_id).await
+    }
+
+    async fn resolve_elicitation(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ResolveElicitationRequest,
+    ) -> VibexResult<AgentSession> {
+        let session_id = request.session_id.clone();
+        self.manager.resolve_elicitation(request).await?;
+        self.manager.get_session(&session_id).await
+    }
+
+    async fn list_workspaces(&self) -> VibexResult<Vec<WorkspaceRecord>> {
+        Ok(self
+            .workspace
+            .list()?
+            .into_iter()
+            .map(|(_, ws)| ws)
+            .collect())
+    }
+
+    async fn list_files(&self, request: FileTreeRequest) -> VibexResult<Vec<FileTreeEntry>> {
+        self.files.list_tree(&request)
+    }
+
+    async fn read_file(&self, request: FileReadRequest) -> VibexResult<FileReadResponse> {
+        self.files.read(&request)
+    }
+
+    async fn search_files(&self, request: FileSearchRequest) -> VibexResult<Vec<FileSearchResult>> {
+        self.files.search(&request)
+    }
+
+    async fn write_file(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: FileWriteRequest,
+    ) -> VibexResult<FileReadResponse> {
+        self.files.write(&request)
+    }
+
+    async fn git_status(&self, workspace_id: WorkspaceId) -> VibexResult<GitStatusSummary> {
+        self.git.status(&workspace_id)
+    }
+
+    async fn git_diff(&self, request: GitDiffRequest) -> VibexResult<GitDiffResponse> {
+        self.git.diff(&request)
+    }
+
+    async fn git_log(&self, request: GitHistoryRequest) -> VibexResult<GitHistoryResponse> {
+        self.git.history(&request)
+    }
+
+    async fn list_automations(
+        &self,
+        request: AutomationGraphListRequest,
+    ) -> VibexResult<Vec<AutomationGraph>> {
+        self.automation.list(request)
+    }
+
+    async fn create_automation(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: AutomationGraphCreateRequest,
+    ) -> VibexResult<AutomationGraph> {
+        self.automation.create(request)
+    }
+
+    async fn update_automation(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: AutomationGraphUpdateRequest,
+    ) -> VibexResult<AutomationGraph> {
+        self.automation.update(request)
+    }
+
+    async fn set_automation_status(
+        &self,
+        _ctx: &OperatorCallContext,
+        graph_id: AutomationGraphId,
+        status: AutomationGraphStatus,
+    ) -> VibexResult<AutomationGraph> {
+        match status {
+            AutomationGraphStatus::Active => self.automation.resume(&graph_id),
+            AutomationGraphStatus::Paused => self.automation.pause(&graph_id),
+            AutomationGraphStatus::Deleted => self.automation.archive(&graph_id),
+        }
+    }
+
+    async fn archive_automation(
+        &self,
+        _ctx: &OperatorCallContext,
+        graph_id: AutomationGraphId,
+    ) -> VibexResult<AutomationGraph> {
+        self.automation.archive(&graph_id)
+    }
+
+    async fn run_automation(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: AutomationRunStartRequest,
+    ) -> VibexResult<AutomationRun> {
+        self.automation.start_run(request).await
+    }
+
+    async fn list_automation_runs(
+        &self,
+        request: AutomationRunListRequest,
+    ) -> VibexResult<Vec<AutomationRun>> {
+        self.automation.list_runs(request)
+    }
+
+    async fn cancel_automation_run(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: AutomationRunCancelRequest,
+    ) -> VibexResult<AutomationRun> {
+        self.automation.cancel_run(request)
+    }
+
+    async fn list_scheduled_tasks(
+        &self,
+        request: ScheduledTaskListRequest,
+    ) -> VibexResult<Vec<ScheduledTask>> {
+        self.scheduled.list(request)
+    }
+
+    async fn create_scheduled_task(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ScheduledTaskCreateRequest,
+    ) -> VibexResult<ScheduledTask> {
+        self.scheduled.create(request)
+    }
+
+    async fn update_scheduled_task(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ScheduledTaskUpdateRequest,
+    ) -> VibexResult<ScheduledTask> {
+        self.scheduled.update(request)
+    }
+
+    async fn set_scheduled_task_status(
+        &self,
+        _ctx: &OperatorCallContext,
+        task_id: ScheduledTaskId,
+        status: ScheduledTaskStatus,
+    ) -> VibexResult<ScheduledTask> {
+        match status {
+            ScheduledTaskStatus::Active => self.scheduled.resume(&task_id),
+            ScheduledTaskStatus::Paused => self.scheduled.pause(&task_id),
+            ScheduledTaskStatus::Deleted => self.scheduled.delete(&task_id),
+        }
+    }
+
+    async fn delete_scheduled_task(
+        &self,
+        _ctx: &OperatorCallContext,
+        task_id: ScheduledTaskId,
+    ) -> VibexResult<()> {
+        let _ = self.scheduled.delete(&task_id)?;
+        Ok(())
+    }
+
+    async fn list_scheduled_task_runs(
+        &self,
+        request: ScheduledTaskRunListRequest,
+    ) -> VibexResult<Vec<ScheduledTaskRun>> {
+        self.scheduled.list_runs(request)
+    }
+}
+
+struct OperatorBackgroundWorkers {
+    shutdown_tx: watch::Sender<bool>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+/// Lifecycle controller owned by `DesktopRuntime` and exposed through
+/// `DesktopRuntime::operator()` and `ManagementHandle::operator()`.
+pub struct OperatorRuntimeController {
+    home_dir: PathBuf,
+    db_path: PathBuf,
+    manager: Arc<AgentManager>,
+    service: Arc<OperatorService>,
+    applied_config: AsyncMutex<Option<OperatorConfig>>,
+    http_handle: AsyncMutex<Option<OperatorHttpServerHandle>>,
+    workers: AsyncMutex<Option<OperatorBackgroundWorkers>>,
+}
+
+impl OperatorRuntimeController {
+    pub fn new(
+        home_dir: PathBuf,
+        db_path: PathBuf,
+        manager: Arc<AgentManager>,
+        port: RuntimeOperatorPort,
+    ) -> VibexResult<Arc<Self>> {
+        let db = OperatorDb::open(&db_path)?;
+        let service = OperatorService::new(db, Arc::new(port));
+        Ok(Arc::new(Self {
+            home_dir,
+            db_path,
+            manager,
+            service,
+            applied_config: AsyncMutex::new(None),
+            http_handle: AsyncMutex::new(None),
+            workers: AsyncMutex::new(None),
+        }))
+    }
+
+    pub fn service(&self) -> Arc<OperatorService> {
+        Arc::clone(&self.service)
+    }
+
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    /// Starts background event bridging, webhook delivery, periodic pruning,
+    /// and — only when enabled by config or `VIBEX_OPERATOR_*` — the HTTP/MCP listener.
+    pub async fn start(self: &Arc<Self>) -> VibexResult<()> {
+        let mut config = self.service.db().load_config()?;
+        if apply_operator_env_overrides(&mut config)? {
+            config = self.service.update_config(&config)?;
+        }
+
+        self.ensure_workers_started().await;
+        self.rebind_http_listener(&config).await
+    }
+
+    async fn ensure_workers_started(self: &Arc<Self>) {
+        let mut guard = self.workers.lock().await;
+        if guard.is_some() {
+            return;
+        }
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let bridge_handle = spawn_runtime_event_bridge(
+            Arc::clone(&self.service),
+            Arc::clone(&self.manager),
+            self.db_path.clone(),
+            shutdown_rx.clone(),
+        );
+        let webhook_handle =
+            spawn_operator_webhook_worker(Arc::clone(&self.service), shutdown_rx.clone());
+        let prune_handle =
+            spawn_retention_prune_worker(Arc::clone(&self.service), shutdown_rx.clone());
+        let sync_handle = spawn_db_state_sync_worker(Arc::downgrade(self), shutdown_rx);
+        *guard = Some(OperatorBackgroundWorkers {
+            shutdown_tx,
+            handles: vec![bridge_handle, webhook_handle, prune_handle, sync_handle],
+        });
+    }
+
+    async fn rebind_http_listener(&self, config: &OperatorConfig) -> VibexResult<()> {
+        let mut guard = self.http_handle.lock().await;
+        if let Some(existing) = guard.take() {
+            existing.shutdown().await;
+        }
+        self.service.set_bound_endpoint(None);
+        remove_operator_endpoint_file(&self.home_dir);
+        *self.applied_config.lock().await = Some(config.clone());
+
+        if !config.enabled {
+            return Ok(());
+        }
+
+        let started = start_operator_http_server(Arc::clone(&self.service), config).await?;
+        if let Some(handle) = started {
+            let endpoint = handle.endpoint_base_url();
+            if let Err(error) = write_operator_endpoint_file(&self.home_dir, &endpoint) {
+                tracing::warn!(
+                    target: "vibex_operator",
+                    error_code = %error.code,
+                    "failed to write operator-endpoint.json discovery file"
+                );
+            }
+            *guard = Some(handle);
+        }
+        Ok(())
+    }
+
+    pub fn status(&self) -> VibexResult<OperatorStatusSnapshot> {
+        self.service.status()
+    }
+
+    pub async fn update_config(
+        self: &Arc<Self>,
+        config: OperatorConfig,
+    ) -> VibexResult<OperatorStatusSnapshot> {
+        config.validate()?;
+        let saved = self.service.update_config(&config)?;
+        self.ensure_workers_started().await;
+        self.rebind_http_listener(&saved).await?;
+        self.service.status()
+    }
+
+    pub fn list_principals(&self) -> VibexResult<Vec<OperatorPrincipal>> {
+        self.service.list_principals()
+    }
+
+    pub fn issue_token(
+        &self,
+        request: &OperatorIssueTokenRequest,
+    ) -> VibexResult<OperatorIssuedToken> {
+        self.service.issue_token(request)
+    }
+
+    pub fn rotate_token(
+        &self,
+        request: &OperatorRotateTokenRequest,
+    ) -> VibexResult<OperatorIssuedToken> {
+        self.service.rotate_token(request)
+    }
+
+    pub fn update_principal(
+        &self,
+        request: &OperatorUpdatePrincipalRequest,
+    ) -> VibexResult<OperatorPrincipal> {
+        self.service.update_principal(request)
+    }
+
+    pub fn revoke_principal(
+        &self,
+        principal_id: &OperatorPrincipalId,
+    ) -> VibexResult<OperatorPrincipal> {
+        self.service.revoke_principal(principal_id)
+    }
+
+    pub fn list_audit(
+        &self,
+        request: &OperatorAuditListRequest,
+    ) -> VibexResult<Vec<OperatorAuditRecord>> {
+        self.service.list_audit(request)
+    }
+
+    pub async fn stop(&self) {
+        if let Some(existing) = self.http_handle.lock().await.take() {
+            existing.shutdown().await;
+        }
+        self.service.set_bound_endpoint(None);
+        remove_operator_endpoint_file(&self.home_dir);
+
+        if let Some(workers) = self.workers.lock().await.take() {
+            let _ = workers.shutdown_tx.send(true);
+            for handle in workers.handles {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+}
+
+fn spawn_retention_prune_worker(
+    service: Arc<OperatorService>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        run_prune_once(&service);
+        let mut interval = tokio::time::interval(RETENTION_PRUNE_INTERVAL);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    run_prune_once(&service);
+                }
+            }
+        }
+    })
+}
+
+fn spawn_db_state_sync_worker(
+    controller: std::sync::Weak<OperatorRuntimeController>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut known_revoked: HashSet<OperatorPrincipalId> = HashSet::new();
+        if let Some(ctrl) = controller.upgrade()
+            && let Ok(principals) = ctrl.service.db().list_principals()
+        {
+            for p in principals {
+                if p.status == vibex_core::OperatorPrincipalStatus::Revoked {
+                    known_revoked.insert(p.principal_id);
+                }
+            }
+        }
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let Some(ctrl) = controller.upgrade() else {
+                        break;
+                    };
+                    if let Ok(db_cfg) = ctrl.service.db().load_config() {
+                        let needs_rebind = {
+                            let guard = ctrl.applied_config.lock().await;
+                            guard.as_ref() != Some(&db_cfg)
+                        };
+                        if needs_rebind
+                            && let Err(error) = ctrl.rebind_http_listener(&db_cfg).await
+                        {
+                            tracing::warn!(
+                                target: "vibex_operator",
+                                error_code = %error.code,
+                                "dynamic operator listener rebind from database config failed"
+                            );
+                        }
+                    }
+                    if let Ok(principals) = ctrl.service.db().list_principals() {
+                        for p in principals {
+                            if p.status == vibex_core::OperatorPrincipalStatus::Revoked
+                                && known_revoked.insert(p.principal_id.clone())
+                            {
+                                ctrl.service.notify_external_revocation(&p.principal_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn run_prune_once(service: &OperatorService) {
+    let Ok(cfg) = service.db().load_config() else {
+        return;
+    };
+    if let Err(error) = service.db().prune_expired(
+        unix_timestamp_ms(),
+        cfg.event_retention_days,
+        cfg.audit_retention_days,
+    ) {
+        tracing::warn!(
+            target: "vibex_operator",
+            error_code = %error.code,
+            "periodic operator retention prune failed"
+        );
+    }
+}
+
+fn spawn_runtime_event_bridge(
+    service: Arc<OperatorService>,
+    manager: Arc<AgentManager>,
+    db_path: PathBuf,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    let mut session_rx = manager.subscribe_session_updates();
+    let mut notif_rx = manager.subscribe_notifications();
+    let mut timeline_rx = manager.subscribe();
+
+    tokio::spawn(async move {
+        let mut known_states: HashMap<VibexSessionId, AgentSessionState> = HashMap::new();
+        let mut seen_notifications: HashSet<String> = HashSet::new();
+        let mut seen_blocked_goals: HashMap<VibexSessionId, Option<u64>> = HashMap::new();
+
+        if let Ok(existing_sessions) = manager.list_sessions(true).await {
+            for session in existing_sessions {
+                known_states.insert(session.id, session.state);
+            }
+        }
+
+        let mut task_poll = tokio::time::interval(BRIDGE_TASK_POLL_INTERVAL);
+        task_poll.tick().await;
+
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                session_ev = session_rx.recv() => {
+                    match session_ev {
+                        Ok(session) => {
+                            let prev = known_states.insert(session.id.clone(), session.state);
+                            match prev {
+                                None => {
+                                    let _ = service.emit_event(
+                                        OperatorEventKind::SessionCreated,
+                                        Some(session.id.clone()),
+                                        Some(session.workspace_root.clone()),
+                                        Some(session.agent_id.as_str().to_string()),
+                                        serde_json::json!({
+                                            "title": session.title,
+                                            "state": session.state,
+                                        }),
+                                    );
+                                }
+                                Some(old_state) if old_state != session.state => {
+                                    let _ = service.emit_event(
+                                        OperatorEventKind::SessionStateChanged,
+                                        Some(session.id.clone()),
+                                        Some(session.workspace_root.clone()),
+                                        Some(session.agent_id.as_str().to_string()),
+                                        serde_json::json!({
+                                            "previousState": old_state,
+                                            "state": session.state,
+                                        }),
+                                    );
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                notif_ev = notif_rx.recv() => {
+                    match notif_ev {
+                        Ok(intent) => {
+                            if seen_notifications.len() > 4_096 {
+                                seen_notifications.clear();
+                            }
+                            if !seen_notifications.insert(intent.notification_id.clone()) {
+                                continue;
+                            }
+                            bridge_notification_intent(&service, &manager, intent).await;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                tl_ev = timeline_rx.recv() => {
+                    match tl_ev {
+                        Ok(live) => {
+                            bridge_timeline_goal_event(
+                                &service,
+                                &manager,
+                                &mut seen_blocked_goals,
+                                live,
+                            ).await;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = task_poll.tick() => {
+                    bridge_task_events_once(&service, &manager, &db_path).await;
+                }
+            }
+        }
+    })
+}
+
+async fn bridge_notification_intent(
+    service: &OperatorService,
+    manager: &AgentManager,
+    intent: AgentNotificationIntent,
+) {
+    let (workspace_root, agent_id) = match manager.get_session(&intent.session_id).await {
+        Ok(session) => (
+            Some(session.workspace_root),
+            Some(session.agent_id.as_str().to_string()),
+        ),
+        Err(_) => (None, None),
+    };
+    let (kind, payload) = match intent.kind {
+        AgentNotificationKind::ApprovalRequired { request_id } => (
+            OperatorEventKind::PermissionRequested,
+            serde_json::json!({
+                "requestId": request_id,
+                "sourceEventId": intent.source_event_id,
+                "notificationId": intent.notification_id,
+            }),
+        ),
+        AgentNotificationKind::InputRequired { request_id } => (
+            OperatorEventKind::ElicitationRequested,
+            serde_json::json!({
+                "requestId": request_id,
+                "sourceEventId": intent.source_event_id,
+                "notificationId": intent.notification_id,
+            }),
+        ),
+        AgentNotificationKind::TurnCompleted => (
+            OperatorEventKind::TurnCompleted,
+            serde_json::json!({
+                "sourceEventId": intent.source_event_id,
+                "notificationId": intent.notification_id,
+            }),
+        ),
+        AgentNotificationKind::TurnFailed => (
+            OperatorEventKind::TurnFailed,
+            serde_json::json!({
+                "sourceEventId": intent.source_event_id,
+                "notificationId": intent.notification_id,
+            }),
+        ),
+    };
+    let _ = service.emit_event(
+        kind,
+        Some(intent.session_id),
+        workspace_root,
+        agent_id,
+        payload,
+    );
+}
+
+async fn bridge_timeline_goal_event(
+    service: &OperatorService,
+    manager: &AgentManager,
+    seen_blocked_goals: &mut HashMap<VibexSessionId, Option<u64>>,
+    live: TimelineLiveEvent,
+) {
+    let TimelinePayload::Goal(ref goal_payload) = live.item.payload else {
+        return;
+    };
+    if goal_payload.change != GoalChangeKind::Snapshot {
+        if goal_payload.change == GoalChangeKind::Cleared {
+            seen_blocked_goals.remove(&live.session_id);
+        }
+        return;
+    }
+    let Some(ref snapshot) = goal_payload.goal else {
+        return;
+    };
+    let is_blocked = matches!(
+        snapshot.phase,
+        GoalPhase::Blocked | GoalPhase::UsageLimited | GoalPhase::BudgetLimited
+    );
+    if !is_blocked {
+        seen_blocked_goals.remove(&live.session_id);
+        return;
+    }
+    if seen_blocked_goals.get(&live.session_id) == Some(&snapshot.revision) {
+        return;
+    }
+    seen_blocked_goals.insert(live.session_id.clone(), snapshot.revision);
+
+    let (workspace_root, agent_id) = match manager.get_session(&live.session_id).await {
+        Ok(session) => (
+            Some(session.workspace_root),
+            Some(session.agent_id.as_str().to_string()),
+        ),
+        Err(_) => (None, None),
+    };
+    let _ = service.emit_event(
+        OperatorEventKind::GoalBlocked,
+        Some(live.session_id),
+        workspace_root,
+        agent_id,
+        serde_json::json!({
+            "phase": snapshot.phase,
+            "objective": snapshot.objective,
+            "revision": snapshot.revision,
+            "blockedReason": snapshot.blocked_reason,
+        }),
+    );
+}
+
+async fn bridge_task_events_once(
+    service: &OperatorService,
+    manager: &AgentManager,
+    db_path: &Path,
+) {
+    let Ok(after_cursor) = service.db().get_bridge_task_event_cursor() else {
+        return;
+    };
+    let events = {
+        let Ok(conn) = open_migrated_db(db_path) else {
+            return;
+        };
+        let Ok(rows) = VibexUseEventRepository::list_all_after(&conn, after_cursor, 100) else {
+            return;
+        };
+        rows
+    };
+    if events.is_empty() {
+        return;
+    }
+
+    let mut max_cursor = after_cursor;
+    for ev in events {
+        if ev.cursor > max_cursor {
+            max_cursor = ev.cursor;
+        }
+        let mapped_kind = match ev.kind {
+            DelegationTaskEventKind::TaskFinished
+            | DelegationTaskEventKind::TaskResultAvailable => {
+                Some(OperatorEventKind::DelegationCompleted)
+            }
+            DelegationTaskEventKind::TaskAccepted
+            | DelegationTaskEventKind::TaskStarted
+            | DelegationTaskEventKind::TaskBlocked
+            | DelegationTaskEventKind::TaskUnblocked
+            | DelegationTaskEventKind::TaskCancelRequested
+            | DelegationTaskEventKind::TaskCancelled => Some(OperatorEventKind::TeamTaskChanged),
+            _ => None,
+        };
+        let Some(op_kind) = mapped_kind else {
+            continue;
+        };
+        let target_sid = ev
+            .session_ref
+            .as_ref()
+            .and_then(|r| VibexSessionId::parse(r.id.clone()).ok())
+            .or_else(|| {
+                ev.root_session_ref
+                    .as_ref()
+                    .and_then(|r| VibexSessionId::parse(r.id.clone()).ok())
+            });
+        let (workspace_root, agent_id) = match target_sid.as_ref() {
+            Some(sid) => match manager.get_session(sid).await {
+                Ok(s) => (
+                    Some(s.workspace_root),
+                    Some(s.agent_id.as_str().to_string()),
+                ),
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
+        let _ = service.emit_event(
+            op_kind,
+            target_sid,
+            workspace_root,
+            agent_id,
+            serde_json::json!({
+                "taskEventKind": ev.kind,
+                "taskRef": ev.task_ref,
+                "rootSessionRef": ev.root_session_ref,
+                "revision": ev.revision,
+                "payload": ev.payload,
+            }),
+        );
+    }
+
+    let _ = service.db().set_bridge_task_event_cursor(max_cursor);
+}

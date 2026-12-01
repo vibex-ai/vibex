@@ -11,7 +11,9 @@ dirs = "6"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 vibex-core = { path = "../core" }
 
 [[bin]]

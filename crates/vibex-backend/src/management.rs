@@ -1139,4 +1139,100 @@ pub trait ManagementBackend: BackendBound {
             ))
         })
     }
+
+    fn operator_status(&self) -> BackendFuture<'_, vibex_core::OperatorStatusSnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn update_operator_config(
+        &self,
+        request: MutationRequest<vibex_core::OperatorConfig>,
+    ) -> BackendFuture<'_, vibex_core::OperatorStatusSnapshot> {
+        let _ = request;
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn list_operator_principals(&self) -> BackendFuture<'_, Vec<vibex_core::OperatorPrincipal>> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn issue_operator_token(
+        &self,
+        request: MutationRequest<vibex_core::OperatorIssueTokenRequest>,
+    ) -> BackendFuture<'_, vibex_core::OperatorIssuedToken> {
+        let _ = request;
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn rotate_operator_token(
+        &self,
+        request: MutationRequest<vibex_core::OperatorRotateTokenRequest>,
+    ) -> BackendFuture<'_, vibex_core::OperatorIssuedToken> {
+        let _ = request;
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn update_operator_principal(
+        &self,
+        request: MutationRequest<vibex_core::OperatorUpdatePrincipalRequest>,
+    ) -> BackendFuture<'_, vibex_core::OperatorPrincipal> {
+        let _ = request;
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn revoke_operator_principal(
+        &self,
+        request: MutationRequest<vibex_core::OperatorPrincipalId>,
+    ) -> BackendFuture<'_, vibex_core::OperatorPrincipal> {
+        let _ = request;
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn list_operator_audit(
+        &self,
+        request: vibex_core::OperatorAuditListRequest,
+    ) -> BackendFuture<'_, Vec<vibex_core::OperatorAuditRecord>> {
+        let _ = request;
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "operator_access_unavailable",
+                "Operator Access management is unavailable on this backend",
+            ))
+        })
+    }
 }

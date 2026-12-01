@@ -10911,7 +10911,9 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tracing",
+ "uuid",
  "vibex-core",
 ]
 
@@ -11041,6 +11043,7 @@ dependencies = [
  "vibex-im-channel",
  "vibex-model-catalog",
  "vibex-model-gateway",
+ "vibex-operator",
  "vibex-relay",
  "vibex-remote",
  "vibex-terminal",
@@ -11224,6 +11227,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibex-operator"
+version = "0.1.12"
+dependencies = [
+ "async-trait",
+ "axum",
+ "futures-util",
+ "hmac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "vibex-core",
+ "vibex-db",
+]
+
+[[package]]
 name = "vibex-relay"
 version = "0.1.12"
 dependencies = [
@@ -11337,6 +11361,7 @@ version = "0.1.12"
 dependencies = [
  "libc",
  "qrcode",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -11349,6 +11374,7 @@ dependencies = [
  "vibex-db",
  "vibex-desktop-runtime",
  "vibex-im-channel",
+ "vibex-operator",
  "vibex-remote",
  "vibex-tui",
 ]

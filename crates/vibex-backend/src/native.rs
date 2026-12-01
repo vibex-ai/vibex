@@ -5603,6 +5603,122 @@ impl ManagementBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn operator_status(&self) -> BackendFuture<'_, vibex_core::OperatorStatusSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.management().operator().status().map_err(Into::into)
+        })
+    }
+
+    fn update_operator_config(
+        &self,
+        request: MutationRequest<vibex_core::OperatorConfig>,
+    ) -> BackendFuture<'_, vibex_core::OperatorStatusSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .management()
+                .operator()
+                .update_config(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_operator_principals(&self) -> BackendFuture<'_, Vec<vibex_core::OperatorPrincipal>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .management()
+                .operator()
+                .list_principals()
+                .map_err(Into::into)
+        })
+    }
+
+    fn issue_operator_token(
+        &self,
+        request: MutationRequest<vibex_core::OperatorIssueTokenRequest>,
+    ) -> BackendFuture<'_, vibex_core::OperatorIssuedToken> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .management()
+                .operator()
+                .issue_token(&request.payload)
+                .map_err(Into::into)
+        })
+    }
+
+    fn rotate_operator_token(
+        &self,
+        request: MutationRequest<vibex_core::OperatorRotateTokenRequest>,
+    ) -> BackendFuture<'_, vibex_core::OperatorIssuedToken> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .management()
+                .operator()
+                .rotate_token(&request.payload)
+                .map_err(Into::into)
+        })
+    }
+
+    fn update_operator_principal(
+        &self,
+        request: MutationRequest<vibex_core::OperatorUpdatePrincipalRequest>,
+    ) -> BackendFuture<'_, vibex_core::OperatorPrincipal> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .management()
+                .operator()
+                .update_principal(&request.payload)
+                .map_err(Into::into)
+        })
+    }
+
+    fn revoke_operator_principal(
+        &self,
+        request: MutationRequest<vibex_core::OperatorPrincipalId>,
+    ) -> BackendFuture<'_, vibex_core::OperatorPrincipal> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .management()
+                .operator()
+                .revoke_principal(&request.payload)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_operator_audit(
+        &self,
+        request: vibex_core::OperatorAuditListRequest,
+    ) -> BackendFuture<'_, Vec<vibex_core::OperatorAuditRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .management()
+                .operator()
+                .list_audit(&request)
+                .map_err(Into::into)
+        })
+    }
 }
 
 fn map_relay_state(state: RelayClientConnectionState) -> RelayConnectionState {

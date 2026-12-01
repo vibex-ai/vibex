@@ -73,6 +73,10 @@ impl VibexError {
         Self::new(ErrorCategory::Capability, code, message)
     }
 
+    pub fn permission(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Permission, code, message)
+    }
+
     pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(ErrorCategory::Conflict, code, message)
     }
