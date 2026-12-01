@@ -20,7 +20,10 @@ use nsh_core::picker::{FilePickRequest, PickRequest, PickedStatus};
 use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 use nsh_core::storage::Storage;
-use tokio::{sync::mpsc, task::AbortHandle};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::AbortHandle,
+};
 use vibex_backend::{
     AgentBackend, BackendError, BackendErrorKind, BackendEvent, BackendProjection, BackendResult,
     FileBackend, GitBackend, MutationRequest, SidebarBackend, TerminalBackend, TerminalFrameBatch,
@@ -503,6 +506,10 @@ pub struct SessionService {
     alive: Rc<Cell<bool>>,
     /// A retry asked for by the page, consumed by the connection loop.
     retry_now: Rc<Cell<bool>>,
+    /// An immediate liveness probe requested on foreground resume while Online.
+    probe_now: Rc<Cell<bool>>,
+    /// Wakes `connection_loop` promptly on manual retry, foreground resume, or shutdown.
+    connection_wake: Arc<Notify>,
     /// Single-flight + dirty flags coalescing bursty `refresh()` calls.
     refresh_in_flight: Rc<Cell<bool>>,
     refresh_dirty: Rc<Cell<bool>>,
@@ -848,6 +855,8 @@ impl SessionService {
             loading_older: signal(false),
             alive: Rc::new(Cell::new(true)),
             retry_now: Rc::new(Cell::new(false)),
+            probe_now: Rc::new(Cell::new(false)),
+            connection_wake: Arc::new(Notify::new()),
             refresh_in_flight: Rc::new(Cell::new(false)),
             refresh_dirty: Rc::new(Cell::new(false)),
             refresh_retry_scheduled: Rc::new(Cell::new(false)),
@@ -933,6 +942,7 @@ impl SessionService {
     /// Stops the service's tasks when its runtime is replaced.
     pub fn shutdown(&self) {
         self.alive.set(false);
+        self.connection_wake.notify_one();
         self.notification_generation
             .set(self.notification_generation.get().wrapping_add(1));
         crate::host::set_keep_screen_on(false);
@@ -959,21 +969,26 @@ impl SessionService {
 
     /// Reconnects when the app comes back to the foreground.
     pub fn resume(&self) {
-        // A stream that survived the background may still have missed events;
-        // read the list again and let the loop retry as soon as it can.
-        self.retry_now.set(true);
+        // A stream that survived the background may still have missed events,
+        // or a proxy/VPN handoff may have silently broken the underlying TCP
+        // mapping. Keep a healthy socket alive while immediately running a
+        // liveness heartbeat probe and refreshing the session list.
         if self.connection.get_untracked() == ConnectionState::Online {
+            self.probe_now.set(true);
+            self.connection_wake.notify_one();
             self.refresh();
         } else {
             self.retry();
         }
     }
 
-    /// Asks the connection loop to try again now.
+    /// Asks the connection loop to tear down any stale socket and try again now.
     pub fn retry(&self) {
         self.connection_error.set(None);
         self.connection.set(ConnectionState::Connecting);
         self.retry_now.set(true);
+        self.probe_now.set(false);
+        self.connection_wake.notify_one();
     }
 
     /// The shell's bindings and callbacks.
@@ -2053,6 +2068,7 @@ impl SessionService {
                 }
             }
             let mut got_event = false;
+            let mut force_disconnect = false;
             let mut subscription = subscription;
             // A socket that goes quiet is not a socket that is gone: a carrier
             // NAT, a router, or a tunnel in between can drop the mapping while
@@ -2061,43 +2077,101 @@ impl SessionService {
             // thirty seconds later the page reports a timeout on a link it
             // never suspected. The ping is what keeps the mapping alive, and
             // its failure is what tells us the link died while we were idle.
+            enum ConnectionWake {
+                Event(Box<BackendResult<Option<BackendEvent>>>),
+                Heartbeat,
+                Control,
+            }
             let mut heartbeat = timer(HEARTBEAT_INTERVAL);
             while self.alive.get() {
-                let next = tokio::select! {
-                    event = subscription.next() => Some(event),
-                    () = &mut heartbeat => None,
+                let next = if self.retry_now.get() || self.probe_now.get() {
+                    ConnectionWake::Control
+                } else {
+                    tokio::select! {
+                        event = subscription.next() => ConnectionWake::Event(Box::new(event)),
+                        () = &mut heartbeat => ConnectionWake::Heartbeat,
+                        () = self.connection_wake.notified() => ConnectionWake::Control,
+                    }
                 };
-                let Some(event) = next else {
-                    // Due a ping. A pong that does not come back is a link
-                    // that has gone; dropping the subscription makes the loop
-                    // reconnect rather than wait for a request to fail.
-                    let web = self.web.clone();
-                    let beat = crate::runtime::handle()
-                        .spawn(async move { web.transport().heartbeat().await })
-                        .await;
-                    if let Ok(Err(error)) = &beat {
+                let run_heartbeat = match next {
+                    ConnectionWake::Heartbeat => true,
+                    ConnectionWake::Control => {
+                        if !self.alive.get() {
+                            break;
+                        }
+                        if self.retry_now.get() {
+                            force_disconnect = true;
+                            break;
+                        }
+                        self.probe_now.replace(false)
+                    }
+                    ConnectionWake::Event(event) => match *event {
+                        Ok(Some(event)) => {
+                            got_event = true;
+                            let lost = matches!(event, BackendEvent::Disconnected);
+                            self.apply_event(event);
+                            if lost {
+                                break;
+                            }
+                            false
+                        }
+                        _ => break,
+                    },
+                };
+                if !run_heartbeat {
+                    continue;
+                }
+                // Due a ping (either periodic or an immediate foreground resume
+                // probe). A pong that does not come back is a link that has
+                // gone; dropping the subscription makes the loop reconnect
+                // rather than wait for a request to fail.
+                let web = self.web.clone();
+                let mut beat_task = crate::runtime::handle()
+                    .spawn(async move { web.transport().heartbeat().await });
+                let beat = loop {
+                    tokio::select! {
+                        result = &mut beat_task => break Some(result),
+                        () = self.connection_wake.notified() => {
+                            if !self.alive.get() || self.retry_now.get() {
+                                beat_task.abort();
+                                break None;
+                            }
+                        }
+                    }
+                };
+                match beat {
+                    None => {
+                        if self.retry_now.get() {
+                            force_disconnect = true;
+                        }
+                        break;
+                    }
+                    Some(Ok(Err(error))) => {
                         log::warn!("heartbeat failed: {} ({})", error.code, error.message);
                         break;
                     }
-                    heartbeat = timer(HEARTBEAT_INTERVAL);
-                    continue;
-                };
-                match event {
-                    Ok(Some(event)) => {
-                        got_event = true;
-                        let lost = matches!(event, BackendEvent::Disconnected);
-                        self.apply_event(event);
-                        if lost {
-                            break;
-                        }
+                    Some(Err(error)) => {
+                        log::warn!("heartbeat task failed: {error}");
+                        break;
                     }
-                    _ => break,
+                    Some(Ok(Ok(()))) => {}
                 }
+                heartbeat = timer(HEARTBEAT_INTERVAL);
             }
             if !self.alive.get() {
                 break;
             }
+            if force_disconnect {
+                let web = self.web.clone();
+                let _ = crate::runtime::handle()
+                    .spawn(async move { web.transport().disconnect().await })
+                    .await;
+            }
             self.connection.set(ConnectionState::Connecting);
+            if self.retry_now.get() {
+                delay = RECONNECT_MIN_MS;
+                continue;
+            }
             // A stream that carried events gets a fresh, short delay; one that
             // dropped at once backs off, as an unreachable runtime does.
             delay = if got_event {
@@ -2109,14 +2183,16 @@ impl SessionService {
         }
     }
 
-    /// Sleeps `delay` in short slices so a retry the page asked for is heard.
+    /// Sleeps `delay` while listening for a manual retry or shutdown wake.
     async fn wait_before_retry(&self, delay: u64) {
-        let mut waited = 0;
-        while waited < delay && self.alive.get() {
-            timer(Duration::from_millis(500)).await;
-            waited += 500;
-            if self.retry_now.get() {
-                break;
+        if !self.alive.get() || self.retry_now.get() {
+            return;
+        }
+        let mut sleep = timer(Duration::from_millis(delay));
+        while self.alive.get() && !self.retry_now.get() {
+            tokio::select! {
+                () = &mut sleep => break,
+                () = self.connection_wake.notified() => {}
             }
         }
     }
@@ -2124,7 +2200,7 @@ impl SessionService {
     /// Waits until the user explicitly triggers a retry or the service stops.
     async fn wait_for_retry_request(&self) {
         while self.alive.get() && !self.retry_now.get() {
-            timer(Duration::from_millis(500)).await;
+            self.connection_wake.notified().await;
         }
     }
 
@@ -18712,5 +18788,51 @@ mod terminal_lifecycle_tests {
             Headless::start(EngineConfig::new(Root::of::<StalePtyAutoRecoveryView>())).unwrap();
         app.wait_for("recovered-pty-ready").unwrap();
         assert!(!app.screen().shows("terminal session was not found"));
+    }
+
+    #[component]
+    fn ResumeAndRetryWakeView() -> impl IntoElement {
+        let (service, _, _) =
+            build_native_terminal_session_service(AgentSessionState::Running, false, false);
+
+        // When online, resume() triggers an immediate liveness probe while keeping the
+        // healthy connection open.
+        service.connection.set(ConnectionState::Online);
+        service.resume();
+        let online_resume_ok = service.connection.get_untracked() == ConnectionState::Online
+            && service.probe_now.get()
+            && !service.retry_now.get();
+
+        // Explicit retry() requests a forced disconnect/reconnect and clears probe_now
+        // and any stale connection error.
+        service.connection_error.set(Some("proxy switched".into()));
+        service.retry();
+        let retry_ok = service.connection.get_untracked() == ConnectionState::Connecting
+            && service.connection_error.get_untracked().is_none()
+            && service.retry_now.get()
+            && !service.probe_now.get();
+
+        // When offline, resume() falls through to retry().
+        service.retry_now.set(false);
+        service.probe_now.set(true);
+        service.connection.set(ConnectionState::Offline);
+        service.resume();
+        let offline_resume_ok = service.connection.get_untracked() == ConnectionState::Connecting
+            && service.retry_now.get()
+            && !service.probe_now.get();
+
+        let status = if online_resume_ok && retry_ok && offline_resume_ok {
+            "resume-retry-wake-ok"
+        } else {
+            "resume-retry-wake-failed"
+        };
+        view().size_full().child(text(status))
+    }
+
+    #[test]
+    fn resume_probes_online_connection_and_retry_forces_reconnect_flags() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<ResumeAndRetryWakeView>())).unwrap();
+        app.wait_for("resume-retry-wake-ok").unwrap();
     }
 }

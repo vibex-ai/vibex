@@ -521,6 +521,234 @@ async fn relay_e2ee_remote_v2_handshake_rpc_event_revoke_and_reconnect_smoke() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_reconnect_succeeds_while_previous_connection_is_still_open_and_survives_ws_ping() {
+    let root = std::env::temp_dir().join(format!(
+        "vibex-relay-proxy-reconnect-{}-{}",
+        std::process::id(),
+        vibex_core::RequestId::new().as_str()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create smoke root");
+    let db_path = root.join("vibex.db");
+    let identity_path = root.join("desktop-identity.json");
+    let workspace_root = root.join("workspace");
+    std::fs::create_dir_all(&workspace_root).expect("create workspace");
+
+    let mut connection = open_database(&db_path).expect("open smoke database");
+    apply_migrations(&mut connection).expect("apply smoke migrations");
+    let manager = std::sync::Arc::new(vibex_agent::AgentManager::new(&db_path).unwrap());
+    let (project, workspace) = WorkspaceRepository::ensure(
+        &connection,
+        workspace_root.to_str().unwrap(),
+        WorkspaceMode::CurrentCheckout,
+    )
+    .unwrap();
+    let now = vibex_core::unix_timestamp_ms();
+    let session = vibex_core::AgentSession {
+        id: vibex_core::VibexSessionId::new(),
+        title: "Relay proxy recovery".to_string(),
+        project_id: project.id,
+        workspace_id: workspace.id.clone(),
+        workspace_root: workspace.root_path,
+        workspace_mode: workspace.mode,
+        agent_id: AgentId::parse("codex").unwrap(),
+        state: vibex_core::AgentSessionState::Idle,
+        safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+        created_at_ms: now,
+        updated_at_ms: now,
+        last_message_at_ms: now,
+        archived_at_ms: None,
+        deleted_at_ms: None,
+        tools: Default::default(),
+        transport: vibex_core::SessionTransport::Acp,
+        terminal: None,
+    };
+    SessionRepository::insert(&connection, &session).unwrap();
+    drop(connection);
+
+    let direct_reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_address = direct_reservation.local_addr().unwrap();
+    drop(direct_reservation);
+    let gateway_config = RemoteGatewayConfig::loopback_enabled(direct_address.to_string());
+    let terminal_manager = TerminalManager::with_raw_observation_capacity(64, 16 * 1024);
+    let dispatcher = RemoteDispatcher::with_agent_and_workbench(
+        gateway_config.service.clone(),
+        manager.clone(),
+        RemoteWorkbenchRuntime::new(&db_path, terminal_manager),
+    );
+    let gateway = RemoteGateway::new(gateway_config, dispatcher.clone(), &db_path, identity_path);
+    let desktop_identity = gateway.identity().unwrap();
+    let relay_runtime =
+        RelayClientRuntime::with_remote_gateway(dispatcher, gateway.clone()).unwrap();
+
+    // Use a short heartbeat timeout so the relay server actively sends
+    // WebSocket Ping frames (every ~200ms) and enforces device idle timeouts
+    // (800ms), proving the client answers Pings with Pongs while idle.
+    let relay_config = RelayServerConfig {
+        heartbeat_timeout_ms: 400,
+        ..RelayServerConfig::default()
+    };
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_address = relay_listener.local_addr().unwrap();
+    let relay_url = format!("http://{relay_address}");
+    let relay_server = tokio::spawn(async move {
+        axum::serve(
+            relay_listener,
+            build_router(relay_config)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let settings = relay_runtime.get_settings().await;
+    relay_runtime
+        .update_settings(RelayClientSettingsUpdate {
+            enabled: Some(true),
+            relay_url: Some(Some(relay_url.clone())),
+            heartbeat_interval_ms: Some(150),
+            ..RelayClientSettingsUpdate::default()
+        })
+        .await
+        .unwrap();
+    relay_runtime.start().await.unwrap();
+    wait_for_pc(&relay_url, &relay_runtime).await;
+
+    let pc_status = relay_runtime.get_status().await;
+    let device_seed = ClientDeviceIdentity::generate(DeviceId::new()).unwrap();
+    let connection = open_database(&db_path).unwrap();
+    let offer = RemoteTrustService::create_pairing_offer(
+        &connection,
+        &desktop_identity,
+        RemoteCreatePairingOfferRequest {
+            permission_level: RemoteDevicePermissionLevel::ReadOnly,
+            ttl_ms: Some(60_000),
+            direct_candidates: Vec::new(),
+            relay_candidate: Some(RemotePairingCandidate {
+                transport: RemotePairingTransport::SelfHostedRelay,
+                url: relay_url.clone(),
+                relay_room_id: Some(settings.room_id.clone()),
+                relay_pc_peer_id: Some(settings.pc_peer_id.clone()),
+                relay_pc_public_key: Some(pc_status.pc_public_key.clone()),
+            }),
+        },
+    )
+    .unwrap()
+    .offer;
+    drop(connection);
+    let claim_request = pairing_claim_request(
+        &offer,
+        "Relay proxy toggle phone",
+        device_seed.public_key_base64(),
+        vibex_core::RequestId::new().into_string(),
+    )
+    .unwrap();
+    let claimed = claim_pairing_offer_via_relay(
+        relay_url.clone(),
+        settings.room_id.clone(),
+        RelayPeerId::new(),
+        settings.pc_peer_id.clone(),
+        pc_status.pc_public_key.clone(),
+        claim_request,
+        device_seed.clone(),
+        true,
+    )
+    .await
+    .expect("Relay-only pairing claim");
+    let device_identity = ClientDeviceIdentity::from_private_key_base64(
+        claimed.device.device_id.clone(),
+        &device_seed.private_key_base64(),
+    )
+    .unwrap();
+
+    // Persist a single fixed `local_peer_id`, matching what mobile stores on
+    // disk across cold restarts.
+    let persisted_peer_id = RelayPeerId::new();
+    let build_transport = || {
+        let mut remote = RemoteClientConfig::new(
+            &relay_url,
+            RemoteAuthProof {
+                device_id: claimed.device.device_id.clone(),
+                auth_token: claimed.device_grant_token.clone(),
+            },
+        )
+        .with_device_identity(device_identity.clone());
+        remote.allow_insecure_local_dev = true;
+        remote.expected_server_id = Some(desktop_identity.server_id().to_string());
+        remote.expected_server_identity_public_key = Some(desktop_identity.public_key_base64());
+        let relay = RelayClientConfig {
+            relay_url: relay_url.clone(),
+            room_id: settings.room_id.clone(),
+            local_peer_id: persisted_peer_id.clone(),
+            pc_peer_id: settings.pc_peer_id.clone(),
+            pc_public_key: Some(pc_status.pc_public_key.clone()),
+            remote: remote.clone(),
+        };
+        AutoRemoteTransport::new(AutoRemoteTransportConfig {
+            remote,
+            direct_candidates: Vec::new(),
+            relay: Some(relay),
+        })
+        .unwrap()
+    };
+
+    let first = build_transport();
+    first.connect().await.expect("first Relay connect");
+    assert_eq!(first.state().state, RemoteConnectionState::Online);
+
+    // Stay idle across multiple server-initiated WebSocket Ping intervals
+    // (400ms * 2 = 800ms idle timeout). The client must answer Pings with Pongs
+    // and stay Online instead of disconnecting.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(
+        first.state().state,
+        RemoteConnectionState::Online,
+        "idle Relay client must survive server WebSocket Pings"
+    );
+    first.heartbeat().await.expect("first heartbeat after idle");
+
+    // Leave `first` open (mimicking a half-open proxy connection left on the
+    // relay server) and open a brand-new transport using the exact same
+    // persisted credential bundle (mimicking killing & reopening mobile app).
+    let second = build_transport();
+    second
+        .connect()
+        .await
+        .expect("reconnect must succeed even while prior Relay socket is still open");
+    assert_eq!(second.state().state, RemoteConnectionState::Online);
+    second.heartbeat().await.expect("second heartbeat");
+
+    let payload = serde_json::to_value(RemoteAgentRequest::ListSessions(
+        RemoteAgentSessionListRequest {
+            auth: RemoteAuthProof {
+                device_id: claimed.device.device_id.clone(),
+                auth_token: "overwritten".to_string(),
+            },
+            include_archived: Some(false),
+            timeline_limit: Some(10),
+        },
+    ))
+    .unwrap();
+    let response = second
+        .request(RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(payload),
+        ))
+        .await
+        .expect("RPC over reconnected Relay transport");
+    let sessions: RemoteAgentSessionListResponse =
+        serde_json::from_value(response.payload.unwrap()).unwrap();
+    assert_eq!(sessions.sessions.len(), 1);
+    assert_eq!(sessions.sessions[0].session.id, session.id);
+
+    second.disconnect().await.unwrap();
+    first.disconnect().await.unwrap();
+    gateway.stop().await.unwrap();
+    relay_runtime.stop().await.unwrap();
+    relay_server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 async fn wait_for_pc(relay_url: &str, runtime: &RelayClientRuntime) {
     let client = reqwest::Client::builder()
         .no_proxy()

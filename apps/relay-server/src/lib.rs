@@ -1294,6 +1294,8 @@ struct DeviceRoute {
     queued_bytes: std::sync::Arc<AtomicUsize>,
     bandwidth_window: RateWindow,
     connection_id: RelayConnectionId,
+    disconnect_tx: watch::Sender<()>,
+    last_seen_at_ms: i64,
 }
 
 struct PendingBridgeRequest {
@@ -2083,7 +2085,8 @@ impl RelayServerState {
         peer_id: RelayPeerId,
         sender: mpsc::Sender<String>,
         queued_bytes: std::sync::Arc<AtomicUsize>,
-    ) -> Result<(RelayConnectionId, watch::Receiver<()>), RelayServerError> {
+    ) -> Result<(RelayConnectionId, watch::Receiver<()>, watch::Receiver<()>), RelayServerError>
+    {
         let now = unix_timestamp_ms();
         let mut rooms = self.inner.rooms.lock().await;
         self.prune_locked(&mut rooms, now);
@@ -2094,6 +2097,22 @@ impl RelayServerState {
                 "relay room has no active PC connection",
             )
         })?;
+        if peer_id == room.pc_peer_id {
+            return Err(RelayServerError::new(
+                StatusCode::CONFLICT,
+                RelayErrorCode::InvalidRoom,
+                "relay peer is already connected to this room",
+            ));
+        }
+        if let Some(previous) = room.peers.remove(&peer_id) {
+            let _ = previous.disconnect_tx.send(());
+            info!(
+                room_id = room_id.as_str(),
+                peer_id = peer_id.as_str(),
+                previous_connection_id = previous.connection_id.as_str(),
+                "relay device connection replaced"
+            );
+        }
         if room.peers.len() >= self.config().max_devices_per_room {
             return Err(RelayServerError::new(
                 StatusCode::CONFLICT,
@@ -2101,15 +2120,9 @@ impl RelayServerState {
                 "relay room device connection capacity is exhausted",
             ));
         }
-        if peer_id == room.pc_peer_id || room.peers.contains_key(&peer_id) {
-            return Err(RelayServerError::new(
-                StatusCode::CONFLICT,
-                RelayErrorCode::InvalidRoom,
-                "relay peer is already connected to this room",
-            ));
-        }
         let connection_id = RelayConnectionId::new();
-        let disconnect_rx = room.disconnect_tx.subscribe();
+        let room_disconnect_rx = room.disconnect_tx.subscribe();
+        let (device_disconnect_tx, device_disconnect_rx) = watch::channel(());
         room.peers.insert(
             peer_id.clone(),
             DeviceRoute {
@@ -2120,6 +2133,8 @@ impl RelayServerState {
                     count: 0,
                 },
                 connection_id: connection_id.clone(),
+                disconnect_tx: device_disconnect_tx,
+                last_seen_at_ms: now,
             },
         );
         room.last_seen_at_ms = now;
@@ -2128,7 +2143,7 @@ impl RelayServerState {
             peer_id = peer_id.as_str(),
             "relay device registered"
         );
-        Ok((connection_id, disconnect_rx))
+        Ok((connection_id, room_disconnect_rx, device_disconnect_rx))
     }
 
     async fn unregister_device(
@@ -2298,7 +2313,13 @@ impl RelayServerState {
                 "relay peer message sender or recipient is not registered",
             ));
         }
-        room.last_seen_at_ms = unix_timestamp_ms();
+        let now_wall = unix_timestamp_ms();
+        if message.recipient_peer_id == room.pc_peer_id
+            && let Some(route) = room.peers.get_mut(&message.sender_peer_id)
+        {
+            route.last_seen_at_ms = now_wall;
+        }
+        room.last_seen_at_ms = now_wall;
         Ok(())
     }
 
@@ -2323,6 +2344,21 @@ impl RelayServerState {
             && &room.connection_id == connection_id
         {
             room.last_seen_at_ms = unix_timestamp_ms();
+        }
+    }
+
+    async fn touch_device(
+        &self,
+        room_id: &RelayRoomId,
+        peer_id: &RelayPeerId,
+        connection_id: &RelayConnectionId,
+    ) {
+        let mut rooms = self.inner.rooms.lock().await;
+        if let Some(room) = rooms.get_mut(room_id)
+            && let Some(route) = room.peers.get_mut(peer_id)
+            && &route.connection_id == connection_id
+        {
+            route.last_seen_at_ms = unix_timestamp_ms();
         }
     }
 
@@ -2520,8 +2556,24 @@ impl RelayServerState {
 
     fn prune_locked(&self, rooms: &mut HashMap<RelayRoomId, RoomState>, now: i64) {
         let config = self.config();
+        let device_idle_timeout_ms = (config.heartbeat_timeout_ms > 0)
+            .then(|| config.heartbeat_timeout_ms.saturating_mul(2));
         rooms.retain(|room_id, room| {
             room.prune_pending(now, config.bridge_timeout_ms);
+            if let Some(device_timeout_ms) = device_idle_timeout_ms {
+                room.peers.retain(|peer_id, route| {
+                    let alive = now - route.last_seen_at_ms <= device_timeout_ms;
+                    if !alive {
+                        let _ = route.disconnect_tx.send(());
+                        info!(
+                            room_id = room_id.as_str(),
+                            peer_id = peer_id.as_str(),
+                            "relay device expired"
+                        );
+                    }
+                    alive
+                });
+            }
             let ttl_expired =
                 config.room_ttl_ms > 0 && now - room.created_at_ms > config.room_ttl_ms;
             let heartbeat_expired = config.heartbeat_timeout_ms > 0
@@ -3485,7 +3537,7 @@ async fn handle_device_socket_parts(
 ) {
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(128);
     let queued_bytes = std::sync::Arc::new(AtomicUsize::new(0));
-    let (connection_id, mut room_disconnect) = match state
+    let (connection_id, mut room_disconnect, mut device_disconnect) = match state
         .register_device(
             room_id.clone(),
             peer_id.clone(),
@@ -3494,7 +3546,7 @@ async fn handle_device_socket_parts(
         )
         .await
     {
-        Ok(connection_id) => connection_id,
+        Ok(registered) => registered,
         Err(err) => {
             send_error_and_close(&mut ws_sender, err).await;
             return;
@@ -3506,12 +3558,28 @@ async fn handle_device_socket_parts(
             .await;
         return;
     };
+    let heartbeat_timeout_ms = state.config().heartbeat_timeout_ms;
+    let device_ping_period = (heartbeat_timeout_ms > 0)
+        .then(|| Duration::from_millis((heartbeat_timeout_ms / 2).max(25) as u64));
+    let device_idle_timeout = (heartbeat_timeout_ms > 0)
+        .then(|| Duration::from_millis(heartbeat_timeout_ms.saturating_mul(2).max(50) as u64));
+    let ws_write_timeout = Duration::from_secs(15);
+
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
     let writer_state = state.clone();
     let mut writer_exhausted = state.subscribe_traffic_exhausted();
+    let mut writer_device_disconnect = device_disconnect.clone();
     let writer_room_id = room_id.clone();
     let writer_pc_peer_id = pc_peer_id.clone();
     let writer_peer_id = peer_id.clone();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
+        let _done_signal = writer_done_tx;
+        let mut ping_interval = device_ping_period.map(|period| {
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval
+        });
         loop {
             tokio::select! {
                 biased;
@@ -3529,6 +3597,33 @@ async fn handle_device_socket_parts(
                     )
                     .await;
                     break;
+                }
+                _ = writer_device_disconnect.changed() => {
+                    outbound_rx.close();
+                    while let Ok(pending) = outbound_rx.try_recv() {
+                        release_queue_bytes(&queued_bytes, pending.len());
+                    }
+                    let _ = timeout(Duration::from_millis(200), ws_sender.close()).await;
+                    break;
+                }
+                _ = async {
+                    match ping_interval.as_mut() {
+                        Some(interval) => {
+                            interval.tick().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if !matches!(
+                        timeout(ws_write_timeout, ws_sender.send(Message::Ping(Vec::new().into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        outbound_rx.close();
+                        while let Ok(pending) = outbound_rx.try_recv() {
+                            release_queue_bytes(&queued_bytes, pending.len());
+                        }
+                        break;
+                    }
                 }
                 maybe_encoded = outbound_rx.recv() => {
                     let Some(encoded) = maybe_encoded else {
@@ -3572,7 +3667,10 @@ async fn handle_device_socket_parts(
                         .await;
                         break;
                     }
-                    if ws_sender.send(Message::Text(encoded.into())).await.is_err() {
+                    if !matches!(
+                        timeout(ws_write_timeout, ws_sender.send(Message::Text(encoded.into()))).await,
+                        Ok(Ok(()))
+                    ) {
                         // The frame was reserved but never written. Release it, and
                         // release everything still queued behind it: a leaked
                         // reservation is never reclaimed and eventually pins the
@@ -3600,24 +3698,50 @@ async fn handle_device_socket_parts(
     };
     if state.route_peer_message(registration).await.is_err() {
         drop(outbound_tx);
-        let _ = timeout(Duration::from_millis(200), writer).await;
+        if timeout(Duration::from_millis(200), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
         state
             .unregister_device(&room_id, &peer_id, &connection_id)
             .await;
         return;
     }
     let mut reader_exhausted = state.subscribe_traffic_exhausted();
+    let mut idle_sleep = device_idle_timeout.map(|period| Box::pin(tokio::time::sleep(period)));
     loop {
         tokio::select! {
             biased;
             _ = wait_until_traffic_exhausted(&mut reader_exhausted) => break,
             _ = room_disconnect.changed() => break,
+            _ = device_disconnect.changed() => break,
+            _ = &mut writer_done_rx => break,
+            _ = async {
+                match idle_sleep.as_mut() {
+                    Some(sleep) => sleep.as_mut().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                info!(
+                    room_id = room_id.as_str(),
+                    peer_id = peer_id.as_str(),
+                    "relay device idle timeout exceeded"
+                );
+                break;
+            }
             frame = ws_receiver.next() => {
                 let Some(frame) = frame else {
                     break;
                 };
                 match frame {
                     Ok(Message::Text(text)) => {
+                        if let (Some(sleep), Some(period)) =
+                            (idle_sleep.as_mut(), device_idle_timeout)
+                        {
+                            sleep.as_mut().reset(tokio::time::Instant::now() + period);
+                        }
                         if let Err(err) = state
                             .charge_client_ip_traffic(client_ip, text.len())
                             .and_then(|()| {
@@ -3677,6 +3801,12 @@ async fn handle_device_socket_parts(
                         }
                     }
                     Ok(Message::Binary(bytes)) => {
+                        if let (Some(sleep), Some(period)) =
+                            (idle_sleep.as_mut(), device_idle_timeout)
+                        {
+                            sleep.as_mut().reset(tokio::time::Instant::now() + period);
+                        }
+                        state.touch_device(&room_id, &peer_id, &connection_id).await;
                         if bytes.len() > state.config().max_body_bytes
                             || state.charge_client_ip_traffic(client_ip, bytes.len()).is_err()
                             || state
@@ -3687,15 +3817,25 @@ async fn handle_device_socket_parts(
                             break;
                         }
                     }
-                    Ok(Message::Ping(_)) => {}
-                    Ok(Message::Pong(_)) => {}
+                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
+                        if let (Some(sleep), Some(period)) =
+                            (idle_sleep.as_mut(), device_idle_timeout)
+                        {
+                            sleep.as_mut().reset(tokio::time::Instant::now() + period);
+                        }
+                        state.touch_device(&room_id, &peer_id, &connection_id).await;
+                    }
                     Ok(Message::Close(_)) | Err(_) => break,
                 }
             }
         }
     }
     drop(outbound_tx);
-    if timeout(Duration::from_millis(200), writer).await.is_err() {
+    if timeout(Duration::from_millis(200), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
         debug!(
             room_id = room_id.as_str(),
             "relay device writer timed out while closing"
@@ -4010,7 +4150,7 @@ mod tests {
             .await
             .unwrap();
         let (device_sender, _) = mpsc::channel(1);
-        let (_, mut disconnect) = state
+        let (_, mut disconnect, _device_disconnect) = state
             .register_device(
                 room_id.clone(),
                 RelayPeerId::new(),
@@ -5651,5 +5791,223 @@ mod tests {
         assert!(state.ensure_client_ip_allowed(Some(abuser_ip)).is_err());
         state.inner.clock_offset_ms.store(71_001, Ordering::Release);
         assert!(state.ensure_client_ip_allowed(Some(abuser_ip)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn device_reconnect_with_same_peer_id_replaces_stale_connection_even_at_capacity() {
+        let mut config = test_config();
+        config.max_devices_per_room = 1;
+        let router = build_router(config);
+        let url = spawn_ws_server(router.clone()).await;
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+        let device_peer_id = RelayPeerId::new();
+
+        let (mut pc, _) = connect_async(&url).await.unwrap();
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&RelayControlMessage::Hello(RelayHandshakeHello::new(
+                room_id.clone(),
+                pc_peer_id.clone(),
+                "pc-public",
+            )))
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        wait_for_active_rooms(router.clone(), 1).await;
+
+        let make_device_hello = || {
+            let mut hello =
+                RelayHandshakeHello::new(room_id.clone(), device_peer_id.clone(), "device-public");
+            hello.role = RelayPeerRole::Device;
+            serde_json::to_string(&RelayControlMessage::Hello(hello)).unwrap()
+        };
+
+        // First device connection occupies the only slot in the room.
+        let (mut stale_device, _) = connect_async(&url).await.unwrap();
+        stale_device
+            .send(ClientMessage::Text(make_device_hello().into()))
+            .await
+            .unwrap();
+        let first_hello: RelayPeerMessage = serde_json::from_str(
+            pc.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .as_ref(),
+        )
+        .unwrap();
+        assert_eq!(first_hello.sender_peer_id, device_peer_id);
+
+        // Leave `stale_device` open (simulating a half-open proxy socket) and
+        // reconnect with the exact same `peer_id`.
+        let (mut fresh_device, _) = connect_async(&url).await.unwrap();
+        fresh_device
+            .send(ClientMessage::Text(make_device_hello().into()))
+            .await
+            .unwrap();
+        let second_hello: RelayPeerMessage = serde_json::from_str(
+            timeout(Duration::from_secs(2), pc.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .as_ref(),
+        )
+        .unwrap();
+        assert_eq!(second_hello.sender_peer_id, device_peer_id);
+
+        // The superseded socket must observe closure cleanly without
+        // unregistering the replacement route.
+        let closed = timeout(Duration::from_secs(2), async {
+            while let Some(frame) = stale_device.next().await {
+                if matches!(frame, Ok(ClientMessage::Close(_)) | Err(_)) {
+                    return true;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap();
+        assert!(closed);
+        drop(stale_device);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // PC frames sent to `device_peer_id` must now arrive on `fresh_device`.
+        let mut frame = encrypted_frame(room_id.clone(), RelayFrameKind::Command, "after-takeover");
+        frame.sender_peer_id = pc_peer_id.clone();
+        frame.recipient_peer_id = device_peer_id.clone();
+        let reply = RelayPeerMessage {
+            room_id: room_id.clone(),
+            sender_peer_id: pc_peer_id.clone(),
+            recipient_peer_id: device_peer_id.clone(),
+            message: RelayControlMessage::Encrypted(frame),
+        };
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&reply).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let delivered = timeout(Duration::from_secs(2), async {
+            loop {
+                match fresh_device.next().await.unwrap().unwrap() {
+                    ClientMessage::Text(text) => {
+                        return serde_json::from_str::<RelayPeerMessage>(text.as_ref()).unwrap();
+                    }
+                    ClientMessage::Ping(_) | ClientMessage::Pong(_) => continue,
+                    other => panic!("unexpected frame on fresh device: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(delivered.recipient_peer_id, device_peer_id);
+    }
+
+    #[tokio::test]
+    async fn idle_half_open_device_socket_is_evicted_and_frees_room_slot() {
+        let mut config = test_config();
+        config.heartbeat_timeout_ms = 100;
+        config.max_devices_per_room = 1;
+        let router = build_router(config);
+        let url = spawn_ws_server(router.clone()).await;
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+
+        let (mut pc, _) = connect_async(&url).await.unwrap();
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&RelayControlMessage::Hello(RelayHandshakeHello::new(
+                room_id.clone(),
+                pc_peer_id.clone(),
+                "pc-public",
+            )))
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        wait_for_active_rooms(router.clone(), 1).await;
+
+        // Connect a device and then never poll it (so it never answers pings or
+        // sends frames, mimicking a half-open proxy TCP connection).
+        let ghost_peer_id = RelayPeerId::new();
+        let (mut ghost_device, _) = connect_async(&url).await.unwrap();
+        let mut ghost_hello =
+            RelayHandshakeHello::new(room_id.clone(), ghost_peer_id.clone(), "ghost-public");
+        ghost_hello.role = RelayPeerRole::Device;
+        ghost_device
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RelayControlMessage::Hello(ghost_hello))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = timeout(Duration::from_secs(2), pc.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Keep the PC room alive while the ghost device exceeds the idle
+        // timeout (2 * 100ms = 200ms).
+        for seq in 1..=6u64 {
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            pc.send(ClientMessage::Text(
+                serde_json::to_string(&RelayControlMessage::Heartbeat(RelayHeartbeat {
+                    room_id: room_id.clone(),
+                    peer_id: pc_peer_id.clone(),
+                    connection_id: None,
+                    sequence: seq,
+                    sent_at_ms: unix_timestamp_ms(),
+                }))
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = timeout(Duration::from_secs(1), pc.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+
+        // Now a brand-new peer ID must be able to claim the single device slot
+        // even though `ghost_device` has still not been dropped locally.
+        let replacement_peer_id = RelayPeerId::new();
+        let (mut replacement_device, _) = connect_async(&url).await.unwrap();
+        let mut replacement_hello = RelayHandshakeHello::new(
+            room_id.clone(),
+            replacement_peer_id.clone(),
+            "replacement-public",
+        );
+        replacement_hello.role = RelayPeerRole::Device;
+        replacement_device
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RelayControlMessage::Hello(replacement_hello))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let received: RelayPeerMessage = serde_json::from_str(
+            timeout(Duration::from_secs(2), pc.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .as_ref(),
+        )
+        .unwrap();
+        assert_eq!(received.sender_peer_id, replacement_peer_id);
+        drop(ghost_device);
     }
 }

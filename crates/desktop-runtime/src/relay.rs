@@ -980,7 +980,7 @@ impl RelayClientRuntime {
                 "Relay v2 session is not attached to RemoteGateway",
             )];
         };
-        let result = if let Ok(message) =
+        let (result, authenticated_device_id) = if let Ok(message) =
             serde_json::from_value::<RemoteJsonMessageV2>(plaintext.business_payload_json.clone())
         {
             let hello_auth = match &message {
@@ -1005,10 +1005,16 @@ impl RelayClientRuntime {
                         .map(RelayRemoteOutbound::Json)
                         .collect::<Vec<_>>()
                 });
-            if result.is_ok() && hello_auth.is_some() {
-                session.remote_auth = hello_auth;
-            }
-            result
+            let authenticated_device_id = if result.is_ok()
+                && let Some(auth) = hello_auth
+            {
+                let device_id = auth.device_id.clone();
+                session.remote_auth = Some(auth);
+                Some(device_id)
+            } else {
+                None
+            };
+            (result, authenticated_device_id)
         } else if let Ok(bytes) = decode_remote_binary_payload(&plaintext.business_payload_json) {
             if session.remote_auth.is_none() {
                 return vec![peer_error(
@@ -1019,20 +1025,27 @@ impl RelayClientRuntime {
                     "Remote v2 Relay binary frame arrived before authentication",
                 )];
             }
-            gateway
+            let result = gateway
                 .relay_process_binary(
                     context,
                     &bytes,
                     &mut session.binary_sequences,
                     session.remote_auth.as_ref(),
                 )
-                .await
+                .await;
+            (result, None)
         } else {
-            Err(VibexError::validation(
-                "remote_relay_payload_invalid",
-                "relay payload was not a Remote v2 JSON or binary frame",
-            ))
+            (
+                Err(VibexError::validation(
+                    "remote_relay_payload_invalid",
+                    "relay payload was not a Remote v2 JSON or binary frame",
+                )),
+                None,
+            )
         };
+        if let Some(device_id) = authenticated_device_id {
+            evict_superseded_device_sessions(sessions, &session_id, &device_id);
+        }
         let outbound = match result {
             Ok(outbound) => outbound,
             Err(error) => {
@@ -1485,6 +1498,22 @@ fn peer_error(
                 .retryable(false),
         ),
     }
+}
+
+fn evict_superseded_device_sessions(
+    sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
+    keep_session_id: &RelaySessionId,
+    device_id: &vibex_core::DeviceId,
+) {
+    // A device that reconnects with a fresh ephemeral Relay peer ID
+    // (for example after a proxy/VPN drop) leaves its previous session
+    // under the old peer ID. Evict the superseded session only after
+    // `RemoteHello` authentication succeeds so stale forwarders and
+    // event pumps stop sealing frames for the dead route.
+    sessions.retain(|other_id, other| {
+        other_id == keep_session_id
+            || other.remote_auth.as_ref().map(|auth| &auth.device_id) != Some(device_id)
+    });
 }
 
 fn seal_peer_outbound(
@@ -2279,6 +2308,99 @@ mod tests {
         );
         let _ = server.await;
         let _ = runtime.stop().await;
+    }
+
+    #[tokio::test]
+    async fn authenticated_reconnect_with_new_peer_id_evicts_superseded_device_session() {
+        let pc_key = RelayKeypair::generate();
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+
+        let make_session =
+            |auth: Option<vibex_core::RemoteAuthProof>,
+             forwarder: Option<tokio::task::JoinHandle<()>>| {
+                let device_key = RelayKeypair::generate();
+                let session_id = RelaySessionId::new();
+                let crypto = RelaySession::establish_with_suite(
+                    &pc_key,
+                    &device_key.public_key_base64(),
+                    RelaySessionConfig {
+                        room_id: room_id.clone(),
+                        session_id: session_id.clone(),
+                        local_peer_id: pc_peer_id.clone(),
+                        remote_peer_id: RelayPeerId::new(),
+                    },
+                    RelayCryptoSuite::DirectionalV2,
+                    Some("https://relay.example.com"),
+                )
+                .unwrap();
+                (
+                    session_id,
+                    ActiveRelaySession {
+                        crypto,
+                        remote_context: None,
+                        remote_auth: auth,
+                        subscriptions: Arc::new(std::sync::Mutex::new(
+                            vibex_remote::GatewaySubscriptions::default(),
+                        )),
+                        binary_sequences: HashMap::new(),
+                        attachment_tasks: RelayAttachmentTasks::default(),
+                        outbound_sender: None,
+                        outbound: None,
+                        event_tasks: None,
+                        forwarder,
+                    },
+                )
+            };
+
+        let device_a = vibex_core::DeviceId::new();
+        let device_b = vibex_core::DeviceId::new();
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stale_forwarder = tokio::spawn(async move {
+            let _guard = drop_tx;
+            std::future::pending::<()>().await;
+        });
+
+        let (old_a_id, old_a_session) = make_session(
+            Some(vibex_core::RemoteAuthProof {
+                device_id: device_a.clone(),
+                auth_token: "token-a".to_string(),
+            }),
+            Some(stale_forwarder),
+        );
+        let (new_a_id, new_a_session) = make_session(
+            Some(vibex_core::RemoteAuthProof {
+                device_id: device_a.clone(),
+                auth_token: "token-a".to_string(),
+            }),
+            None,
+        );
+        let (other_b_id, other_b_session) = make_session(
+            Some(vibex_core::RemoteAuthProof {
+                device_id: device_b,
+                auth_token: "token-b".to_string(),
+            }),
+            None,
+        );
+        let (unauth_id, unauth_session) = make_session(None, None);
+
+        let mut sessions = HashMap::new();
+        sessions.insert(old_a_id.clone(), old_a_session);
+        sessions.insert(new_a_id.clone(), new_a_session);
+        sessions.insert(other_b_id.clone(), other_b_session);
+        sessions.insert(unauth_id.clone(), unauth_session);
+
+        evict_superseded_device_sessions(&mut sessions, &new_a_id, &device_a);
+
+        assert!(!sessions.contains_key(&old_a_id));
+        assert!(sessions.contains_key(&new_a_id));
+        assert!(sessions.contains_key(&other_b_id));
+        assert!(sessions.contains_key(&unauth_id));
+        // ActiveRelaySession::drop aborts the superseded forwarder task.
+        tokio::time::timeout(Duration::from_secs(2), drop_rx)
+            .await
+            .expect("superseded forwarder should be aborted promptly")
+            .expect_err("aborted forwarder drops its oneshot sender");
     }
 
     fn cleanup_db(path: std::path::PathBuf) {

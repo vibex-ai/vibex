@@ -70,6 +70,7 @@ const MAX_HTTP_JSON_BYTES: usize = 64 * 1024;
 const MAX_PINNED_TLS_CERTIFICATE_BYTES: usize = 8 * 1024;
 const PROJECTION_INVALIDATION_CHANNEL_COUNT: usize = 7;
 const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_REMOTE_JSON_KIND: RelayFrameKind = RelayFrameKind::Command;
 
@@ -1554,6 +1555,8 @@ impl Drop for ReconnectGuard<'_> {
 enum WireMessage {
     Text(String),
     Binary(Vec<u8>),
+    #[cfg(not(target_family = "wasm"))]
+    Ping(Vec<u8>),
     Closed,
 }
 
@@ -2233,14 +2236,22 @@ impl DirectWebSocketTransport {
     }
 
     async fn send_json(&self, message: RemoteJsonMessageV2) -> BackendResult<()> {
-        let mut writer = self.inner.writer.lock().await;
-        let Some(writer) = writer.as_mut() else {
-            return Err(BackendError::offline(
-                "remote_socket_down",
-                "remote WebSocket is not connected",
-            ));
+        let result = {
+            let mut writer = self.inner.writer.lock().await;
+            let Some(writer) = writer.as_mut() else {
+                return Err(BackendError::offline(
+                    "remote_socket_down",
+                    "remote WebSocket is not connected",
+                ));
+            };
+            send_transport_json(writer, &message).await
         };
-        send_transport_json(writer, &message).await
+        if let Err(error) = &result
+            && error.kind == BackendErrorKind::Offline
+        {
+            invalidate_connection(&self.inner).await;
+        }
+        result
     }
 
     async fn register_control_waiter(
@@ -2564,9 +2575,16 @@ impl RelayE2eeTransport {
             )
         })?;
         let relay_ephemeral = RelayKeypair::generate();
+        // Use a fresh ephemeral Relay peer ID on each connection attempt so
+        // reconnects after an abrupt proxy/VPN drop are never blocked by a
+        // half-open TCP socket still registered under a persisted peer ID.
+        let mut session_peer_id = RelayPeerId::new();
+        while session_peer_id == self.config.pc_peer_id {
+            session_peer_id = RelayPeerId::new();
+        }
         let mut hello = RelayHandshakeHello::new(
             self.config.room_id.clone(),
-            self.config.local_peer_id.clone(),
+            session_peer_id.clone(),
             relay_keypair.public_key_base64(),
         );
         hello.role = RelayPeerRole::Device;
@@ -2585,7 +2603,7 @@ impl RelayE2eeTransport {
             &endpoint,
             &hello.room_id,
             None,
-            &self.config.local_peer_id,
+            &session_peer_id,
             &relay_keypair.public_key_base64(),
             &relay_ephemeral.public_key_base64(),
             &self.config.pc_peer_id,
@@ -2621,7 +2639,8 @@ impl RelayE2eeTransport {
                 )
             })?;
         send_socket_text(&mut socket_writer, &registration).await?;
-        let ready_message = next_relay_ready(&mut raw_reader, &self.config).await?;
+        let ready_message =
+            next_relay_ready(&mut raw_reader, &self.config, &session_peer_id).await?;
         let RelayControlMessage::Ready(ready) = ready_message else {
             unreachable!();
         };
@@ -2687,7 +2706,7 @@ impl RelayE2eeTransport {
             &endpoint,
             &ready.room_id,
             &ready.session_id,
-            &self.config.local_peer_id,
+            &session_peer_id,
             &relay_keypair.public_key_base64(),
             &relay_ephemeral.public_key_base64(),
             &ready.peer_id,
@@ -2708,7 +2727,7 @@ impl RelayE2eeTransport {
             &endpoint,
             &ready.room_id,
             Some(&ready.session_id),
-            &self.config.local_peer_id,
+            &session_peer_id,
             &relay_keypair.public_key_base64(),
             &relay_ephemeral.public_key_base64(),
             &ready.peer_id,
@@ -2731,7 +2750,7 @@ impl RelayE2eeTransport {
             RelaySessionConfig {
                 room_id: self.config.room_id.clone(),
                 session_id: ready.session_id.clone(),
-                local_peer_id: self.config.local_peer_id.clone(),
+                local_peer_id: session_peer_id.clone(),
                 remote_peer_id: ready.peer_id.clone(),
             },
             Some(&endpoint),
@@ -2744,7 +2763,7 @@ impl RelayE2eeTransport {
             inner: raw_reader,
             relay_url: self.config.relay_url.clone(),
             room_id: self.config.room_id.clone(),
-            local_peer_id: self.config.local_peer_id.clone(),
+            local_peer_id: session_peer_id.clone(),
             remote_peer_id: self.config.pc_peer_id.clone(),
             session: session.clone(),
         };
@@ -2807,7 +2826,7 @@ impl RelayE2eeTransport {
         let writer = TransportSocketWriter::Relay {
             writer: socket_writer,
             room_id: self.config.room_id.clone(),
-            local_peer_id: self.config.local_peer_id.clone(),
+            local_peer_id: session_peer_id,
             remote_peer_id: self.config.pc_peer_id.clone(),
             session,
         };
@@ -2917,6 +2936,7 @@ fn canonical_relay_endpoint(base: &Url) -> BackendResult<String> {
 async fn next_relay_ready<R>(
     reader: &mut R,
     config: &RelayClientConfig,
+    expected_local_peer_id: &RelayPeerId,
 ) -> BackendResult<RelayControlMessage>
 where
     R: WireReader,
@@ -2929,7 +2949,7 @@ where
                 if let Ok(peer) = serde_json::from_str::<RelayPeerMessage>(&text) {
                     if peer.room_id != config.room_id
                         || peer.sender_peer_id != config.pc_peer_id
-                        || peer.recipient_peer_id != config.local_peer_id
+                        || &peer.recipient_peer_id != expected_local_peer_id
                     {
                         return Err(BackendError::permission(
                             "relay_peer_route_mismatch",
@@ -2959,6 +2979,8 @@ where
                     return Err(map_relay_error_for_url(&config.relay_url, error));
                 }
             }
+            #[cfg(not(target_family = "wasm"))]
+            Some(WireMessage::Ping(_)) => continue,
             Some(WireMessage::Closed) | None => {
                 return Err(BackendError::offline(
                     "relay_socket_closed",
@@ -3113,14 +3135,22 @@ impl RemoteTransport for DirectWebSocketTransport {
     fn send_binary(&self, frame: RemoteBinaryFrame) -> BackendFuture<'_, ()> {
         Box::pin(async move {
             let encoded = frame.encode().map_err(BackendError::from)?;
-            let mut writer = self.inner.writer.lock().await;
-            let Some(writer) = writer.as_mut() else {
-                return Err(BackendError::offline(
-                    "remote_socket_down",
-                    "remote WebSocket is not connected",
-                ));
+            let result = {
+                let mut writer = self.inner.writer.lock().await;
+                let Some(writer) = writer.as_mut() else {
+                    return Err(BackendError::offline(
+                        "remote_socket_down",
+                        "remote WebSocket is not connected",
+                    ));
+                };
+                send_transport_binary(writer, encoded).await
             };
-            send_transport_binary(writer, encoded).await
+            if let Err(error) = &result
+                && error.kind == BackendErrorKind::Offline
+            {
+                invalidate_connection(&self.inner).await;
+            }
+            result
         })
     }
 
@@ -3169,11 +3199,19 @@ impl RemoteTransport for DirectWebSocketTransport {
                     "remote_heartbeat_response_invalid",
                     "remote heartbeat returned an unexpected control frame",
                 )),
-                Some(Err(error)) => Err(error),
-                None => Err(BackendError::offline(
-                    "remote_heartbeat_timeout",
-                    "remote heartbeat did not receive a pong",
-                )),
+                Some(Err(error)) => {
+                    if error.kind == BackendErrorKind::Offline {
+                        invalidate_connection(&self.inner).await;
+                    }
+                    Err(error)
+                }
+                None => {
+                    invalidate_connection(&self.inner).await;
+                    Err(BackendError::offline(
+                        "remote_heartbeat_timeout",
+                        "remote heartbeat did not receive a pong",
+                    ))
+                }
             }
         })
     }
@@ -3433,14 +3471,22 @@ impl RemoteTransport for RelayE2eeTransport {
     fn send_binary(&self, frame: RemoteBinaryFrame) -> BackendFuture<'_, ()> {
         Box::pin(async move {
             let encoded = frame.encode().map_err(BackendError::from)?;
-            let mut writer = self.inner.writer.lock().await;
-            let Some(writer) = writer.as_mut() else {
-                return Err(BackendError::offline(
-                    "remote_socket_down",
-                    "Relay WebSocket is not connected",
-                ));
+            let result = {
+                let mut writer = self.inner.writer.lock().await;
+                let Some(writer) = writer.as_mut() else {
+                    return Err(BackendError::offline(
+                        "remote_socket_down",
+                        "Relay WebSocket is not connected",
+                    ));
+                };
+                send_transport_binary(writer, encoded).await
             };
-            send_transport_binary(writer, encoded).await
+            if let Err(error) = &result
+                && error.kind == BackendErrorKind::Offline
+            {
+                invalidate_connection(&self.inner).await;
+            }
+            result
         })
     }
 
@@ -3494,11 +3540,23 @@ impl RemoteTransport for RelayE2eeTransport {
             .await
             {
                 Some(Ok(RemoteControlMessageV2::Pong(_))) => Ok(()),
-                Some(Err(error)) => Err(error),
-                _ => Err(BackendError::offline(
-                    "remote_heartbeat_timeout",
-                    "Relay heartbeat did not receive a pong",
+                Some(Ok(_)) => Err(BackendError::failed(
+                    "remote_heartbeat_response_invalid",
+                    "Relay heartbeat returned an unexpected control frame",
                 )),
+                Some(Err(error)) => {
+                    if error.kind == BackendErrorKind::Offline {
+                        invalidate_connection(&self.inner).await;
+                    }
+                    Err(error)
+                }
+                None => {
+                    invalidate_connection(&self.inner).await;
+                    Err(BackendError::offline(
+                        "remote_heartbeat_timeout",
+                        "Relay heartbeat did not receive a pong",
+                    ))
+                }
             }
         })
     }
@@ -3945,6 +4003,8 @@ where
                     return Ok(info);
                 }
             }
+            #[cfg(not(target_family = "wasm"))]
+            Some(WireMessage::Ping(_)) => continue,
             Some(WireMessage::Closed) | None => {
                 return Err(BackendError::offline(
                     "remote_socket_closed",
@@ -3984,23 +4044,29 @@ struct NativeReader {
 impl WireReader for NativeReader {
     fn next_wire(&mut self) -> BackendFuture<'_, Option<WireMessage>> {
         Box::pin(async move {
-            match self.stream.next().await {
-                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                    Ok(Some(WireMessage::Text(text.to_string())))
+            loop {
+                match self.stream.next().await {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                        return Ok(Some(WireMessage::Text(text.to_string())));
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes))) => {
+                        return Ok(Some(WireMessage::Binary(bytes.to_vec())));
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
+                        return Ok(Some(WireMessage::Ping(payload.to_vec())));
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
+                        return Ok(Some(WireMessage::Closed));
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_)))
+                    | Some(Ok(tokio_tungstenite::tungstenite::Message::Frame(_))) => continue,
+                    Some(Err(error)) => {
+                        return Err(BackendError::offline(
+                            "remote_socket_read_failed",
+                            format!("remote WebSocket read failed: {error}"),
+                        ));
+                    }
                 }
-                Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes))) => {
-                    Ok(Some(WireMessage::Binary(bytes.to_vec())))
-                }
-                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
-                    Ok(Some(WireMessage::Closed))
-                }
-                Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_)))
-                | Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => Ok(None),
-                Some(Err(error)) => Err(BackendError::offline(
-                    "remote_socket_read_failed",
-                    format!("remote WebSocket read failed: {error}"),
-                )),
-                Some(Ok(tokio_tungstenite::tungstenite::Message::Frame(_))) => Ok(None),
             }
         })
     }
@@ -4098,6 +4164,10 @@ where
                             "relay_binary_route_invalid",
                             "relay business binary data must remain inside E2EE frames",
                         ));
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    Some(WireMessage::Ping(payload)) => {
+                        return Ok(Some(WireMessage::Ping(payload)));
                     }
                     Some(WireMessage::Closed) | None => {
                         return Ok(Some(WireMessage::Closed));
@@ -4448,12 +4518,21 @@ async fn send_socket_text(writer: &mut SocketWriter, text: &str) -> BackendResul
     #[cfg(not(target_family = "wasm"))]
     {
         with_runtime_context(async move {
-            writer
-                .sink
-                .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
-                .await
+            tokio::time::timeout(
+                SOCKET_WRITE_TIMEOUT,
+                writer
+                    .sink
+                    .send(tokio_tungstenite::tungstenite::Message::Text(text.into())),
+            )
+            .await
         })
         .await
+        .map_err(|_| {
+            BackendError::offline(
+                "remote_socket_write_timeout",
+                "remote WebSocket write timed out",
+            )
+        })?
         .map_err(|error| {
             BackendError::offline(
                 "remote_socket_write_failed",
@@ -4476,14 +4555,23 @@ async fn send_writer_binary(writer: &mut SocketWriter, bytes: Vec<u8>) -> Backen
     #[cfg(not(target_family = "wasm"))]
     {
         with_runtime_context(async move {
-            writer
-                .sink
-                .send(tokio_tungstenite::tungstenite::Message::Binary(
-                    bytes.into(),
-                ))
-                .await
+            tokio::time::timeout(
+                SOCKET_WRITE_TIMEOUT,
+                writer
+                    .sink
+                    .send(tokio_tungstenite::tungstenite::Message::Binary(
+                        bytes.into(),
+                    )),
+            )
+            .await
         })
         .await
+        .map_err(|_| {
+            BackendError::offline(
+                "remote_socket_write_timeout",
+                "remote WebSocket write timed out",
+            )
+        })?
         .map_err(|error| {
             BackendError::offline(
                 "remote_socket_write_failed",
@@ -4499,6 +4587,46 @@ async fn send_writer_binary(writer: &mut SocketWriter, bytes: Vec<u8>) -> Backen
                 "browser WebSocket binary write failed",
             )
         })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn send_socket_pong(writer: &mut SocketWriter, payload: Vec<u8>) -> BackendResult<()> {
+    with_runtime_context(async move {
+        tokio::time::timeout(
+            SOCKET_WRITE_TIMEOUT,
+            writer
+                .sink
+                .send(tokio_tungstenite::tungstenite::Message::Pong(
+                    payload.into(),
+                )),
+        )
+        .await
+    })
+    .await
+    .map_err(|_| {
+        BackendError::offline(
+            "remote_socket_write_timeout",
+            "remote WebSocket pong write timed out",
+        )
+    })?
+    .map_err(|error| {
+        BackendError::offline(
+            "remote_socket_write_failed",
+            format!("remote WebSocket pong write failed: {error}"),
+        )
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn send_transport_pong(
+    writer: &mut TransportSocketWriter,
+    payload: Vec<u8>,
+) -> BackendResult<()> {
+    match writer {
+        TransportSocketWriter::Direct(writer) | TransportSocketWriter::Relay { writer, .. } => {
+            send_socket_pong(writer, payload).await
+        }
     }
 }
 
@@ -4782,6 +4910,25 @@ where
             match incoming {
                 Ok(Some(WireMessage::Text(text))) => dispatch_text(&inner, &text),
                 Ok(Some(WireMessage::Binary(bytes))) => dispatch_binary(&inner, &bytes),
+                #[cfg(not(target_family = "wasm"))]
+                Ok(Some(WireMessage::Ping(payload))) => {
+                    let inner = inner.clone();
+                    spawn_background(async move {
+                        let result = {
+                            let mut writer = inner.writer.lock().await;
+                            if let Some(writer) = writer.as_mut() {
+                                send_transport_pong(writer, payload).await
+                            } else {
+                                Ok(())
+                            }
+                        };
+                        if let Err(error) = result
+                            && error.kind == BackendErrorKind::Offline
+                        {
+                            invalidate_connection(&inner).await;
+                        }
+                    });
+                }
                 Ok(Some(WireMessage::Closed)) => break,
                 Err(error) => {
                     if let Ok(mut state) = inner.state.lock() {
@@ -6085,7 +6232,7 @@ impl RemoteTransport for AutoRemoteTransport {
             if let Err(error) = &result
                 && error.kind == BackendErrorKind::Offline
             {
-                self.schedule_reselection(false);
+                self.schedule_reselection(true);
             }
             result
         })
@@ -6794,5 +6941,195 @@ mod tests {
         let err = transport.connect().await.unwrap_err();
         let _ = server.await;
         assert_eq!(err.code, "remote_rate_limited");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn auto_transport_heartbeat_offline_forces_disconnect_of_stale_online_selected_transport()
+    {
+        struct StaleOnlineHeartbeatTransport {
+            disconnected: Arc<AtomicBool>,
+        }
+
+        impl RemoteTransport for StaleOnlineHeartbeatTransport {
+            fn probe_online(&self) -> BackendFuture<'_, bool> {
+                Box::pin(async { Ok(true) })
+            }
+
+            fn state(&self) -> RemoteConnectionSnapshot {
+                let mut snapshot = RemoteConnectionSnapshot::default();
+                snapshot.transition(if self.disconnected.load(Ordering::Acquire) {
+                    RemoteConnectionState::Offline
+                } else {
+                    RemoteConnectionState::Online
+                });
+                snapshot
+            }
+
+            fn server_info(&self) -> Option<RemoteServerInfoV2> {
+                Some(RemoteServerInfoV2 {
+                    server_id: "srv-test".to_string(),
+                    server_identity_public_key: "pub-test".to_string(),
+                    desktop_version: "0.1.11".to_string(),
+                    protocol_range: vibex_core::RemoteProtocolVersionRange::v2(),
+                    selected_protocol: vibex_core::RemoteProtocolVersion::foundation(),
+                    server_ephemeral_public_key: "eph-test".to_string(),
+                    session_key_confirmation: "conf-test".to_string(),
+                    capabilities: Vec::new(),
+                    enabled_features: Vec::new(),
+                    device_permissions: Vec::new(),
+                    server_kind: vibex_core::RemoteServerKind::Desktop,
+                    server_display_name: "Test Server".to_string(),
+                    device_display_name: "Test Device".to_string(),
+                    session_epoch: 1,
+                    connection_id: vibex_core::RequestId::new(),
+                    server_time_ms: 0,
+                })
+            }
+
+            fn gateway_info(&self) -> Option<RemoteGatewayInfo> {
+                None
+            }
+
+            fn connect(&self) -> BackendFuture<'_, RemoteServerInfoV2> {
+                Box::pin(async move { Ok(self.server_info().unwrap()) })
+            }
+
+            fn disconnect(&self) -> BackendFuture<'_, ()> {
+                Box::pin(async move {
+                    self.disconnected.store(true, Ordering::Release);
+                    Ok(())
+                })
+            }
+
+            fn request(
+                &self,
+                _request: RemoteRpcRequestV2,
+            ) -> BackendFuture<'_, RemoteRpcResponseV2> {
+                Box::pin(async {
+                    Err(BackendError::offline(
+                        "remote_socket_down",
+                        "not implemented",
+                    ))
+                })
+            }
+
+            fn subscribe(
+                &self,
+                _request: RemoteSubscribeRequestV2,
+            ) -> BackendFuture<'_, RemoteSubscriptionAcceptedV2> {
+                Box::pin(async {
+                    Err(BackendError::offline(
+                        "remote_socket_down",
+                        "not implemented",
+                    ))
+                })
+            }
+
+            fn attach(
+                &self,
+                _request: RemoteAttachRequestV2,
+            ) -> BackendFuture<'_, RemoteAttachmentAcceptedV2> {
+                Box::pin(async {
+                    Err(BackendError::offline(
+                        "remote_socket_down",
+                        "not implemented",
+                    ))
+                })
+            }
+
+            fn detach(&self, _attachment_id: String) -> BackendFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn send_binary(&self, _frame: RemoteBinaryFrame) -> BackendFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn next_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn next_domain_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn next_binary_event(&self) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn next_binary_event_for(
+                &self,
+                _stream_id: Option<String>,
+            ) -> BackendFuture<'_, Option<RemoteTransportEvent>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn heartbeat(&self) -> BackendFuture<'_, ()> {
+                // Intentionally return an offline timeout error while leaving
+                // `state()` as `Online` to assert `AutoRemoteTransport` forces
+                // reselection instead of short-circuiting.
+                Box::pin(async {
+                    Err(BackendError::offline(
+                        "remote_heartbeat_timeout",
+                        "simulated half-open socket heartbeat timeout",
+                    ))
+                })
+            }
+
+            fn apply_lifecycle_signal(&self, _signal: RemoteLifecycleSignal) {}
+
+            fn cursors(&self) -> Vec<RemoteStreamCursor> {
+                Vec::new()
+            }
+
+            fn seed_cursors(&self, _cursors: Vec<RemoteStreamCursor>) {}
+
+            fn clear_unknown_mutation(&self, _request_id: &RequestId) {}
+
+            fn acknowledge_domain_resync(&self, _domain: &str, _generation: u64, _sequence: u64) {}
+        }
+
+        let mut remote = test_config("http://127.0.0.1:1");
+        remote.allow_insecure_local_dev = true;
+        remote.max_reconnect_attempts = 0;
+        let transport = AutoRemoteTransport::new(AutoRemoteTransportConfig {
+            remote,
+            direct_candidates: vec![DirectCandidate {
+                url: "http://127.0.0.1:1".to_string(),
+                label: "direct".to_string(),
+                priority: 0,
+                tls_certificate_der: None,
+            }],
+            relay: None,
+        })
+        .unwrap();
+
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let stale = Shared::new(StaleOnlineHeartbeatTransport {
+            disconnected: disconnected.clone(),
+        }) as Shared<dyn RemoteTransport>;
+        let info = stale.server_info().unwrap();
+        transport.reselection_enabled.store(true, Ordering::Release);
+        transport
+            .install_selected(ActiveRemoteRoute::Direct, stale, info)
+            .await
+            .unwrap();
+
+        let error = transport.heartbeat().await.unwrap_err();
+        assert_eq!(error.code, "remote_heartbeat_timeout");
+
+        // Forced reselection scheduled by `heartbeat()` must disconnect the
+        // stale `Online` selected transport instead of short-circuiting.
+        for _ in 0..50 {
+            if disconnected.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "AutoRemoteTransport::heartbeat must force-disconnect a stale Online transport"
+        );
     }
 }
