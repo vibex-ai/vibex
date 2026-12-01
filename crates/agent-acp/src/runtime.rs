@@ -213,6 +213,9 @@ const ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS: [Duration; ACP_RESTORE_TRANSIENT
 ///
 /// A conversation turn has no such budget — see [`RequestWait::UntilStopped`].
 const ACP_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+#[cfg(not(test))]
+pub(crate) const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(test)]
 pub(crate) const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const ACP_PROBE_CONFIG_UPDATE_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(not(test))]
@@ -8696,6 +8699,57 @@ impl AcpProcessHandle for AcpProcess {
     }
 }
 
+/// Ensures short-lived probe and authentication ACP processes cannot leak if
+/// their owning future is cancelled or dropped before explicit shutdown.
+///
+/// `AcpProcess` spawns detached stdout/stderr reader tasks that hold strong
+/// `Arc<AcpProcess>` clones until the child pipes close, so dropping the
+/// caller's `Arc` alone never drops `child` (`kill_on_drop(true)`). Dropping an
+/// armed guard synchronously closes stdin and kills the child process group,
+/// then schedules full async reaping when a Tokio runtime is active.
+pub(crate) struct AcpProcessShutdownGuard {
+    process: Option<Arc<AcpProcess>>,
+}
+
+impl AcpProcessShutdownGuard {
+    pub(crate) fn new(process: Arc<AcpProcess>) -> Self {
+        Self {
+            process: Some(process),
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.process = None;
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        if let Some(process) = self.process.take() {
+            process.shutdown().await;
+        }
+    }
+}
+
+impl Drop for AcpProcessShutdownGuard {
+    fn drop(&mut self) {
+        let Some(process) = self.process.take() else {
+            return;
+        };
+        if let Ok(mut outbound) = process.outbound.lock() {
+            outbound.take();
+        }
+        if let Ok(mut child_guard) = process.child.try_lock()
+            && let Some(child) = child_guard.as_mut()
+        {
+            let _ = child.start_kill();
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                process.shutdown().await;
+            });
+        }
+    }
+}
+
 /// Generic ACP runtime client keyed by Vibex session id. One spawned ACP
 /// process serves each active session and stays alive across turns.
 pub struct AcpRuntimeClient {
@@ -12742,6 +12796,7 @@ impl AcpRuntimeClient {
             )
             .await?;
 
+        let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&process));
         let probe = async {
             process
                 .request(
@@ -12784,7 +12839,7 @@ impl AcpRuntimeClient {
         }
         .await;
 
-        process.shutdown().await;
+        shutdown_guard.shutdown().await;
         probe
     }
 
@@ -14835,8 +14890,14 @@ impl AcpRuntimeClient {
         } else {
             Vec::new()
         };
+        let resolved_command = resolve_acp_spawn_command(
+            &config.command,
+            &env_overlays,
+            &runtime_resources.env,
+            env_unsets,
+        );
         let (effective_program, effective_command_args) =
-            wrap_command_with_prefix(&auth_command_prefix, &config.command, &process_args);
+            wrap_command_with_prefix(&auth_command_prefix, &resolved_command, &process_args);
         let mut command = Command::new(&effective_program);
         command
             .args(&effective_command_args)
@@ -14903,6 +14964,14 @@ impl AcpRuntimeClient {
         }
         for (key, value) in &env_overlays {
             command.env(key, value.clone());
+        }
+        if let Some(effective_path) = resolve_acp_spawn_path(
+            &effective_program,
+            &env_overlays,
+            &runtime_resources.env,
+            env_unsets,
+        ) {
+            command.env("PATH", effective_path);
         }
         // ACP adapters frequently connect back to local loopback harnesses or
         // MCP servers (e.g. Python `websockets` reading macOS SystemConfiguration
@@ -19881,6 +19950,179 @@ fn wrap_command_with_prefix(
     (first.clone(), wrapped_args)
 }
 
+fn find_env_overlay_path<'a>(
+    env_overlays: &'a [(String, String)],
+    runtime_env: &'a [(String, String)],
+) -> Option<&'a str> {
+    env_overlays
+        .iter()
+        .rev()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .or_else(|| {
+            runtime_env
+                .iter()
+                .rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        })
+        .map(|(_, value)| value.as_str())
+}
+
+fn is_path_explicitly_unset(env_unsets: &[String]) -> bool {
+    env_unsets
+        .iter()
+        .any(|key| key.eq_ignore_ascii_case("PATH"))
+}
+
+fn executable_file_in_dir(dir: &Path, command: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates = {
+        let mut candidates = vec![dir.join(command)];
+        if Path::new(command).extension().is_none() {
+            for ext in ["exe", "cmd", "bat"] {
+                candidates.push(dir.join(format!("{command}.{ext}")));
+            }
+        }
+        candidates
+    };
+    #[cfg(not(windows))]
+    let candidates = [dir.join(command)];
+    candidates.into_iter().find(|candidate| {
+        let Ok(metadata) = std::fs::metadata(candidate) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
+}
+
+fn resolve_acp_spawn_command(
+    command: &str,
+    env_overlays: &[(String, String)],
+    runtime_env: &[(String, String)],
+    env_unsets: &[String],
+) -> String {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return command.to_string();
+    }
+    if let Some(overlay_path) = find_env_overlay_path(env_overlays, runtime_env) {
+        for dir in std::env::split_paths(overlay_path).filter(|dir| !dir.as_os_str().is_empty()) {
+            if let Some(found) = executable_file_in_dir(&dir, trimmed) {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+    }
+    if !is_path_explicitly_unset(env_unsets)
+        && let Some(resolved) = vibex_config_switch::resolve_binary_path(trimmed)
+    {
+        return resolved;
+    }
+    command.to_string()
+}
+
+fn resolve_acp_spawn_path(
+    effective_program: &str,
+    env_overlays: &[(String, String)],
+    runtime_env: &[(String, String)],
+    env_unsets: &[String],
+) -> Option<std::ffi::OsString> {
+    let fallback_dirs = macos_gui_fallback_path_dirs();
+    build_acp_spawn_path(
+        effective_program,
+        env_overlays,
+        runtime_env,
+        env_unsets,
+        std::env::var_os("PATH").as_deref(),
+        &fallback_dirs,
+    )
+}
+
+fn build_acp_spawn_path(
+    effective_program: &str,
+    env_overlays: &[(String, String)],
+    runtime_env: &[(String, String)],
+    env_unsets: &[String],
+    inherited_path: Option<&std::ffi::OsStr>,
+    fallback_dirs: &[PathBuf],
+) -> Option<std::ffi::OsString> {
+    let overlay_path = find_env_overlay_path(env_overlays, runtime_env);
+    let path_unset = is_path_explicitly_unset(env_unsets);
+    if path_unset && overlay_path.is_none() {
+        return None;
+    }
+
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut push_dir = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+            entries.push(dir);
+        }
+    };
+
+    if let Some(overlay) = overlay_path {
+        for dir in std::env::split_paths(overlay) {
+            push_dir(dir);
+        }
+    }
+    if !path_unset && let Some(inherited) = inherited_path {
+        for dir in std::env::split_paths(inherited) {
+            push_dir(dir);
+        }
+    }
+
+    let mut added_extra = false;
+    if let Some(parent) = Path::new(effective_program).parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+        && seen.insert(parent.to_path_buf())
+    {
+        entries.push(parent.to_path_buf());
+        added_extra = true;
+    }
+    if !path_unset {
+        for dir in fallback_dirs {
+            if dir.is_dir() && seen.insert(dir.clone()) {
+                entries.push(dir.clone());
+                added_extra = true;
+            }
+        }
+    }
+
+    if !added_extra && overlay_path.is_none() {
+        return None;
+    }
+    std::env::join_paths(&entries).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_gui_fallback_path_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".bun").join("bin"));
+    }
+    dirs
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_gui_fallback_path_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
 fn merge_loopback_no_proxy_values<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> String {
@@ -20027,10 +20269,11 @@ async fn launch_agent_auth_process(
             Some(process_spawn_fingerprint),
         )
         .await?;
+    let mut shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&process));
     if let Some(operation_id) = operation_id
         && !client.attach_agent_authentication_process(operation_id, Arc::clone(&process))?
     {
-        process.shutdown().await;
+        shutdown_guard.shutdown().await;
         return Err(agent_authentication_cancelled_error());
     }
     let initialize = match process
@@ -20075,6 +20318,7 @@ async fn launch_agent_auth_process(
                     &env_overlays,
                     Some(cwd.to_string_lossy().into_owned()),
                 ) {
+                    shutdown_guard.disarm();
                     return Ok(AgentAuthProcess {
                         process,
                         profile_id,
@@ -20082,7 +20326,7 @@ async fn launch_agent_auth_process(
                     });
                 }
             }
-            process.shutdown().await;
+            shutdown_guard.shutdown().await;
             return Err(error);
         }
     };
@@ -20114,6 +20358,7 @@ async fn launch_agent_auth_process(
             variable.configured = configured_env_keys.contains(&variable.name);
         }
     }
+    shutdown_guard.disarm();
     Ok(AgentAuthProcess {
         process,
         profile_id,
@@ -20226,6 +20471,7 @@ async fn probe_runtime_session_configs_with_config(
         )
         .await?;
 
+    let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&process));
     let probe = async {
         let initialize = process
             .request(
@@ -20288,7 +20534,7 @@ async fn probe_runtime_session_configs_with_config(
     };
 
     let probed = probe.await;
-    process.shutdown().await;
+    shutdown_guard.shutdown().await;
     probed
 }
 
@@ -20369,6 +20615,7 @@ async fn probe_copilot_runtime_session_once(
         )
         .await?;
 
+    let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&process));
     let probed = async {
         let initialize = process
             .request(
@@ -20404,7 +20651,7 @@ async fn probe_copilot_runtime_session_once(
         .await
     }
     .await;
-    process.shutdown().await;
+    shutdown_guard.shutdown().await;
     probed
 }
 
@@ -20624,8 +20871,9 @@ impl AcpClient for AcpRuntimeClient {
     ) -> VibexResult<AgentAuthCatalog> {
         let auth =
             launch_agent_auth_process(self, agent_id, provider_profile_id, None, &[], &[]).await?;
+        let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&auth.process));
         let catalog = auth.parsed.catalog;
-        auth.process.shutdown().await;
+        shutdown_guard.shutdown().await;
         Ok(catalog)
     }
 
@@ -20645,6 +20893,7 @@ impl AcpClient for AcpRuntimeClient {
                 &request.extra_env_unsets,
             )
             .await?;
+            let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&auth.process));
             let method = auth
                 .parsed
                 .catalog
@@ -20744,7 +20993,7 @@ impl AcpClient for AcpRuntimeClient {
                 }
             }
             .await;
-            auth.process.shutdown().await;
+            shutdown_guard.shutdown().await;
             result
         }
         .await;
@@ -44918,5 +45167,156 @@ for line in sys.stdin:
             },
         );
         assert_eq!(overlaid, "example.local,localhost,127.0.0.1,::1");
+    }
+
+    #[test]
+    fn resolve_acp_spawn_command_and_path_preserve_precedence_and_add_tool_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let overlay_bin = temp.path().join("overlay-bin");
+        let inherited_bin = temp.path().join("inherited-bin");
+        let fallback_bin = temp.path().join("fallback-bin");
+        std::fs::create_dir_all(&overlay_bin).unwrap();
+        std::fs::create_dir_all(&inherited_bin).unwrap();
+        std::fs::create_dir_all(&fallback_bin).unwrap();
+
+        let fake_cmd = overlay_bin.join("fake-acp-tool");
+        std::fs::write(&fake_cmd, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_cmd).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_cmd, perms).unwrap();
+        }
+
+        let overlay_env = vec![(
+            "PATH".to_string(),
+            overlay_bin.to_string_lossy().into_owned(),
+        )];
+        let resolved = resolve_acp_spawn_command("fake-acp-tool", &overlay_env, &[], &[]);
+        assert_eq!(PathBuf::from(&resolved), fake_cmd);
+
+        let joined = build_acp_spawn_path(
+            &resolved,
+            &overlay_env,
+            &[],
+            &[],
+            Some(inherited_bin.as_os_str()),
+            std::slice::from_ref(&fallback_bin),
+        )
+        .expect("should build augmented PATH");
+        let dirs = std::env::split_paths(&joined).collect::<Vec<_>>();
+        assert_eq!(
+            dirs,
+            vec![
+                overlay_bin.clone(),
+                inherited_bin.clone(),
+                fallback_bin.clone()
+            ]
+        );
+
+        // When PATH is explicitly unset with no overlay, do not inject fallback dirs.
+        assert!(
+            build_acp_spawn_path(
+                &resolved,
+                &[],
+                &[],
+                &["PATH".to_string()],
+                Some(inherited_bin.as_os_str()),
+                std::slice::from_ref(&fallback_bin),
+            )
+            .is_none()
+        );
+
+        // A resolved program outside inherited PATH appends its parent dir so
+        // `#!/usr/bin/env node` finds a sibling interpreter.
+        let sibling_path = build_acp_spawn_path(
+            &resolved,
+            &[],
+            &[],
+            &[],
+            Some(inherited_bin.as_os_str()),
+            &[],
+        )
+        .expect("resolved binary parent dir must be added to PATH");
+        let sibling_dirs = std::env::split_paths(&sibling_path).collect::<Vec<_>>();
+        assert_eq!(sibling_dirs, vec![inherited_bin, overlay_bin]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_auth_probe_kills_stalled_child_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "cancel-auth-probe",
+            Some(AgentId::parse("claude").unwrap()),
+        ) else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("child.pid");
+        let script = temp.path().join("hang-acp.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 60\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let service = fixture.service();
+        let mut config = service
+            .get_acp_profile_config_for_launch(fixture.profile_id.clone())
+            .unwrap();
+        config.command = script.to_string_lossy().into_owned();
+        config.args.clear();
+        service
+            .update_acp_profile_config(vibex_core::AcpProviderProfileUpdateRequest {
+                provider_profile_id: fixture.profile_id.clone(),
+                config,
+            })
+            .unwrap();
+
+        let client = Arc::new(AcpRuntimeClient::new(service));
+        let agent_id = AgentId::parse("claude").unwrap();
+        let profile_id = fixture.profile_id.clone();
+        let probe_task = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.list_auth_methods(&agent_id, Some(&profile_id)).await }
+        });
+
+        let pid = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<libc::pid_t>()
+            {
+                break parsed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        probe_task.abort();
+        let _ = probe_task.await;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            // SAFETY: signal 0 only checks process existence without delivering a signal.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            exited,
+            "aborted auth probe must terminate and reap child pid {pid}"
+        );
+        fixture.cleanup();
     }
 }

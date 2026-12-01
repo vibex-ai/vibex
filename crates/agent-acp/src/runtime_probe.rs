@@ -35,9 +35,10 @@ use crate::protocol::{
 };
 use crate::registry::{ModelCatalogSemantics, ModelSelectionStrategy};
 use crate::runtime::{
-    ACP_PROBE_TIMEOUT, AcpProcess, AcpProcessLaunch, AcpProcessPurpose, AcpRuntimeClient,
-    append_projection_process_args, apply_startup_model_to_config, effective_acp_process_args,
-    extract_current_model_id, extract_model_ids, validate_restore_response,
+    ACP_PROBE_TIMEOUT, AcpProcess, AcpProcessLaunch, AcpProcessPurpose, AcpProcessShutdownGuard,
+    AcpRuntimeClient, append_projection_process_args, apply_startup_model_to_config,
+    effective_acp_process_args, extract_current_model_id, extract_model_ids,
+    validate_restore_response,
 };
 
 const PROBE_SOURCE_REVISION: &str = "runtime-probe-v2";
@@ -511,6 +512,7 @@ impl AcpRuntimeClient {
             }
         };
 
+        let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&process));
         let probe_result = self
             .run_process_probe(
                 record,
@@ -521,12 +523,12 @@ impl AcpRuntimeClient {
                     projection: projection_context.projection.as_ref(),
                     expected_provider_identities: &projection_context.expected_provider_identities,
                     cwd: &cwd,
-                    process: process.clone(),
+                    process,
                     deadline,
                 },
             )
             .await;
-        process.shutdown().await;
+        shutdown_guard.shutdown().await;
         probe_result
     }
 

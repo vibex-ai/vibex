@@ -5211,6 +5211,7 @@ fn push_home_manager_binary_candidates(
         &[".local", "share", "mise", "shims"][..],
         &[".config", "mise", "shims"][..],
         &[".local", "bin"][..],
+        &[".bun", "bin"][..],
         &[".npm-global", "bin"][..],
         &[".npm-packages", "bin"][..],
         &[".local", "share", "pnpm"][..],

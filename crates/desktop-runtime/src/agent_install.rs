@@ -3332,8 +3332,55 @@ fn parse_registry(bytes: &[u8]) -> VibexResult<RegistryIndex> {
     Ok(registry)
 }
 
+fn effective_host_arch() -> &'static str {
+    resolve_host_arch(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_macos_rosetta_translated(),
+    )
+}
+
+fn resolve_host_arch(
+    os: &str,
+    compile_arch: &'static str,
+    rosetta_translated: bool,
+) -> &'static str {
+    if os == "macos" && compile_arch == "x86_64" && rosetta_translated {
+        "aarch64"
+    } else {
+        compile_arch
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn is_macos_rosetta_translated() -> bool {
+    let mut translated: i32 = 0;
+    let mut size = std::mem::size_of::<i32>();
+    // SAFETY: `sysctlbyname` writes at most `size` bytes into `translated`
+    // and updates `size` with the number of bytes written.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"sysctl.proc_translated".as_ptr(),
+            (&mut translated as *mut i32).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    status == 0 && translated == 1
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn is_macos_rosetta_translated() -> bool {
+    false
+}
+
 fn current_platform_key() -> VibexResult<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    platform_key_for(std::env::consts::OS, effective_host_arch())
+}
+
+fn platform_key_for(os: &str, arch: &str) -> VibexResult<&'static str> {
+    match (os, arch) {
         ("linux", "x86_64") => Ok("linux-x86_64"),
         ("linux", "aarch64") => Ok("linux-aarch64"),
         ("macos", "x86_64") => Ok("darwin-x86_64"),
@@ -3348,7 +3395,11 @@ fn current_platform_key() -> VibexResult<&'static str> {
 }
 
 fn node_archive_suffix() -> VibexResult<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    node_archive_suffix_for(std::env::consts::OS, effective_host_arch())
+}
+
+fn node_archive_suffix_for(os: &str, arch: &str) -> VibexResult<&'static str> {
+    match (os, arch) {
         ("linux", "x86_64") => Ok("-linux-x64.tar.gz"),
         ("linux", "aarch64") => Ok("-linux-arm64.tar.gz"),
         ("macos", "x86_64") => Ok("-darwin-x64.tar.gz"),
@@ -3363,7 +3414,11 @@ fn node_archive_suffix() -> VibexResult<&'static str> {
 }
 
 fn uv_archive_filename() -> VibexResult<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    uv_archive_filename_for(std::env::consts::OS, effective_host_arch())
+}
+
+fn uv_archive_filename_for(os: &str, arch: &str) -> VibexResult<&'static str> {
+    match (os, arch) {
         ("linux", "x86_64") => Ok("uv-x86_64-unknown-linux-gnu.tar.gz"),
         ("linux", "aarch64") => Ok("uv-aarch64-unknown-linux-gnu.tar.gz"),
         ("macos", "x86_64") => Ok("uv-x86_64-apple-darwin.tar.gz"),
@@ -4139,7 +4194,7 @@ fn npm_command_path(root: &Path, command: &str) -> PathBuf {
 
 fn select_kiro_package(packages: &[KiroReleasePackage]) -> VibexResult<KiroReleasePackage> {
     let os = env::consts::OS;
-    let architecture = env::consts::ARCH;
+    let architecture = effective_host_arch();
     let selected = packages
         .iter()
         .filter(|package| package.os == os)
@@ -7912,5 +7967,39 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
             &metadata,
             1_000 + REGISTRY_CACHE_MAX_AGE_MS + 1
         ));
+    }
+
+    #[test]
+    fn rosetta_host_arch_selects_darwin_arm64_archives() {
+        let translated_arch = resolve_host_arch("macos", "x86_64", true);
+        assert_eq!(translated_arch, "aarch64");
+        assert_eq!(
+            platform_key_for("macos", translated_arch).unwrap(),
+            "darwin-aarch64"
+        );
+        assert_eq!(
+            node_archive_suffix_for("macos", translated_arch).unwrap(),
+            "-darwin-arm64.tar.gz"
+        );
+        assert_eq!(
+            uv_archive_filename_for("macos", translated_arch).unwrap(),
+            "uv-aarch64-apple-darwin.tar.gz"
+        );
+
+        let native_intel_arch = resolve_host_arch("macos", "x86_64", false);
+        assert_eq!(native_intel_arch, "x86_64");
+        assert_eq!(
+            platform_key_for("macos", native_intel_arch).unwrap(),
+            "darwin-x86_64"
+        );
+        assert_eq!(
+            node_archive_suffix_for("macos", native_intel_arch).unwrap(),
+            "-darwin-x64.tar.gz"
+        );
+        assert_eq!(
+            uv_archive_filename_for("macos", native_intel_arch).unwrap(),
+            "uv-x86_64-apple-darwin.tar.gz"
+        );
+        assert_eq!(resolve_host_arch("linux", "x86_64", true), "x86_64");
     }
 }

@@ -56,7 +56,7 @@ impl AppUpdateConfig {
             current_version,
             channel,
             os: std::env::consts::OS.to_string(),
-            arch: normalized_arch(std::env::consts::ARCH).to_string(),
+            arch: normalized_arch(effective_host_arch()).to_string(),
             installation: Installation::detect(),
             updates_dir: runtime_home.as_ref().join("updates"),
             public_key_base64: option_env!("VIBEX_UPDATE_PUBLIC_KEY").map(str::to_string),
@@ -884,6 +884,59 @@ fn external_install_reason(mode: InstallMode) -> &'static str {
     }
 }
 
+fn effective_host_arch() -> &'static str {
+    resolve_host_arch(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_macos_rosetta_translated(),
+    )
+}
+
+fn resolve_host_arch(
+    os: &str,
+    compile_arch: &'static str,
+    rosetta_translated: bool,
+) -> &'static str {
+    if os == "macos" && compile_arch == "x86_64" && rosetta_translated {
+        "aarch64"
+    } else {
+        compile_arch
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn is_macos_rosetta_translated() -> bool {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+
+    let mut translated: i32 = 0;
+    let mut size = std::mem::size_of::<i32>();
+    // SAFETY: `sysctlbyname` writes at most `size` bytes into `translated`
+    // and updates `size` with the number of bytes written.
+    let status = unsafe {
+        sysctlbyname(
+            c"sysctl.proc_translated".as_ptr(),
+            (&mut translated as *mut i32).cast::<std::ffi::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    status == 0 && translated == 1
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+fn is_macos_rosetta_translated() -> bool {
+    false
+}
+
 fn normalized_arch(arch: &str) -> &str {
     match arch {
         "aarch64" => "arm64",
@@ -1446,6 +1499,26 @@ mod tests {
         assert!(
             !partial_path(&updates_dir, "0.2.0", &file_name).exists(),
             "the verified download should be renamed out of its .part file"
+        );
+    }
+
+    #[test]
+    fn resolve_host_arch_prefers_arm64_under_macos_rosetta() {
+        assert_eq!(
+            normalized_arch(resolve_host_arch("macos", "x86_64", true)),
+            "arm64"
+        );
+        assert_eq!(
+            normalized_arch(resolve_host_arch("macos", "x86_64", false)),
+            "x86_64"
+        );
+        assert_eq!(
+            normalized_arch(resolve_host_arch("macos", "aarch64", false)),
+            "arm64"
+        );
+        assert_eq!(
+            normalized_arch(resolve_host_arch("linux", "x86_64", true)),
+            "x86_64"
         );
     }
 }
