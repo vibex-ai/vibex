@@ -73,6 +73,7 @@ const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_REMOTE_JSON_KIND: RelayFrameKind = RelayFrameKind::Command;
+const RELAY_CAPABILITY_WS_PING_V1: &str = "ws_ping_v1";
 
 #[cfg(target_os = "android")]
 pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
@@ -2594,6 +2595,7 @@ impl RelayE2eeTransport {
             "server_events".to_string(),
             "remote_binary".to_string(),
             RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1.to_string(),
+            RELAY_CAPABILITY_WS_PING_V1.to_string(),
         ];
         hello.crypto_suite = Some(RELAY_CRYPTO_SUITE_V2.to_string());
         hello.remote_device_id = Some(identity.device_id().clone());

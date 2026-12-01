@@ -27,6 +27,7 @@ use vibex_core::{
 };
 
 pub type RelayServerRouter = Router;
+const RELAY_CAPABILITY_WS_PING_V1: &str = "ws_ping_v1";
 
 #[derive(Clone)]
 pub struct RelayServerConfig {
@@ -3558,8 +3559,17 @@ async fn handle_device_socket_parts(
             .await;
         return;
     };
+    let supports_ws_ping = hello
+        .capabilities
+        .iter()
+        .any(|cap| cap == RELAY_CAPABILITY_WS_PING_V1);
     let heartbeat_timeout_ms = state.config().heartbeat_timeout_ms;
-    let device_ping_period = (heartbeat_timeout_ms > 0)
+    // Only send server-initiated WebSocket Ping frames to devices that
+    // advertise `ws_ping_v1`: older clients treated inbound WS Ping frames as
+    // `WireMessage::Closed`. Older mobile clients still refresh
+    // `last_seen_at_ms` via their 15s E2EE heartbeats, while dead half-open
+    // sockets are evicted once `device_idle_timeout` elapses.
+    let device_ping_period = (supports_ws_ping && heartbeat_timeout_ms > 0)
         .then(|| Duration::from_millis((heartbeat_timeout_ms / 2).max(25) as u64));
     let device_idle_timeout = (heartbeat_timeout_ms > 0)
         .then(|| Duration::from_millis(heartbeat_timeout_ms.saturating_mul(2).max(50) as u64));
@@ -6009,5 +6019,74 @@ mod tests {
         .unwrap();
         assert_eq!(received.sender_peer_id, replacement_peer_id);
         drop(ghost_device);
+    }
+
+    #[tokio::test]
+    async fn ws_ping_is_only_sent_to_devices_advertising_ws_ping_v1() {
+        let mut config = test_config();
+        config.heartbeat_timeout_ms = 120;
+        let router = build_router(config);
+        let url = spawn_ws_server(router.clone()).await;
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+
+        let (mut pc, _) = connect_async(&url).await.unwrap();
+        let mut pc_hello = RelayHandshakeHello::new(room_id.clone(), pc_peer_id.clone(), "pc-pub");
+        pc_hello.role = RelayPeerRole::Pc;
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&RelayControlMessage::Hello(pc_hello))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        wait_for_active_rooms(router.clone(), 1).await;
+
+        // Legacy device without `ws_ping_v1` must not receive server WS Ping frames.
+        let (mut legacy_device, _) = connect_async(&url).await.unwrap();
+        let mut legacy_hello =
+            RelayHandshakeHello::new(room_id.clone(), RelayPeerId::new(), "legacy-pub");
+        legacy_hello.role = RelayPeerRole::Device;
+        legacy_device
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RelayControlMessage::Hello(legacy_hello))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = timeout(Duration::from_secs(2), pc.next()).await.unwrap();
+
+        // Modern device advertising `ws_ping_v1` must receive server WS Ping frames.
+        let (mut modern_device, _) = connect_async(&url).await.unwrap();
+        let mut modern_hello =
+            RelayHandshakeHello::new(room_id.clone(), RelayPeerId::new(), "modern-pub");
+        modern_hello.role = RelayPeerRole::Device;
+        modern_hello.capabilities = vec![RELAY_CAPABILITY_WS_PING_V1.to_string()];
+        modern_device
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RelayControlMessage::Hello(modern_hello))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = timeout(Duration::from_secs(2), pc.next()).await.unwrap();
+
+        let modern_msg = timeout(Duration::from_secs(2), modern_device.next())
+            .await
+            .expect("modern device should receive a server WS Ping")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(modern_msg, ClientMessage::Ping(_)),
+            "expected WS Ping on modern device, got {modern_msg:?}"
+        );
+
+        let legacy_wait = timeout(Duration::from_millis(140), legacy_device.next()).await;
+        assert!(
+            legacy_wait.is_err(),
+            "legacy device without ws_ping_v1 should not receive unsolicited WS Ping frames, got {legacy_wait:?}"
+        );
     }
 }
