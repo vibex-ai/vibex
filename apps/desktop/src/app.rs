@@ -7189,6 +7189,7 @@ struct PendingPermissionRevealTarget {
 }
 
 /// What the transcript's scroll trace remembers between frames.
+#[cfg(debug_assertions)]
 #[derive(Default)]
 struct TimelineScrollTrace {
     last_offset: Pixels,
@@ -7334,6 +7335,7 @@ pub struct SessionView {
     /// builds: [`Self::trace_timeline_scroll`] compares the two to name a frame
     /// that moved the transcript by something the reader did not ask for, and
     /// prints the state around it.
+    #[cfg(debug_assertions)]
     timeline_trace: TimelineScrollTrace,
     timeline_row_sizes: Rc<Vec<Size<gpui::Pixels>>>,
     /// The timeline revision [`Self::timeline_row_sizes`] was built for.
@@ -7592,6 +7594,7 @@ impl SessionView {
             timeline_list_hint_width: None,
             timeline_list_synced_turn_ids: Vec::new(),
             timeline_list_seed_pending: false,
+            #[cfg(debug_assertions)]
             timeline_trace: TimelineScrollTrace::default(),
             pending_timeline_reveal_delta: px(0.0),
             timeline_row_sizes: Rc::new(Vec::new()),
@@ -36874,7 +36877,10 @@ impl VibexWorkbench {
             .then(|| self.timeline_scroll.logical_scroll_top());
         let hint = timeline_row_height_hint(&self.timeline_row_sizes).unwrap_or(px(0.0));
         self.timeline_list_seed_pending = false;
-        self.timeline_trace.seeds += 1;
+        #[cfg(debug_assertions)]
+        {
+            self.timeline_trace.seeds += 1;
+        }
         self.timeline_scroll
             .reset_with_uniform_height(rows, hint.max(px(1.0)));
         match held_anchor {
