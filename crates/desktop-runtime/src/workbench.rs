@@ -9,8 +9,10 @@ use vibex_core::{
     FileTreeEntry, FileTreeRequest, FileWriteRequest, GitBlameRequest, GitBlameResponse,
     GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse, GitCommitDetail,
     GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
-    GitHistoryRequest, GitHistoryResponse, GitRemoteActionRequest, GitRemoteActionResult,
-    GitStageRequest, GitStatusSummary, VibexError, VibexResult, WorkspaceId, WorkspaceRecord,
+    GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest,
+    GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
+    GitStashAction, GitStashRequest, GitStashResult, GitStatusSummary, VibexError, VibexResult,
+    WorkspaceId, WorkspaceRecord,
 };
 use vibex_db::{GitSnapshotRepository, WorkspaceRepository, open_database};
 use vibex_fs::{
@@ -507,6 +509,52 @@ impl GitHandle {
         let connection = open_database(&self.db_path)?;
         let workspace = workspace_record(&connection, &request.workspace_id)?.1;
         let result = vibex_git::remote_action(workspace.id, &workspace.root_path, request)?;
+        if let Some(status) = result.status_after.as_ref() {
+            persist_git_snapshot(&connection, status)?;
+        }
+        Ok(result)
+    }
+
+    pub fn merge(&self, request: &GitMergeRequest) -> VibexResult<GitMergeResult> {
+        let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
+        self.worktrees
+            .assert_target_operation_fence(&request.workspace_id, "merge")?;
+        let connection = open_database(&self.db_path)?;
+        let workspace = workspace_record(&connection, &request.workspace_id)?.1;
+        let result = vibex_git::merge(workspace.id, &workspace.root_path, request)?;
+        if let Some(status) = result.status_after.as_ref() {
+            persist_git_snapshot(&connection, status)?;
+        }
+        Ok(result)
+    }
+
+    pub fn rebase(&self, request: &GitRebaseRequest) -> VibexResult<GitRebaseResult> {
+        let _claim = GitMutationClaim::claim(self.mutation_claims.clone(), &request.workspace_id)?;
+        self.worktrees
+            .assert_target_operation_fence(&request.workspace_id, "rebase")?;
+        let connection = open_database(&self.db_path)?;
+        let workspace = workspace_record(&connection, &request.workspace_id)?.1;
+        let result = vibex_git::rebase(workspace.id, &workspace.root_path, request)?;
+        if let Some(status) = result.status_after.as_ref() {
+            persist_git_snapshot(&connection, status)?;
+        }
+        Ok(result)
+    }
+
+    pub fn stash(&self, request: &GitStashRequest) -> VibexResult<GitStashResult> {
+        let _claim = if request.action != GitStashAction::List {
+            self.worktrees
+                .assert_target_operation_fence(&request.workspace_id, "stash")?;
+            Some(GitMutationClaim::claim(
+                self.mutation_claims.clone(),
+                &request.workspace_id,
+            )?)
+        } else {
+            None
+        };
+        let connection = open_database(&self.db_path)?;
+        let workspace = workspace_record(&connection, &request.workspace_id)?.1;
+        let result = vibex_git::stash(workspace.id, &workspace.root_path, request)?;
         if let Some(status) = result.status_after.as_ref() {
             persist_git_snapshot(&connection, status)?;
         }

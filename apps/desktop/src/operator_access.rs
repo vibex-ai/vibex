@@ -2837,7 +2837,9 @@ impl OperatorAccessView {
                         .children(principal.scopes.iter().map(|scope| {
                             let high_risk = matches!(
                                 scope,
-                                OperatorScope::FilesWrite | OperatorScope::SessionsDelete
+                                OperatorScope::FilesWrite
+                                    | OperatorScope::GitWrite
+                                    | OperatorScope::SessionsDelete
                             );
                             let chip_bg = if high_risk {
                                 warning.opacity(0.14)
@@ -3472,9 +3474,9 @@ fn scope_groups() -> Vec<ScopeGroup> {
                         "讀取工作區、檔案與 Git 狀態",
                     ),
                     description: locale::text(
-                        "List workspaces/files, read/search files, and inspect git status/diff/log.",
-                        "列出工作区和文件树、读取/搜索文件内容、查看 git status/diff/log。",
-                        "列出工作區與檔案樹、讀取/搜尋檔案內容、檢視 git status/diff/log。",
+                        "List workspaces/files, read/search files, and inspect git status/diff/log/blame/branches.",
+                        "列出工作区和文件树、读取/搜索文件内容、查看 git status/diff/log/blame/分支。",
+                        "列出工作區與檔案樹、讀取/搜尋檔案內容、檢視 git status/diff/log/blame/分支。",
                     ),
                     high_risk: false,
                 },
@@ -3489,6 +3491,20 @@ fn scope_groups() -> Vec<ScopeGroup> {
                         "Write files, create directories, rename, or delete paths inside allowed workspaces.",
                         "在允许的工作区内直接写入文件、创建目录、重命名或删除文件/目录。",
                         "在允許的工作區內直接寫入檔案、建立目錄、重新命名或刪除檔案/目錄。",
+                    ),
+                    high_risk: true,
+                },
+                ScopeInfo {
+                    scope: GitWrite,
+                    title: locale::text(
+                        "Git write operations",
+                        "执行 Git 写操作",
+                        "執行 Git 寫入操作",
+                    ),
+                    description: locale::text(
+                        "Stage/unstage/discard changes, commit, create/checkout branches, fetch/pull/push, merge/rebase, and stash.",
+                        "暂存/取消暂存/丢弃改动、提交、创建与切换分支、fetch/pull/push、merge/rebase 与 stash。",
+                        "暫存/取消暫存/捨棄變更、提交、建立與切換分支、fetch/pull/push、merge/rebase 與 stash。",
                     ),
                     high_risk: true,
                 },
@@ -3579,6 +3595,7 @@ fn scope_short_label(scope: OperatorScope) -> &'static str {
         ApprovalsResolve => locale::text("Resolve approvals", "批审批", "批審批"),
         WorkbenchRead => locale::text("Read files/Git", "读文件/Git", "讀檔案/Git"),
         FilesWrite => locale::text("Write files", "写文件", "寫檔案"),
+        GitWrite => locale::text("Git write", "写 Git", "寫 Git"),
         ScheduledManage => locale::text("Schedules", "定时任务", "排程任務"),
         AutomationManage => locale::text("Automations", "自动化", "自動化"),
         UsageRead => locale::text("Usage", "用量统计", "用量統計"),

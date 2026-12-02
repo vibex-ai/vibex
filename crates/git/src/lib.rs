@@ -11,8 +11,10 @@ use vibex_core::{
     GitBranchCreateRequest, GitBranchListResponse, GitBranchSummary, GitChange, GitChangeKind,
     GitCommitDetail, GitCommitDetailRequest, GitCommitFileChange, GitCommitRequest,
     GitCommitResult, GitCommitSummary, GitDiffRequest, GitDiffResponse, GitHistoryAuthor,
-    GitHistoryRequest, GitHistoryResponse, GitRemoteActionKind, GitRemoteActionRequest,
-    GitRemoteActionResult, GitRemoteSummary, GitStageRequest, GitStatusSummary,
+    GitHistoryRequest, GitHistoryResponse, GitMergeAction, GitMergeRequest, GitMergeResult,
+    GitRebaseAction, GitRebaseRequest, GitRebaseResult, GitRemoteActionKind,
+    GitRemoteActionRequest, GitRemoteActionResult, GitRemoteSummary, GitStageRequest,
+    GitStashAction, GitStashEntry, GitStashRequest, GitStashResult, GitStatusSummary,
     GitWorktreeChangeSummary, GitWorktreeConflictFile, GitWorktreeConflictKind,
     GitWorktreeConflictVersion, GitWorktreeCreateRequest, GitWorktreeDiscardRequest,
     GitWorktreeListResponse, GitWorktreeMergeRequest, GitWorktreeMergeStrategy, GitWorktreeSummary,
@@ -1525,6 +1527,336 @@ pub fn commit(
         committed_at_ms: unix_timestamp_ms(),
         push_result,
     })
+}
+
+pub fn merge(
+    workspace_id: WorkspaceId,
+    repo_path: impl AsRef<Path>,
+    request: &GitMergeRequest,
+) -> VibexResult<GitMergeResult> {
+    let root = repo_root(repo_path.as_ref())?;
+    let _mutation = GitMutationGuard::claim(&root)?;
+
+    let mut args = vec!["merge".to_string()];
+    match request.action {
+        GitMergeAction::Merge => {
+            let source_ref = request
+                .source_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "git_merge_source_required",
+                        "sourceRef is required when action is `merge`",
+                    )
+                })?;
+            validate_existing_commitish(&root, source_ref)?;
+            if request.no_ff {
+                args.push("--no-ff".to_string());
+            }
+            if request.squash {
+                args.push("--squash".to_string());
+            }
+            if let Some(message) = request
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                args.push("-m".to_string());
+                args.push(message.to_string());
+            }
+            args.push(source_ref.to_string());
+        }
+        GitMergeAction::Continue => {
+            args.push("--continue".to_string());
+        }
+        GitMergeAction::Abort => {
+            args.push("--abort".to_string());
+        }
+    }
+
+    let output = run_git_non_interactive(&root, &args)?;
+    let combined = combine_git_output(&output);
+    if !output.status.success() {
+        let conflicts = worktree_conflicts(&root).unwrap_or_default();
+        if !conflicts.is_empty() {
+            let status_after = status(workspace_id.clone(), &root).ok();
+            return Ok(GitMergeResult {
+                workspace_id,
+                action: request.action,
+                summary: if combined.is_empty() {
+                    "Merge stopped with conflicts.".to_string()
+                } else {
+                    combined
+                },
+                conflicted: true,
+                conflicts,
+                status_after,
+            });
+        }
+        return Err(git_command_error(
+            "git_merge_failed",
+            "git merge command failed",
+            &output,
+        ));
+    }
+
+    let status_after = status(workspace_id.clone(), &root).ok();
+    Ok(GitMergeResult {
+        workspace_id,
+        action: request.action,
+        summary: if combined.is_empty() {
+            format!("git merge ({:?}) completed.", request.action)
+        } else {
+            combined
+        },
+        conflicted: false,
+        conflicts: Vec::new(),
+        status_after,
+    })
+}
+
+pub fn rebase(
+    workspace_id: WorkspaceId,
+    repo_path: impl AsRef<Path>,
+    request: &GitRebaseRequest,
+) -> VibexResult<GitRebaseResult> {
+    let root = repo_root(repo_path.as_ref())?;
+    let _mutation = GitMutationGuard::claim(&root)?;
+
+    let mut args = vec!["rebase".to_string()];
+    match request.action {
+        GitRebaseAction::Rebase => {
+            let onto_ref = request
+                .onto_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "git_rebase_onto_required",
+                        "ontoRef is required when action is `rebase`",
+                    )
+                })?;
+            validate_existing_commitish(&root, onto_ref)?;
+            args.push(onto_ref.to_string());
+        }
+        GitRebaseAction::Continue => {
+            args.push("--continue".to_string());
+        }
+        GitRebaseAction::Skip => {
+            args.push("--skip".to_string());
+        }
+        GitRebaseAction::Abort => {
+            args.push("--abort".to_string());
+        }
+    }
+
+    let output = run_git_non_interactive(&root, &args)?;
+    let combined = combine_git_output(&output);
+    if !output.status.success() {
+        let conflicts = worktree_conflicts(&root).unwrap_or_default();
+        let active_rebase = active_git_operation(&root)
+            .ok()
+            .flatten()
+            .is_some_and(|op| op == "rebase");
+        if !conflicts.is_empty() || active_rebase {
+            let status_after = status(workspace_id.clone(), &root).ok();
+            return Ok(GitRebaseResult {
+                workspace_id,
+                action: request.action,
+                summary: if combined.is_empty() {
+                    "Rebase stopped with conflicts.".to_string()
+                } else {
+                    combined
+                },
+                conflicted: true,
+                conflicts,
+                status_after,
+            });
+        }
+        return Err(git_command_error(
+            "git_rebase_failed",
+            "git rebase command failed",
+            &output,
+        ));
+    }
+
+    let status_after = status(workspace_id.clone(), &root).ok();
+    Ok(GitRebaseResult {
+        workspace_id,
+        action: request.action,
+        summary: if combined.is_empty() {
+            format!("git rebase ({:?}) completed.", request.action)
+        } else {
+            combined
+        },
+        conflicted: false,
+        conflicts: Vec::new(),
+        status_after,
+    })
+}
+
+pub fn stash(
+    workspace_id: WorkspaceId,
+    repo_path: impl AsRef<Path>,
+    request: &GitStashRequest,
+) -> VibexResult<GitStashResult> {
+    let root = repo_root(repo_path.as_ref())?;
+    if request.action == GitStashAction::List {
+        let entries = stash_list_entries(&root)?;
+        let summary = if entries.is_empty() {
+            "No stash entries.".to_string()
+        } else {
+            format!("{} stash entries.", entries.len())
+        };
+        return Ok(GitStashResult {
+            workspace_id,
+            action: request.action,
+            summary,
+            entries,
+            status_after: None,
+        });
+    }
+
+    let _mutation = GitMutationGuard::claim(&root)?;
+    let mut args = vec!["stash".to_string()];
+    match request.action {
+        GitStashAction::List => unreachable!(),
+        GitStashAction::Push => {
+            args.push("push".to_string());
+            if request.include_untracked {
+                args.push("--include-untracked".to_string());
+            }
+            if let Some(message) = request
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                args.push("-m".to_string());
+                args.push(message.to_string());
+            }
+        }
+        GitStashAction::Apply => {
+            args.push("apply".to_string());
+            if let Some(stash_ref) = validate_optional_stash_ref(request.stash_ref.as_deref())? {
+                args.push(stash_ref.to_string());
+            }
+        }
+        GitStashAction::Pop => {
+            args.push("pop".to_string());
+            if let Some(stash_ref) = validate_optional_stash_ref(request.stash_ref.as_deref())? {
+                args.push(stash_ref.to_string());
+            }
+        }
+        GitStashAction::Drop => {
+            args.push("drop".to_string());
+            if let Some(stash_ref) = validate_optional_stash_ref(request.stash_ref.as_deref())? {
+                args.push(stash_ref.to_string());
+            }
+        }
+    }
+
+    let output = run_git_non_interactive(&root, &args)?;
+    let combined = combine_git_output(&output);
+    if !output.status.success() {
+        return Err(git_command_error(
+            "git_stash_failed",
+            "git stash command failed",
+            &output,
+        ));
+    }
+
+    let entries = stash_list_entries(&root)?;
+    let status_after = status(workspace_id.clone(), &root).ok();
+    Ok(GitStashResult {
+        workspace_id,
+        action: request.action,
+        summary: if combined.is_empty() {
+            format!("git stash ({:?}) completed.", request.action)
+        } else {
+            combined
+        },
+        entries,
+        status_after,
+    })
+}
+
+fn validate_optional_stash_ref(value: Option<&str>) -> VibexResult<Option<&str>> {
+    let Some(trimmed) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    validate_ref_arg(trimmed)?;
+    Ok(Some(trimmed))
+}
+
+fn stash_list_entries(root: &Path) -> VibexResult<Vec<GitStashEntry>> {
+    let output = run_git_owned(
+        root,
+        &[
+            "stash".to_string(),
+            "list".to_string(),
+            "--format=%gd%x1f%ct%x1f%gs".to_string(),
+        ],
+    )?;
+    let mut entries = Vec::new();
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let mut parts = line.splitn(3, '\u{1f}');
+        let reference = parts.next().unwrap_or_default().trim().to_string();
+        let created_at_ms = parts
+            .next()
+            .and_then(|value| unix_seconds_to_ms(value.trim()));
+        let summary = parts.next().unwrap_or_default().trim().to_string();
+        let branch = parse_stash_branch(&summary);
+        if !reference.is_empty() {
+            entries.push(GitStashEntry {
+                reference,
+                summary,
+                branch,
+                created_at_ms,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_stash_branch(summary: &str) -> Option<String> {
+    let rest = summary
+        .strip_prefix("WIP on ")
+        .or_else(|| summary.strip_prefix("On "))?;
+    let branch = rest.split(':').next()?.trim();
+    (!branch.is_empty()).then(|| branch.to_string())
+}
+
+fn run_git_non_interactive(root: &Path, args: &[String]) -> VibexResult<Output> {
+    git_command()
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .args(["-c", "core.editor=true"])
+        .args(args)
+        .output()
+        .map_err(|error| {
+            VibexError::process(
+                "git_spawn_failed",
+                format!("failed to spawn git command: {error}"),
+            )
+            .with_diagnostic("path", root.display().to_string())
+        })
+}
+
+fn combine_git_output(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (false, false) => format!("{stdout}\n{stderr}"),
+    }
 }
 
 pub fn run_git_smoke(repo_path: impl AsRef<Path>) -> VibexResult<GitSmokeResult> {
@@ -4642,5 +4974,164 @@ mod tests {
         std::fs::write(root.join(file), content).unwrap();
         run_raw(root, &["add", file]).unwrap();
         run_raw(root, &["commit", "-m", message]).unwrap();
+    }
+
+    #[test]
+    fn merge_rebase_and_stash_roundtrip() {
+        let dir = temp_repo("merge-rebase-stash");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo_with_commit(&dir, "note.txt", "base\n", "initial commit");
+        let ws = WorkspaceId::new();
+
+        // Stash push, list, pop
+        std::fs::write(dir.join("note.txt"), "base\nwip\n").unwrap();
+        let pushed = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Push,
+                message: Some("save wip".to_string()),
+                include_untracked: false,
+                stash_ref: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(pushed.entries.len(), 1);
+        assert!(pushed.entries[0].summary.contains("save wip"));
+
+        let listed = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::List,
+                message: None,
+                include_untracked: false,
+                stash_ref: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(listed.entries.len(), 1);
+
+        let popped = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Pop,
+                message: None,
+                include_untracked: false,
+                stash_ref: Some("stash@{0}".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(popped.entries.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).unwrap(),
+            "base\nwip\n"
+        );
+
+        // Discard unstaged changes back to clean base
+        revert(
+            ws.clone(),
+            &dir,
+            &GitStageRequest {
+                workspace_id: ws.clone(),
+                paths: vec!["note.txt".to_string()],
+            },
+        )
+        .unwrap();
+
+        // Branch create + commit + merge (clean)
+        let default_branch = current_branch(&dir).unwrap().unwrap();
+        branch_create(
+            ws.clone(),
+            &dir,
+            &GitBranchCreateRequest {
+                workspace_id: ws.clone(),
+                name: "feat/add-file".to_string(),
+                base_ref: None,
+                checkout: true,
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.join("extra.txt"), "hello\n").unwrap();
+        stage(
+            ws.clone(),
+            &dir,
+            &GitStageRequest {
+                workspace_id: ws.clone(),
+                paths: vec!["extra.txt".to_string()],
+            },
+        )
+        .unwrap();
+        commit(
+            ws.clone(),
+            &dir,
+            &GitCommitRequest {
+                workspace_id: ws.clone(),
+                message: "add extra".to_string(),
+                paths: vec![],
+                amend: false,
+                push_after: false,
+            },
+        )
+        .unwrap();
+        branch_checkout(
+            ws.clone(),
+            &dir,
+            &GitBranchCheckoutRequest {
+                workspace_id: ws.clone(),
+                name: default_branch.clone(),
+            },
+        )
+        .unwrap();
+        let merged = merge(
+            ws.clone(),
+            &dir,
+            &GitMergeRequest {
+                workspace_id: ws.clone(),
+                action: GitMergeAction::Merge,
+                source_ref: Some("feat/add-file".to_string()),
+                no_ff: true,
+                squash: false,
+                message: Some("merge feat/add-file".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(!merged.conflicted);
+        assert!(dir.join("extra.txt").exists());
+
+        // Rebase a diverged branch cleanly onto default_branch
+        branch_create(
+            ws.clone(),
+            &dir,
+            &GitBranchCreateRequest {
+                workspace_id: ws.clone(),
+                name: "feat/rebase".to_string(),
+                base_ref: Some("HEAD~1".to_string()),
+                checkout: true,
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.join("rebased.txt"), "ok\n").unwrap();
+        run_raw(&dir, &["add", "rebased.txt"]).unwrap();
+        run_raw(&dir, &["commit", "-m", "branch commit"]).unwrap();
+        let rebased = rebase(
+            ws.clone(),
+            &dir,
+            &GitRebaseRequest {
+                workspace_id: ws.clone(),
+                action: GitRebaseAction::Rebase,
+                onto_ref: Some(default_branch),
+            },
+        )
+        .unwrap();
+        assert!(!rebased.conflicted);
+        assert!(dir.join("extra.txt").exists());
+        assert!(dir.join("rebased.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

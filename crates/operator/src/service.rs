@@ -14,27 +14,30 @@ use tokio::io::AsyncReadExt as _;
 use tokio::sync::broadcast;
 use vibex_core::{
     AgentSession, AutomationGraph, AutomationGraphStatus, ErrorCategory, FetchTimelineItemRequest,
-    OperatorAckTeamEventsToolRequest, OperatorAuditId, OperatorAuditListRequest,
-    OperatorAuditOutcome, OperatorAuditRecord, OperatorAutomationRefRequest,
-    OperatorCancelAutomationRunToolRequest, OperatorConfig, OperatorContinueTurnToolRequest,
-    OperatorControlGoalToolRequest, OperatorControlTeamTaskToolRequest,
-    OperatorCreateAutomationToolRequest, OperatorCreateDirectoryToolRequest,
-    OperatorCreateFolderToolRequest, OperatorCreateScheduledTaskToolRequest,
-    OperatorCreateSessionToolRequest, OperatorDelegateToolRequest, OperatorDeleteFolderToolRequest,
-    OperatorDeletePathToolRequest, OperatorEmptyRequest, OperatorEvent, OperatorEventKind,
-    OperatorFetchTimelineToolRequest, OperatorForkSessionToolRequest, OperatorGetUsageRequest,
-    OperatorGitDiffToolRequest, OperatorGitLogToolRequest, OperatorIssueTokenRequest,
-    OperatorIssuedToken, OperatorListAutomationRunsToolRequest, OperatorListAutomationsToolRequest,
-    OperatorListFilesToolRequest, OperatorListPendingApprovalsRequest,
-    OperatorListRuntimeOptionsRequest, OperatorListScheduledTaskRunsToolRequest,
-    OperatorListScheduledTasksToolRequest, OperatorListSessionsRequest,
-    OperatorMoveSidebarItemsToolRequest, OperatorPendingApprovalsResponse,
-    OperatorPinSessionToolRequest, OperatorPollEventsRequest, OperatorPrincipal,
-    OperatorPrincipalId, OperatorReadFileToolRequest, OperatorReadTimelineAttachmentToolRequest,
-    OperatorRenameFolderToolRequest, OperatorRenamePathToolRequest,
-    OperatorRenameSessionToolRequest, OperatorResolveElicitationToolRequest,
-    OperatorResolvePermissionToolRequest, OperatorRotateTokenRequest,
-    OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
+    GitBlameRequest, GitCommitDetailRequest, OperatorAckTeamEventsToolRequest, OperatorAuditId,
+    OperatorAuditListRequest, OperatorAuditOutcome, OperatorAuditRecord,
+    OperatorAutomationRefRequest, OperatorCancelAutomationRunToolRequest, OperatorConfig,
+    OperatorContinueTurnToolRequest, OperatorControlGoalToolRequest,
+    OperatorControlTeamTaskToolRequest, OperatorCreateAutomationToolRequest,
+    OperatorCreateDirectoryToolRequest, OperatorCreateFolderToolRequest,
+    OperatorCreateScheduledTaskToolRequest, OperatorCreateSessionToolRequest,
+    OperatorDelegateToolRequest, OperatorDeleteFolderToolRequest, OperatorDeletePathToolRequest,
+    OperatorEmptyRequest, OperatorEvent, OperatorEventKind, OperatorFetchTimelineToolRequest,
+    OperatorForkSessionToolRequest, OperatorGetUsageRequest, OperatorGitBranchCheckoutToolRequest,
+    OperatorGitBranchCreateToolRequest, OperatorGitCommitToolRequest, OperatorGitDiffToolRequest,
+    OperatorGitLogToolRequest, OperatorGitMergeToolRequest, OperatorGitRebaseToolRequest,
+    OperatorGitRemoteActionToolRequest, OperatorGitStageToolRequest, OperatorGitStashToolRequest,
+    OperatorIssueTokenRequest, OperatorIssuedToken, OperatorListAutomationRunsToolRequest,
+    OperatorListAutomationsToolRequest, OperatorListFilesToolRequest,
+    OperatorListPendingApprovalsRequest, OperatorListRuntimeOptionsRequest,
+    OperatorListScheduledTaskRunsToolRequest, OperatorListScheduledTasksToolRequest,
+    OperatorListSessionsRequest, OperatorMoveSidebarItemsToolRequest,
+    OperatorPendingApprovalsResponse, OperatorPinSessionToolRequest, OperatorPollEventsRequest,
+    OperatorPrincipal, OperatorPrincipalId, OperatorReadFileToolRequest,
+    OperatorReadTimelineAttachmentToolRequest, OperatorRenameFolderToolRequest,
+    OperatorRenamePathToolRequest, OperatorRenameSessionToolRequest,
+    OperatorResolveElicitationToolRequest, OperatorResolvePermissionToolRequest,
+    OperatorRotateTokenRequest, OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
     OperatorSearchFilesToolRequest, OperatorSendMessageToolRequest, OperatorSessionRefRequest,
     OperatorSessionTreeToolRequest, OperatorSetRuntimeToolRequest,
     OperatorSetScheduledTaskStatusToolRequest, OperatorStatusSnapshot,
@@ -1404,6 +1407,104 @@ impl OperatorService {
                 self.ensure_workspace_id_allowed(p, &req.history.workspace_id)
                     .await?;
                 to_json(self.port.git_log(req.history).await?)
+            }
+            GIT_COMMIT_DETAIL => {
+                let req: GitCommitDetailRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                to_json(self.port.git_commit_detail(req).await?)
+            }
+            GIT_BLAME => {
+                let req: GitBlameRequest = parse_args(args)?;
+                if req.start_line == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "startLine must be >= 1",
+                    ));
+                }
+                if req.end_line == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "endLine must be >= 1",
+                    ));
+                }
+                if let (Some(start), Some(end)) = (req.start_line, req.end_line)
+                    && end < start
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "endLine must be >= startLine",
+                    ));
+                }
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                to_json(self.port.git_blame(req).await?)
+            }
+            GIT_LIST_BRANCHES => {
+                let req: OperatorWorkspaceRefRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                to_json(self.port.git_list_branches(req.workspace_id).await?)
+            }
+            GIT_STAGE => {
+                let req: OperatorGitStageToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.stage.workspace_id)
+                    .await?;
+                to_json(self.port.git_stage(ctx, req.stage).await?)
+            }
+            GIT_UNSTAGE => {
+                let req: OperatorGitStageToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.stage.workspace_id)
+                    .await?;
+                to_json(self.port.git_unstage(ctx, req.stage).await?)
+            }
+            GIT_DISCARD => {
+                let req: OperatorGitStageToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.stage.workspace_id)
+                    .await?;
+                to_json(self.port.git_discard(ctx, req.stage).await?)
+            }
+            GIT_COMMIT => {
+                let req: OperatorGitCommitToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.commit.workspace_id)
+                    .await?;
+                to_json(self.port.git_commit(ctx, req.commit).await?)
+            }
+            GIT_BRANCH_CREATE => {
+                let req: OperatorGitBranchCreateToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.branch.workspace_id)
+                    .await?;
+                to_json(self.port.git_branch_create(ctx, req.branch).await?)
+            }
+            GIT_BRANCH_CHECKOUT => {
+                let req: OperatorGitBranchCheckoutToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.branch.workspace_id)
+                    .await?;
+                to_json(self.port.git_branch_checkout(ctx, req.branch).await?)
+            }
+            GIT_REMOTE_ACTION => {
+                let req: OperatorGitRemoteActionToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.remote_action.workspace_id)
+                    .await?;
+                to_json(self.port.git_remote_action(ctx, req.remote_action).await?)
+            }
+            GIT_MERGE => {
+                let req: OperatorGitMergeToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.merge.workspace_id)
+                    .await?;
+                to_json(self.port.git_merge(ctx, req.merge).await?)
+            }
+            GIT_REBASE => {
+                let req: OperatorGitRebaseToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.rebase.workspace_id)
+                    .await?;
+                to_json(self.port.git_rebase(ctx, req.rebase).await?)
+            }
+            GIT_STASH => {
+                let req: OperatorGitStashToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.stash.workspace_id)
+                    .await?;
+                to_json(self.port.git_stash(ctx, req.stash).await?)
             }
             LIST_AUTOMATIONS => {
                 let req: OperatorListAutomationsToolRequest = parse_args(args)?;

@@ -21,7 +21,11 @@ use crate::elicitation::{
 use crate::file::{
     FileMutationRequest, FileReadRequest, FileSearchRequest, FileTreeRequest, FileWriteRequest,
 };
-use crate::git::{GitDiffRequest, GitHistoryRequest};
+use crate::git::{
+    GitBranchCheckoutRequest, GitBranchCreateRequest, GitCommitRequest, GitDiffRequest,
+    GitHistoryRequest, GitMergeRequest, GitRebaseRequest, GitRemoteActionRequest, GitStageRequest,
+    GitStashRequest,
+};
 use crate::ids::{
     AutomationGraphId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, RequestId,
     ScheduledTaskId, VibexSessionId, WorkspaceId,
@@ -201,6 +205,8 @@ pub enum OperatorScope {
     WorkbenchRead,
     #[serde(rename = "files.write", alias = "workbench.write")]
     FilesWrite,
+    #[serde(rename = "git.write")]
+    GitWrite,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -226,6 +232,7 @@ impl OperatorScope {
         Self::ApprovalsResolve,
         Self::WorkbenchRead,
         Self::FilesWrite,
+        Self::GitWrite,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -247,6 +254,7 @@ impl OperatorScope {
             Self::ApprovalsResolve => "approvals.resolve",
             Self::WorkbenchRead => "workbench.read",
             Self::FilesWrite => "files.write",
+            Self::GitWrite => "git.write",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -269,6 +277,7 @@ impl OperatorScope {
             "approvals.resolve" => Self::ApprovalsResolve,
             "workbench.read" => Self::WorkbenchRead,
             "files.write" | "workbench.write" => Self::FilesWrite,
+            "git.write" => Self::GitWrite,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -692,6 +701,19 @@ pub mod tool_names {
     pub const GIT_STATUS: &str = "vibex_git_status";
     pub const GIT_DIFF: &str = "vibex_git_diff";
     pub const GIT_LOG: &str = "vibex_git_log";
+    pub const GIT_COMMIT_DETAIL: &str = "vibex_git_commit_detail";
+    pub const GIT_BLAME: &str = "vibex_git_blame";
+    pub const GIT_LIST_BRANCHES: &str = "vibex_git_list_branches";
+    pub const GIT_STAGE: &str = "vibex_git_stage";
+    pub const GIT_UNSTAGE: &str = "vibex_git_unstage";
+    pub const GIT_DISCARD: &str = "vibex_git_discard";
+    pub const GIT_COMMIT: &str = "vibex_git_commit";
+    pub const GIT_BRANCH_CREATE: &str = "vibex_git_branch_create";
+    pub const GIT_BRANCH_CHECKOUT: &str = "vibex_git_branch_checkout";
+    pub const GIT_REMOTE_ACTION: &str = "vibex_git_remote_action";
+    pub const GIT_MERGE: &str = "vibex_git_merge";
+    pub const GIT_REBASE: &str = "vibex_git_rebase";
+    pub const GIT_STASH: &str = "vibex_git_stash";
 
     // Automation graphs
     pub const LIST_AUTOMATIONS: &str = "vibex_list_automations";
@@ -1329,6 +1351,78 @@ pub struct OperatorGitDiffToolRequest {
 #[serde(rename_all = "camelCase")]
 pub struct OperatorGitLogToolRequest {
     pub history: GitHistoryRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGitStageToolRequest {
+    #[serde(flatten)]
+    pub stage: GitStageRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGitCommitToolRequest {
+    #[serde(flatten)]
+    pub commit: GitCommitRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGitBranchCreateToolRequest {
+    #[serde(flatten)]
+    pub branch: GitBranchCreateRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGitBranchCheckoutToolRequest {
+    #[serde(flatten)]
+    pub branch: GitBranchCheckoutRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGitRemoteActionToolRequest {
+    #[serde(flatten)]
+    pub remote_action: GitRemoteActionRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGitMergeToolRequest {
+    #[serde(flatten)]
+    pub merge: GitMergeRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGitRebaseToolRequest {
+    #[serde(flatten)]
+    pub rebase: GitRebaseRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGitStashToolRequest {
+    #[serde(flatten)]
+    pub stash: GitStashRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2657,6 +2751,228 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
             }),
         },
         OperatorToolDescriptor {
+            name: GIT_COMMIT_DETAIL,
+            description: "Inspect a specific git commit's metadata, changed files, and optional unified patch.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "commitHash"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "commitHash": { "type": "string", "description": "Commit hash or ref to inspect." },
+                    "includePatch": { "type": "boolean", "description": "Include unified patch text (default false)." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_BLAME,
+            description: "Run git blame on a workspace file, optionally restricted to a 1-based line range.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "path"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "path": { "type": "string", "description": "Repository-relative file path." },
+                    "startLine": { "type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive start line." },
+                    "endLine": { "type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive end line." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_LIST_BRANCHES,
+            description: "List local git branches (with ahead/behind counts) and configured remotes for an allowed workspace.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_STAGE,
+            description: "Stage one or more repository-relative paths in an allowed workspace (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "paths"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative file paths to stage." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_UNSTAGE,
+            description: "Unstage one or more staged paths in an allowed workspace (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "paths"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative file paths to unstage." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_DISCARD,
+            description: "Discard unstaged working-tree changes or delete untracked files for specified paths (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "paths"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative paths whose unstaged changes should be discarded." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_COMMIT,
+            description: "Create a git commit in an allowed workspace (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "message"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "message": { "type": "string", "description": "Commit message." },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of paths to commit; empty commits staged index." },
+                    "amend": { "type": "boolean", "description": "Amend the previous commit (default false)." },
+                    "pushAfter": { "type": "boolean", "description": "Push to remote immediately after committing (default false)." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_BRANCH_CREATE,
+            description: "Create a new git branch and optionally check it out (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "name"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "name": { "type": "string", "description": "New branch name." },
+                    "baseRef": { "type": ["string", "null"], "description": "Optional base commit or branch ref." },
+                    "checkout": { "type": "boolean", "description": "Check out the new branch after creation (default false)." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_BRANCH_CHECKOUT,
+            description: "Check out an existing git branch in an allowed workspace (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "name"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "name": { "type": "string", "description": "Branch name to check out." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_REMOTE_ACTION,
+            description: "Run git fetch, pull, or push against a configured remote in an allowed workspace (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "kind"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "kind": { "type": "string", "enum": ["fetch", "pull", "push"], "description": "Remote action kind." },
+                    "remote": { "type": ["string", "null"], "description": "Optional remote name (defaults to upstream or origin)." },
+                    "branch": { "type": ["string", "null"], "description": "Optional branch name." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_MERGE,
+            description: "Merge a ref into the current branch, or continue/abort an in-progress merge (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "action": { "type": "string", "enum": ["merge", "continue", "abort"], "description": "Merge action (default `merge`)." },
+                    "sourceRef": { "type": ["string", "null"], "description": "Branch or commit ref to merge (required when action is `merge`)." },
+                    "noFf": { "type": "boolean", "description": "Force a merge commit even if fast-forward is possible." },
+                    "squash": { "type": "boolean", "description": "Squash merged changes into index without committing." },
+                    "message": { "type": ["string", "null"], "description": "Optional merge commit message." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_REBASE,
+            description: "Rebase the current branch onto a target ref, or continue/skip/abort an in-progress rebase (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "action": { "type": "string", "enum": ["rebase", "continue", "skip", "abort"], "description": "Rebase action (default `rebase`)." },
+                    "ontoRef": { "type": ["string", "null"], "description": "Upstream branch or commit ref (required when action is `rebase`)." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GIT_STASH,
+            description: "List, push, apply, pop, or drop git stash entries in an allowed workspace (requires `git.write`).",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "action"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "action": { "type": "string", "enum": ["list", "push", "apply", "pop", "drop"], "description": "Stash action." },
+                    "message": { "type": ["string", "null"], "description": "Optional stash message when action is `push`." },
+                    "includeUntracked": { "type": "boolean", "description": "Include untracked files when action is `push`." },
+                    "stashRef": { "type": ["string", "null"], "description": "Optional stash ref such as `stash@{0}` for apply/pop/drop." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
             name: LIST_AUTOMATIONS,
             description: "List automation graphs in allowed workspaces.",
             required_scope: OperatorScope::AutomationManage,
@@ -3074,6 +3390,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::FilesWrite),
                 "preset {preset:?} must not grant files.write by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::GitWrite),
+                "preset {preset:?} must not grant git.write by default"
+            );
         }
     }
 
@@ -3109,7 +3429,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 58);
+        assert_eq!(registry.len(), 71);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -3259,6 +3579,91 @@ mod tests {
             "recursive": true
         }))
         .expect("delete_path DTO parses");
+
+        // Verify new Git read & write DTOs parse from schema-shaped JSON
+        let _: crate::GitCommitDetailRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "commitHash": "HEAD"
+        }))
+        .expect("git_commit_detail DTO parses");
+        let _: crate::GitBlameRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "path": "README.md",
+            "startLine": 1,
+            "endLine": 10
+        }))
+        .expect("git_blame DTO parses");
+        let _: OperatorGitStageToolRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "paths": ["src/lib.rs"]
+        }))
+        .expect("git_stage DTO parses");
+        let _: OperatorGitCommitToolRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "message": "feat: commit"
+        }))
+        .expect("git_commit DTO parses");
+        let _: OperatorGitBranchCreateToolRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "name": "feat/test",
+            "checkout": true
+        }))
+        .expect("git_branch_create DTO parses");
+        let _: OperatorGitBranchCheckoutToolRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "name": "main"
+        }))
+        .expect("git_branch_checkout DTO parses");
+
+        let remote_desc = operator_tool_descriptor(tool_names::GIT_REMOTE_ACTION).unwrap();
+        for kind in remote_desc.input_schema["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorGitRemoteActionToolRequest = serde_json::from_value(serde_json::json!({
+                "workspaceId": workspace_id,
+                "kind": kind
+            }))
+            .expect("git_remote_action kind enum matches DTO");
+        }
+
+        let merge_desc = operator_tool_descriptor(tool_names::GIT_MERGE).unwrap();
+        for action in merge_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorGitMergeToolRequest = serde_json::from_value(serde_json::json!({
+                "workspaceId": workspace_id,
+                "action": action,
+                "sourceRef": "main"
+            }))
+            .expect("git_merge action enum matches DTO");
+        }
+
+        let rebase_desc = operator_tool_descriptor(tool_names::GIT_REBASE).unwrap();
+        for action in rebase_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorGitRebaseToolRequest = serde_json::from_value(serde_json::json!({
+                "workspaceId": workspace_id,
+                "action": action,
+                "ontoRef": "main"
+            }))
+            .expect("git_rebase action enum matches DTO");
+        }
+
+        let stash_desc = operator_tool_descriptor(tool_names::GIT_STASH).unwrap();
+        for action in stash_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorGitStashToolRequest = serde_json::from_value(serde_json::json!({
+                "workspaceId": workspace_id,
+                "action": action
+            }))
+            .expect("git_stash action enum matches DTO");
+        }
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

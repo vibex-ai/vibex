@@ -600,6 +600,183 @@ mod tests {
         async fn git_log(&self, _req: GitHistoryRequest) -> VibexResult<GitHistoryResponse> {
             Err(unimplemented_err())
         }
+        async fn git_commit_detail(
+            &self,
+            req: GitCommitDetailRequest,
+        ) -> VibexResult<GitCommitDetail> {
+            Ok(GitCommitDetail {
+                workspace_id: req.workspace_id,
+                summary: GitCommitSummary {
+                    hash: "abcdef123456".to_string(),
+                    short_hash: "abcdef1".to_string(),
+                    parents: vec![],
+                    author_name: "Dev".to_string(),
+                    author_email: "dev@example.com".to_string(),
+                    authored_at_ms: Some(1_000),
+                    subject: "init".to_string(),
+                    refs: vec![],
+                },
+                body: None,
+                files: vec![],
+                patch: None,
+                patch_truncated: false,
+            })
+        }
+        async fn git_blame(&self, req: GitBlameRequest) -> VibexResult<GitBlameResponse> {
+            Ok(GitBlameResponse {
+                workspace_id: req.workspace_id,
+                path: req.path,
+                lines: vec![],
+                truncated: false,
+            })
+        }
+        async fn git_list_branches(
+            &self,
+            workspace_id: WorkspaceId,
+        ) -> VibexResult<GitBranchListResponse> {
+            Ok(GitBranchListResponse {
+                workspace_id,
+                branches: vec![],
+                remotes: vec![],
+            })
+        }
+        async fn git_stage(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitStageRequest,
+        ) -> VibexResult<GitStatusSummary> {
+            Ok(GitStatusSummary {
+                workspace_id: req.workspace_id,
+                repo_path: "/srv/allowed/project".to_string(),
+                branch: Some("main".to_string()),
+                short_commit: Some("abcdef1".to_string()),
+                detached: false,
+                dirty: true,
+                staged_count: req.paths.len() as u32,
+                unstaged_count: 0,
+                untracked_count: 0,
+                changes: vec![],
+                captured_at_ms: 1_000,
+            })
+        }
+        async fn git_unstage(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitStageRequest,
+        ) -> VibexResult<GitStatusSummary> {
+            self.git_stage(_ctx, req).await
+        }
+        async fn git_discard(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitStageRequest,
+        ) -> VibexResult<GitStatusSummary> {
+            self.git_stage(_ctx, req).await
+        }
+        async fn git_commit(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitCommitRequest,
+        ) -> VibexResult<GitCommitResult> {
+            Ok(GitCommitResult {
+                workspace_id: req.workspace_id,
+                short_commit: "abcdef1".to_string(),
+                summary: req.message,
+                committed_at_ms: 1_000,
+                push_result: None,
+            })
+        }
+        async fn git_branch_create(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitBranchCreateRequest,
+        ) -> VibexResult<GitStatusSummary> {
+            Ok(GitStatusSummary {
+                workspace_id: req.workspace_id,
+                repo_path: "/srv/allowed/project".to_string(),
+                branch: Some(req.name),
+                short_commit: Some("abcdef1".to_string()),
+                detached: false,
+                dirty: false,
+                staged_count: 0,
+                unstaged_count: 0,
+                untracked_count: 0,
+                changes: vec![],
+                captured_at_ms: 1_000,
+            })
+        }
+        async fn git_branch_checkout(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitBranchCheckoutRequest,
+        ) -> VibexResult<GitStatusSummary> {
+            Ok(GitStatusSummary {
+                workspace_id: req.workspace_id,
+                repo_path: "/srv/allowed/project".to_string(),
+                branch: Some(req.name),
+                short_commit: Some("abcdef1".to_string()),
+                detached: false,
+                dirty: false,
+                staged_count: 0,
+                unstaged_count: 0,
+                untracked_count: 0,
+                changes: vec![],
+                captured_at_ms: 1_000,
+            })
+        }
+        async fn git_remote_action(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitRemoteActionRequest,
+        ) -> VibexResult<GitRemoteActionResult> {
+            Ok(GitRemoteActionResult {
+                workspace_id: req.workspace_id,
+                kind: req.kind,
+                summary: "ok".to_string(),
+                status_after: None,
+            })
+        }
+        async fn git_merge(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitMergeRequest,
+        ) -> VibexResult<GitMergeResult> {
+            Ok(GitMergeResult {
+                workspace_id: req.workspace_id,
+                action: req.action,
+                summary: "merged".to_string(),
+                conflicted: false,
+                conflicts: vec![],
+                status_after: None,
+            })
+        }
+        async fn git_rebase(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitRebaseRequest,
+        ) -> VibexResult<GitRebaseResult> {
+            Ok(GitRebaseResult {
+                workspace_id: req.workspace_id,
+                action: req.action,
+                summary: "rebased".to_string(),
+                conflicted: false,
+                conflicts: vec![],
+                status_after: None,
+            })
+        }
+        async fn git_stash(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: GitStashRequest,
+        ) -> VibexResult<GitStashResult> {
+            Ok(GitStashResult {
+                workspace_id: req.workspace_id,
+                action: req.action,
+                summary: "stashed".to_string(),
+                entries: vec![],
+                status_after: None,
+            })
+        }
         async fn list_automations(
             &self,
             _req: AutomationGraphListRequest,
@@ -1445,6 +1622,165 @@ mod tests {
         );
 
         assert_eq!(port.file_mutations.lock().unwrap().len(), 3);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn git_write_scope_and_validation_are_enforced() {
+        let dir = std::env::temp_dir().join(format!("vibex-op-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = OperatorDb::open(dir.join("vibex.db")).unwrap();
+        let port = Arc::new(FakeOperatorPort::sample());
+        let allowed_ws = port.workspaces[0].id.clone();
+        let blocked_ws = port.workspaces[1].id.clone();
+        let service = Arc::new(OperatorService::new(db, port.clone()));
+
+        // Read-only workbench principal cannot invoke git.write tools
+        let reader = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Git Reader".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![],
+                custom_scopes: Some(vec![OperatorScope::WorkbenchRead]),
+                workspace_allowlist: vec!["/srv/allowed/project".to_string()],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+                ttl_days: 30,
+            })
+            .unwrap();
+
+        let denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::GIT_STAGE,
+                serde_json::json!({ "workspaceId": allowed_ws, "paths": ["README.md"] }),
+            )
+            .await;
+        assert_eq!(denied.result.unwrap_err().code, "operator_scope_denied");
+
+        // Blame line range validation
+        let zero_start = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::GIT_BLAME,
+                serde_json::json!({ "workspaceId": allowed_ws, "path": "README.md", "startLine": 0 }),
+            )
+            .await;
+        assert_eq!(
+            zero_start.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let inverted_range = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::GIT_BLAME,
+                serde_json::json!({ "workspaceId": allowed_ws, "path": "README.md", "startLine": 10, "endLine": 5 }),
+            )
+            .await;
+        assert_eq!(
+            inverted_range.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let blame_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::GIT_BLAME,
+                serde_json::json!({ "workspaceId": allowed_ws, "path": "README.md", "startLine": 1, "endLine": 10 }),
+            )
+            .await;
+        assert!(blame_ok.result.is_ok());
+
+        // Principal with git.write succeeds on allowed workspace and is blocked on disallowed workspace
+        let writer = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Git Writer".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![],
+                custom_scopes: Some(vec![OperatorScope::WorkbenchRead, OperatorScope::GitWrite]),
+                workspace_allowlist: vec!["/srv/allowed/project".to_string()],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+                ttl_days: 30,
+            })
+            .unwrap();
+
+        for (tool, args) in [
+            (
+                tool_names::GIT_STAGE,
+                serde_json::json!({ "workspaceId": allowed_ws, "paths": ["a.rs"] }),
+            ),
+            (
+                tool_names::GIT_UNSTAGE,
+                serde_json::json!({ "workspaceId": allowed_ws, "paths": ["a.rs"] }),
+            ),
+            (
+                tool_names::GIT_DISCARD,
+                serde_json::json!({ "workspaceId": allowed_ws, "paths": ["a.rs"] }),
+            ),
+            (
+                tool_names::GIT_COMMIT,
+                serde_json::json!({ "workspaceId": allowed_ws, "message": "test commit" }),
+            ),
+            (
+                tool_names::GIT_BRANCH_CREATE,
+                serde_json::json!({ "workspaceId": allowed_ws, "name": "feat/demo", "checkout": true }),
+            ),
+            (
+                tool_names::GIT_BRANCH_CHECKOUT,
+                serde_json::json!({ "workspaceId": allowed_ws, "name": "main" }),
+            ),
+            (
+                tool_names::GIT_REMOTE_ACTION,
+                serde_json::json!({ "workspaceId": allowed_ws, "kind": "fetch" }),
+            ),
+            (
+                tool_names::GIT_MERGE,
+                serde_json::json!({ "workspaceId": allowed_ws, "action": "merge", "sourceRef": "feat/demo" }),
+            ),
+            (
+                tool_names::GIT_REBASE,
+                serde_json::json!({ "workspaceId": allowed_ws, "action": "rebase", "ontoRef": "main" }),
+            ),
+            (
+                tool_names::GIT_STASH,
+                serde_json::json!({ "workspaceId": allowed_ws, "action": "push", "message": "wip" }),
+            ),
+        ] {
+            let outcome = service
+                .call_with_bearer(OperatorCallSurface::Http, Some(&writer.secret), tool, args)
+                .await;
+            assert!(
+                outcome.result.is_ok(),
+                "tool {tool} should succeed with git.write scope: {:?}",
+                outcome.result
+            );
+        }
+
+        let ws_denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&writer.secret),
+                tool_names::GIT_COMMIT,
+                serde_json::json!({ "workspaceId": blocked_ws, "message": "nope" }),
+            )
+            .await;
+        assert_eq!(
+            ws_denied.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

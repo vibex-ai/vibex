@@ -23,16 +23,20 @@ use vibex_core::{
     CreateAgentSessionRequest, DelegationTaskEventKind, DelegationTaskView, ElicitationRequest,
     FetchTimelineItemRequest, FetchTimelineRequest, FileMutationRequest, FileReadRequest,
     FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
-    FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
-    GitHistoryResponse, GitStatusSummary, GoalChangeKind, GoalPhase, HumanAgentMessageRequest,
-    HumanDelegationRequest, HumanDelegationResult, MessageProvenance, MessageSubmissionId,
-    MessageSubmissionState, MessageSubmissionStatus, OperatorAuditListRequest, OperatorAuditRecord,
-    OperatorConfig, OperatorCreateSessionResponse, OperatorEventKind, OperatorIssueTokenRequest,
-    OperatorIssuedToken, OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorPrincipalId,
-    OperatorRotateTokenRequest, OperatorRuntimeOptionsResponse, OperatorSendMessageResponse,
-    OperatorSendMessageToolRequest, OperatorStatusSnapshot, OperatorTokenSecret,
-    OperatorUpdatePrincipalRequest, PermissionRequest, PermissionRequestStatus,
-    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
+    FileWriteRequest, ForkAgentSessionRequest, GitBlameRequest, GitBlameResponse,
+    GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse, GitCommitDetail,
+    GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
+    GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest,
+    GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
+    GitStashRequest, GitStashResult, GitStatusSummary, GoalChangeKind, GoalPhase,
+    HumanAgentMessageRequest, HumanDelegationRequest, HumanDelegationResult, MessageProvenance,
+    MessageSubmissionId, MessageSubmissionState, MessageSubmissionStatus, OperatorAuditListRequest,
+    OperatorAuditRecord, OperatorConfig, OperatorCreateSessionResponse, OperatorEventKind,
+    OperatorIssueTokenRequest, OperatorIssuedToken, OperatorPendingApprovalsResponse,
+    OperatorPrincipal, OperatorPrincipalId, OperatorRotateTokenRequest,
+    OperatorRuntimeOptionsResponse, OperatorSendMessageResponse, OperatorSendMessageToolRequest,
+    OperatorStatusSnapshot, OperatorTokenSecret, OperatorUpdatePrincipalRequest, PermissionRequest,
+    PermissionRequestStatus, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
     RenameAgentSessionRequest, RequestId, ResolveElicitationRequest, ResolvePermissionRequest,
     ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest,
     ScheduledTaskRun, ScheduledTaskRunListRequest, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
@@ -959,6 +963,104 @@ impl OperatorPort for RuntimeOperatorPort {
 
     async fn git_log(&self, request: GitHistoryRequest) -> VibexResult<GitHistoryResponse> {
         self.git.history(&request)
+    }
+
+    async fn git_commit_detail(
+        &self,
+        request: GitCommitDetailRequest,
+    ) -> VibexResult<GitCommitDetail> {
+        self.git.commit_detail(&request)
+    }
+
+    async fn git_blame(&self, request: GitBlameRequest) -> VibexResult<GitBlameResponse> {
+        self.git.blame(&request)
+    }
+
+    async fn git_list_branches(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> VibexResult<GitBranchListResponse> {
+        self.git.branch_list(&workspace_id)
+    }
+
+    async fn git_stage(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitStageRequest,
+    ) -> VibexResult<GitStatusSummary> {
+        self.git.stage(&request)
+    }
+
+    async fn git_unstage(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitStageRequest,
+    ) -> VibexResult<GitStatusSummary> {
+        self.git.unstage(&request)
+    }
+
+    async fn git_discard(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitStageRequest,
+    ) -> VibexResult<GitStatusSummary> {
+        self.git.revert(&request)
+    }
+
+    async fn git_commit(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitCommitRequest,
+    ) -> VibexResult<GitCommitResult> {
+        self.git.commit(&request)
+    }
+
+    async fn git_branch_create(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitBranchCreateRequest,
+    ) -> VibexResult<GitStatusSummary> {
+        self.git.branch_create(&request)
+    }
+
+    async fn git_branch_checkout(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitBranchCheckoutRequest,
+    ) -> VibexResult<GitStatusSummary> {
+        self.git.branch_checkout(&request)
+    }
+
+    async fn git_remote_action(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitRemoteActionRequest,
+    ) -> VibexResult<GitRemoteActionResult> {
+        self.git.remote_action(&request)
+    }
+
+    async fn git_merge(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitMergeRequest,
+    ) -> VibexResult<GitMergeResult> {
+        self.git.merge(&request)
+    }
+
+    async fn git_rebase(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitRebaseRequest,
+    ) -> VibexResult<GitRebaseResult> {
+        self.git.rebase(&request)
+    }
+
+    async fn git_stash(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: GitStashRequest,
+    ) -> VibexResult<GitStashResult> {
+        self.git.stash(&request)
     }
 
     async fn list_automations(

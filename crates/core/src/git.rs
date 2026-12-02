@@ -158,6 +158,7 @@ pub struct GitHistoryResponse {
 pub struct GitCommitDetailRequest {
     pub workspace_id: WorkspaceId,
     pub commit_hash: String,
+    #[serde(default)]
     pub include_patch: bool,
 }
 
@@ -251,6 +252,7 @@ pub struct GitBranchCreateRequest {
     pub workspace_id: WorkspaceId,
     pub name: String,
     pub base_ref: Option<String>,
+    #[serde(default)]
     pub checkout: bool,
 }
 
@@ -284,6 +286,115 @@ pub struct GitRemoteActionResult {
     pub workspace_id: WorkspaceId,
     pub kind: GitRemoteActionKind,
     pub summary: String,
+    pub status_after: Option<GitStatusSummary>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitMergeAction {
+    #[default]
+    Merge,
+    Continue,
+    Abort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitMergeRequest {
+    pub workspace_id: WorkspaceId,
+    #[serde(default)]
+    pub action: GitMergeAction,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+    #[serde(default)]
+    pub no_ff: bool,
+    #[serde(default)]
+    pub squash: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitMergeResult {
+    pub workspace_id: WorkspaceId,
+    pub action: GitMergeAction,
+    pub summary: String,
+    pub conflicted: bool,
+    pub conflicts: Vec<GitWorktreeConflictFile>,
+    pub status_after: Option<GitStatusSummary>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitRebaseAction {
+    #[default]
+    Rebase,
+    Continue,
+    Skip,
+    Abort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRebaseRequest {
+    pub workspace_id: WorkspaceId,
+    #[serde(default)]
+    pub action: GitRebaseAction,
+    #[serde(default)]
+    pub onto_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRebaseResult {
+    pub workspace_id: WorkspaceId,
+    pub action: GitRebaseAction,
+    pub summary: String,
+    pub conflicted: bool,
+    pub conflicts: Vec<GitWorktreeConflictFile>,
+    pub status_after: Option<GitStatusSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitStashAction {
+    List,
+    Push,
+    Apply,
+    Pop,
+    Drop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStashEntry {
+    pub reference: String,
+    pub summary: String,
+    pub branch: Option<String>,
+    pub created_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStashRequest {
+    pub workspace_id: WorkspaceId,
+    pub action: GitStashAction,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub include_untracked: bool,
+    #[serde(default)]
+    pub stash_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStashResult {
+    pub workspace_id: WorkspaceId,
+    pub action: GitStashAction,
+    pub summary: String,
+    pub entries: Vec<GitStashEntry>,
     pub status_after: Option<GitStatusSummary>,
 }
 

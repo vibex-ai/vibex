@@ -10,9 +10,13 @@ use vibex_core::{
     AutomationRunStartRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
     DelegationTaskView, ElicitationRequest, FetchTimelineItemRequest, FetchTimelineRequest,
     FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
-    FileTreeEntry, FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest,
-    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitStatusSummary,
-    HumanDelegationRequest, HumanDelegationResult, OperatorAuditId, OperatorCreateSessionResponse,
+    FileTreeEntry, FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GitBlameRequest,
+    GitBlameResponse, GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse,
+    GitCommitDetail, GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest,
+    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult,
+    GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
+    GitStageRequest, GitStashRequest, GitStashResult, GitStatusSummary, HumanDelegationRequest,
+    HumanDelegationResult, OperatorAuditId, OperatorCreateSessionResponse,
     OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorRuntimeOptionsResponse,
     OperatorSendMessageResponse, OperatorSendMessageToolRequest, PermissionRequest,
     RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
@@ -270,6 +274,78 @@ pub trait OperatorPort: Send + Sync {
     async fn git_diff(&self, request: GitDiffRequest) -> VibexResult<GitDiffResponse>;
 
     async fn git_log(&self, request: GitHistoryRequest) -> VibexResult<GitHistoryResponse>;
+
+    async fn git_commit_detail(
+        &self,
+        request: GitCommitDetailRequest,
+    ) -> VibexResult<GitCommitDetail>;
+
+    async fn git_blame(&self, request: GitBlameRequest) -> VibexResult<GitBlameResponse>;
+
+    async fn git_list_branches(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> VibexResult<GitBranchListResponse>;
+
+    async fn git_stage(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitStageRequest,
+    ) -> VibexResult<GitStatusSummary>;
+
+    async fn git_unstage(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitStageRequest,
+    ) -> VibexResult<GitStatusSummary>;
+
+    async fn git_discard(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitStageRequest,
+    ) -> VibexResult<GitStatusSummary>;
+
+    async fn git_commit(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitCommitRequest,
+    ) -> VibexResult<GitCommitResult>;
+
+    async fn git_branch_create(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitBranchCreateRequest,
+    ) -> VibexResult<GitStatusSummary>;
+
+    async fn git_branch_checkout(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitBranchCheckoutRequest,
+    ) -> VibexResult<GitStatusSummary>;
+
+    async fn git_remote_action(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitRemoteActionRequest,
+    ) -> VibexResult<GitRemoteActionResult>;
+
+    async fn git_merge(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitMergeRequest,
+    ) -> VibexResult<GitMergeResult>;
+
+    async fn git_rebase(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitRebaseRequest,
+    ) -> VibexResult<GitRebaseResult>;
+
+    async fn git_stash(
+        &self,
+        ctx: &OperatorCallContext,
+        request: GitStashRequest,
+    ) -> VibexResult<GitStashResult>;
 
     // -----------------------------------------------------------------------
     // Automation graphs & runs
