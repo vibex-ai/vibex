@@ -481,6 +481,11 @@ fn start_host_poller(services: Signal<Option<Rc<SessionService>>>) {
             {
                 service.open_new_session();
             }
+            if host::take_network_changed()
+                && let Some(service) = services.get_untracked()
+            {
+                service.network_changed();
+            }
             if let Some(url) = vibex_mobile_ui::update::take_install() {
                 host::request_update_install(&url);
             }

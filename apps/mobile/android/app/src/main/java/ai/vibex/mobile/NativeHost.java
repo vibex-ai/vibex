@@ -28,6 +28,9 @@ public final class NativeHost {
     /** A launcher shortcut asked for a new session. */
     public static native void nativeNewSession();
 
+    /** The phone's default network changed (Wi-Fi, cellular, or VPN). */
+    public static native void nativeNetworkChanged();
+
     /** The APK URL the host should download and install, or null. */
     public static native String nativeTakeUpdateUrl();
 

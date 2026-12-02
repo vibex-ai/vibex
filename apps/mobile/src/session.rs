@@ -991,6 +991,15 @@ impl SessionService {
         self.connection_wake.notify_one();
     }
 
+    /// Tears down any socket bound to a previous network interface and retries
+    /// immediately on the currently active network.
+    pub fn network_changed(&self) {
+        if !self.alive.get() {
+            return;
+        }
+        self.retry();
+    }
+
     /// The shell's bindings and callbacks.
     pub fn host(&self) -> SessionHost {
         SessionHost {
@@ -1972,6 +1981,14 @@ impl SessionService {
             log::warn!("session connect failed: {} ({})", error.code, error.message);
             self.connection.set(ConnectionState::Offline);
             self.connection_error.set(Some(error_text(error)));
+            if error.kind == BackendErrorKind::Offline {
+                // Wake the connection loop to immediately probe the socket so a
+                // dead link reconnects right away instead of waiting for the
+                // next periodic heartbeat tick, and a silently recovered socket
+                // refreshes back to Online.
+                self.probe_now.set(true);
+                self.connection_wake.notify_one();
+            }
         }
     }
 
@@ -2000,12 +2017,34 @@ impl SessionService {
             // route that was never selected and comes back
             // "remote_reselection_canceled".
             let web = self.web.clone();
-            let connected = crate::runtime::handle()
-                .spawn(async move { web.connect().await })
-                .await;
+            let mut connect_task =
+                crate::runtime::handle().spawn(async move { web.connect().await });
+            let connected = loop {
+                tokio::select! {
+                    result = &mut connect_task => break Some(result),
+                    () = self.connection_wake.notified() => {
+                        if !self.alive.get() || self.retry_now.get() {
+                            connect_task.abort();
+                            break None;
+                        }
+                    }
+                }
+            };
             if !self.alive.get() {
                 break;
             }
+            let Some(connected) = connected else {
+                // Interrupted by a manual retry or a network handoff (e.g.
+                // leaving a dead/captive Wi-Fi back to cellular): tear down any
+                // partially established transport state and retry immediately
+                // on the active network.
+                let web = self.web.clone();
+                let _ = crate::runtime::handle()
+                    .spawn(async move { web.transport().disconnect().await })
+                    .await;
+                delay = RECONNECT_MIN_MS;
+                continue;
+            };
             if let Ok(Err(error)) = &connected {
                 log::warn!("session connect failed: {} ({})", error.code, error.message);
             }
@@ -2057,7 +2096,46 @@ impl SessionService {
             if had_active.is_some() {
                 self.mark_caches_stale_after_reconnect();
             }
-            let listed = self.reload_sessions().await;
+            let listed = {
+                let mut reload = std::pin::pin!(self.reload_sessions());
+                loop {
+                    tokio::select! {
+                        listed = &mut reload => break Some(listed),
+                        () = self.connection_wake.notified() => {
+                            if !self.alive.get() || self.retry_now.get() {
+                                break None;
+                            }
+                        }
+                    }
+                }
+            };
+            if !self.alive.get() {
+                break;
+            }
+            let Some(listed) = listed else {
+                let web = self.web.clone();
+                let _ = crate::runtime::handle()
+                    .spawn(async move { web.transport().disconnect().await })
+                    .await;
+                delay = RECONNECT_MIN_MS;
+                continue;
+            };
+            if !listed && self.connection.get_untracked() == ConnectionState::Offline {
+                // Do not enter the idle stream loop stuck in `Offline` when the
+                // initial session listing failed with a non-transient transport
+                // error; tear down the broken socket and reconnect.
+                let web = self.web.clone();
+                let _ = crate::runtime::handle()
+                    .spawn(async move { web.transport().disconnect().await })
+                    .await;
+                if self.retry_now.get() {
+                    delay = RECONNECT_MIN_MS;
+                    continue;
+                }
+                delay = (delay * 2).min(RECONNECT_MAX_MS);
+                self.wait_before_retry(delay).await;
+                continue;
+            }
             if listed {
                 self.connection.set(ConnectionState::Online);
                 self.connection_error.set(None);
@@ -2157,7 +2235,11 @@ impl SessionService {
                         log::warn!("heartbeat task failed: {error}");
                         break;
                     }
-                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Ok(()))) => {
+                        if self.connection.get_untracked() != ConnectionState::Online {
+                            self.refresh();
+                        }
+                    }
                 }
                 heartbeat = timer(HEARTBEAT_INTERVAL);
             }
@@ -18830,7 +18912,52 @@ mod terminal_lifecycle_tests {
             && service.retry_now.get()
             && !service.probe_now.get();
 
-        let status = if online_resume_ok && retry_ok && offline_resume_ok {
+        // A host network-change event forces a clean reconnect and clears any
+        // stale connection error banner.
+        service.retry_now.set(false);
+        service.probe_now.set(true);
+        service.connection.set(ConnectionState::Offline);
+        service
+            .connection_error
+            .set(Some("The runtime could not be reached.".into()));
+        service.network_changed();
+        let network_changed_ok = service.connection.get_untracked() == ConnectionState::Connecting
+            && service.connection_error.get_untracked().is_none()
+            && service.retry_now.get()
+            && !service.probe_now.get();
+
+        // A non-transient offline error during reload_sessions() immediately
+        // schedules a liveness probe so the connection loop wakes right away.
+        service.retry_now.set(false);
+        service.probe_now.set(false);
+        service.connection.set(ConnectionState::Online);
+        let offline =
+            BackendError::offline("remote_socket_down", "remote WebSocket is not connected");
+        service.handle_reload_sessions_error(&offline);
+        let offline_reload_wakes_probe = service.connection.get_untracked()
+            == ConnectionState::Offline
+            && service.probe_now.get();
+
+        // Host network-change flags coalesce repeated callbacks and clear on take.
+        crate::host::note_network_changed();
+        crate::host::note_network_changed();
+        let host_flag_ok =
+            crate::host::take_network_changed() && !crate::host::take_network_changed();
+
+        // After shutdown, network_changed() must be a no-op.
+        service.retry_now.set(false);
+        service.shutdown();
+        service.network_changed();
+        let shutdown_ignores_network_change = !service.retry_now.get();
+
+        let status = if online_resume_ok
+            && retry_ok
+            && offline_resume_ok
+            && network_changed_ok
+            && offline_reload_wakes_probe
+            && host_flag_ok
+            && shutdown_ignores_network_change
+        {
             "resume-retry-wake-ok"
         } else {
             "resume-retry-wake-failed"

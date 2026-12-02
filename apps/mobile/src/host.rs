@@ -112,6 +112,10 @@ static CAMERA_FAILURE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static NEW_SESSION_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// The host reported a default-network change (Wi-Fi <-> cellular, VPN toggle,
+/// or validated internet recovery).
+static NETWORK_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The APK URL waiting for the Android host to download and install.
 static UPDATE_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -429,6 +433,21 @@ pub fn request_new_session() {
 /// Takes the shortcut's request, if one is waiting.
 pub fn take_new_session_request() -> bool {
     NEW_SESSION_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records that the platform's default network changed (e.g. Wi-Fi <-> cellular,
+/// VPN toggle, or validated internet recovery).
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "the phone hosts observe network changes")
+)]
+pub fn note_network_changed() {
+    NETWORK_CHANGED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Takes a pending network-change notice, if the host reported one.
+pub fn take_network_changed() -> bool {
+    NETWORK_CHANGED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// Takes the shared text, if one is waiting.

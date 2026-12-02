@@ -72,6 +72,10 @@ const PROJECTION_INVALIDATION_CHANNEL_COUNT: usize = 7;
 const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(target_family = "wasm"))]
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_REMOTE_JSON_KIND: RelayFrameKind = RelayFrameKind::Command;
 const RELAY_CAPABILITY_WS_PING_V1: &str = "ws_ping_v1";
 
@@ -99,6 +103,7 @@ fn android_remote_http_client(no_proxy: bool) -> BackendResult<reqwest::Client> 
         // normal chain, hostname, signature, and validity checks in rustls
         // without accepting invalid certificates.
         .tls_certs_only(roots)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
     if no_proxy {
         builder = builder.no_proxy();
@@ -111,7 +116,20 @@ fn android_remote_http_client(no_proxy: bool) -> BackendResult<reqwest::Client> 
     })
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|_| {
+            BackendError::failed(
+                "remote_http_client_build_failed",
+                "remote HTTP client could not be initialized",
+            )
+        })
+}
+
+#[cfg(target_family = "wasm")]
 pub(crate) fn remote_http_client() -> BackendResult<reqwest::Client> {
     Ok(reqwest::Client::new())
 }
@@ -129,6 +147,7 @@ fn remote_http_client_for_url(url: &Url) -> BackendResult<reqwest::Client> {
     {
         reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| {
@@ -169,6 +188,7 @@ fn pinned_remote_http_client(certificate_der: &[u8]) -> BackendResult<reqwest::C
         .tls_certs_only([certificate])
         .tls_danger_accept_invalid_hostnames(true)
         .no_proxy()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| {
@@ -1819,8 +1839,11 @@ impl DirectWebSocketTransport {
         let base = self.config.validate()?;
         let url = endpoint_url(&base, "api/v2/info")?;
         set_state(&self.inner.state, RemoteConnectionState::Probing, None);
-        let info: RemoteGatewayInfo =
-            http_json(remote_http_client_for_config(&self.config)?.get(url)).await?;
+        let info: RemoteGatewayInfo = http_json_with_timeout(
+            remote_http_client_for_config(&self.config)?.get(url),
+            HTTP_PROBE_TIMEOUT,
+        )
+        .await?;
         if self
             .config
             .expected_server_id
@@ -2316,6 +2339,40 @@ impl DirectWebSocketTransport {
         kind: ControlWaitKind,
         message: RemoteJsonMessageV2,
     ) -> BackendResult<RemoteControlMessageV2> {
+        self.send_and_wait_control_with_timeout(kind, message, HANDSHAKE_STEP_TIMEOUT)
+            .await
+    }
+
+    async fn send_and_wait_control_with_timeout(
+        &self,
+        kind: ControlWaitKind,
+        message: RemoteJsonMessageV2,
+        timeout: Duration,
+    ) -> BackendResult<RemoteControlMessageV2> {
+        let (waiter_id, receiver) = self.register_control_waiter(kind).await?;
+        let _guard = ControlWaiterGuard {
+            inner: self.inner.clone(),
+            id: waiter_id,
+        };
+        self.send_json(message).await?;
+        match timeout_future(timeout, receiver).await {
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err(BackendError::offline(
+                "remote_socket_down",
+                "remote WebSocket closed while waiting for control",
+            )),
+            None => Err(BackendError::offline(
+                "remote_control_timeout",
+                "remote control request timed out",
+            )),
+        }
+    }
+
+    async fn send_and_wait_control_unbounded(
+        &self,
+        kind: ControlWaitKind,
+        message: RemoteJsonMessageV2,
+    ) -> BackendResult<RemoteControlMessageV2> {
         let (waiter_id, receiver) = self.register_control_waiter(kind).await?;
         let _guard = ControlWaiterGuard {
             inner: self.inner.clone(),
@@ -2518,9 +2575,11 @@ impl RelayE2eeTransport {
 
     async fn probe_inner(&self) -> BackendResult<RelayEndpointInfo> {
         let base = self.config.validate()?;
-        let info: RelayEndpointInfo =
-            http_json(remote_http_client_for_url(&base)?.get(endpoint_url(&base, "/api/info")?))
-                .await?;
+        let info: RelayEndpointInfo = http_json_with_timeout(
+            remote_http_client_for_url(&base)?.get(endpoint_url(&base, "/api/info")?),
+            HTTP_PROBE_TIMEOUT,
+        )
+        .await?;
         if info.protocol_version != vibex_core::RelayProtocolVersion::foundation() {
             return Err(BackendError::unsupported(
                 "relay_protocol_incompatible",
@@ -2897,7 +2956,14 @@ impl RelayE2eeTransport {
                 session_ids: None,
                 cursors,
             })
-            .await?;
+            .await;
+        let subscription = match subscription {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                invalidate_connection(&self.inner).await;
+                return Err(error);
+            }
+        };
         for resync in subscription.resync_required {
             push_event(
                 &self.inner,
@@ -3188,7 +3254,7 @@ impl RemoteTransport for DirectWebSocketTransport {
             let transport = self.clone();
             match timeout_future(HEARTBEAT_TIMEOUT, async move {
                 transport
-                    .send_and_wait_control(
+                    .send_and_wait_control_unbounded(
                         ControlWaitKind::Heartbeat(ping_nonce),
                         RemoteJsonMessageV2::Control(RemoteControlMessageV2::Ping(ping)),
                     )
@@ -3530,7 +3596,7 @@ impl RemoteTransport for RelayE2eeTransport {
             });
             match timeout_future(HEARTBEAT_TIMEOUT, async move {
                 direct
-                    .send_and_wait_control(
+                    .send_and_wait_control_unbounded(
                         ControlWaitKind::Heartbeat(nonce),
                         RemoteJsonMessageV2::Control(RemoteControlMessageV2::Ping(RemotePing {
                             nonce,
@@ -3687,46 +3753,50 @@ fn websocket_endpoint(base: &Url, path: &str) -> BackendResult<Url> {
 pub(crate) async fn http_json<T: DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> BackendResult<T> {
+    http_json_with_timeout(request, HTTP_REQUEST_TIMEOUT).await
+}
+
+async fn http_json_with_timeout<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> BackendResult<T> {
     #[cfg(not(target_family = "wasm"))]
     {
-        with_runtime_context(http_json_inner(request)).await
+        with_runtime_context(http_json_inner(request, timeout)).await
     }
     #[cfg(target_family = "wasm")]
     {
-        http_json_inner(request).await
+        http_json_inner(request, timeout).await
     }
 }
 
 async fn http_json_inner<T: DeserializeOwned>(
     request: reqwest::RequestBuilder,
+    timeout: Duration,
 ) -> BackendResult<T> {
-    let response = request
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|error| {
-            #[cfg(not(target_family = "wasm"))]
-            let is_connect = error.is_connect();
+    let response = request.timeout(timeout).send().await.map_err(|error| {
+        #[cfg(not(target_family = "wasm"))]
+        let is_connect = error.is_connect();
+        #[cfg(target_family = "wasm")]
+        let is_connect = false;
+        let code = if error.is_timeout() {
+            "remote_http_timeout"
+        } else if cfg!(target_family = "wasm") {
+            "remote_browser_network_policy"
+        } else if is_connect {
             #[cfg(target_family = "wasm")]
-            let is_connect = false;
-            let code = if error.is_timeout() {
-                "remote_http_timeout"
-            } else if cfg!(target_family = "wasm") {
+            {
                 "remote_browser_network_policy"
-            } else if is_connect {
-                #[cfg(target_family = "wasm")]
-                {
-                    "remote_browser_network_policy"
-                }
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    "remote_http_unreachable"
-                }
-            } else {
-                "remote_http_request_failed"
-            };
-            BackendError::offline(code, "remote HTTP request could not be completed")
-        })?;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                "remote_http_unreachable"
+            }
+        } else {
+            "remote_http_request_failed"
+        };
+        BackendError::offline(code, "remote HTTP request could not be completed")
+    })?;
     let status = response.status();
     if !status.is_success() {
         let body = bounded_response_bytes(response)
@@ -5339,6 +5409,14 @@ pub(crate) fn spawn_background<F>(future: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let _ = spawn_background_abortable(future);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn spawn_background_abortable<F>(future: F) -> Option<tokio::task::AbortHandle>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     // A host may deliver a lifecycle signal synchronously from a thread that is
     // not a runtime worker — Android's `onResume` runs on the render thread, and
     // iOS's app delegate on the main thread. A bare `tokio::spawn` there panics
@@ -5346,9 +5424,7 @@ where
     // unwinds into a looper callback that cannot unwind, which aborts the
     // process: the app closes, or repaints black, the moment a phone returns to
     // a connection that had already dropped.
-    if let Some(handle) = background_handle() {
-        handle.spawn(future);
-    }
+    background_handle().map(|handle| handle.spawn(future).abort_handle())
 }
 
 /// Polls `future` inside a Tokio runtime context whenever the calling executor
@@ -5547,9 +5623,12 @@ pub struct AutoRemoteTransport {
     last_server_info: Shared<Mutex<Option<RemoteServerInfoV2>>>,
     last_gateway_info: Shared<Mutex<Option<RemoteGatewayInfo>>>,
     cursors: Shared<Mutex<Vec<RemoteStreamCursor>>>,
-    reselection_active: Shared<AtomicBool>,
+    reselection_active_id: Shared<AtomicU64>,
+    reselection_next_id: Shared<AtomicU64>,
     reselection_enabled: Shared<AtomicBool>,
     reselection_generation: Shared<AtomicU64>,
+    #[cfg(not(target_family = "wasm"))]
+    reselection_abort: Shared<Mutex<Option<(u64, tokio::task::AbortHandle)>>>,
     app_backgrounded: Shared<AtomicBool>,
 }
 
@@ -5587,9 +5666,12 @@ impl AutoRemoteTransport {
             last_server_info: Shared::new(Mutex::new(None)),
             last_gateway_info: Shared::new(Mutex::new(None)),
             cursors: Shared::new(Mutex::new(Vec::new())),
-            reselection_active: Shared::new(AtomicBool::new(false)),
+            reselection_active_id: Shared::new(AtomicU64::new(0)),
+            reselection_next_id: Shared::new(AtomicU64::new(1)),
             reselection_enabled: Shared::new(AtomicBool::new(false)),
             reselection_generation: Shared::new(AtomicU64::new(0)),
+            #[cfg(not(target_family = "wasm"))]
+            reselection_abort: Shared::new(Mutex::new(None)),
             app_backgrounded: Shared::new(AtomicBool::new(false)),
         })
     }
@@ -5918,16 +6000,70 @@ impl AutoRemoteTransport {
         Err(error)
     }
 
+    fn cancel_reselection(&self) {
+        self.reselection_generation.fetch_add(1, Ordering::AcqRel);
+        self.reselection_active_id.store(0, Ordering::Release);
+        #[cfg(not(target_family = "wasm"))]
+        if let Ok(mut slot) = self.reselection_abort.lock()
+            && let Some((_, handle)) = slot.take()
+        {
+            handle.abort();
+        }
+    }
+
     fn schedule_reselection(&self, force: bool) {
-        if !self.reselection_enabled.load(Ordering::Acquire)
-            || self.reselection_active.swap(true, Ordering::AcqRel)
+        if !self.reselection_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        if force {
+            // Supersede any stale background backoff loop that may still be
+            // probing or waiting on the previous network interface.
+            self.cancel_reselection();
+        }
+        let mut task_id = self.reselection_next_id.fetch_add(1, Ordering::AcqRel);
+        if task_id == 0 {
+            task_id = self.reselection_next_id.fetch_add(1, Ordering::AcqRel);
+        }
+        if force {
+            self.reselection_active_id.store(task_id, Ordering::Release);
+        } else if self
+            .reselection_active_id
+            .compare_exchange(0, task_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
             return;
         }
+        struct ActiveReselectionGuard<'a> {
+            active_id: &'a AtomicU64,
+            task_id: u64,
+            #[cfg(not(target_family = "wasm"))]
+            abort_slot: &'a Mutex<Option<(u64, tokio::task::AbortHandle)>>,
+        }
+        impl Drop for ActiveReselectionGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.active_id.compare_exchange(
+                    self.task_id,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                #[cfg(not(target_family = "wasm"))]
+                if let Ok(mut slot) = self.abort_slot.lock()
+                    && slot.as_ref().is_some_and(|(id, _)| *id == self.task_id)
+                {
+                    *slot = None;
+                }
+            }
+        }
         let transport = self.clone();
         let generation = self.reselection_generation.load(Ordering::Acquire);
-        spawn_background(async move {
-            let _guard = ReconnectGuard(transport.reselection_active.as_ref());
+        let task = async move {
+            let _guard = ActiveReselectionGuard {
+                active_id: transport.reselection_active_id.as_ref(),
+                task_id,
+                #[cfg(not(target_family = "wasm"))]
+                abort_slot: transport.reselection_abort.as_ref(),
+            };
             if let Ok(selected) = transport.selected().await
                 && matches!(
                     selected.state().state,
@@ -5937,7 +6073,32 @@ impl AutoRemoteTransport {
                 return;
             }
             let _ = transport.reselect_with_backoff(force, generation).await;
-        });
+        };
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let Some(handle) = spawn_background_abortable(task) else {
+                let _ = self.reselection_active_id.compare_exchange(
+                    task_id,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                return;
+            };
+            if let Ok(mut slot) = self.reselection_abort.lock() {
+                if self.reselection_active_id.load(Ordering::Acquire) == task_id {
+                    if let Some((_, previous)) = slot.replace((task_id, handle)) {
+                        previous.abort();
+                    }
+                } else {
+                    handle.abort();
+                }
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            spawn_background(task);
+        }
     }
 }
 
@@ -6017,6 +6178,7 @@ impl RemoteTransport for AutoRemoteTransport {
 
     fn connect(&self) -> BackendFuture<'_, RemoteServerInfoV2> {
         Box::pin(async move {
+            self.cancel_reselection();
             self.reselection_enabled.store(true, Ordering::Release);
             match self.connect_inner().await {
                 Ok(info) => Ok(info),
@@ -6041,7 +6203,7 @@ impl RemoteTransport for AutoRemoteTransport {
     fn disconnect(&self) -> BackendFuture<'_, ()> {
         Box::pin(async move {
             self.reselection_enabled.store(false, Ordering::Release);
-            self.reselection_generation.fetch_add(1, Ordering::AcqRel);
+            self.cancel_reselection();
             let _guard = self.transition.lock().await;
             if let Some(selected) = self.selected.lock().await.take() {
                 if let Ok(mut cursors) = self.cursors.lock() {
@@ -7133,5 +7295,111 @@ mod tests {
             disconnected.load(Ordering::Acquire),
             "AutoRemoteTransport::heartbeat must force-disconnect a stale Online transport"
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn send_and_wait_control_with_timeout_returns_offline_timeout_instead_of_hanging() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                // Read one frame and hold the socket open without replying to
+                // simulate a half-open network drop right after handshake.
+                let _ = ws.next().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let mut config = test_config(&format!("http://{addr}"));
+        config.allow_insecure_local_dev = true;
+        let transport = DirectWebSocketTransport::new(config).unwrap();
+        let ws_url = Url::parse(&format!("ws://{addr}")).unwrap();
+        let (writer, reader) = open_socket(&ws_url, "", 32, None).await.unwrap();
+        install_socket(
+            &transport.inner,
+            TransportSocketWriter::Direct(writer),
+            reader,
+        )
+        .await;
+        set_state(&transport.inner.state, RemoteConnectionState::Syncing, None);
+
+        let err = transport
+            .send_and_wait_control_with_timeout(
+                ControlWaitKind::Subscribe("sub-timeout".to_string()),
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribe(
+                    RemoteSubscribeRequestV2 {
+                        subscription_id: "sub-timeout".to_string(),
+                        topics: vec!["agent_session".to_string()],
+                        session_ids: None,
+                        cursors: Vec::new(),
+                    },
+                )),
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, BackendErrorKind::Offline);
+        assert_eq!(err.code, "remote_control_timeout");
+        assert!(
+            transport.inner.control_waiters.lock().unwrap().is_empty(),
+            "timed-out control waiter must be cleaned up on drop"
+        );
+
+        transport.disconnect().await.unwrap();
+        server.abort();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn auto_transport_disconnect_cancels_inflight_background_reselection() {
+        use tokio::net::TcpListener;
+
+        // Accept TCP connections and never reply to simulate a blackholed
+        // unfamiliar Wi-Fi that stalls /api/v2/info probes.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let mut remote = test_config(&format!("http://{addr}"));
+        remote.allow_insecure_local_dev = true;
+        remote.max_reconnect_attempts = 4;
+        remote.reconnect_initial = Duration::from_secs(5);
+        let transport = AutoRemoteTransport::new(AutoRemoteTransportConfig {
+            remote,
+            direct_candidates: vec![DirectCandidate {
+                url: format!("http://{addr}"),
+                label: "blackholed-wifi".to_string(),
+                priority: 0,
+                tls_certificate_der: None,
+            }],
+            relay: None,
+        })
+        .unwrap();
+
+        transport.reselection_enabled.store(true, Ordering::Release);
+        transport.schedule_reselection(true);
+
+        // Give the background reselection task a moment to acquire `transition`
+        // and block inside the blackholed HTTP probe.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let result = tokio::time::timeout(Duration::from_millis(500), transport.disconnect()).await;
+        server.abort();
+        assert!(
+            result.is_ok(),
+            "disconnect() must abort an in-flight background reselection instead of blocking on transition lock"
+        );
+        result.unwrap().unwrap();
+        assert_eq!(transport.reselection_active_id.load(Ordering::Acquire), 0);
     }
 }

@@ -135,6 +135,16 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeNewSession(
     host::request_new_session();
 }
 
+/// Records that the phone's default network changed (Wi-Fi <-> cellular, VPN,
+/// or validated internet recovery).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeNetworkChanged(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) {
+    host::note_network_changed();
+}
+
 /// Reports text another app shared into Vibex.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeShareText(

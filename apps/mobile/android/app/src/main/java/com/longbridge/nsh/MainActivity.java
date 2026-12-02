@@ -6,6 +6,9 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Environment;
 import android.net.Uri;
 import android.provider.MediaStore;
@@ -41,6 +44,13 @@ public final class MainActivity extends Activity {
     private long updateDownloadId = -1;
     private String updateApkPath;
     private BroadcastReceiver updateReceiver;
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private final Object networkLock = new Object();
+    private boolean hasObservedNetwork;
+    private Network activeNetwork;
+    private int activeTransportMask = -1;
+    private boolean activeValidated;
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -138,7 +148,128 @@ public final class MainActivity extends Activity {
         } else {
             registerReceiver(updateReceiver, downloads);
         }
+        registerNetworkCallback();
         handler.post(poll);
+    }
+
+    private void registerNetworkCallback() {
+        ConnectivityManager manager =
+                (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (manager == null) {
+            return;
+        }
+        connectivityManager = manager;
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                NetworkCapabilities caps = null;
+                try {
+                    caps = manager.getNetworkCapabilities(network);
+                } catch (Exception ignored) {
+                }
+                int mask = caps != null ? transportMask(caps) : -1;
+                boolean validated = caps != null
+                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                boolean notify = false;
+                synchronized (networkLock) {
+                    if (!hasObservedNetwork) {
+                        hasObservedNetwork = true;
+                        activeNetwork = network;
+                        activeTransportMask = mask;
+                        activeValidated = validated;
+                    } else if (!network.equals(activeNetwork)) {
+                        activeNetwork = network;
+                        activeTransportMask = mask;
+                        activeValidated = validated;
+                        notify = true;
+                    }
+                }
+                if (notify) {
+                    NativeHost.nativeNetworkChanged();
+                }
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                int mask = transportMask(caps);
+                boolean validated =
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                boolean notify = false;
+                synchronized (networkLock) {
+                    if (!hasObservedNetwork) {
+                        hasObservedNetwork = true;
+                        activeNetwork = network;
+                        activeTransportMask = mask;
+                        activeValidated = validated;
+                    } else if (!network.equals(activeNetwork)) {
+                        activeNetwork = network;
+                        activeTransportMask = mask;
+                        activeValidated = validated;
+                        notify = true;
+                    } else if (activeTransportMask == -1) {
+                        activeTransportMask = mask;
+                        activeValidated = validated;
+                    } else {
+                        boolean transportChanged = mask != activeTransportMask;
+                        boolean becameValidated = validated && !activeValidated;
+                        activeTransportMask = mask;
+                        activeValidated = validated;
+                        notify = transportChanged || becameValidated;
+                    }
+                }
+                if (notify) {
+                    NativeHost.nativeNetworkChanged();
+                }
+            }
+
+            @Override
+            public void onLost(Network network) {
+                boolean notify = false;
+                synchronized (networkLock) {
+                    if (network.equals(activeNetwork)) {
+                        activeNetwork = null;
+                        activeTransportMask = -1;
+                        activeValidated = false;
+                        notify = true;
+                    }
+                }
+                if (notify) {
+                    NativeHost.nativeNetworkChanged();
+                }
+            }
+        };
+        try {
+            manager.registerDefaultNetworkCallback(networkCallback);
+        } catch (Exception ignored) {
+            networkCallback = null;
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        if (connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+            networkCallback = null;
+        }
+    }
+
+    private static int transportMask(NetworkCapabilities caps) {
+        int mask = 0;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            mask |= 1;
+        }
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+            mask |= 2;
+        }
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            mask |= 4;
+        }
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+            mask |= 8;
+        }
+        return mask;
     }
 
     private void openScanner() {
@@ -322,6 +453,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(poll);
+        unregisterNetworkCallback();
         if (updateReceiver != null) {
             unregisterReceiver(updateReceiver);
             updateReceiver = null;
