@@ -1474,6 +1474,81 @@ mod tests {
                 "displayName": request.display_name,
             }))
         }
+        async fn list_worktrees(
+            &self,
+            workspace_id: WorkspaceId,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "workspaceId": workspace_id,
+                "worktrees": [],
+            }))
+        }
+        async fn worktree_snapshot(
+            &self,
+            workspace_id: WorkspaceId,
+            include_readiness: bool,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "workspaceId": workspace_id,
+                "includeReadiness": include_readiness,
+            }))
+        }
+        async fn create_worktree(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::GitWorktreeCreateRequest,
+        ) -> VibexResult<vibex_core::GitWorktreeCreateResult> {
+            Err(unimplemented_err())
+        }
+        async fn manage_worktree(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManageWorktreeToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "action": request.action,
+                "workspaceId": request.workspace_id,
+                "newBranch": request.new_branch,
+            }))
+        }
+        async fn open_project(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OpenWorkspaceRequest,
+        ) -> VibexResult<(vibex_core::ProjectRecord, vibex_core::WorkspaceRecord)> {
+            let project_id = vibex_core::ProjectId::new();
+            let workspace_id = WorkspaceId::new();
+            Ok((
+                vibex_core::ProjectRecord {
+                    id: project_id.clone(),
+                    name: "Opened Project".to_string(),
+                    root_path: request.root_path.clone(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                vibex_core::WorkspaceRecord {
+                    id: workspace_id,
+                    project_id,
+                    root_path: request.root_path,
+                    mode: request
+                        .mode
+                        .unwrap_or(vibex_core::WorkspaceMode::CurrentCheckout),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            ))
+        }
+        async fn delete_project(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorDeleteProjectToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "deleted": true,
+                "projectId": request.project_id,
+                "workspaceId": request.workspace_id,
+            }))
+        }
     }
 
     fn temp_db(label: &str) -> (PathBuf, OperatorDb) {
@@ -3448,6 +3523,209 @@ mod tests {
             .result
             .expect("rename paired device");
         assert_eq!(renamed["displayName"], "iPhone 16 Pro");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn worktree_lifecycle_and_projects_manage_enforcement() {
+        let (dir, db) = temp_db("worktree_projects");
+        let port = Arc::new(FakeOperatorPort::sample());
+        let allowed_ws = port.workspaces[0].id.clone();
+        let allowed_project = port.workspaces[0].project_id.clone();
+        let denied_ws = port.workspaces[1].id.clone();
+        let service = OperatorService::new(db, port);
+
+        let admin = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Plain Admin".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec![],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        // Admin has workbench.read -> can list worktrees in allowed workspace, denied in other
+        let list_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::LIST_WORKTREES,
+                serde_json::json!({ "workspaceId": allowed_ws }),
+            )
+            .await;
+        assert!(list_ok.result.is_ok());
+
+        let list_denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::LIST_WORKTREES,
+                serde_json::json!({ "workspaceId": denied_ws }),
+            )
+            .await;
+        assert_eq!(
+            list_denied.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        // Plain Admin lacks git.write and projects.manage
+        let manage_denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::MANAGE_WORKTREE,
+                serde_json::json!({
+                    "action": "rename_branch",
+                    "workspaceId": allowed_ws,
+                    "newBranch": "feat/renamed"
+                }),
+            )
+            .await;
+        assert_eq!(
+            manage_denied.result.unwrap_err().code,
+            "operator_scope_denied"
+        );
+
+        let open_denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::OPEN_PROJECT,
+                serde_json::json!({ "rootPath": "/srv/allowed/sub" }),
+            )
+            .await;
+        assert_eq!(
+            open_denied.result.unwrap_err().code,
+            "operator_scope_denied"
+        );
+
+        // Principal with git.write + projects.manage, allowlisted to /srv/allowed
+        let mgr = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Worktree & Project Mgr".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![
+                    OperatorScope::WorkbenchRead,
+                    OperatorScope::GitWrite,
+                    OperatorScope::ProjectsManage,
+                ],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec![],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        let renamed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_WORKTREE,
+                serde_json::json!({
+                    "action": "rename_branch",
+                    "workspaceId": allowed_ws,
+                    "newBranch": "feat/renamed"
+                }),
+            )
+            .await
+            .result
+            .expect("rename worktree branch");
+        assert_eq!(renamed["newBranch"], "feat/renamed");
+
+        // Missing required payload for merge_preflight fails validation
+        let bad_merge = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_WORKTREE,
+                serde_json::json!({
+                    "action": "merge_preflight",
+                    "workspaceId": allowed_ws
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad_merge.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        // Open project outside allowlist fails with workspace denied
+        let open_outside = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::OPEN_PROJECT,
+                serde_json::json!({ "rootPath": "/srv/denied/repo" }),
+            )
+            .await;
+        assert_eq!(
+            open_outside.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        let opened = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::OPEN_PROJECT,
+                serde_json::json!({ "rootPath": "/srv/allowed/new-repo" }),
+            )
+            .await
+            .result
+            .expect("open project");
+        assert_eq!(opened["project"]["rootPath"], "/srv/allowed/new-repo");
+
+        // Delete project requires exactly one of projectId or workspaceId
+        let bad_delete = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::DELETE_PROJECT,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(
+            bad_delete.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        // Project spans both allowed and disallowed workspaces -> deleting by projectId is denied
+        let denied_project_delete = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::DELETE_PROJECT,
+                serde_json::json!({ "projectId": allowed_project }),
+            )
+            .await;
+        assert_eq!(
+            denied_project_delete.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        let deleted = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::DELETE_PROJECT,
+                serde_json::json!({ "workspaceId": allowed_ws }),
+            )
+            .await
+            .result
+            .expect("delete allowed workspace");
+        assert_eq!(deleted["deleted"], true);
 
         let _ = std::fs::remove_dir_all(dir);
     }

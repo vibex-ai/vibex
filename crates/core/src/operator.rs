@@ -246,6 +246,8 @@ pub enum OperatorScope {
     TerminalsManage,
     #[serde(rename = "im.manage")]
     ImManage,
+    #[serde(rename = "projects.manage")]
+    ProjectsManage,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -278,6 +280,7 @@ impl OperatorScope {
         Self::RemoteManage,
         Self::TerminalsManage,
         Self::ImManage,
+        Self::ProjectsManage,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -306,6 +309,7 @@ impl OperatorScope {
             Self::RemoteManage => "remote.manage",
             Self::TerminalsManage => "terminals.manage",
             Self::ImManage => "im.manage",
+            Self::ProjectsManage => "projects.manage",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -335,6 +339,7 @@ impl OperatorScope {
             "remote.manage" => Self::RemoteManage,
             "terminals.manage" => Self::TerminalsManage,
             "im.manage" => Self::ImManage,
+            "projects.manage" => Self::ProjectsManage,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -864,6 +869,14 @@ pub mod tool_names {
     pub const MANAGE_REMOTE_PAIRING: &str = "vibex_manage_remote_pairing";
     pub const LIST_PAIRED_DEVICES: &str = "vibex_list_paired_devices";
     pub const MANAGE_PAIRED_DEVICE: &str = "vibex_manage_paired_device";
+
+    // Worktrees & projects
+    pub const LIST_WORKTREES: &str = "vibex_list_worktrees";
+    pub const WORKTREE_SNAPSHOT: &str = "vibex_worktree_snapshot";
+    pub const CREATE_WORKTREE: &str = "vibex_create_worktree";
+    pub const MANAGE_WORKTREE: &str = "vibex_manage_worktree";
+    pub const OPEN_PROJECT: &str = "vibex_open_project";
+    pub const DELETE_PROJECT: &str = "vibex_delete_project";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2803,6 +2816,100 @@ pub struct OperatorManagePairedDeviceToolRequest {
     pub display_name: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Worktree Lifecycle & Project Management DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListWorktreesToolRequest {
+    pub workspace_id: WorkspaceId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorWorktreeSnapshotToolRequest {
+    pub workspace_id: WorkspaceId,
+    #[serde(default)]
+    pub include_readiness: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateWorktreeToolRequest {
+    pub create: crate::git::GitWorktreeCreateRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorWorktreeAction {
+    RenameBranch,
+    SetReadiness,
+    MergePreflight,
+    MergePlan,
+    Merge,
+    ResolveConflict,
+    StageConflicts,
+    ContinueMerge,
+    AbortMerge,
+    ArchivePreflight,
+    Archive,
+    RestorePreflight,
+    Restore,
+    DiscardPreflight,
+    Discard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageWorktreeToolRequest {
+    pub action: OperatorWorktreeAction,
+    pub workspace_id: WorkspaceId,
+    #[serde(default)]
+    pub new_branch: Option<String>,
+    #[serde(default)]
+    pub readiness: Option<crate::git::GitWorktreeReadinessRequest>,
+    #[serde(default)]
+    pub merge: Option<crate::git::GitWorktreeMergeRequest>,
+    #[serde(default)]
+    pub operation: Option<crate::git::GitWorktreeOperationRequest>,
+    #[serde(default)]
+    pub resolve_conflict: Option<crate::git::GitWorktreeConflictResolveRequest>,
+    #[serde(default)]
+    pub stage_conflicts: Option<crate::git::GitWorktreeConflictStageRequest>,
+    #[serde(default)]
+    pub archive: Option<crate::git::GitWorktreeArchiveRequest>,
+    #[serde(default)]
+    pub restore: Option<crate::git::GitWorktreeRestoreRequest>,
+    #[serde(default)]
+    pub discard: Option<crate::git::GitWorktreeDiscardRequest>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorOpenProjectToolRequest {
+    pub root_path: String,
+    #[serde(default)]
+    pub mode: Option<crate::workspace::WorkspaceMode>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorDeleteProjectToolRequest {
+    #[serde(default)]
+    pub project_id: Option<crate::ids::ProjectId>,
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
 }
@@ -5655,6 +5762,139 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 }
             }),
         },
+        // Worktrees & projects
+        OperatorToolDescriptor {
+            name: LIST_WORKTREES,
+            description: "List Git worktrees and project Git eligibility for a workspace.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId"],
+                "properties": {
+                    "workspaceId": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: WORKTREE_SNAPSHOT,
+            description: "Inspect the lifecycle snapshot (and optional readiness state) of a managed Git worktree.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId"],
+                "properties": {
+                    "workspaceId": { "type": "string" },
+                    "includeReadiness": { "type": "boolean", "default": false }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_WORKTREE,
+            description: "Create a managed Git worktree and register its workspace in Vibex.",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["create"],
+                "properties": {
+                    "create": {
+                        "type": "object",
+                        "required": ["workspaceId", "branchName"],
+                        "properties": {
+                            "workspaceId": { "type": "string" },
+                            "branchName": { "type": "string" },
+                            "baseRef": { "type": ["string", "null"] },
+                            "name": { "type": ["string", "null"] },
+                            "worktreePath": { "type": ["string", "null"] },
+                            "targetWorkspaceId": { "type": ["string", "null"] },
+                            "targetBranch": { "type": ["string", "null"] }
+                        }
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_WORKTREE,
+            description: "Run post-creation managed worktree operations: rename branch, set readiness, merge preflight/plan/merge, resolve/stage/continue/abort merge conflicts, archive/restore/discard preflight and execution.",
+            required_scope: OperatorScope::GitWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action", "workspaceId"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "rename_branch",
+                            "set_readiness",
+                            "merge_preflight",
+                            "merge_plan",
+                            "merge",
+                            "resolve_conflict",
+                            "stage_conflicts",
+                            "continue_merge",
+                            "abort_merge",
+                            "archive_preflight",
+                            "archive",
+                            "restore_preflight",
+                            "restore",
+                            "discard_preflight",
+                            "discard"
+                        ]
+                    },
+                    "workspaceId": { "type": "string" },
+                    "newBranch": { "type": ["string", "null"], "description": "Required for rename_branch." },
+                    "readiness": { "type": ["object", "null"], "description": "GitWorktreeReadinessRequest required for set_readiness." },
+                    "merge": { "type": ["object", "null"], "description": "GitWorktreeMergeRequest required for merge_preflight, merge_plan, and merge." },
+                    "operation": { "type": ["object", "null"], "description": "GitWorktreeOperationRequest required for continue_merge and abort_merge." },
+                    "resolveConflict": { "type": ["object", "null"], "description": "GitWorktreeConflictResolveRequest required for resolve_conflict." },
+                    "stageConflicts": { "type": ["object", "null"], "description": "GitWorktreeConflictStageRequest required for stage_conflicts." },
+                    "archive": { "type": ["object", "null"], "description": "GitWorktreeArchiveRequest required for archive_preflight and archive." },
+                    "restore": { "type": ["object", "null"], "description": "GitWorktreeRestoreRequest required for restore_preflight and restore." },
+                    "discard": { "type": ["object", "null"], "description": "GitWorktreeDiscardRequest required for discard_preflight and discard." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPEN_PROJECT,
+            description: "Add or open a local project directory as a Vibex project and workspace.",
+            required_scope: OperatorScope::ProjectsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["rootPath"],
+                "properties": {
+                    "rootPath": { "type": "string", "description": "Absolute path to the project directory on the host." },
+                    "mode": { "type": ["string", "null"], "enum": ["current_checkout", "vibex_worktree", null] },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: DELETE_PROJECT,
+            description: "Remove a project (and all its workspaces) or a single workspace record from Vibex.",
+            required_scope: OperatorScope::ProjectsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "description": "Provide exactly one of `projectId` or `workspaceId`.",
+                "properties": {
+                    "projectId": { "type": ["string", "null"] },
+                    "workspaceId": { "type": ["string", "null"] },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
     ]
 }
 
@@ -5744,6 +5984,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::ImManage),
                 "preset {preset:?} must not grant im.manage by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::ProjectsManage),
+                "preset {preset:?} must not grant projects.manage by default"
+            );
         }
     }
 
@@ -5779,7 +6023,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 131);
+        assert_eq!(registry.len(), 137);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -6379,6 +6623,43 @@ mod tests {
                 }))
                 .expect("manage_paired_device action enum matches DTO");
         }
+
+        // Verify worktree & project DTOs parse from schema-shaped JSON
+        let _: OperatorListWorktreesToolRequest =
+            serde_json::from_value(serde_json::json!({ "workspaceId": workspace_id }))
+                .expect("list_worktrees DTO parses");
+        let _: OperatorWorktreeSnapshotToolRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "includeReadiness": true
+        }))
+        .expect("worktree_snapshot DTO parses");
+        let _: OperatorCreateWorktreeToolRequest = serde_json::from_value(serde_json::json!({
+            "create": {
+                "workspaceId": workspace_id,
+                "branchName": "feat/test"
+            }
+        }))
+        .expect("create_worktree DTO parses");
+        let manage_wt_desc = operator_tool_descriptor(tool_names::MANAGE_WORKTREE).unwrap();
+        for action in manage_wt_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageWorktreeToolRequest = serde_json::from_value(serde_json::json!({
+                "action": action,
+                "workspaceId": workspace_id
+            }))
+            .expect("manage_worktree action enum matches DTO");
+        }
+        let _: OperatorOpenProjectToolRequest = serde_json::from_value(serde_json::json!({
+            "rootPath": "/srv/repo",
+            "mode": "current_checkout"
+        }))
+        .expect("open_project DTO parses");
+        let _: OperatorDeleteProjectToolRequest = serde_json::from_value(serde_json::json!({
+            "projectId": crate::ProjectId::new()
+        }))
+        .expect("delete_project DTO parses");
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

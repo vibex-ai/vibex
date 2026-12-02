@@ -3048,6 +3048,233 @@ impl OperatorPort for RuntimeOperatorPort {
             )
         })
     }
+
+    async fn list_worktrees(&self, workspace_id: WorkspaceId) -> VibexResult<serde_json::Value> {
+        let git = self.runtime()?.git();
+        let list = git.worktree_list(&workspace_id)?;
+        let eligibility = git.project_git_eligibility(&workspace_id)?;
+        Ok(serde_json::json!({
+            "eligibility": eligibility,
+            "worktrees": list,
+        }))
+    }
+
+    async fn worktree_snapshot(
+        &self,
+        workspace_id: WorkspaceId,
+        include_readiness: bool,
+    ) -> VibexResult<serde_json::Value> {
+        let git = self.runtime()?.git();
+        let snapshot = git.worktree_snapshot(&workspace_id)?;
+        let readiness = if include_readiness {
+            git.worktree_readiness(&workspace_id)?
+        } else {
+            None
+        };
+        Ok(serde_json::json!({
+            "snapshot": snapshot,
+            "readiness": readiness,
+        }))
+    }
+
+    async fn create_worktree(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::GitWorktreeCreateRequest,
+    ) -> VibexResult<vibex_core::GitWorktreeCreateResult> {
+        self.runtime()?.git().worktree_create(&request)
+    }
+
+    async fn manage_worktree(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageWorktreeToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let git = self.runtime()?.git();
+        let result = match request.action {
+            vibex_core::OperatorWorktreeAction::RenameBranch => {
+                let new_branch = request.new_branch.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`newBranch` is required for action `rename_branch`",
+                    )
+                })?;
+                git.worktree_rename_branch(&request.workspace_id, &new_branch)?;
+                Ok(serde_json::json!({
+                    "renamed": true,
+                    "workspaceId": request.workspace_id,
+                    "newBranch": new_branch,
+                }))
+            }
+            vibex_core::OperatorWorktreeAction::SetReadiness => {
+                let readiness = request.readiness.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`readiness` is required for action `set_readiness`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_set_readiness(&readiness)?)
+            }
+            vibex_core::OperatorWorktreeAction::MergePreflight => {
+                let merge = request.merge.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`merge` is required for action `merge_preflight`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_merge_preflight(&merge)?)
+            }
+            vibex_core::OperatorWorktreeAction::MergePlan => {
+                let merge = request.merge.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`merge` is required for action `merge_plan`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_merge_plan(&merge)?)
+            }
+            vibex_core::OperatorWorktreeAction::Merge => {
+                let merge = request.merge.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`merge` is required for action `merge`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_merge(&merge)?)
+            }
+            vibex_core::OperatorWorktreeAction::ResolveConflict => {
+                let resolve = request.resolve_conflict.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`resolveConflict` is required for action `resolve_conflict`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_resolve_conflict(&resolve)?)
+            }
+            vibex_core::OperatorWorktreeAction::StageConflicts => {
+                let stage = request.stage_conflicts.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`stageConflicts` is required for action `stage_conflicts`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_stage_conflicts(&stage)?)
+            }
+            vibex_core::OperatorWorktreeAction::ContinueMerge => {
+                let op = request.operation.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`operation` is required for action `continue_merge`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_continue_merge(&op)?)
+            }
+            vibex_core::OperatorWorktreeAction::AbortMerge => {
+                let op = request.operation.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`operation` is required for action `abort_merge`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_abort_merge(&op)?)
+            }
+            vibex_core::OperatorWorktreeAction::ArchivePreflight => {
+                let archive = request.archive.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`archive` is required for action `archive_preflight`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_archive_preflight(&archive)?)
+            }
+            vibex_core::OperatorWorktreeAction::Archive => {
+                let archive = request.archive.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`archive` is required for action `archive`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_archive(&archive)?)
+            }
+            vibex_core::OperatorWorktreeAction::RestorePreflight => {
+                let restore = request.restore.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`restore` is required for action `restore_preflight`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_restore_preflight(&restore)?)
+            }
+            vibex_core::OperatorWorktreeAction::Restore => {
+                let restore = request.restore.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`restore` is required for action `restore`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_restore(&restore)?)
+            }
+            vibex_core::OperatorWorktreeAction::DiscardPreflight => {
+                let discard = request.discard.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`discard` is required for action `discard_preflight`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_discard_preflight(&discard)?)
+            }
+            vibex_core::OperatorWorktreeAction::Discard => {
+                let discard = request.discard.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`discard` is required for action `discard`",
+                    )
+                })?;
+                serde_json::to_value(git.worktree_discard(&discard)?)
+            }
+        };
+        result.map_err(|e| {
+            VibexError::process(
+                "worktree_serialize_failed",
+                format!("failed to serialize worktree result: {e}"),
+            )
+        })
+    }
+
+    async fn open_project(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OpenWorkspaceRequest,
+    ) -> VibexResult<(vibex_core::ProjectRecord, vibex_core::WorkspaceRecord)> {
+        self.workspace.open(&request)
+    }
+
+    async fn delete_project(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorDeleteProjectToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        match (request.project_id, request.workspace_id) {
+            (Some(project_id), None) => {
+                self.workspace.delete_project(&project_id)?;
+                Ok(serde_json::json!({
+                    "deleted": true,
+                    "projectId": project_id,
+                }))
+            }
+            (None, Some(workspace_id)) => {
+                self.workspace.delete_workspace(&workspace_id)?;
+                Ok(serde_json::json!({
+                    "deleted": true,
+                    "workspaceId": workspace_id,
+                }))
+            }
+            _ => Err(VibexError::validation(
+                "operator_invalid_arguments",
+                "provide exactly one of `projectId` or `workspaceId`",
+            )),
+        }
+    }
 }
 
 impl RuntimeOperatorPort {

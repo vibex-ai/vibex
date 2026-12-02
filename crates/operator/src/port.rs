@@ -779,4 +779,39 @@ pub trait OperatorPort: Send + Sync {
         ctx: &OperatorCallContext,
         request: vibex_core::OperatorManagePairedDeviceToolRequest,
     ) -> VibexResult<serde_json::Value>;
+
+    // -----------------------------------------------------------------------
+    // Worktrees & projects
+    // -----------------------------------------------------------------------
+    async fn list_worktrees(&self, workspace_id: WorkspaceId) -> VibexResult<serde_json::Value>;
+
+    async fn worktree_snapshot(
+        &self,
+        workspace_id: WorkspaceId,
+        include_readiness: bool,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn create_worktree(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::GitWorktreeCreateRequest,
+    ) -> VibexResult<vibex_core::GitWorktreeCreateResult>;
+
+    async fn manage_worktree(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageWorktreeToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn open_project(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OpenWorkspaceRequest,
+    ) -> VibexResult<(vibex_core::ProjectRecord, vibex_core::WorkspaceRecord)>;
+
+    async fn delete_project(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorDeleteProjectToolRequest,
+    ) -> VibexResult<serde_json::Value>;
 }

@@ -2845,6 +2845,7 @@ impl OperatorAccessView {
                                     | OperatorScope::RemoteManage
                                     | OperatorScope::TerminalsManage
                                     | OperatorScope::ImManage
+                                    | OperatorScope::ProjectsManage
                                     | OperatorScope::SessionsDelete
                             );
                             let chip_bg = if high_risk {
@@ -3640,6 +3641,20 @@ fn scope_groups() -> Vec<ScopeGroup> {
                     ),
                     high_risk: true,
                 },
+                ScopeInfo {
+                    scope: ProjectsManage,
+                    title: locale::text(
+                        "Add & remove projects and workspaces",
+                        "添加与移除项目/工作区",
+                        "新增與移除專案/工作區",
+                    ),
+                    description: locale::text(
+                        "Open local directories as Vibex projects and delete project or workspace registrations (still constrained by workspaceAllowlist). Never granted by presets.",
+                        "将本地目录添加为 Vibex 项目以及移除项目或工作区记录（仍受工作区白名单限制）。绝不随任何预设默认授予。",
+                        "將本機目錄新增為 Vibex 專案以及移除專案或工作區記錄（仍受工作區白名單限制）。絕不隨任何預設自動授予。",
+                    ),
+                    high_risk: true,
+                },
             ],
         },
         ScopeGroup {
@@ -3701,6 +3716,7 @@ fn scope_short_label(scope: OperatorScope) -> &'static str {
         RemoteManage => locale::text("Remote/clone", "远程/克隆", "遠端/複製"),
         TerminalsManage => locale::text("Terminals", "终端控制", "終端控制"),
         ImManage => locale::text("IM channels", "IM 渠道", "IM 管道"),
+        ProjectsManage => locale::text("Projects", "项目管理", "專案管理"),
         ScheduledManage => locale::text("Schedules", "定时任务", "排程任務"),
         AutomationManage => locale::text("Automations", "自动化", "自動化"),
         UsageRead => locale::text("Usage", "用量统计", "用量統計"),

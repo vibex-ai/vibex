@@ -2774,6 +2774,218 @@ impl OperatorService {
                 }
                 self.port.manage_paired_device(ctx, req).await
             }
+            LIST_WORKTREES => {
+                let req: vibex_core::OperatorListWorktreesToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                self.port.list_worktrees(req.workspace_id).await
+            }
+            WORKTREE_SNAPSHOT => {
+                let req: vibex_core::OperatorWorktreeSnapshotToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                self.port
+                    .worktree_snapshot(req.workspace_id, req.include_readiness)
+                    .await
+            }
+            CREATE_WORKTREE => {
+                let req: vibex_core::OperatorCreateWorktreeToolRequest = parse_args(args)?;
+                if req.create.branch_name.trim().is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`create.branchName` must not be empty",
+                    ));
+                }
+                self.ensure_workspace_id_allowed(p, &req.create.workspace_id)
+                    .await?;
+                if let Some(ref target_ws) = req.create.target_workspace_id {
+                    self.ensure_workspace_id_allowed(p, target_ws).await?;
+                }
+                if let Some(ref wt_path) = req.create.worktree_path
+                    && !wt_path.trim().is_empty()
+                {
+                    check_workspace_allowed(p, wt_path)?;
+                }
+                to_json(self.port.create_worktree(ctx, req.create).await?)
+            }
+            MANAGE_WORKTREE => {
+                let req: vibex_core::OperatorManageWorktreeToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                match req.action {
+                    vibex_core::OperatorWorktreeAction::RenameBranch => {
+                        if req
+                            .new_branch
+                            .as_deref()
+                            .is_none_or(|v| v.trim().is_empty())
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`newBranch` is required for action `rename_branch`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorWorktreeAction::SetReadiness => {
+                        let Some(ref readiness) = req.readiness else {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`readiness` is required for action `set_readiness`",
+                            ));
+                        };
+                        self.ensure_workspace_id_allowed(p, &readiness.workspace_id)
+                            .await?;
+                    }
+                    vibex_core::OperatorWorktreeAction::MergePreflight
+                    | vibex_core::OperatorWorktreeAction::MergePlan
+                    | vibex_core::OperatorWorktreeAction::Merge => {
+                        let Some(ref merge) = req.merge else {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`merge` is required for merge actions",
+                            ));
+                        };
+                        self.ensure_workspace_id_allowed(p, &merge.workspace_id)
+                            .await?;
+                        if let Some(ref target_ws) = merge.target_workspace_id {
+                            self.ensure_workspace_id_allowed(p, target_ws).await?;
+                        }
+                        if !merge.source_path.trim().is_empty() {
+                            check_workspace_allowed(p, &merge.source_path)?;
+                        }
+                    }
+                    vibex_core::OperatorWorktreeAction::ResolveConflict => {
+                        let Some(ref resolve) = req.resolve_conflict else {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`resolveConflict` is required for action `resolve_conflict`",
+                            ));
+                        };
+                        self.ensure_workspace_id_allowed(p, &resolve.workspace_id)
+                            .await?;
+                    }
+                    vibex_core::OperatorWorktreeAction::StageConflicts => {
+                        let Some(ref stage) = req.stage_conflicts else {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`stageConflicts` is required for action `stage_conflicts`",
+                            ));
+                        };
+                        self.ensure_workspace_id_allowed(p, &stage.workspace_id)
+                            .await?;
+                    }
+                    vibex_core::OperatorWorktreeAction::ContinueMerge
+                    | vibex_core::OperatorWorktreeAction::AbortMerge => {
+                        let Some(ref op) = req.operation else {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`operation` is required for `continue_merge` and `abort_merge`",
+                            ));
+                        };
+                        self.ensure_workspace_id_allowed(p, &op.workspace_id)
+                            .await?;
+                    }
+                    vibex_core::OperatorWorktreeAction::ArchivePreflight
+                    | vibex_core::OperatorWorktreeAction::Archive => {
+                        let Some(ref archive) = req.archive else {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`archive` is required for archive actions",
+                            ));
+                        };
+                        self.ensure_workspace_id_allowed(p, &archive.workspace_id)
+                            .await?;
+                        if !archive.worktree_path.trim().is_empty() {
+                            check_workspace_allowed(p, &archive.worktree_path)?;
+                        }
+                    }
+                    vibex_core::OperatorWorktreeAction::RestorePreflight
+                    | vibex_core::OperatorWorktreeAction::Restore => {
+                        let Some(ref restore) = req.restore else {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`restore` is required for restore actions",
+                            ));
+                        };
+                        self.ensure_workspace_id_allowed(p, &restore.workspace_id)
+                            .await?;
+                    }
+                    vibex_core::OperatorWorktreeAction::DiscardPreflight
+                    | vibex_core::OperatorWorktreeAction::Discard => {
+                        let Some(ref discard) = req.discard else {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`discard` is required for discard actions",
+                            ));
+                        };
+                        self.ensure_workspace_id_allowed(p, &discard.workspace_id)
+                            .await?;
+                        if !discard.worktree_path.trim().is_empty() {
+                            check_workspace_allowed(p, &discard.worktree_path)?;
+                        }
+                    }
+                }
+                self.port.manage_worktree(ctx, req).await
+            }
+            OPEN_PROJECT => {
+                let req: vibex_core::OperatorOpenProjectToolRequest = parse_args(args)?;
+                let root_path = req.root_path.trim();
+                if root_path.is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`rootPath` must not be empty",
+                    ));
+                }
+                check_workspace_allowed(p, root_path)?;
+                let (project, workspace) = self
+                    .port
+                    .open_project(
+                        ctx,
+                        vibex_core::OpenWorkspaceRequest {
+                            root_path: root_path.to_string(),
+                            mode: req.mode,
+                        },
+                    )
+                    .await?;
+                Ok(serde_json::json!({
+                    "project": project,
+                    "workspace": workspace,
+                }))
+            }
+            DELETE_PROJECT => {
+                let req: vibex_core::OperatorDeleteProjectToolRequest = parse_args(args)?;
+                match (&req.project_id, &req.workspace_id) {
+                    (Some(project_id), None) => {
+                        if !p.workspace_allowlist.is_empty() {
+                            let workspaces = self.port.list_workspaces().await?;
+                            let matching: Vec<_> = workspaces
+                                .into_iter()
+                                .filter(|w| w.project_id == *project_id)
+                                .collect();
+                            if matching.is_empty() {
+                                return Err(VibexError::permission(
+                                    "operator_workspace_denied",
+                                    format!(
+                                        "principal is not authorized to delete project `{project_id}`"
+                                    ),
+                                ));
+                            }
+                            for ws in matching {
+                                check_workspace_allowed(p, &ws.root_path)?;
+                            }
+                        }
+                    }
+                    (None, Some(workspace_id)) => {
+                        self.ensure_workspace_id_allowed(p, workspace_id).await?;
+                    }
+                    _ => {
+                        return Err(VibexError::validation(
+                            "operator_invalid_arguments",
+                            "provide exactly one of `projectId` or `workspaceId`",
+                        ));
+                    }
+                }
+                self.port.delete_project(ctx, req).await
+            }
             other => Err(VibexError::validation(
                 "operator_tool_unknown",
                 format!("unknown operator tool `{other}`"),
