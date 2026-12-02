@@ -17426,7 +17426,16 @@ impl VibexWorkbench {
         self.request_update_download(cx);
     }
 
+    fn reconcile_external_upgrade(&mut self) {
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.app_update().reconcile_external_upgrade();
+        }
+    }
+
     fn set_update_panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.reconcile_external_upgrade();
+        }
         if self.update_panel_open == open {
             return;
         }
@@ -56639,11 +56648,6 @@ impl VibexWorkbench {
             settings
                 .settings_render_context
                 .target_title
-                .borrow_mut()
-                .replace(title.to_string());
-            settings
-                .settings_render_context
-                .highlighted_title
                 .borrow_mut()
                 .replace(title.to_string());
             cx.notify();
@@ -100717,6 +100721,9 @@ impl FoundationSettings {
 
     fn run_about_update_check(&mut self, cx: &mut Context<Self>) {
         const ABOUT_CHECK_THROTTLE_MS: i64 = 60_000;
+        let _ = self
+            .workbench
+            .update(cx, |workbench, _| workbench.reconcile_external_upgrade());
         let Some((state, last_successful_check_ms)) = self
             .workbench
             .read_with(cx, |workbench, _| {
@@ -110268,10 +110275,6 @@ impl FoundationSettings {
             .gap_4()
             .py(px(14.0))
             .anchor_scroll(target_anchor)
-            .when(is_highlighted, |this| {
-                this.rounded(px(6.0))
-                    .bg(primary.opacity(if is_dark { 0.16 } else { 0.10 }))
-            })
             .child(
                 div()
                     .w_full()
@@ -110282,6 +110285,12 @@ impl FoundationSettings {
                         this.flex_row().items_center().justify_between()
                     })
                     .gap_4()
+                    .when(is_highlighted, |this| {
+                        this.rounded(px(6.0))
+                            .px_2()
+                            .py_2()
+                            .bg(primary.opacity(if is_dark { 0.16 } else { 0.10 }))
+                    })
                     .child(
                         v_flex()
                             .min_w_0()
@@ -140798,11 +140807,19 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn start_storage_usage_probe("))
             .map(|(body, _)| body)
             .expect("about update check should remain inspectable");
+        assert!(check.contains("reconcile_external_upgrade"));
         assert!(check.contains("ABOUT_CHECK_THROTTLE_MS"));
         assert!(check.contains("UpdateState::Idle | UpdateState::Error"));
         assert!(check.contains("app_update_verification_key_unavailable"));
         assert!(check.contains("last_successful_check_ms"));
         assert!(check.contains("request_update_check"));
+
+        let panel_open = source
+            .split_once("    fn set_update_panel_open(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn request_update_check("))
+            .map(|(body, _)| body)
+            .expect("update panel open handler should remain inspectable");
+        assert!(panel_open.contains("reconcile_external_upgrade"));
 
         let open_update_settings = source
             .split_once("    fn open_update_settings(")
@@ -140810,7 +140827,8 @@ mod tests {
             .map(|(body, _)| body)
             .expect("update settings entry should remain inspectable");
         assert!(open_update_settings.contains("activate_settings_section(SettingsSection::About"));
-        assert!(open_update_settings.contains("highlighted_title"));
+        assert!(open_update_settings.contains("target_title"));
+        assert!(!open_update_settings.contains("highlighted_title"));
     }
 
     /// The columns the sidebar leaves fill the window, terminal panel and all.
@@ -141280,6 +141298,21 @@ mod tests {
         assert!(card.contains("TextView::markdown("));
         assert!(card.contains("open-release-notes"));
         assert!(card.contains("open-release-page"));
+        // Settings search highlight belongs on the update header row only, so
+        // it never paints a tinted backdrop behind the release-notes panel.
+        let header_pos = card
+            .find(".flex_row().items_center().justify_between()")
+            .expect("update card header row should remain inspectable");
+        let highlight_pos = card
+            .find(".when(is_highlighted,")
+            .expect("update card highlight should remain inspectable");
+        let body_child_pos = card
+            .find(".child(body)")
+            .expect("update card body child should remain inspectable");
+        assert!(
+            highlight_pos > header_pos && highlight_pos < body_child_pos,
+            "the highlight should scope to the header row and never wrap the release-notes panel"
+        );
 
         let notes = source
             .split_once("    fn about_notes_source(")

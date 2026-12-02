@@ -16,6 +16,9 @@ pub enum InstallationKind {
     Deb,
     Rpm,
     Flatpak,
+    /// Installed by a system or third-party package manager whose updates live
+    /// outside Vibex's own release installers (for example Arch/AUR or Nix).
+    ExternalPackage,
     MacApp,
     MacAppStore,
     WindowsInstaller,
@@ -47,6 +50,55 @@ struct PendingInstall {
     backup: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg(any(target_os = "linux", test))]
+struct LinuxSystemMarkers {
+    debian: bool,
+    arch_pacman: bool,
+    rpm: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSystemMarkers {
+    fn probe() -> Self {
+        Self {
+            debian: Path::new("/etc/debian_version").exists(),
+            arch_pacman: Path::new("/etc/arch-release").exists()
+                || Path::new("/var/lib/pacman/local").exists(),
+            rpm: Path::new("/usr/lib/sysimage/rpm").exists()
+                || Path::new("/var/lib/rpm").exists()
+                || Path::new("/etc/redhat-release").exists()
+                || Path::new("/etc/fedora-release").exists()
+                || Path::new("/etc/SuSE-release").exists()
+                || Path::new("/etc/SUSE-brand").exists(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn detect_linux_system_installation(
+    executable: Option<&Path>,
+    markers: LinuxSystemMarkers,
+) -> Option<(InstallationKind, &'static str)> {
+    let path = executable?;
+    if path.starts_with("/nix/store") {
+        return Some((InstallationKind::ExternalPackage, "nix"));
+    }
+    if !path.starts_with("/usr") || path.starts_with("/usr/local") {
+        return None;
+    }
+    if markers.debian {
+        return Some((InstallationKind::Deb, "deb"));
+    }
+    if markers.arch_pacman {
+        return Some((InstallationKind::ExternalPackage, "pacman"));
+    }
+    if markers.rpm {
+        return Some((InstallationKind::Rpm, "rpm"));
+    }
+    None
+}
+
 impl Installation {
     pub fn detect() -> Self {
         if let Some(package) = std::env::var_os("VIBEX_INSTALL_PACKAGE") {
@@ -69,15 +121,9 @@ impl Installation {
                 };
             }
             let executable = std::env::current_exe().ok();
-            if executable
-                .as_deref()
-                .is_some_and(|path| path.starts_with("/usr"))
+            if let Some((kind, package)) =
+                detect_linux_system_installation(executable.as_deref(), LinuxSystemMarkers::probe())
             {
-                let (kind, package) = if Path::new("/etc/debian_version").exists() {
-                    (InstallationKind::Deb, "deb")
-                } else {
-                    (InstallationKind::Rpm, "rpm")
-                };
                 return Self {
                     kind,
                     package: package.to_string(),
@@ -150,6 +196,23 @@ impl Installation {
             ),
             InstallMode::Store | InstallMode::External => false,
         }
+    }
+
+    /// Whether updates for this installation are owned by an application store.
+    pub fn is_store(&self) -> bool {
+        matches!(
+            self.kind,
+            InstallationKind::MacAppStore | InstallationKind::WindowsStore
+        )
+    }
+
+    /// Whether updates for this installation are owned by an external package
+    /// manager or distribution channel such as AUR, Nix, or Flatpak.
+    pub fn is_external_package_manager(&self) -> bool {
+        matches!(
+            self.kind,
+            InstallationKind::Flatpak | InstallationKind::ExternalPackage
+        )
     }
 
     /// Whether this installation hands the verified package to a platform
@@ -321,6 +384,7 @@ impl Installation {
             "deb" => InstallationKind::Deb,
             "rpm" => InstallationKind::Rpm,
             "flatpak" => InstallationKind::Flatpak,
+            "aur" | "pacman" | "nix" => InstallationKind::ExternalPackage,
             "app" => InstallationKind::MacApp,
             "mac_app_store" => InstallationKind::MacAppStore,
             "nsis" | "msi" => InstallationKind::WindowsInstaller,
@@ -711,5 +775,65 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.code, "app_update_install_requires_platform_bridge");
+    }
+
+    #[test]
+    fn linux_detection_treats_arch_and_nix_as_external_and_never_defaults_unknown_to_rpm() {
+        let usr_bin = Some(Path::new("/usr/bin/vibex-desktop"));
+        assert_eq!(
+            detect_linux_system_installation(
+                usr_bin,
+                LinuxSystemMarkers {
+                    debian: true,
+                    arch_pacman: false,
+                    rpm: true,
+                },
+            ),
+            Some((InstallationKind::Deb, "deb"))
+        );
+        assert_eq!(
+            detect_linux_system_installation(
+                usr_bin,
+                LinuxSystemMarkers {
+                    debian: false,
+                    arch_pacman: true,
+                    rpm: true,
+                },
+            ),
+            Some((InstallationKind::ExternalPackage, "pacman"))
+        );
+        assert_eq!(
+            detect_linux_system_installation(
+                usr_bin,
+                LinuxSystemMarkers {
+                    debian: false,
+                    arch_pacman: false,
+                    rpm: true,
+                },
+            ),
+            Some((InstallationKind::Rpm, "rpm"))
+        );
+        assert_eq!(
+            detect_linux_system_installation(usr_bin, LinuxSystemMarkers::default()),
+            None
+        );
+        assert_eq!(
+            detect_linux_system_installation(
+                Some(Path::new("/usr/local/bin/vibex-desktop")),
+                LinuxSystemMarkers {
+                    debian: true,
+                    arch_pacman: false,
+                    rpm: true,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            detect_linux_system_installation(
+                Some(Path::new("/nix/store/abc-vibex/bin/vibex-desktop")),
+                LinuxSystemMarkers::default(),
+            ),
+            Some((InstallationKind::ExternalPackage, "nix"))
+        );
     }
 }

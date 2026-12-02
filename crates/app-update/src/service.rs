@@ -221,9 +221,18 @@ enum Operation {
     Install,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
 struct ServiceInner {
     config: AppUpdateConfig,
     source: Arc<dyn UpdateSource>,
+    initial_target_identity: Option<FileIdentity>,
     snapshot: Mutex<UpdateSnapshot>,
     snapshot_tx: watch::Sender<UpdateSnapshot>,
     operation: tokio::sync::Mutex<Option<Operation>>,
@@ -257,12 +266,19 @@ impl AppUpdateService {
         {
             tracing_warning(&error);
         }
+        prune_installed_update_downloads(&config.updates_dir, &config.current_version);
+        let initial_target_identity = config
+            .installation
+            .target_path
+            .as_deref()
+            .and_then(file_identity);
         let snapshot = UpdateSnapshot::default();
         let (snapshot_tx, _) = watch::channel(snapshot.clone());
         Ok(Self {
             inner: Arc::new(ServiceInner {
                 config,
                 source,
+                initial_target_identity,
                 snapshot: Mutex::new(snapshot),
                 snapshot_tx,
                 operation: tokio::sync::Mutex::new(None),
@@ -273,6 +289,11 @@ impl AppUpdateService {
 
     pub fn unavailable(mut config: AppUpdateConfig, error: AppUpdateError) -> Self {
         config.automatic_checks = false;
+        let initial_target_identity = config
+            .installation
+            .target_path
+            .as_deref()
+            .and_then(file_identity);
         let snapshot = UpdateSnapshot {
             seq: 1,
             state: UpdateState::Error {
@@ -288,6 +309,7 @@ impl AppUpdateService {
             inner: Arc::new(ServiceInner {
                 config,
                 source: Arc::new(UnavailableSource { error }),
+                initial_target_identity,
                 snapshot: Mutex::new(snapshot),
                 snapshot_tx,
                 operation: tokio::sync::Mutex::new(None),
@@ -335,7 +357,51 @@ impl AppUpdateService {
         }
     }
 
+    /// Transitions an active release state to `RestartRequired` when the
+    /// installed binary on disk has already been replaced externally (for
+    /// example via AUR, `apt`, or `dnf`), avoiding stale downloads or
+    /// re-launching a system installer.
+    pub fn reconcile_external_upgrade(&self) -> bool {
+        if !self.is_target_replaced_on_disk() {
+            return false;
+        }
+        let next = {
+            let mut snapshot = self
+                .inner
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(snapshot.state, UpdateState::RestartRequired { .. }) {
+                return true;
+            }
+            let Some(release) = snapshot.state.release().cloned() else {
+                return false;
+            };
+            snapshot.state = UpdateState::RestartRequired { release };
+            snapshot.seq = snapshot.seq.saturating_add(1);
+            snapshot.clone()
+        };
+        let _ = self.inner.snapshot_tx.send(next);
+        true
+    }
+
+    fn is_target_replaced_on_disk(&self) -> bool {
+        let Some(initial) = self.inner.initial_target_identity else {
+            return false;
+        };
+        self.inner
+            .config
+            .installation
+            .target_path
+            .as_deref()
+            .and_then(file_identity)
+            .is_some_and(|current| current != initial)
+    }
+
     pub async fn check(&self, reason: CheckReason) -> AppUpdateResult<UpdateSnapshot> {
+        if self.reconcile_external_upgrade() {
+            return Ok(self.snapshot());
+        }
         if reason == CheckReason::Automatic
             && matches!(
                 self.snapshot().state,
@@ -375,6 +441,9 @@ impl AppUpdateService {
     }
 
     pub async fn download(&self) -> AppUpdateResult<UpdateSnapshot> {
+        if self.reconcile_external_upgrade() {
+            return Ok(self.snapshot());
+        }
         if !self.claim_or_wait(Operation::Download).await {
             return Ok(self.snapshot());
         }
@@ -391,6 +460,9 @@ impl AppUpdateService {
     }
 
     pub async fn install(&self) -> AppUpdateResult<UpdateSnapshot> {
+        if self.reconcile_external_upgrade() {
+            return Ok(self.snapshot());
+        }
         if !self.claim_or_wait(Operation::Install).await {
             return Ok(self.snapshot());
         }
@@ -504,15 +576,24 @@ impl AppUpdateService {
             notes: None,
         };
         release.notes = self.release_notes(&release.tag).await;
+        if self.is_target_replaced_on_disk() {
+            return Ok(CheckOutcome::new(UpdateState::RestartRequired { release }));
+        }
         let Some(install_mode) = release
             .artifact
             .as_ref()
             .map(|artifact| artifact.install_mode)
         else {
+            let reason = if self.inner.config.installation.is_store() {
+                external_install_reason(InstallMode::Store)
+            } else if self.inner.config.installation.is_external_package_manager() {
+                external_install_reason(InstallMode::External)
+            } else {
+                "No signed update package matches this operating system, architecture, and installation source."
+            };
             return Ok(CheckOutcome::new(UpdateState::Unsupported {
                 release,
-                reason: "No signed update package matches this operating system, architecture, and installation source."
-                    .to_string(),
+                reason: reason.to_string(),
             }));
         };
         if !self.inner.config.installation.supports(install_mode) {
@@ -880,6 +961,46 @@ fn external_install_reason(mode: InstallMode) -> &'static str {
         }
         InstallMode::SelfReplace | InstallMode::SystemInstaller => {
             "This update package cannot replace the current installation."
+        }
+    }
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = fs::metadata(path).ok()?;
+        Some(FileIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Drops staged or partial downloads for versions already running or older, so
+/// an external upgrade (for example via AUR or a system package manager) does
+/// not leave stale installer packages behind in `updates_dir`.
+fn prune_installed_update_downloads(updates_dir: &Path, current_version: &Version) {
+    let Ok(entries) = fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Ok(version) = Version::parse(&name)
+            && version <= *current_version
+        {
+            let _ = fs::remove_dir_all(path);
         }
     }
 }
@@ -1519,6 +1640,84 @@ mod tests {
         assert_eq!(
             normalized_arch(resolve_host_arch("linux", "x86_64", true)),
             "x86_64"
+        );
+    }
+
+    #[test]
+    fn startup_prunes_stale_update_downloads_at_or_below_current_version() {
+        let (config, source) = fixture_for("0.2.0", "0.2.0", Ok(None));
+        let updates_dir = config.updates_dir.clone();
+        fs::create_dir_all(updates_dir.join("0.1.9")).unwrap();
+        fs::write(updates_dir.join("0.1.9").join("old.rpm"), b"old").unwrap();
+        fs::create_dir_all(updates_dir.join("0.2.0")).unwrap();
+        fs::write(updates_dir.join("0.2.0").join("current.rpm"), b"current").unwrap();
+        fs::create_dir_all(updates_dir.join("0.3.0")).unwrap();
+        fs::write(updates_dir.join("0.3.0").join("future.rpm"), b"future").unwrap();
+        fs::write(updates_dir.join("notes.txt"), b"keep").unwrap();
+
+        let _service = AppUpdateService::with_source(config, source).unwrap();
+
+        assert!(!updates_dir.join("0.1.9").exists());
+        assert!(!updates_dir.join("0.2.0").exists());
+        assert!(updates_dir.join("0.3.0").join("future.rpm").exists());
+        assert!(updates_dir.join("notes.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn external_package_manager_reports_unsupported_instead_of_staging_updates() {
+        let (mut config, source) = fixture();
+        config.installation = Installation {
+            kind: crate::InstallationKind::ExternalPackage,
+            package: "pacman".to_string(),
+            target_path: None,
+        };
+        let service = AppUpdateService::with_source(config, source).unwrap();
+
+        let checked = service.check(CheckReason::Manual).await.unwrap();
+        match checked.state {
+            UpdateState::Unsupported { release, reason } => {
+                assert_eq!(release.version, Version::new(0, 2, 0));
+                assert_eq!(
+                    reason,
+                    "This Vibex installation is updated by its package manager or distribution source."
+                );
+            }
+            other => panic!("expected Unsupported for external package manager, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_binary_replacement_transitions_staged_update_to_restart_required() {
+        let (mut config, source) = fixture();
+        let bin_dir = tempdir().unwrap();
+        let installed_bin = bin_dir.path().join("vibex-desktop");
+        fs::write(&installed_bin, b"v0.1.0").unwrap();
+        config.installation = Installation {
+            kind: crate::InstallationKind::Deb,
+            package: "deb".to_string(),
+            target_path: Some(installed_bin.clone()),
+        };
+
+        let service = AppUpdateService::with_source(config, source).unwrap();
+        service.check(CheckReason::Manual).await.unwrap();
+        let staged = service.download().await.unwrap();
+        assert!(matches!(staged.state, UpdateState::Staged { .. }));
+        assert!(!service.reconcile_external_upgrade());
+
+        // Simulate an external package manager (AUR/apt/dnf) atomically
+        // replacing the binary on disk with a new inode.
+        let replacement = bin_dir.path().join("vibex-desktop.new");
+        fs::write(&replacement, b"v0.2.0").unwrap();
+        fs::rename(&replacement, &installed_bin).unwrap();
+
+        // Calling install (e.g. from on_app_quit or the UI button) must not
+        // launch the stale system installer or enter `Installing`.
+        let installed = service.install().await.unwrap();
+        assert!(
+            matches!(installed.state, UpdateState::RestartRequired { .. }),
+            "expected RestartRequired after external upgrade, got {:?}",
+            installed.state
         );
     }
 }
