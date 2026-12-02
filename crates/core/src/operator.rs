@@ -233,6 +233,8 @@ pub enum OperatorScope {
     ProvidersManage,
     #[serde(rename = "agents.manage")]
     AgentsManage,
+    #[serde(rename = "operator.admin")]
+    OperatorAdmin,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -261,6 +263,7 @@ impl OperatorScope {
         Self::GitWrite,
         Self::ProvidersManage,
         Self::AgentsManage,
+        Self::OperatorAdmin,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -285,6 +288,7 @@ impl OperatorScope {
             Self::GitWrite => "git.write",
             Self::ProvidersManage => "providers.manage",
             Self::AgentsManage => "agents.manage",
+            Self::OperatorAdmin => "operator.admin",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -310,6 +314,7 @@ impl OperatorScope {
             "git.write" => Self::GitWrite,
             "providers.manage" => Self::ProvidersManage,
             "agents.manage" => Self::AgentsManage,
+            "operator.admin" => Self::OperatorAdmin,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -793,6 +798,19 @@ pub mod tool_names {
     pub const AGENT_AUTH_STATUS: &str = "vibex_agent_auth_status";
     pub const AGENT_AUTH_LOGIN: &str = "vibex_agent_auth_login";
     pub const AGENT_AUTH_ACTION: &str = "vibex_agent_auth_action";
+
+    // Operator self-management (gated by high-risk operator.admin scope)
+    pub const OPERATOR_STATUS: &str = "vibex_operator_status";
+    pub const OPERATOR_UPDATE_CONFIG: &str = "vibex_operator_update_config";
+    pub const OPERATOR_LIST_PRINCIPALS: &str = "vibex_operator_list_principals";
+    pub const OPERATOR_GET_PRINCIPAL: &str = "vibex_operator_get_principal";
+    pub const OPERATOR_ISSUE_TOKEN: &str = "vibex_operator_issue_token";
+    pub const OPERATOR_UPDATE_PRINCIPAL: &str = "vibex_operator_update_principal";
+    pub const OPERATOR_REVEAL_TOKEN: &str = "vibex_operator_reveal_token";
+    pub const OPERATOR_ROTATE_TOKEN: &str = "vibex_operator_rotate_token";
+    pub const OPERATOR_REVOKE_PRINCIPAL: &str = "vibex_operator_revoke_principal";
+    pub const OPERATOR_DELETE_PRINCIPAL: &str = "vibex_operator_delete_principal";
+    pub const OPERATOR_LIST_AUDIT: &str = "vibex_operator_list_audit";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2073,6 +2091,149 @@ pub struct OperatorAuditListRequest {
     pub principal_id: Option<OperatorPrincipalId>,
     #[serde(default)]
     pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorUpdateConfigToolRequest {
+    /// Optional full replacement configuration. Individual fields below override `config` (or the current saved config).
+    #[serde(default)]
+    pub config: Option<OperatorConfig>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub listen_host: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub public_mode: Option<bool>,
+    #[serde(default)]
+    pub allowed_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_origins: Option<Vec<String>>,
+    #[serde(default)]
+    pub rate_limit_per_minute: Option<u32>,
+    #[serde(default)]
+    pub event_retention_days: Option<u32>,
+    #[serde(default)]
+    pub audit_retention_days: Option<u32>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl OperatorUpdateConfigToolRequest {
+    pub fn apply_to(&self, current: &OperatorConfig) -> OperatorConfig {
+        let mut next = self.config.clone().unwrap_or_else(|| current.clone());
+        if let Some(enabled) = self.enabled {
+            next.enabled = enabled;
+        }
+        if let Some(listen_host) = self.listen_host.as_ref() {
+            next.listen_host = listen_host.clone();
+        }
+        if let Some(listen_port) = self.listen_port {
+            next.listen_port = listen_port;
+        }
+        if let Some(public_mode) = self.public_mode {
+            next.public_mode = public_mode;
+        }
+        if let Some(allowed_hosts) = self.allowed_hosts.as_ref() {
+            next.allowed_hosts = allowed_hosts.clone();
+        }
+        if let Some(allowed_origins) = self.allowed_origins.as_ref() {
+            next.allowed_origins = allowed_origins.clone();
+        }
+        if let Some(rate_limit_per_minute) = self.rate_limit_per_minute {
+            next.rate_limit_per_minute = rate_limit_per_minute;
+        }
+        if let Some(event_retention_days) = self.event_retention_days {
+            next.event_retention_days = event_retention_days;
+        }
+        if let Some(audit_retention_days) = self.audit_retention_days {
+            next.audit_retention_days = audit_retention_days;
+        }
+        next
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorPrincipalIdToolRequest {
+    pub principal_id: OperatorPrincipalId,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+const fn default_operator_issue_preset() -> OperatorPreset {
+    OperatorPreset::Observer
+}
+
+const fn default_operator_issue_ttl_days() -> u32 {
+    30
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorIssueTokenToolRequest {
+    pub display_name: String,
+    #[serde(default = "default_operator_issue_preset")]
+    pub preset: OperatorPreset,
+    #[serde(default)]
+    pub extra_scopes: Vec<OperatorScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_scopes: Option<Vec<OperatorScope>>,
+    #[serde(default = "default_operator_issue_ttl_days")]
+    pub ttl_days: u32,
+    #[serde(default)]
+    pub workspace_allowlist: Vec<String>,
+    #[serde(default)]
+    pub agent_allowlist: Vec<String>,
+    #[serde(default)]
+    pub approval_policy: Option<OperatorApprovalPolicy>,
+    #[serde(default)]
+    pub rate_limit_per_minute: Option<u32>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl std::fmt::Debug for OperatorIssueTokenToolRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorIssueTokenToolRequest")
+            .field("display_name", &self.display_name)
+            .field("preset", &self.preset)
+            .field("extra_scopes", &self.extra_scopes)
+            .field("custom_scopes", &self.custom_scopes)
+            .field("ttl_days", &self.ttl_days)
+            .field("workspace_allowlist", &self.workspace_allowlist)
+            .field("agent_allowlist", &self.agent_allowlist)
+            .field("approval_policy", &self.approval_policy)
+            .field("rate_limit_per_minute", &self.rate_limit_per_minute)
+            .field("webhook_url", &self.webhook_url)
+            .field("has_webhook_secret", &self.webhook_secret.is_some())
+            .field("idempotency_key", &self.idempotency_key)
+            .finish()
+    }
+}
+
+impl OperatorIssueTokenToolRequest {
+    pub fn into_issue_request(self) -> OperatorIssueTokenRequest {
+        OperatorIssueTokenRequest {
+            display_name: self.display_name,
+            preset: self.preset,
+            extra_scopes: self.extra_scopes,
+            custom_scopes: self.custom_scopes,
+            ttl_days: self.ttl_days,
+            workspace_allowlist: self.workspace_allowlist,
+            agent_allowlist: self.agent_allowlist,
+            approval_policy: self.approval_policy,
+            rate_limit_per_minute: self.rate_limit_per_minute,
+            webhook_url: self.webhook_url,
+            webhook_secret: self.webhook_secret,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4182,6 +4343,205 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 }
             }),
         },
+        OperatorToolDescriptor {
+            name: OPERATOR_STATUS,
+            description: "Read Operator Access listener status, bound endpoint, configuration, and active principal count.",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: false,
+            exempt_from_rate_limit: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_UPDATE_CONFIG,
+            description: "Update Operator Access configuration and start/stop/rebind the HTTP/MCP listener. Pass full `config` or partial patch fields such as `enabled`, `listenHost`, `listenPort`, `publicMode`, `allowedHosts`, `allowedOrigins`, `rateLimitPerMinute`, `eventRetentionDays`, `auditRetentionDays`.",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "config": { "type": ["object", "null"] },
+                    "enabled": { "type": ["boolean", "null"] },
+                    "listenHost": { "type": ["string", "null"] },
+                    "listenPort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+                    "publicMode": { "type": ["boolean", "null"] },
+                    "allowedHosts": { "type": ["array", "null"], "items": { "type": "string" } },
+                    "allowedOrigins": { "type": ["array", "null"], "items": { "type": "string" } },
+                    "rateLimitPerMinute": { "type": ["integer", "null"], "minimum": 1 },
+                    "eventRetentionDays": { "type": ["integer", "null"], "minimum": 1 },
+                    "auditRetentionDays": { "type": ["integer", "null"], "minimum": 1 },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_LIST_PRINCIPALS,
+            description: "List all Operator Access service principals (masked token preview, scopes, allowlists, approval policy, webhook status).",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_GET_PRINCIPAL,
+            description: "Fetch a single Operator Access principal by `principalId`.",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["principalId"],
+                "properties": {
+                    "principalId": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_ISSUE_TOKEN,
+            description: "Issue a new Operator Access service principal and bearer token. Supports `preset` + `extraScopes`, or explicit `customScopes`, plus allowlists, `approvalPolicy`, `rateLimitPerMinute`, and webhook configuration.",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["displayName"],
+                "properties": {
+                    "displayName": { "type": "string" },
+                    "preset": { "type": "string", "enum": ["observer", "operator", "approver", "admin"], "default": "observer" },
+                    "extraScopes": { "type": "array", "items": { "type": "string" } },
+                    "customScopes": { "type": ["array", "null"], "items": { "type": "string" } },
+                    "ttlDays": { "type": "integer", "minimum": 1, "maximum": 3650, "default": 30 },
+                    "workspaceAllowlist": { "type": "array", "items": { "type": "string" } },
+                    "agentAllowlist": { "type": "array", "items": { "type": "string" } },
+                    "approvalPolicy": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "rules": { "type": "array", "items": { "type": "object" } },
+                            "defaultDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] },
+                            "elicitationDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] }
+                        }
+                    },
+                    "rateLimitPerMinute": { "type": ["integer", "null"], "minimum": 1 },
+                    "webhookUrl": { "type": ["string", "null"] },
+                    "webhookSecret": { "type": ["string", "null"] },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_UPDATE_PRINCIPAL,
+            description: "Update an existing Operator Access principal's displayName, scopes, workspace/agent allowlists, approvalPolicy, rate limit, or webhook settings.",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["principalId"],
+                "properties": {
+                    "principalId": { "type": "string" },
+                    "displayName": { "type": ["string", "null"] },
+                    "scopes": { "type": ["array", "null"], "items": { "type": "string" } },
+                    "workspaceAllowlist": { "type": ["array", "null"], "items": { "type": "string" } },
+                    "agentAllowlist": { "type": ["array", "null"], "items": { "type": "string" } },
+                    "approvalPolicy": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "rules": { "type": "array", "items": { "type": "object" } },
+                            "defaultDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] },
+                            "elicitationDecision": { "type": "string", "enum": ["allow", "deny", "escalate"] }
+                        }
+                    },
+                    "clearApprovalPolicy": { "type": "boolean" },
+                    "rateLimitPerMinute": { "type": ["integer", "null"], "minimum": 1 },
+                    "clearRateLimit": { "type": "boolean" },
+                    "webhookUrl": { "type": ["string", "null"] },
+                    "clearWebhook": { "type": "boolean" },
+                    "webhookSecret": { "type": ["string", "null"] },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_REVEAL_TOKEN,
+            description: "Reveal the active bearer token secret for an Operator Access principal (when stored and active).",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["principalId"],
+                "properties": {
+                    "principalId": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_ROTATE_TOKEN,
+            description: "Rotate an Operator Access principal's bearer token with an optional grace overlap window and TTL extension.",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["principalId"],
+                "properties": {
+                    "principalId": { "type": "string" },
+                    "overlapSeconds": { "type": "integer", "minimum": 0, "default": 300 },
+                    "extendTtlDays": { "type": ["integer", "null"], "minimum": 1, "maximum": 3650 },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_REVOKE_PRINCIPAL,
+            description: "Revoke an Operator Access principal and terminate its active bearer tokens and event streams.",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: true,
+            exempt_from_rate_limit: true,
+            input_schema: json!({
+                "type": "object",
+                "required": ["principalId"],
+                "properties": {
+                    "principalId": { "type": "string" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_DELETE_PRINCIPAL,
+            description: "Permanently delete an Operator Access principal and its tokens.",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["principalId"],
+                "properties": {
+                    "principalId": { "type": "string" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: OPERATOR_LIST_AUDIT,
+            description: "Query recent Operator Access audit log records, optionally filtered by `principalId`.",
+            required_scope: OperatorScope::OperatorAdmin,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "principalId": { "type": ["string", "null"] },
+                    "limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 }
+                }
+            }),
+        },
     ]
 }
 
@@ -4255,6 +4615,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::AgentsManage),
                 "preset {preset:?} must not grant agents.manage by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::OperatorAdmin),
+                "preset {preset:?} must not grant operator.admin by default"
+            );
         }
     }
 
@@ -4290,7 +4654,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 95);
+        assert_eq!(registry.len(), 106);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -4612,6 +4976,46 @@ mod tests {
             }))
             .expect("agent_auth_action action enum matches DTO");
         }
+
+        // Verify Operator self-management DTOs parse from schema-shaped JSON
+        let principal_id = OperatorPrincipalId::new();
+        let _: OperatorUpdateConfigToolRequest = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "listenPort": 8766
+        }))
+        .expect("operator_update_config DTO parses");
+        let _: OperatorPrincipalIdToolRequest = serde_json::from_value(serde_json::json!({
+            "principalId": principal_id
+        }))
+        .expect("operator_principal_id DTO parses");
+        let _: OperatorIssueTokenToolRequest = serde_json::from_value(serde_json::json!({
+            "displayName": "Scoped Worker",
+            "preset": "operator",
+            "ttlDays": 14,
+            "approvalPolicy": {
+                "rules": [],
+                "defaultDecision": "allow",
+                "elicitationDecision": "allow"
+            }
+        }))
+        .expect("operator_issue_token DTO parses");
+        let _: OperatorUpdatePrincipalRequest = serde_json::from_value(serde_json::json!({
+            "principalId": principal_id,
+            "displayName": "Renamed",
+            "webhookUrl": "https://example.com/hook"
+        }))
+        .expect("operator_update_principal DTO parses");
+        let _: OperatorRotateTokenRequest = serde_json::from_value(serde_json::json!({
+            "principalId": principal_id,
+            "overlapSeconds": 60,
+            "extendTtlDays": 30
+        }))
+        .expect("operator_rotate_token DTO parses");
+        let _: OperatorAuditListRequest = serde_json::from_value(serde_json::json!({
+            "principalId": principal_id,
+            "limit": 50
+        }))
+        .expect("operator_list_audit DTO parses");
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

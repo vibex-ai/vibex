@@ -1802,6 +1802,30 @@ impl OperatorPort for RuntimeOperatorPort {
             )
         })
     }
+
+    async fn apply_operator_config(&self, config: OperatorConfig) -> VibexResult<()> {
+        let Some(runtime_weak) = self.runtime_slot().get().cloned() else {
+            return Ok(());
+        };
+        // Defer rebind/shutdown slightly so the current HTTP/MCP response
+        // flushes cleanly before any listener graceful shutdown runs.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let Some(runtime) = runtime_weak.upgrade() else {
+                return;
+            };
+            let controller = runtime.operator();
+            controller.ensure_workers_started().await;
+            if let Err(error) = controller.rebind_http_listener(&config).await {
+                tracing::warn!(
+                    target: "vibex_operator",
+                    error_code = %error.code,
+                    "deferred operator listener rebind after vibex_operator_update_config failed"
+                );
+            }
+        });
+        Ok(())
+    }
 }
 
 struct OperatorBackgroundWorkers {

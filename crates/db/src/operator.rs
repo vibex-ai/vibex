@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use vibex_core::{
-    OperatorApprovalPolicy, OperatorAuditId, OperatorAuditListRequest, OperatorAuditOutcome,
-    OperatorAuditRecord, OperatorConfig, OperatorEvent, OperatorEventKind,
+    OperatorApprovalDecision, OperatorApprovalPolicy, OperatorAuditId, OperatorAuditListRequest,
+    OperatorAuditOutcome, OperatorAuditRecord, OperatorConfig, OperatorEvent, OperatorEventKind,
     OperatorEventPollResponse, OperatorIssueTokenRequest, OperatorIssuedToken,
     OperatorPollEventsRequest, OperatorPrincipal, OperatorPrincipalId, OperatorPrincipalStatus,
     OperatorRotateTokenRequest, OperatorScope, OperatorTokenId, OperatorTokenRecord,
@@ -44,7 +44,8 @@ const OPERATOR_ACCESS_SCHEMA_SQL: &str = r#"
             config_json TEXT NOT NULL,
             pruned_through_seq INTEGER NOT NULL DEFAULT 0,
             bridge_task_event_cursor INTEGER NOT NULL DEFAULT 0,
-            updated_at_ms INTEGER NOT NULL
+            updated_at_ms INTEGER NOT NULL,
+            approval_policy_migrated_v1 INTEGER NOT NULL DEFAULT 1
         );
 
         CREATE TABLE IF NOT EXISTS operator_principals (
@@ -135,29 +136,150 @@ fn operator_tables_present(conn: &Connection) -> VibexResult<bool> {
     Ok(present as usize == OPERATOR_TABLES.len())
 }
 
-fn operator_tokens_has_secret_column(conn: &Connection) -> VibexResult<bool> {
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> VibexResult<bool> {
     let mut stmt = conn
-        .prepare("PRAGMA table_info(operator_tokens)")
+        .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(storage_err(
             "operator_schema_probe_failed",
-            "failed to inspect operator_tokens columns",
+            "failed to inspect operator table columns",
         ))?;
     let cols = stmt
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(storage_err(
             "operator_schema_probe_failed",
-            "failed to read operator_tokens columns",
+            "failed to read operator table columns",
         ))?;
     for col in cols {
         if col.map_err(storage_err(
             "operator_schema_probe_failed",
-            "failed to decode operator_tokens column name",
-        ))? == "token_secret"
+            "failed to decode operator column name",
+        ))? == column
         {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn operator_tokens_has_secret_column(conn: &Connection) -> VibexResult<bool> {
+    table_has_column(conn, "operator_tokens", "token_secret")
+}
+
+fn operator_config_has_approval_migration_col(conn: &Connection) -> VibexResult<bool> {
+    table_has_column(conn, "operator_config", "approval_policy_migrated_v1")
+}
+
+fn approval_policy_migration_needed(conn: &Connection) -> VibexResult<bool> {
+    if !operator_config_has_approval_migration_col(conn)? {
+        return Ok(true);
+    }
+    let flag: Option<i64> = conn
+        .query_row(
+            "SELECT approval_policy_migrated_v1 FROM operator_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err(
+            "operator_schema_probe_failed",
+            "failed to read operator approval policy migration flag",
+        ))?;
+    Ok(flag != Some(1))
+}
+
+fn is_legacy_escalate_default_policy(policy: &OperatorApprovalPolicy) -> bool {
+    policy.rules.is_empty()
+        && policy.default_decision == OperatorApprovalDecision::Escalate
+        && policy.elicitation_decision == OperatorApprovalDecision::Escalate
+}
+
+/// One-time migration for principals issued before the default approval policy
+/// changed from `Escalate` to `Allow`. Upgrades approver principals that still
+/// carry the untouched legacy default (`rules: []`, `defaultDecision: escalate`,
+/// `elicitationDecision: escalate`) to `Allow` while leaving custom rules,
+/// `Deny`, and any post-migration explicit `Escalate` choices untouched.
+fn migrate_legacy_approval_policies(tx: &rusqlite::Transaction<'_>) -> VibexResult<usize> {
+    let mut rows_to_update: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT principal_id, scopes_json, approval_policy_json
+                 FROM operator_principals
+                 WHERE approval_policy_json IS NOT NULL",
+            )
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to query operator principals for approval policy migration",
+            ))?;
+        let mut rows = stmt.query([]).map_err(storage_err(
+            "migration_apply_failed",
+            "failed to iterate operator principals for approval policy migration",
+        ))?;
+        while let Some(row) = rows.next().map_err(storage_err(
+            "migration_apply_failed",
+            "failed to read operator principal row for approval policy migration",
+        ))? {
+            let principal_id: String = row.get(0).map_err(storage_err(
+                "migration_apply_failed",
+                "failed to decode principal_id during approval policy migration",
+            ))?;
+            let scopes_json: String = row.get(1).map_err(storage_err(
+                "migration_apply_failed",
+                "failed to decode scopes_json during approval policy migration",
+            ))?;
+            let policy_json: String = row.get(2).map_err(storage_err(
+                "migration_apply_failed",
+                "failed to decode approval_policy_json during approval policy migration",
+            ))?;
+            let Ok(scopes) = serde_json::from_str::<Vec<OperatorScope>>(&scopes_json) else {
+                continue;
+            };
+            if !scopes.contains(&OperatorScope::ApprovalsResolve) {
+                continue;
+            }
+            let Ok(mut policy) = serde_json::from_str::<OperatorApprovalPolicy>(&policy_json)
+            else {
+                continue;
+            };
+            if is_legacy_escalate_default_policy(&policy) {
+                policy.default_decision = OperatorApprovalDecision::Allow;
+                policy.elicitation_decision = OperatorApprovalDecision::Allow;
+                let encoded = json_to_db(&policy)?;
+                rows_to_update.push((principal_id, encoded));
+            }
+        }
+    }
+
+    let now_ms = unix_timestamp_ms();
+    let updated_count = rows_to_update.len();
+    for (principal_id, encoded_policy) in rows_to_update {
+        tx.execute(
+            "UPDATE operator_principals SET approval_policy_json = ?1, updated_at_ms = ?2 WHERE principal_id = ?3",
+            params![encoded_policy, now_ms, principal_id],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to update legacy operator principal approval policy",
+        ))?;
+    }
+
+    let default_cfg_json = json_to_db(&OperatorConfig::default())?;
+    tx.execute(
+        "
+        INSERT INTO operator_config (
+            id, config_json, pruned_through_seq, bridge_task_event_cursor, updated_at_ms, approval_policy_migrated_v1
+        )
+        VALUES (1, ?1, 0, 0, ?2, 1)
+        ON CONFLICT(id) DO UPDATE SET approval_policy_migrated_v1 = 1
+        ",
+        params![default_cfg_json, now_ms],
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to record operator approval policy migration completion",
+    ))?;
+
+    Ok(updated_count)
 }
 
 fn ensure_operator_schema_tables(conn: &mut Connection) -> VibexResult<()> {
@@ -167,7 +289,12 @@ fn ensure_operator_schema_tables(conn: &mut Connection) -> VibexResult<()> {
     } else {
         false
     };
-    if tables_ok && secret_col_ok {
+    let migration_needed = if tables_ok {
+        approval_policy_migration_needed(conn)?
+    } else {
+        true
+    };
+    if tables_ok && secret_col_ok && !migration_needed {
         return Ok(());
     }
     let tx = conn
@@ -192,6 +319,19 @@ fn ensure_operator_schema_tables(conn: &mut Connection) -> VibexResult<()> {
             "migration_apply_failed",
             "failed to add token_secret column to operator_tokens",
         ))?;
+    }
+    if !operator_config_has_approval_migration_col(&tx)? {
+        tx.execute(
+            "ALTER TABLE operator_config ADD COLUMN approval_policy_migrated_v1 INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add approval_policy_migrated_v1 column to operator_config",
+        ))?;
+    }
+    if approval_policy_migration_needed(&tx)? {
+        migrate_legacy_approval_policies(&tx)?;
     }
     tx.commit().map_err(storage_err(
         "migration_commit_failed",
@@ -219,12 +359,27 @@ pub(crate) fn apply_operator_access(
             "migration_apply_failed",
             "failed to apply operator access migration",
         ))?;
+    let now_ms = unix_timestamp_ms();
+    let default_cfg_json = json_to_db(&OperatorConfig::default())?;
+    tx.execute(
+        "
+        INSERT OR IGNORE INTO operator_config (
+            id, config_json, pruned_through_seq, bridge_task_event_cursor, updated_at_ms, approval_policy_migrated_v1
+        )
+        VALUES (1, ?1, 0, 0, ?2, 1)
+        ",
+        params![default_cfg_json, now_ms],
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to initialize operator_config baseline row",
+    ))?;
 
     let already_recorded = migration_applied(&tx, VERSION)?;
     if !already_recorded {
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
-            params![VERSION, NAME, unix_timestamp_ms()],
+            params![VERSION, NAME, now_ms],
         )
         .map_err(storage_err(
             "migration_record_failed",
@@ -2489,6 +2644,193 @@ mod tests {
             )
             .expect("version 92 row preserved");
         assert_eq!(v92_name, "plugin_user_sources");
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn legacy_approval_policy_migration_upgrades_legacy_escalate_once_and_preserves_custom_choices()
+    {
+        let path = temp_db_path("legacy_approval_policy_migration");
+        let db = OperatorDb::open(&path).expect("open baseline operator db");
+
+        let legacy_approver = db
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Legacy Approver".to_string(),
+                preset: OperatorPreset::Approver,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: Some(OperatorApprovalPolicy {
+                    rules: vec![],
+                    default_decision: OperatorApprovalDecision::Escalate,
+                    elicitation_decision: OperatorApprovalDecision::Escalate,
+                }),
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue legacy approver");
+
+        let custom_rule_approver = db
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Custom Rule Approver".to_string(),
+                preset: OperatorPreset::Approver,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: Some(OperatorApprovalPolicy {
+                    rules: vec![vibex_core::OperatorApprovalRule {
+                        workspaces: vec!["/srv/app".to_string()],
+                        agents: vec![],
+                        risk_categories: vec![],
+                        decision: OperatorApprovalDecision::Allow,
+                        allow_session_grant: false,
+                    }],
+                    default_decision: OperatorApprovalDecision::Escalate,
+                    elicitation_decision: OperatorApprovalDecision::Escalate,
+                }),
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue custom rule approver");
+
+        let deny_approver = db
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Deny Approver".to_string(),
+                preset: OperatorPreset::Approver,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: Some(OperatorApprovalPolicy {
+                    rules: vec![],
+                    default_decision: OperatorApprovalDecision::Deny,
+                    elicitation_decision: OperatorApprovalDecision::Escalate,
+                }),
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue deny approver");
+
+        let observer = db
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Observer".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: Some(OperatorApprovalPolicy {
+                    rules: vec![],
+                    default_decision: OperatorApprovalDecision::Escalate,
+                    elicitation_decision: OperatorApprovalDecision::Escalate,
+                }),
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue observer");
+
+        // Simulate a pre-migration database where the flag was 0.
+        {
+            let conn = open_database(&path).expect("open raw db");
+            conn.execute(
+                "UPDATE operator_config SET approval_policy_migrated_v1 = 0 WHERE id = 1",
+                [],
+            )
+            .expect("reset migration flag");
+        }
+
+        let reopened = OperatorDb::open(&path).expect("reopen to run legacy migration");
+
+        let migrated = reopened
+            .get_principal(&legacy_approver.principal.principal_id)
+            .expect("get legacy approver")
+            .expect("legacy approver exists");
+        let migrated_policy = migrated.approval_policy.expect("policy present");
+        assert_eq!(
+            migrated_policy.default_decision,
+            OperatorApprovalDecision::Allow
+        );
+        assert_eq!(
+            migrated_policy.elicitation_decision,
+            OperatorApprovalDecision::Allow
+        );
+
+        let custom = reopened
+            .get_principal(&custom_rule_approver.principal.principal_id)
+            .expect("get custom approver")
+            .expect("custom approver exists");
+        let custom_policy = custom.approval_policy.expect("custom policy present");
+        assert_eq!(
+            custom_policy.default_decision,
+            OperatorApprovalDecision::Escalate
+        );
+        assert_eq!(custom_policy.rules.len(), 1);
+
+        let deny = reopened
+            .get_principal(&deny_approver.principal.principal_id)
+            .expect("get deny approver")
+            .expect("deny approver exists");
+        assert_eq!(
+            deny.approval_policy.expect("deny policy").default_decision,
+            OperatorApprovalDecision::Deny
+        );
+
+        let obs = reopened
+            .get_principal(&observer.principal.principal_id)
+            .expect("get observer")
+            .expect("observer exists");
+        assert_eq!(
+            obs.approval_policy
+                .expect("observer policy")
+                .default_decision,
+            OperatorApprovalDecision::Escalate
+        );
+
+        // Post-migration explicit Escalate choice must be preserved across restarts.
+        reopened
+            .update_principal(&OperatorUpdatePrincipalRequest {
+                principal_id: legacy_approver.principal.principal_id.clone(),
+                display_name: None,
+                scopes: None,
+                workspace_allowlist: None,
+                agent_allowlist: None,
+                approval_policy: Some(OperatorApprovalPolicy {
+                    rules: vec![],
+                    default_decision: OperatorApprovalDecision::Escalate,
+                    elicitation_decision: OperatorApprovalDecision::Escalate,
+                }),
+                clear_approval_policy: false,
+                rate_limit_per_minute: None,
+                clear_rate_limit: false,
+                webhook_url: None,
+                clear_webhook: false,
+                webhook_secret: None,
+            })
+            .expect("explicitly set back to escalate");
+
+        let reopened_again = OperatorDb::open(&path).expect("reopen after explicit escalate");
+        let preserved = reopened_again
+            .get_principal(&legacy_approver.principal.principal_id)
+            .expect("get preserved")
+            .expect("preserved exists");
+        assert_eq!(
+            preserved
+                .approval_policy
+                .expect("preserved policy")
+                .default_decision,
+            OperatorApprovalDecision::Escalate
+        );
 
         cleanup(path);
     }

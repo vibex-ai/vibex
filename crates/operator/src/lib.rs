@@ -2242,4 +2242,252 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn operator_admin_self_management_and_escalation_guard() {
+        let (dir, db) = temp_db("operator_admin");
+        let port = Arc::new(FakeOperatorPort::sample());
+        let service = OperatorService::new(db, port);
+
+        // Even the broad Admin preset must NOT be able to self-escalate via operator.admin tools.
+        let preset_admin = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Preset Admin".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue preset admin");
+
+        let denied_issue = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&preset_admin.secret),
+                tool_names::OPERATOR_ISSUE_TOKEN,
+                serde_json::json!({ "displayName": "Escalated" }),
+            )
+            .await;
+        assert_eq!(
+            denied_issue.result.unwrap_err().code,
+            "operator_scope_denied"
+        );
+
+        let denied_cfg = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&preset_admin.secret),
+                tool_names::OPERATOR_UPDATE_CONFIG,
+                serde_json::json!({ "enabled": false }),
+            )
+            .await;
+        assert_eq!(denied_cfg.result.unwrap_err().code, "operator_scope_denied");
+
+        // Explicitly grant operator.admin
+        let super_admin = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Operator Super Admin".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![OperatorScope::OperatorAdmin],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue super admin");
+
+        let status = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_STATUS,
+                serde_json::json!({}),
+            )
+            .await;
+        assert!(status.result.is_ok(), "{:?}", status.result);
+
+        let updated_cfg = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_UPDATE_CONFIG,
+                serde_json::json!({ "enabled": true, "rateLimitPerMinute": 120 }),
+            )
+            .await
+            .result
+            .expect("update operator config");
+        assert_eq!(updated_cfg["config"]["enabled"], true);
+        assert_eq!(updated_cfg["config"]["rateLimitPerMinute"], 120);
+
+        let issued = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_ISSUE_TOKEN,
+                serde_json::json!({
+                    "displayName": "Managed Bot",
+                    "preset": "approver",
+                    "ttlDays": 14,
+                    "approvalPolicy": {
+                        "rules": [],
+                        "defaultDecision": "allow",
+                        "elicitationDecision": "allow"
+                    },
+                    "webhookUrl": "https://example.com/hook",
+                    "webhookSecret": "whsec_test"
+                }),
+            )
+            .await
+            .result
+            .expect("issue managed bot");
+        let bot_id = issued["principal"]["principalId"]
+            .as_str()
+            .expect("principalId")
+            .to_string();
+        assert!(issued["secret"].as_str().unwrap().starts_with("vbx_op_"));
+
+        let listed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_LIST_PRINCIPALS,
+                serde_json::json!({}),
+            )
+            .await
+            .result
+            .expect("list principals");
+        assert_eq!(listed["principals"].as_array().unwrap().len(), 3);
+
+        let fetched = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_GET_PRINCIPAL,
+                serde_json::json!({ "principalId": bot_id }),
+            )
+            .await
+            .result
+            .expect("get principal");
+        assert_eq!(fetched["displayName"], "Managed Bot");
+        assert_eq!(fetched["hasWebhookSecret"], true);
+
+        let revealed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_REVEAL_TOKEN,
+                serde_json::json!({ "principalId": bot_id }),
+            )
+            .await
+            .result
+            .expect("reveal token");
+        assert_eq!(revealed["secret"], issued["secret"]);
+
+        let updated_principal = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_UPDATE_PRINCIPAL,
+                serde_json::json!({
+                    "principalId": bot_id,
+                    "displayName": "Managed Bot v2",
+                    "clearWebhook": true
+                }),
+            )
+            .await
+            .result
+            .expect("update principal");
+        assert_eq!(updated_principal["displayName"], "Managed Bot v2");
+        assert!(updated_principal["webhookUrl"].is_null());
+
+        let rotated = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_ROTATE_TOKEN,
+                serde_json::json!({
+                    "principalId": bot_id,
+                    "overlapSeconds": 60,
+                    "extendTtlDays": 30
+                }),
+            )
+            .await
+            .result
+            .expect("rotate token");
+        assert_ne!(rotated["secret"], issued["secret"]);
+
+        let bad_audit = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_LIST_AUDIT,
+                serde_json::json!({ "limit": 0 }),
+            )
+            .await;
+        assert_eq!(
+            bad_audit.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let audit = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_LIST_AUDIT,
+                serde_json::json!({ "limit": 20 }),
+            )
+            .await
+            .result
+            .expect("list audit");
+        assert!(!audit["records"].as_array().unwrap().is_empty());
+
+        let revoked = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_REVOKE_PRINCIPAL,
+                serde_json::json!({ "principalId": bot_id }),
+            )
+            .await
+            .result
+            .expect("revoke principal");
+        assert_eq!(revoked["status"], "revoked");
+
+        let deleted = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_DELETE_PRINCIPAL,
+                serde_json::json!({ "principalId": bot_id }),
+            )
+            .await
+            .result
+            .expect("delete principal");
+        assert_eq!(deleted["principalId"], bot_id);
+
+        let missing = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&super_admin.secret),
+                tool_names::OPERATOR_GET_PRINCIPAL,
+                serde_json::json!({ "principalId": bot_id }),
+            )
+            .await;
+        assert_eq!(
+            missing.result.unwrap_err().code,
+            "operator_principal_not_found"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

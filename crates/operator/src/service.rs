@@ -35,17 +35,18 @@ use vibex_core::{
     OperatorGitBranchCreateToolRequest, OperatorGitCommitToolRequest, OperatorGitDiffToolRequest,
     OperatorGitLogToolRequest, OperatorGitMergeToolRequest, OperatorGitRebaseToolRequest,
     OperatorGitRemoteActionToolRequest, OperatorGitStageToolRequest, OperatorGitStashToolRequest,
-    OperatorIssueTokenRequest, OperatorIssuedToken, OperatorListAgentsToolRequest,
-    OperatorListAutomationRunsToolRequest, OperatorListAutomationsToolRequest,
-    OperatorListFilesToolRequest, OperatorListPendingApprovalsRequest,
-    OperatorListProvidersToolRequest, OperatorListRuntimeOptionsRequest,
-    OperatorListScheduledTaskRunsToolRequest, OperatorListScheduledTasksToolRequest,
-    OperatorListSessionsRequest, OperatorManageAgentInstallToolRequest,
-    OperatorModelProviderBindingAction, OperatorModelProviderRefRequest,
-    OperatorModelRouteBindAction, OperatorMoveSidebarItemsToolRequest,
-    OperatorMutateProviderSecretToolRequest, OperatorPendingApprovalsResponse,
-    OperatorPinSessionToolRequest, OperatorPollEventsRequest, OperatorPrincipal,
-    OperatorPrincipalId, OperatorReadFileToolRequest, OperatorReadTimelineAttachmentToolRequest,
+    OperatorIssueTokenRequest, OperatorIssueTokenToolRequest, OperatorIssuedToken,
+    OperatorListAgentsToolRequest, OperatorListAutomationRunsToolRequest,
+    OperatorListAutomationsToolRequest, OperatorListFilesToolRequest,
+    OperatorListPendingApprovalsRequest, OperatorListProvidersToolRequest,
+    OperatorListRuntimeOptionsRequest, OperatorListScheduledTaskRunsToolRequest,
+    OperatorListScheduledTasksToolRequest, OperatorListSessionsRequest,
+    OperatorManageAgentInstallToolRequest, OperatorModelProviderBindingAction,
+    OperatorModelProviderRefRequest, OperatorModelRouteBindAction,
+    OperatorMoveSidebarItemsToolRequest, OperatorMutateProviderSecretToolRequest,
+    OperatorPendingApprovalsResponse, OperatorPinSessionToolRequest, OperatorPollEventsRequest,
+    OperatorPrincipal, OperatorPrincipalId, OperatorPrincipalIdToolRequest,
+    OperatorReadFileToolRequest, OperatorReadTimelineAttachmentToolRequest,
     OperatorRenameFolderToolRequest, OperatorRenamePathToolRequest,
     OperatorRenameSessionToolRequest, OperatorResolveElicitationToolRequest,
     OperatorResolvePermissionToolRequest, OperatorRotateTokenRequest,
@@ -55,15 +56,15 @@ use vibex_core::{
     OperatorSetRuntimeToolRequest, OperatorSetScheduledTaskStatusToolRequest,
     OperatorStatusSnapshot, OperatorTeamSnapshotToolRequest, OperatorTimelineAttachmentContent,
     OperatorTokenSecret, OperatorToolDescriptor, OperatorUpdateAgentConfigToolRequest,
-    OperatorUpdateAutomationToolRequest, OperatorUpdateModelProviderToolRequest,
-    OperatorUpdateModelRouteToolRequest, OperatorUpdatePrincipalRequest,
-    OperatorUpdateProviderProfileToolRequest, OperatorUpdateScheduledTaskToolRequest,
-    OperatorUsageResponse, OperatorWorkspaceRefRequest, OperatorWriteFileToolRequest,
-    ProviderProfileDefaultScope, RemoteSidebarItemKind, RemoteSidebarOrganizationMutation,
-    RemoteSidebarOrganizationSnapshot, ScheduledTask, ScheduledTaskStatus, TimelineItem,
-    TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId,
-    agent_id_for_provider_kind, operator_tool_descriptor, operator_tool_registry, tool_names,
-    unix_timestamp_ms,
+    OperatorUpdateAutomationToolRequest, OperatorUpdateConfigToolRequest,
+    OperatorUpdateModelProviderToolRequest, OperatorUpdateModelRouteToolRequest,
+    OperatorUpdatePrincipalRequest, OperatorUpdateProviderProfileToolRequest,
+    OperatorUpdateScheduledTaskToolRequest, OperatorUsageResponse, OperatorWorkspaceRefRequest,
+    OperatorWriteFileToolRequest, ProviderProfileDefaultScope, RemoteSidebarItemKind,
+    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, ScheduledTask,
+    ScheduledTaskStatus, TimelineItem, TimelinePage, TimelinePayload, VibexError, VibexResult,
+    VibexSessionId, WorkspaceId, agent_id_for_provider_kind, operator_tool_descriptor,
+    operator_tool_registry, tool_names, unix_timestamp_ms,
 };
 use vibex_db::{OperatorDb, OperatorIdempotencyOutcome, fingerprint_operator_payload};
 
@@ -176,6 +177,13 @@ impl OperatorService {
 
     pub fn list_principals(&self) -> VibexResult<Vec<OperatorPrincipal>> {
         self.db.list_principals()
+    }
+
+    pub fn get_principal(
+        &self,
+        principal_id: &OperatorPrincipalId,
+    ) -> VibexResult<Option<OperatorPrincipal>> {
+        self.db.get_principal(principal_id)
     }
 
     pub fn issue_token(
@@ -2022,6 +2030,77 @@ impl OperatorService {
                     ));
                 }
                 self.port.agent_auth_action(ctx, req).await
+            }
+            OPERATOR_STATUS => {
+                let _: OperatorEmptyRequest = parse_args(args)?;
+                to_json(self.status()?)
+            }
+            OPERATOR_UPDATE_CONFIG => {
+                let req: OperatorUpdateConfigToolRequest = parse_args(args)?;
+                let current = self.db.load_config()?;
+                let next = req.apply_to(&current);
+                next.validate()?;
+                let saved = self.update_config(&next)?;
+                self.port.apply_operator_config(saved.clone()).await?;
+                let mut status = self.status()?;
+                status.config = saved;
+                to_json(status)
+            }
+            OPERATOR_LIST_PRINCIPALS => {
+                let _: OperatorEmptyRequest = parse_args(args)?;
+                let principals = self.list_principals()?;
+                to_json(serde_json::json!({ "principals": principals }))
+            }
+            OPERATOR_GET_PRINCIPAL => {
+                let req: OperatorPrincipalIdToolRequest = parse_args(args)?;
+                let principal = self.get_principal(&req.principal_id)?.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_principal_not_found",
+                        format!("operator principal `{}` was not found", req.principal_id),
+                    )
+                })?;
+                to_json(principal)
+            }
+            OPERATOR_ISSUE_TOKEN => {
+                let req: OperatorIssueTokenToolRequest = parse_args(args)?;
+                let issued = self.issue_token(&req.into_issue_request())?;
+                to_json(issued)
+            }
+            OPERATOR_UPDATE_PRINCIPAL => {
+                let req: OperatorUpdatePrincipalRequest = parse_args(args)?;
+                let updated = self.update_principal(&req)?;
+                to_json(updated)
+            }
+            OPERATOR_REVEAL_TOKEN => {
+                let req: OperatorPrincipalIdToolRequest = parse_args(args)?;
+                let secret = self.reveal_token_secret(&req.principal_id)?;
+                to_json(secret)
+            }
+            OPERATOR_ROTATE_TOKEN => {
+                let req: OperatorRotateTokenRequest = parse_args(args)?;
+                let rotated = self.rotate_token(&req)?;
+                to_json(rotated)
+            }
+            OPERATOR_REVOKE_PRINCIPAL => {
+                let req: OperatorPrincipalIdToolRequest = parse_args(args)?;
+                let revoked = self.revoke_principal(&req.principal_id)?;
+                to_json(revoked)
+            }
+            OPERATOR_DELETE_PRINCIPAL => {
+                let req: OperatorPrincipalIdToolRequest = parse_args(args)?;
+                let deleted = self.delete_principal(&req.principal_id)?;
+                to_json(deleted)
+            }
+            OPERATOR_LIST_AUDIT => {
+                let req: OperatorAuditListRequest = parse_args(args)?;
+                if req.limit == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`limit` must be >= 1",
+                    ));
+                }
+                let records = self.list_audit(&req)?;
+                to_json(serde_json::json!({ "records": records }))
             }
             other => Err(VibexError::validation(
                 "operator_tool_unknown",

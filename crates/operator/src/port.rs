@@ -616,4 +616,11 @@ pub trait OperatorPort: Send + Sync {
         ctx: &OperatorCallContext,
         request: OperatorAgentAuthActionToolRequest,
     ) -> VibexResult<serde_json::Value>;
+
+    // -----------------------------------------------------------------------
+    // Operator Access self-management hooks
+    // -----------------------------------------------------------------------
+    async fn apply_operator_config(&self, _config: vibex_core::OperatorConfig) -> VibexResult<()> {
+        Ok(())
+    }
 }
