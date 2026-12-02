@@ -2839,6 +2839,7 @@ impl OperatorAccessView {
                                 scope,
                                 OperatorScope::FilesWrite
                                     | OperatorScope::GitWrite
+                                    | OperatorScope::ProvidersManage
                                     | OperatorScope::SessionsDelete
                             );
                             let chip_bg = if high_risk {
@@ -3544,6 +3545,27 @@ fn scope_groups() -> Vec<ScopeGroup> {
             ],
         },
         ScopeGroup {
+            title: locale::text(
+                "Providers & model routing",
+                "供应商与模型路由",
+                "供應商與模型路由",
+            ),
+            items: vec![ScopeInfo {
+                scope: ProvidersManage,
+                title: locale::text(
+                    "Manage providers & model routes",
+                    "管理供应商与模型路由",
+                    "管理供應商與模型路由",
+                ),
+                description: locale::text(
+                    "List, create, edit, delete, test, and bind provider profiles, credentials, route groups, and Agent default model sources.",
+                    "查看、创建、更新、删除、测试并绑定供应商档案、凭据、路由组及 Agent 默认模型来源。",
+                    "檢視、建立、更新、刪除、測試並綁定供應商檔案、憑證、路由組及 Agent 預設模型來源。",
+                ),
+                high_risk: true,
+            }],
+        },
+        ScopeGroup {
             title: locale::text("Events & usage", "事件流与用量统计", "事件串流與用量統計"),
             items: vec![
                 ScopeInfo {
@@ -3596,6 +3618,7 @@ fn scope_short_label(scope: OperatorScope) -> &'static str {
         WorkbenchRead => locale::text("Read files/Git", "读文件/Git", "讀檔案/Git"),
         FilesWrite => locale::text("Write files", "写文件", "寫檔案"),
         GitWrite => locale::text("Git write", "写 Git", "寫 Git"),
+        ProvidersManage => locale::text("Providers/routes", "供应商/路由", "供應商/路由"),
         ScheduledManage => locale::text("Schedules", "定时任务", "排程任務"),
         AutomationManage => locale::text("Automations", "自动化", "自動化"),
         UsageRead => locale::text("Usage", "用量统计", "用量統計"),

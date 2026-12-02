@@ -2,7 +2,9 @@
 
 use async_trait::async_trait;
 use vibex_core::{
-    AgentGoalControlRequest, AgentGoalControlResult, AgentSession,
+    AgentGoalControlRequest, AgentGoalControlResult, AgentId, AgentModelProviderBinding,
+    AgentModelProviderBindingCreateRequest, AgentModelProviderBindingUpdateRequest,
+    AgentModelRouteBinding, AgentModelSourceDefault, AgentModelSourceRef, AgentSession,
     AgentSessionRuntimeSelectionState, AgentTokenUsage, AgentUsageStatistics,
     AgentUsageStatisticsRequest, AutomationGraph, AutomationGraphCreateRequest, AutomationGraphId,
     AutomationGraphListRequest, AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun,
@@ -16,17 +18,21 @@ use vibex_core::{
     GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult,
     GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
     GitStageRequest, GitStashRequest, GitStashResult, GitStatusSummary, HumanDelegationRequest,
-    HumanDelegationResult, OperatorAuditId, OperatorCreateSessionResponse,
-    OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorRuntimeOptionsResponse,
-    OperatorSendMessageResponse, OperatorSendMessageToolRequest, PermissionRequest,
-    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
-    RenameAgentSessionRequest, RequestId, ResolveElicitationRequest, ResolvePermissionRequest,
-    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest,
-    ScheduledTaskRun, ScheduledTaskRunListRequest, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
-    SessionTreePage, SessionTreeRequest, SetDesiredAgentSessionRuntimeRequest,
-    TeamAcknowledgeRequest, TeamSnapshot, TeamSnapshotRequest, TeamTaskControlRequest,
-    TimelineItem, TimelinePage, VibexResult, VibexSessionId, VibexUseMention, WorkspaceId,
-    WorkspaceRecord,
+    HumanDelegationResult, ModelProviderFetchModelsResponse, ModelProviderProfile,
+    ModelProviderProfileCreateRequest, ModelProviderProfileId, ModelProviderProfileUpdateRequest,
+    ModelProviderTestResult, ModelRoute, ModelRouteId, ModelRouteUpdateRequest, OperatorAuditId,
+    OperatorCreateSessionResponse, OperatorPendingApprovalsResponse, OperatorPrincipal,
+    OperatorProvidersSnapshot, OperatorRuntimeOptionsResponse, OperatorSendMessageResponse,
+    OperatorSendMessageToolRequest, PermissionRequest, ProviderCredentialSecretMutationRequest,
+    ProviderProfile, ProviderProfileCreateRequest, ProviderProfileDefaultScope, ProviderProfileId,
+    ProviderProfileUpdateRequest, RemoteSidebarOrganizationMutation,
+    RemoteSidebarOrganizationSnapshot, RenameAgentSessionRequest, RequestId,
+    ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTask, ScheduledTaskCreateRequest,
+    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
+    ScheduledTaskStatus, ScheduledTaskUpdateRequest, SessionTreePage, SessionTreeRequest,
+    SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
+    TeamSnapshotRequest, TeamTaskControlRequest, TimelineItem, TimelinePage, VibexResult,
+    VibexSessionId, VibexUseMention, WorkspaceId, WorkspaceRecord,
 };
 
 /// Authenticated caller context forwarded into `OperatorPort` methods for
@@ -434,4 +440,125 @@ pub trait OperatorPort: Send + Sync {
         &self,
         request: ScheduledTaskRunListRequest,
     ) -> VibexResult<Vec<ScheduledTaskRun>>;
+
+    // -----------------------------------------------------------------------
+    // Providers, profiles, and model routing
+    // -----------------------------------------------------------------------
+    async fn list_providers(
+        &self,
+        include_hidden: bool,
+        agent_id: Option<AgentId>,
+    ) -> VibexResult<OperatorProvidersSnapshot>;
+
+    async fn create_model_provider(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ModelProviderProfileCreateRequest,
+    ) -> VibexResult<ModelProviderProfile>;
+
+    async fn update_model_provider(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ModelProviderProfileUpdateRequest,
+    ) -> VibexResult<ModelProviderProfile>;
+
+    async fn delete_model_provider(
+        &self,
+        ctx: &OperatorCallContext,
+        model_provider_profile_id: ModelProviderProfileId,
+    ) -> VibexResult<()>;
+
+    async fn mutate_provider_secret(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ProviderCredentialSecretMutationRequest,
+    ) -> VibexResult<ModelProviderProfile>;
+
+    async fn test_model_provider(
+        &self,
+        model_provider_profile_id: ModelProviderProfileId,
+    ) -> VibexResult<ModelProviderTestResult>;
+
+    async fn fetch_model_provider_models(
+        &self,
+        model_provider_profile_id: ModelProviderProfileId,
+    ) -> VibexResult<ModelProviderFetchModelsResponse>;
+
+    async fn create_model_provider_binding(
+        &self,
+        ctx: &OperatorCallContext,
+        request: AgentModelProviderBindingCreateRequest,
+    ) -> VibexResult<AgentModelProviderBinding>;
+
+    async fn update_model_provider_binding(
+        &self,
+        ctx: &OperatorCallContext,
+        request: AgentModelProviderBindingUpdateRequest,
+    ) -> VibexResult<AgentModelProviderBinding>;
+
+    async fn create_provider_profile(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ProviderProfileCreateRequest,
+    ) -> VibexResult<ProviderProfile>;
+
+    async fn update_provider_profile(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ProviderProfileUpdateRequest,
+    ) -> VibexResult<ProviderProfile>;
+
+    async fn delete_provider_profile(
+        &self,
+        ctx: &OperatorCallContext,
+        provider_profile_id: ProviderProfileId,
+    ) -> VibexResult<()>;
+
+    async fn create_model_route(
+        &self,
+        ctx: &OperatorCallContext,
+        route: ModelRoute,
+    ) -> VibexResult<ModelRoute>;
+
+    async fn update_model_route(
+        &self,
+        ctx: &OperatorCallContext,
+        request: ModelRouteUpdateRequest,
+    ) -> VibexResult<ModelRoute>;
+
+    async fn delete_model_route(
+        &self,
+        ctx: &OperatorCallContext,
+        model_route_id: ModelRouteId,
+    ) -> VibexResult<bool>;
+
+    async fn bind_model_route(
+        &self,
+        ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        model_route_id: ModelRouteId,
+        make_default: bool,
+    ) -> VibexResult<AgentModelRouteBinding>;
+
+    async fn unbind_model_route(
+        &self,
+        ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        model_route_id: ModelRouteId,
+    ) -> VibexResult<bool>;
+
+    async fn set_agent_default_model_route(
+        &self,
+        ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        model_route_id: ModelRouteId,
+    ) -> VibexResult<()>;
+
+    async fn set_agent_model_source_default(
+        &self,
+        ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        scope: ProviderProfileDefaultScope,
+        source: Option<AgentModelSourceRef>,
+    ) -> VibexResult<Option<AgentModelSourceDefault>>;
 }

@@ -16,39 +16,48 @@ use vibex_core::{
     AgentSession, AutomationGraph, AutomationGraphStatus, ErrorCategory, FetchTimelineItemRequest,
     GitBlameRequest, GitCommitDetailRequest, OperatorAckTeamEventsToolRequest, OperatorAuditId,
     OperatorAuditListRequest, OperatorAuditOutcome, OperatorAuditRecord,
-    OperatorAutomationRefRequest, OperatorCancelAutomationRunToolRequest, OperatorConfig,
+    OperatorAutomationRefRequest, OperatorBindModelProviderToolRequest,
+    OperatorBindModelRouteToolRequest, OperatorCancelAutomationRunToolRequest, OperatorConfig,
     OperatorContinueTurnToolRequest, OperatorControlGoalToolRequest,
     OperatorControlTeamTaskToolRequest, OperatorCreateAutomationToolRequest,
     OperatorCreateDirectoryToolRequest, OperatorCreateFolderToolRequest,
-    OperatorCreateScheduledTaskToolRequest, OperatorCreateSessionToolRequest,
-    OperatorDelegateToolRequest, OperatorDeleteFolderToolRequest, OperatorDeletePathToolRequest,
-    OperatorEmptyRequest, OperatorEvent, OperatorEventKind, OperatorFetchTimelineToolRequest,
+    OperatorCreateModelProviderToolRequest, OperatorCreateModelRouteToolRequest,
+    OperatorCreateProviderProfileToolRequest, OperatorCreateScheduledTaskToolRequest,
+    OperatorCreateSessionToolRequest, OperatorDelegateToolRequest, OperatorDeleteFolderToolRequest,
+    OperatorDeleteModelProviderToolRequest, OperatorDeleteModelRouteToolRequest,
+    OperatorDeletePathToolRequest, OperatorDeleteProviderProfileToolRequest, OperatorEmptyRequest,
+    OperatorEvent, OperatorEventKind, OperatorFetchTimelineToolRequest,
     OperatorForkSessionToolRequest, OperatorGetUsageRequest, OperatorGitBranchCheckoutToolRequest,
     OperatorGitBranchCreateToolRequest, OperatorGitCommitToolRequest, OperatorGitDiffToolRequest,
     OperatorGitLogToolRequest, OperatorGitMergeToolRequest, OperatorGitRebaseToolRequest,
     OperatorGitRemoteActionToolRequest, OperatorGitStageToolRequest, OperatorGitStashToolRequest,
     OperatorIssueTokenRequest, OperatorIssuedToken, OperatorListAutomationRunsToolRequest,
     OperatorListAutomationsToolRequest, OperatorListFilesToolRequest,
-    OperatorListPendingApprovalsRequest, OperatorListRuntimeOptionsRequest,
-    OperatorListScheduledTaskRunsToolRequest, OperatorListScheduledTasksToolRequest,
-    OperatorListSessionsRequest, OperatorMoveSidebarItemsToolRequest,
-    OperatorPendingApprovalsResponse, OperatorPinSessionToolRequest, OperatorPollEventsRequest,
-    OperatorPrincipal, OperatorPrincipalId, OperatorReadFileToolRequest,
-    OperatorReadTimelineAttachmentToolRequest, OperatorRenameFolderToolRequest,
-    OperatorRenamePathToolRequest, OperatorRenameSessionToolRequest,
-    OperatorResolveElicitationToolRequest, OperatorResolvePermissionToolRequest,
-    OperatorRotateTokenRequest, OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
+    OperatorListPendingApprovalsRequest, OperatorListProvidersToolRequest,
+    OperatorListRuntimeOptionsRequest, OperatorListScheduledTaskRunsToolRequest,
+    OperatorListScheduledTasksToolRequest, OperatorListSessionsRequest,
+    OperatorModelProviderBindingAction, OperatorModelProviderRefRequest,
+    OperatorModelRouteBindAction, OperatorMoveSidebarItemsToolRequest,
+    OperatorMutateProviderSecretToolRequest, OperatorPendingApprovalsResponse,
+    OperatorPinSessionToolRequest, OperatorPollEventsRequest, OperatorPrincipal,
+    OperatorPrincipalId, OperatorReadFileToolRequest, OperatorReadTimelineAttachmentToolRequest,
+    OperatorRenameFolderToolRequest, OperatorRenamePathToolRequest,
+    OperatorRenameSessionToolRequest, OperatorResolveElicitationToolRequest,
+    OperatorResolvePermissionToolRequest, OperatorRotateTokenRequest,
+    OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
     OperatorSearchFilesToolRequest, OperatorSendMessageToolRequest, OperatorSessionRefRequest,
-    OperatorSessionTreeToolRequest, OperatorSetRuntimeToolRequest,
-    OperatorSetScheduledTaskStatusToolRequest, OperatorStatusSnapshot,
-    OperatorTeamSnapshotToolRequest, OperatorTimelineAttachmentContent, OperatorTokenSecret,
-    OperatorToolDescriptor, OperatorUpdateAutomationToolRequest, OperatorUpdatePrincipalRequest,
+    OperatorSessionTreeToolRequest, OperatorSetAgentModelSourceDefaultToolRequest,
+    OperatorSetRuntimeToolRequest, OperatorSetScheduledTaskStatusToolRequest,
+    OperatorStatusSnapshot, OperatorTeamSnapshotToolRequest, OperatorTimelineAttachmentContent,
+    OperatorTokenSecret, OperatorToolDescriptor, OperatorUpdateAutomationToolRequest,
+    OperatorUpdateModelProviderToolRequest, OperatorUpdateModelRouteToolRequest,
+    OperatorUpdatePrincipalRequest, OperatorUpdateProviderProfileToolRequest,
     OperatorUpdateScheduledTaskToolRequest, OperatorUsageResponse, OperatorWorkspaceRefRequest,
-    OperatorWriteFileToolRequest, RemoteSidebarItemKind, RemoteSidebarOrganizationMutation,
-    RemoteSidebarOrganizationSnapshot, ScheduledTask, ScheduledTaskStatus, TimelineItem,
-    TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId,
-    agent_id_for_provider_kind, operator_tool_descriptor, operator_tool_registry, tool_names,
-    unix_timestamp_ms,
+    OperatorWriteFileToolRequest, ProviderProfileDefaultScope, RemoteSidebarItemKind,
+    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, ScheduledTask,
+    ScheduledTaskStatus, TimelineItem, TimelinePage, TimelinePayload, VibexError, VibexResult,
+    VibexSessionId, WorkspaceId, agent_id_for_provider_kind, operator_tool_descriptor,
+    operator_tool_registry, tool_names, unix_timestamp_ms,
 };
 use vibex_db::{OperatorDb, OperatorIdempotencyOutcome, fingerprint_operator_payload};
 
@@ -1712,6 +1721,205 @@ impl OperatorService {
                     }
                 }
                 to_json(filtered)
+            }
+            LIST_PROVIDERS => {
+                let req: OperatorListProvidersToolRequest = parse_args(args)?;
+                if let Some(ref agent_id) = req.agent_id {
+                    check_agent_allowed(p, agent_id.as_str())?;
+                }
+                let mut snapshot = self
+                    .port
+                    .list_providers(req.include_hidden, req.agent_id)
+                    .await?;
+                if !p.agent_allowlist.is_empty() {
+                    snapshot
+                        .provider_profiles
+                        .retain(|prof| p.allows_agent(prof.agent_id.as_str()));
+                    snapshot
+                        .agent_model_provider_bindings
+                        .retain(|b| p.allows_agent(b.agent_id.as_str()));
+                    snapshot
+                        .agent_model_route_bindings
+                        .retain(|b| p.allows_agent(b.agent_id.as_str()));
+                    snapshot
+                        .agent_model_source_defaults
+                        .retain(|d| p.allows_agent(d.agent_id.as_str()));
+                }
+                to_json(snapshot)
+            }
+            CREATE_MODEL_PROVIDER => {
+                let req: OperatorCreateModelProviderToolRequest = parse_args(args)?;
+                to_json(self.port.create_model_provider(ctx, req.create).await?)
+            }
+            UPDATE_MODEL_PROVIDER => {
+                let req: OperatorUpdateModelProviderToolRequest = parse_args(args)?;
+                to_json(self.port.update_model_provider(ctx, req.update).await?)
+            }
+            DELETE_MODEL_PROVIDER => {
+                let req: OperatorDeleteModelProviderToolRequest = parse_args(args)?;
+                self.port
+                    .delete_model_provider(ctx, req.model_provider_profile_id.clone())
+                    .await?;
+                to_json(serde_json::json!({
+                    "deleted": true,
+                    "modelProviderProfileId": req.model_provider_profile_id
+                }))
+            }
+            MUTATE_PROVIDER_SECRET => {
+                let req: OperatorMutateProviderSecretToolRequest = parse_args(args)?;
+                to_json(
+                    self.port
+                        .mutate_provider_secret(ctx, req.into_mutation_request())
+                        .await?,
+                )
+            }
+            TEST_MODEL_PROVIDER => {
+                let req: OperatorModelProviderRefRequest = parse_args(args)?;
+                to_json(
+                    self.port
+                        .test_model_provider(req.model_provider_profile_id)
+                        .await?,
+                )
+            }
+            FETCH_MODEL_PROVIDER_MODELS => {
+                let req: OperatorModelProviderRefRequest = parse_args(args)?;
+                to_json(
+                    self.port
+                        .fetch_model_provider_models(req.model_provider_profile_id)
+                        .await?,
+                )
+            }
+            BIND_MODEL_PROVIDER => {
+                let req: OperatorBindModelProviderToolRequest = parse_args(args)?;
+                match req.action {
+                    OperatorModelProviderBindingAction::Create => {
+                        let create = req.create.ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`create` is required when action is `create`",
+                            )
+                        })?;
+                        check_agent_allowed(p, create.agent_id.as_str())?;
+                        to_json(self.port.create_model_provider_binding(ctx, create).await?)
+                    }
+                    OperatorModelProviderBindingAction::Update => {
+                        let update = req.update.ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`update` is required when action is `update`",
+                            )
+                        })?;
+                        check_agent_allowed(p, update.binding.agent_id.as_str())?;
+                        to_json(self.port.update_model_provider_binding(ctx, update).await?)
+                    }
+                }
+            }
+            CREATE_PROVIDER_PROFILE => {
+                let req: OperatorCreateProviderProfileToolRequest = parse_args(args)?;
+                let agent_id = req
+                    .create
+                    .agent_id
+                    .clone()
+                    .unwrap_or_else(|| agent_id_for_provider_kind(req.create.kind));
+                check_agent_allowed(p, agent_id.as_str())?;
+                to_json(self.port.create_provider_profile(ctx, req.create).await?)
+            }
+            UPDATE_PROVIDER_PROFILE => {
+                let req: OperatorUpdateProviderProfileToolRequest = parse_args(args)?;
+                to_json(self.port.update_provider_profile(ctx, req.update).await?)
+            }
+            DELETE_PROVIDER_PROFILE => {
+                let req: OperatorDeleteProviderProfileToolRequest = parse_args(args)?;
+                self.port
+                    .delete_provider_profile(ctx, req.provider_profile_id.clone())
+                    .await?;
+                to_json(serde_json::json!({
+                    "deleted": true,
+                    "providerProfileId": req.provider_profile_id
+                }))
+            }
+            CREATE_MODEL_ROUTE => {
+                let req: OperatorCreateModelRouteToolRequest = parse_args(args)?;
+                to_json(self.port.create_model_route(ctx, req.route).await?)
+            }
+            UPDATE_MODEL_ROUTE => {
+                let req: OperatorUpdateModelRouteToolRequest = parse_args(args)?;
+                to_json(self.port.update_model_route(ctx, req.update).await?)
+            }
+            DELETE_MODEL_ROUTE => {
+                let req: OperatorDeleteModelRouteToolRequest = parse_args(args)?;
+                let deleted = self
+                    .port
+                    .delete_model_route(ctx, req.model_route_id.clone())
+                    .await?;
+                to_json(serde_json::json!({
+                    "deleted": deleted,
+                    "modelRouteId": req.model_route_id
+                }))
+            }
+            BIND_MODEL_ROUTE => {
+                let req: OperatorBindModelRouteToolRequest = parse_args(args)?;
+                check_agent_allowed(p, req.agent_id.as_str())?;
+                match req.action {
+                    OperatorModelRouteBindAction::Bind => {
+                        let binding = self
+                            .port
+                            .bind_model_route(
+                                ctx,
+                                req.agent_id,
+                                req.model_route_id,
+                                req.make_default,
+                            )
+                            .await?;
+                        to_json(binding)
+                    }
+                    OperatorModelRouteBindAction::Unbind => {
+                        let removed = self
+                            .port
+                            .unbind_model_route(
+                                ctx,
+                                req.agent_id.clone(),
+                                req.model_route_id.clone(),
+                            )
+                            .await?;
+                        to_json(serde_json::json!({
+                            "removed": removed,
+                            "agentId": req.agent_id,
+                            "modelRouteId": req.model_route_id
+                        }))
+                    }
+                    OperatorModelRouteBindAction::SetDefault => {
+                        self.port
+                            .set_agent_default_model_route(
+                                ctx,
+                                req.agent_id.clone(),
+                                req.model_route_id.clone(),
+                            )
+                            .await?;
+                        to_json(serde_json::json!({
+                            "updated": true,
+                            "agentId": req.agent_id,
+                            "modelRouteId": req.model_route_id
+                        }))
+                    }
+                }
+            }
+            SET_AGENT_MODEL_SOURCE_DEFAULT => {
+                let req: OperatorSetAgentModelSourceDefaultToolRequest = parse_args(args)?;
+                check_agent_allowed(p, req.agent_id.as_str())?;
+                let scope = req.scope.unwrap_or(ProviderProfileDefaultScope {
+                    kind: vibex_core::ProviderDefaultScopeKind::Global,
+                    project_id: None,
+                    workspace_id: None,
+                });
+                let result = self
+                    .port
+                    .set_agent_model_source_default(ctx, req.agent_id.clone(), scope, req.source)
+                    .await?;
+                to_json(serde_json::json!({
+                    "agentId": req.agent_id,
+                    "default": result
+                }))
             }
             other => Err(VibexError::validation(
                 "operator_tool_unknown",

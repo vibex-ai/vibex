@@ -5,12 +5,14 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::AgentId;
 use crate::agent::{
     AgentGoalControlRequest, AgentSession, ContinueAgentTurnRequest, CreateAgentSessionRequest,
     FetchTimelineRequest, ForkAgentSessionRequest, MessageSubmissionState,
     RenameAgentSessionRequest, ResolveElicitationRequest, ResolvePermissionRequest,
     SendAgentMessageRequest,
 };
+use crate::agent_model_source::{AgentModelSourceDefault, AgentModelSourceRef};
 use crate::automation_graph::{
     AutomationGraphCreateRequest, AutomationGraphListRequest, AutomationGraphUpdateRequest,
     AutomationRunCancelRequest, AutomationRunListRequest, AutomationRunStartRequest,
@@ -27,12 +29,23 @@ use crate::git::{
     GitStashRequest,
 };
 use crate::ids::{
-    AutomationGraphId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, RequestId,
-    ScheduledTaskId, VibexSessionId, WorkspaceId,
+    AutomationGraphId, ModelProviderProfileId, ModelRouteId, OperatorAuditId, OperatorPrincipalId,
+    OperatorTokenId, ProviderProfileId, RequestId, ScheduledTaskId, VibexSessionId, WorkspaceId,
 };
+use crate::model_route::{AgentModelRouteBinding, ModelRoute, ModelRouteUpdateRequest};
 use crate::permission::{
     ApprovalResponder, PermissionRequest, PermissionResolution, PermissionResponseKind,
     PermissionRiskCategory,
+};
+use crate::provider::{
+    ProviderProfile, ProviderProfileCreateRequest, ProviderProfileDefaultScope,
+    ProviderProfileUpdateRequest,
+};
+use crate::provider_projection::{
+    AgentModelProviderBinding, AgentModelProviderBindingCreateRequest,
+    AgentModelProviderBindingUpdateRequest, ModelProviderProfile,
+    ModelProviderProfileCreateRequest, ModelProviderProfileUpdateRequest,
+    ProviderCredentialSecretMutationRequest,
 };
 use crate::remote::{RemoteSidebarDropPosition, RemoteSidebarItemRef};
 use crate::runtime::{
@@ -207,6 +220,8 @@ pub enum OperatorScope {
     FilesWrite,
     #[serde(rename = "git.write")]
     GitWrite,
+    #[serde(rename = "providers.manage")]
+    ProvidersManage,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -233,6 +248,7 @@ impl OperatorScope {
         Self::WorkbenchRead,
         Self::FilesWrite,
         Self::GitWrite,
+        Self::ProvidersManage,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -255,6 +271,7 @@ impl OperatorScope {
             Self::WorkbenchRead => "workbench.read",
             Self::FilesWrite => "files.write",
             Self::GitWrite => "git.write",
+            Self::ProvidersManage => "providers.manage",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -278,6 +295,7 @@ impl OperatorScope {
             "workbench.read" => Self::WorkbenchRead,
             "files.write" | "workbench.write" => Self::FilesWrite,
             "git.write" => Self::GitWrite,
+            "providers.manage" => Self::ProvidersManage,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -733,6 +751,24 @@ pub mod tool_names {
     pub const SET_SCHEDULED_TASK_STATUS: &str = "vibex_set_scheduled_task_status";
     pub const DELETE_SCHEDULED_TASK: &str = "vibex_delete_scheduled_task";
     pub const LIST_SCHEDULED_TASK_RUNS: &str = "vibex_list_scheduled_task_runs";
+
+    // Providers & model routing
+    pub const LIST_PROVIDERS: &str = "vibex_list_providers";
+    pub const CREATE_MODEL_PROVIDER: &str = "vibex_create_model_provider";
+    pub const UPDATE_MODEL_PROVIDER: &str = "vibex_update_model_provider";
+    pub const DELETE_MODEL_PROVIDER: &str = "vibex_delete_model_provider";
+    pub const MUTATE_PROVIDER_SECRET: &str = "vibex_mutate_provider_secret";
+    pub const TEST_MODEL_PROVIDER: &str = "vibex_test_model_provider";
+    pub const FETCH_MODEL_PROVIDER_MODELS: &str = "vibex_fetch_model_provider_models";
+    pub const BIND_MODEL_PROVIDER: &str = "vibex_bind_model_provider";
+    pub const CREATE_PROVIDER_PROFILE: &str = "vibex_create_provider_profile";
+    pub const UPDATE_PROVIDER_PROFILE: &str = "vibex_update_provider_profile";
+    pub const DELETE_PROVIDER_PROFILE: &str = "vibex_delete_provider_profile";
+    pub const CREATE_MODEL_ROUTE: &str = "vibex_create_model_route";
+    pub const UPDATE_MODEL_ROUTE: &str = "vibex_update_model_route";
+    pub const DELETE_MODEL_ROUTE: &str = "vibex_delete_model_route";
+    pub const BIND_MODEL_ROUTE: &str = "vibex_bind_model_route";
+    pub const SET_AGENT_MODEL_SOURCE_DEFAULT: &str = "vibex_set_agent_model_source_default";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1520,6 +1556,197 @@ pub struct OperatorScheduledTaskRefRequest {
 #[serde(rename_all = "camelCase")]
 pub struct OperatorListScheduledTaskRunsToolRequest {
     pub list: ScheduledTaskRunListRequest,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListProvidersToolRequest {
+    #[serde(default)]
+    pub include_hidden: bool,
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorProvidersSnapshot {
+    pub model_provider_profiles: Vec<ModelProviderProfile>,
+    pub provider_profiles: Vec<ProviderProfile>,
+    pub agent_model_provider_bindings: Vec<AgentModelProviderBinding>,
+    pub model_routes: Vec<ModelRoute>,
+    pub agent_model_route_bindings: Vec<AgentModelRouteBinding>,
+    pub agent_model_source_defaults: Vec<AgentModelSourceDefault>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateModelProviderToolRequest {
+    pub create: ModelProviderProfileCreateRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorUpdateModelProviderToolRequest {
+    pub update: ModelProviderProfileUpdateRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorDeleteModelProviderToolRequest {
+    pub model_provider_profile_id: ModelProviderProfileId,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorMutateProviderSecretToolRequest {
+    pub model_provider_profile_id: ModelProviderProfileId,
+    pub credential_id: RequestId,
+    #[serde(default = "default_true")]
+    pub touched: bool,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl std::fmt::Debug for OperatorMutateProviderSecretToolRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OperatorMutateProviderSecretToolRequest")
+            .field("model_provider_profile_id", &self.model_provider_profile_id)
+            .field("credential_id", &self.credential_id)
+            .field("touched", &self.touched)
+            .field("clear", &self.clear)
+            .field("value", &self.value.as_ref().map(|_| "[redacted]"))
+            .field("idempotency_key", &self.idempotency_key)
+            .finish()
+    }
+}
+
+impl OperatorMutateProviderSecretToolRequest {
+    pub fn into_mutation_request(self) -> ProviderCredentialSecretMutationRequest {
+        ProviderCredentialSecretMutationRequest {
+            model_provider_profile_id: self.model_provider_profile_id,
+            credential_id: self.credential_id,
+            touched: self.touched,
+            clear: self.clear,
+            value: self.value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorModelProviderRefRequest {
+    pub model_provider_profile_id: ModelProviderProfileId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorModelProviderBindingAction {
+    Create,
+    Update,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorBindModelProviderToolRequest {
+    pub action: OperatorModelProviderBindingAction,
+    #[serde(default)]
+    pub create: Option<AgentModelProviderBindingCreateRequest>,
+    #[serde(default)]
+    pub update: Option<AgentModelProviderBindingUpdateRequest>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateProviderProfileToolRequest {
+    pub create: ProviderProfileCreateRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorUpdateProviderProfileToolRequest {
+    pub update: ProviderProfileUpdateRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorDeleteProviderProfileToolRequest {
+    pub provider_profile_id: ProviderProfileId,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateModelRouteToolRequest {
+    pub route: ModelRoute,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorUpdateModelRouteToolRequest {
+    pub update: ModelRouteUpdateRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorDeleteModelRouteToolRequest {
+    pub model_route_id: ModelRouteId,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorModelRouteBindAction {
+    Bind,
+    Unbind,
+    SetDefault,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorBindModelRouteToolRequest {
+    pub action: OperatorModelRouteBindAction,
+    pub agent_id: AgentId,
+    pub model_route_id: ModelRouteId,
+    #[serde(default)]
+    pub make_default: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorSetAgentModelSourceDefaultToolRequest {
+    pub agent_id: AgentId,
+    #[serde(default)]
+    pub scope: Option<ProviderProfileDefaultScope>,
+    /// Set a unified default source, or omit / pass `null` to clear it.
+    #[serde(default)]
+    pub source: Option<AgentModelSourceRef>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3327,14 +3554,323 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 }
             }),
         },
+        OperatorToolDescriptor {
+            name: LIST_PROVIDERS,
+            description: "List shared model provider profiles, legacy agent provider profiles, agent provider bindings, model routes/route groups, route bindings, and agent default model sources.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "includeHidden": { "type": "boolean", "description": "Include internal/hidden model provider profiles (default false)." },
+                    "agentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for bindings and defaults." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_MODEL_PROVIDER,
+            description: "Create a shared ModelProviderProfile (endpoints, proxy policy, credentials metadata, configured models, headers) and refresh the model gateway catalog.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["create"],
+                "properties": {
+                    "create": {
+                        "type": "object",
+                        "required": ["displayName", "endpoints", "proxyPolicy", "credentials", "configuredModels", "headers", "status"],
+                        "properties": {
+                            "displayName": { "type": "string" },
+                            "vendorHint": { "type": ["string", "null"] },
+                            "endpoints": { "type": "array", "items": { "type": "object" } },
+                            "proxyPolicy": { "type": "object" },
+                            "credentials": { "type": "array", "items": { "type": "object" } },
+                            "configuredModels": { "type": "array", "items": { "type": "object" } },
+                            "defaultModelId": { "type": ["string", "null"] },
+                            "headers": { "type": "array", "items": { "type": "object" } },
+                            "metadata": { "type": "object" },
+                            "status": { "type": "string", "enum": ["active", "disabled"] }
+                        }
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: UPDATE_MODEL_PROVIDER,
+            description: "Update an existing shared ModelProviderProfile with optimistic concurrency (`expectedRevision`) and refresh the model gateway catalog.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["update"],
+                "properties": {
+                    "update": {
+                        "type": "object",
+                        "required": ["profile", "expectedRevision"],
+                        "properties": {
+                            "profile": { "type": "object", "description": "Updated ModelProviderProfile object." },
+                            "expectedRevision": { "type": "integer" }
+                        }
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: DELETE_MODEL_PROVIDER,
+            description: "Delete a shared ModelProviderProfile and its bindings, refreshing the model gateway catalog.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["modelProviderProfileId"],
+                "properties": {
+                    "modelProviderProfileId": { "type": "string" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MUTATE_PROVIDER_SECRET,
+            description: "Set, rotate, or clear a credential secret value on a shared ModelProviderProfile (secret values are write-only and never returned).",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["modelProviderProfileId", "credentialId", "touched", "clear"],
+                "properties": {
+                    "modelProviderProfileId": { "type": "string" },
+                    "credentialId": { "type": "string" },
+                    "touched": { "type": "boolean" },
+                    "clear": { "type": "boolean" },
+                    "value": { "type": ["string", "null"] },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: TEST_MODEL_PROVIDER,
+            description: "Test connectivity and authentication for a shared ModelProviderProfile.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["modelProviderProfileId"],
+                "properties": {
+                    "modelProviderProfileId": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: FETCH_MODEL_PROVIDER_MODELS,
+            description: "Fetch live model catalog entries from a shared ModelProviderProfile endpoint.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["modelProviderProfileId"],
+                "properties": {
+                    "modelProviderProfileId": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: BIND_MODEL_PROVIDER,
+            description: "Create or update an AgentModelProviderBinding attaching a shared ModelProviderProfile to an Agent.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "update"] },
+                    "create": { "type": ["object", "null"], "description": "AgentModelProviderBindingCreateRequest when action is `create`." },
+                    "update": { "type": ["object", "null"], "description": "AgentModelProviderBindingUpdateRequest when action is `update`." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_PROVIDER_PROFILE,
+            description: "Create an agent ProviderProfile record (kind, displayName, baseUrl, defaultModel, configuredModels, etc.).",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["create"],
+                "properties": {
+                    "create": {
+                        "type": "object",
+                        "required": ["kind", "displayName", "secretReferences"],
+                        "properties": {
+                            "agentId": { "type": ["string", "null"] },
+                            "kind": { "type": "string" },
+                            "displayName": { "type": "string" },
+                            "accountAlias": { "type": ["string", "null"] },
+                            "baseUrl": { "type": ["string", "null"] },
+                            "defaultModel": { "type": ["string", "null"] },
+                            "smallModel": { "type": ["string", "null"] },
+                            "largeModel": { "type": ["string", "null"] },
+                            "configuredModels": { "type": "array", "items": { "type": "object" } },
+                            "reasoningEffort": { "type": ["string", "null"] },
+                            "secretReferences": { "type": "array", "items": { "type": "object" } }
+                        }
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: UPDATE_PROVIDER_PROFILE,
+            description: "Update an existing agent ProviderProfile record.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["update"],
+                "properties": {
+                    "update": {
+                        "type": "object",
+                        "required": ["providerProfileId"],
+                        "properties": {
+                            "providerProfileId": { "type": "string" },
+                            "displayName": { "type": ["string", "null"] },
+                            "status": { "type": ["string", "null"] },
+                            "accountAlias": { "type": ["string", "null"] },
+                            "baseUrl": { "type": ["string", "null"] },
+                            "defaultModel": { "type": ["string", "null"] },
+                            "smallModel": { "type": ["string", "null"] },
+                            "largeModel": { "type": ["string", "null"] },
+                            "configuredModels": { "type": ["array", "null"], "items": { "type": "object" } },
+                            "reasoningEffort": { "type": ["string", "null"] }
+                        }
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: DELETE_PROVIDER_PROFILE,
+            description: "Delete an agent ProviderProfile by ID.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["providerProfileId"],
+                "properties": {
+                    "providerProfileId": { "type": "string" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_MODEL_ROUTE,
+            description: "Create a ModelRoute (either a `provider_group` route group or a `model_group` model route) and refresh the model gateway catalog.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["route"],
+                "properties": {
+                    "route": {
+                        "type": "object",
+                        "description": "ModelRoute object (`id`, `displayName`, `kind`: `provider_group`|`model_group`, `members`, `strategy`, optional `agentModelId`, `rules`, `classifier`, `enabled`)."
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: UPDATE_MODEL_ROUTE,
+            description: "Update a ModelRoute or route group with optimistic concurrency (`expectedRevision`) and refresh the model gateway catalog.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["update"],
+                "properties": {
+                    "update": {
+                        "type": "object",
+                        "required": ["route", "expectedRevision"],
+                        "properties": {
+                            "route": { "type": "object", "description": "Updated ModelRoute object." },
+                            "expectedRevision": { "type": "integer" }
+                        }
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: DELETE_MODEL_ROUTE,
+            description: "Delete a ModelRoute or route group and all its Agent bindings, refreshing the model gateway catalog.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["modelRouteId"],
+                "properties": {
+                    "modelRouteId": { "type": "string" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: BIND_MODEL_ROUTE,
+            description: "Bind, unbind, or set as default a ModelRoute / route group for an Agent, refreshing the model gateway catalog.",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action", "agentId", "modelRouteId"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["bind", "unbind", "set_default"] },
+                    "agentId": { "type": "string" },
+                    "modelRouteId": { "type": "string" },
+                    "makeDefault": { "type": "boolean", "description": "When action is `bind`, also make this route the Agent default." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: SET_AGENT_MODEL_SOURCE_DEFAULT,
+            description: "Set or clear an Agent's unified default model source (shared provider or route group) for a scope (defaults to global).",
+            required_scope: OperatorScope::ProvidersManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["agentId"],
+                "properties": {
+                    "agentId": { "type": "string" },
+                    "scope": { "type": ["object", "null"], "description": "Optional ProviderProfileDefaultScope (defaults to global)." },
+                    "source": { "type": ["object", "null"], "description": "AgentModelSourceRef to set, or null/omitted to clear." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_config::AgentId;
-    use crate::ids::ProviderProfileId;
 
     #[test]
     fn default_config_is_disabled_and_loopback() {
@@ -3394,6 +3930,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::GitWrite),
                 "preset {preset:?} must not grant git.write by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::ProvidersManage),
+                "preset {preset:?} must not grant providers.manage by default"
+            );
         }
     }
 
@@ -3429,7 +3969,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 71);
+        assert_eq!(registry.len(), 87);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -3664,6 +4204,49 @@ mod tests {
             }))
             .expect("git_stash action enum matches DTO");
         }
+
+        // Verify Provider & Model Route CRUD DTOs parse from schema-shaped JSON
+        let _: OperatorListProvidersToolRequest = serde_json::from_value(serde_json::json!({
+            "includeHidden": true,
+            "agentId": "codex"
+        }))
+        .expect("list_providers DTO parses");
+        let _: OperatorDeleteModelProviderToolRequest = serde_json::from_value(serde_json::json!({
+            "modelProviderProfileId": ModelProviderProfileId::new()
+        }))
+        .expect("delete_model_provider DTO parses");
+        let _: OperatorModelProviderRefRequest = serde_json::from_value(serde_json::json!({
+            "modelProviderProfileId": ModelProviderProfileId::new()
+        }))
+        .expect("model_provider_ref DTO parses");
+        let _: OperatorDeleteProviderProfileToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "providerProfileId": ProviderProfileId::new()
+            }))
+            .expect("delete_provider_profile DTO parses");
+        let _: OperatorDeleteModelRouteToolRequest = serde_json::from_value(serde_json::json!({
+            "modelRouteId": ModelRouteId::new()
+        }))
+        .expect("delete_model_route DTO parses");
+        let bind_route_desc = operator_tool_descriptor(tool_names::BIND_MODEL_ROUTE).unwrap();
+        for action in bind_route_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorBindModelRouteToolRequest = serde_json::from_value(serde_json::json!({
+                "action": action,
+                "agentId": "codex",
+                "modelRouteId": ModelRouteId::new(),
+                "makeDefault": false
+            }))
+            .expect("bind_model_route action enum matches DTO");
+        }
+        let _: OperatorSetAgentModelSourceDefaultToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "agentId": "codex",
+                "source": null
+            }))
+            .expect("set_agent_model_source_default DTO parses");
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

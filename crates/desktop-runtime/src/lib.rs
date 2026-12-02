@@ -3710,6 +3710,7 @@ impl DesktopRuntime {
             home_lock: Mutex::new(home_lock),
             shutting_down: AtomicBool::new(false),
         });
+        runtime.operator.attach_runtime(Arc::downgrade(&runtime));
         // IM channels connect after the runtime owns its Agent manager. A
         // channel that cannot connect degrades to a status row; it never blocks
         // the desktop from starting.
@@ -4980,6 +4981,25 @@ impl DesktopRuntime {
     /// whichever shared Provider serves the requested model.
     pub fn model_gateway(&self) -> Arc<ModelGatewayService> {
         Arc::clone(&self.model_gateway)
+    }
+
+    /// Re-publishes the gateway catalogue into every bound Agent's hidden Profile
+    /// after provider, route, or binding mutations.
+    pub fn refresh_gateway_catalog(&self) -> VibexResult<()> {
+        let provider = self.providers.service();
+        self.model_gateway.invalidate_snapshot();
+        match self.model_gateway.base_url() {
+            Some(base_url) => {
+                let catalog: Vec<String> = provider
+                    .gateway_model_catalog()?
+                    .into_iter()
+                    .map(|model| model.display_id())
+                    .collect();
+                provider.refresh_gateway_profiles(&base_url, &catalog)
+            }
+            None => provider.deactivate_gateway_profiles(),
+        }
+        .map(|_| ())
     }
 
     /// The advisory model catalogue. A read never blocks and never fails: it

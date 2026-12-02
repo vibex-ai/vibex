@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,37 +14,48 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use vibex_agent::{AgentManager, MessageSubmissionCoordinator, RuntimeSelectionService};
 use vibex_core::{
-    AgentGoalControlRequest, AgentGoalControlResult, AgentNotificationIntent,
+    AgentGoalControlRequest, AgentGoalControlResult, AgentId, AgentModelProviderBinding,
+    AgentModelProviderBindingCreateRequest, AgentModelProviderBindingUpdateRequest,
+    AgentModelRouteBinding, AgentModelSourceDefault, AgentModelSourceRef, AgentNotificationIntent,
     AgentNotificationKind, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState,
     AgentTokenUsage, AgentUsageStatistics, AgentUsageStatisticsRequest, AutomationGraph,
     AutomationGraphCreateRequest, AutomationGraphId, AutomationGraphListRequest,
     AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun, AutomationRunCancelRequest,
-    AutomationRunId, AutomationRunListRequest, AutomationRunStartRequest, ContinueAgentTurnRequest,
-    CreateAgentSessionRequest, DelegationTaskEventKind, DelegationTaskView, ElicitationRequest,
-    FetchTimelineItemRequest, FetchTimelineRequest, FileMutationRequest, FileReadRequest,
-    FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
-    FileWriteRequest, ForkAgentSessionRequest, GitBlameRequest, GitBlameResponse,
-    GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse, GitCommitDetail,
-    GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
-    GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest,
-    GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
-    GitStashRequest, GitStashResult, GitStatusSummary, GoalChangeKind, GoalPhase,
-    HumanAgentMessageRequest, HumanDelegationRequest, HumanDelegationResult, MessageProvenance,
-    MessageSubmissionId, MessageSubmissionState, MessageSubmissionStatus, OperatorAuditListRequest,
-    OperatorAuditRecord, OperatorConfig, OperatorCreateSessionResponse, OperatorEventKind,
-    OperatorIssueTokenRequest, OperatorIssuedToken, OperatorPendingApprovalsResponse,
-    OperatorPrincipal, OperatorPrincipalId, OperatorRotateTokenRequest,
-    OperatorRuntimeOptionsResponse, OperatorSendMessageResponse, OperatorSendMessageToolRequest,
-    OperatorStatusSnapshot, OperatorTokenSecret, OperatorUpdatePrincipalRequest, PermissionRequest,
-    PermissionRequestStatus, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
-    RenameAgentSessionRequest, RequestId, ResolveElicitationRequest, ResolvePermissionRequest,
-    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest,
-    ScheduledTaskRun, ScheduledTaskRunListRequest, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
-    SendAgentMessageRequest, SessionRuntimeSelectionStatus, SessionTreePage, SessionTreeRequest,
-    SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
-    TeamSnapshotRequest, TeamTaskControlRequest, TimelineItem, TimelineLiveEvent, TimelinePage,
-    TimelinePayload, UserMessageDelivery, VibexError, VibexResult, VibexSessionId, VibexUseMention,
-    WorkspaceId, WorkspaceRecord, unix_timestamp_ms,
+    AutomationRunId, AutomationRunListRequest, AutomationRunStartRequest,
+    ClearAgentModelSourceDefaultRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
+    DelegationTaskEventKind, DelegationTaskView, ElicitationRequest, FetchTimelineItemRequest,
+    FetchTimelineRequest, FileMutationRequest, FileReadRequest, FileReadResponse,
+    FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteRequest,
+    ForkAgentSessionRequest, GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest,
+    GitBranchCreateRequest, GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest,
+    GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
+    GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest, GitRebaseResult,
+    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStashRequest,
+    GitStashResult, GitStatusSummary, GoalChangeKind, GoalPhase, HumanAgentMessageRequest,
+    HumanDelegationRequest, HumanDelegationResult, MessageProvenance, MessageSubmissionId,
+    MessageSubmissionState, MessageSubmissionStatus, ModelProviderFetchModelsRequest,
+    ModelProviderFetchModelsResponse, ModelProviderProfile, ModelProviderProfileCreateRequest,
+    ModelProviderProfileId, ModelProviderProfileUpdateRequest, ModelProviderTestRequest,
+    ModelProviderTestResult, ModelRoute, ModelRouteId, ModelRouteUpdateRequest,
+    OperatorAuditListRequest, OperatorAuditRecord, OperatorConfig, OperatorCreateSessionResponse,
+    OperatorEventKind, OperatorIssueTokenRequest, OperatorIssuedToken,
+    OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorPrincipalId,
+    OperatorProvidersSnapshot, OperatorRotateTokenRequest, OperatorRuntimeOptionsResponse,
+    OperatorSendMessageResponse, OperatorSendMessageToolRequest, OperatorStatusSnapshot,
+    OperatorTokenSecret, OperatorUpdatePrincipalRequest, PermissionRequest,
+    PermissionRequestStatus, ProviderCredentialSecretMutationRequest, ProviderProfile,
+    ProviderProfileCreateRequest, ProviderProfileDefaultScope, ProviderProfileDeleteRequest,
+    ProviderProfileId, ProviderProfileUpdateRequest, RemoteSidebarOrganizationMutation,
+    RemoteSidebarOrganizationSnapshot, RenameAgentSessionRequest, RequestId,
+    ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTask, ScheduledTaskCreateRequest,
+    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
+    ScheduledTaskStatus, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
+    SessionRuntimeSelectionStatus, SessionTreePage, SessionTreeRequest,
+    SetAgentModelSourceDefaultRequest, SetDesiredAgentSessionRuntimeRequest,
+    TeamAcknowledgeRequest, TeamSnapshot, TeamSnapshotRequest, TeamTaskControlRequest,
+    TimelineItem, TimelineLiveEvent, TimelinePage, TimelinePayload, UserMessageDelivery,
+    VibexError, VibexResult, VibexSessionId, VibexUseMention, WorkspaceId, WorkspaceRecord,
+    unix_timestamp_ms,
 };
 use vibex_db::{
     AutomationGraphRepository, ElicitationRepository, OperatorDb, PermissionRepository,
@@ -63,8 +74,8 @@ use crate::sidebar_organization::SidebarOrganizationBridge;
 use crate::usage::AgentUsageService;
 use crate::vibex_use::VibexUseService;
 use crate::{
-    AutomationHandle, FileHandle, GitHandle, RuntimeLifecycleService, ScheduledHandle,
-    WorkspaceHandle, merge_token_usage_snapshots,
+    AutomationHandle, DesktopRuntime, FileHandle, GitHandle, RuntimeLifecycleService,
+    ScheduledHandle, WorkspaceHandle, merge_token_usage_snapshots,
 };
 
 pub const MAX_OPERATOR_WAIT_MS: u64 = 25_000;
@@ -262,6 +273,7 @@ pub struct RuntimeOperatorPort {
     scheduled: ScheduledHandle,
     automation: AutomationHandle,
     sidebar_organization: Arc<SidebarOrganizationBridge>,
+    runtime: Arc<OnceLock<Weak<DesktopRuntime>>>,
 }
 
 impl RuntimeOperatorPort {
@@ -297,7 +309,21 @@ impl RuntimeOperatorPort {
             scheduled,
             automation,
             sidebar_organization,
+            runtime: Arc::new(OnceLock::new()),
         }
+    }
+
+    fn runtime_slot(&self) -> Arc<OnceLock<Weak<DesktopRuntime>>> {
+        Arc::clone(&self.runtime)
+    }
+
+    fn runtime(&self) -> VibexResult<Arc<DesktopRuntime>> {
+        self.runtime.get().and_then(Weak::upgrade).ok_or_else(|| {
+            VibexError::process(
+                "operator_runtime_not_attached",
+                "DesktopRuntime is not attached to OperatorPort",
+            )
+        })
     }
 
     fn operator_identity(ctx: &OperatorCallContext) -> String {
@@ -1181,6 +1207,321 @@ impl OperatorPort for RuntimeOperatorPort {
     ) -> VibexResult<Vec<ScheduledTaskRun>> {
         self.scheduled.list_runs(request)
     }
+
+    async fn list_providers(
+        &self,
+        include_hidden: bool,
+        agent_id: Option<AgentId>,
+    ) -> VibexResult<OperatorProvidersSnapshot> {
+        let runtime = self.runtime()?;
+        let mgmt = runtime.providers().management();
+        let model_provider_profiles = if include_hidden {
+            mgmt.list_model_provider_profiles()?
+        } else {
+            mgmt.list_visible_model_provider_profiles()?
+        };
+        let mut provider_profiles = mgmt.list_profiles()?;
+        let mut agent_model_provider_bindings = mgmt.list_all_agent_model_provider_bindings()?;
+        let model_routes = mgmt.list_model_routes()?;
+        let mut agent_model_route_bindings = mgmt.list_all_agent_model_route_bindings()?;
+        let mut agent_model_source_defaults = mgmt.list_agent_model_source_defaults()?;
+        if let Some(ref target_agent) = agent_id {
+            provider_profiles.retain(|prof| &prof.agent_id == target_agent);
+            agent_model_provider_bindings.retain(|b| &b.agent_id == target_agent);
+            agent_model_route_bindings.retain(|b| &b.agent_id == target_agent);
+            agent_model_source_defaults.retain(|d| &d.agent_id == target_agent);
+        }
+        Ok(OperatorProvidersSnapshot {
+            model_provider_profiles,
+            provider_profiles,
+            agent_model_provider_bindings,
+            model_routes,
+            agent_model_route_bindings,
+            agent_model_source_defaults,
+        })
+    }
+
+    async fn create_model_provider(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ModelProviderProfileCreateRequest,
+    ) -> VibexResult<ModelProviderProfile> {
+        let runtime = self.runtime()?;
+        let created = runtime
+            .providers()
+            .management()
+            .create_model_provider_profile(request)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(created)
+    }
+
+    async fn update_model_provider(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ModelProviderProfileUpdateRequest,
+    ) -> VibexResult<ModelProviderProfile> {
+        let runtime = self.runtime()?;
+        let updated = runtime
+            .providers()
+            .management()
+            .update_model_provider_profile(request)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(updated)
+    }
+
+    async fn delete_model_provider(
+        &self,
+        _ctx: &OperatorCallContext,
+        model_provider_profile_id: ModelProviderProfileId,
+    ) -> VibexResult<()> {
+        let runtime = self.runtime()?;
+        runtime
+            .providers()
+            .management()
+            .delete_model_provider_profile(&model_provider_profile_id)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(())
+    }
+
+    async fn mutate_provider_secret(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ProviderCredentialSecretMutationRequest,
+    ) -> VibexResult<ModelProviderProfile> {
+        let runtime = self.runtime()?;
+        let updated = runtime
+            .providers()
+            .management()
+            .mutate_provider_credential_secret(request)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(updated)
+    }
+
+    async fn test_model_provider(
+        &self,
+        model_provider_profile_id: ModelProviderProfileId,
+    ) -> VibexResult<ModelProviderTestResult> {
+        let runtime = self.runtime()?;
+        tokio::task::spawn_blocking(move || {
+            runtime
+                .providers()
+                .management()
+                .test_model_provider_profile(ModelProviderTestRequest {
+                    model_provider_profile_id,
+                })
+        })
+        .await
+        .map_err(|error| {
+            VibexError::process(
+                "operator_provider_test_join_failed",
+                format!("provider test task failed: {error}"),
+            )
+        })?
+    }
+
+    async fn fetch_model_provider_models(
+        &self,
+        model_provider_profile_id: ModelProviderProfileId,
+    ) -> VibexResult<ModelProviderFetchModelsResponse> {
+        let runtime = self.runtime()?;
+        tokio::task::spawn_blocking(move || {
+            runtime
+                .providers()
+                .management()
+                .fetch_model_provider_profile_models(ModelProviderFetchModelsRequest {
+                    model_provider_profile_id,
+                })
+        })
+        .await
+        .map_err(|error| {
+            VibexError::process(
+                "operator_provider_fetch_models_join_failed",
+                format!("provider fetch models task failed: {error}"),
+            )
+        })?
+    }
+
+    async fn create_model_provider_binding(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: AgentModelProviderBindingCreateRequest,
+    ) -> VibexResult<AgentModelProviderBinding> {
+        let runtime = self.runtime()?;
+        let created = runtime
+            .providers()
+            .management()
+            .create_agent_model_provider_binding(request)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(created)
+    }
+
+    async fn update_model_provider_binding(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: AgentModelProviderBindingUpdateRequest,
+    ) -> VibexResult<AgentModelProviderBinding> {
+        let runtime = self.runtime()?;
+        let updated = runtime
+            .providers()
+            .management()
+            .update_agent_model_provider_binding(request)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(updated)
+    }
+
+    async fn create_provider_profile(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ProviderProfileCreateRequest,
+    ) -> VibexResult<ProviderProfile> {
+        let runtime = self.runtime()?;
+        let created = runtime.providers().management().create_profile(request)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(created)
+    }
+
+    async fn update_provider_profile(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ProviderProfileUpdateRequest,
+    ) -> VibexResult<ProviderProfile> {
+        let runtime = self.runtime()?;
+        let updated = runtime.providers().management().update_profile(request)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(updated)
+    }
+
+    async fn delete_provider_profile(
+        &self,
+        _ctx: &OperatorCallContext,
+        provider_profile_id: ProviderProfileId,
+    ) -> VibexResult<()> {
+        let runtime = self.runtime()?;
+        runtime
+            .providers()
+            .management()
+            .delete_profile(ProviderProfileDeleteRequest {
+                provider_profile_id,
+            })?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(())
+    }
+
+    async fn create_model_route(
+        &self,
+        _ctx: &OperatorCallContext,
+        route: ModelRoute,
+    ) -> VibexResult<ModelRoute> {
+        let runtime = self.runtime()?;
+        let created = runtime.providers().service().create_model_route(route)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(created)
+    }
+
+    async fn update_model_route(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: ModelRouteUpdateRequest,
+    ) -> VibexResult<ModelRoute> {
+        let runtime = self.runtime()?;
+        let updated = runtime
+            .providers()
+            .service()
+            .update_model_route(request.route, request.expected_revision)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(updated)
+    }
+
+    async fn delete_model_route(
+        &self,
+        _ctx: &OperatorCallContext,
+        model_route_id: ModelRouteId,
+    ) -> VibexResult<bool> {
+        let runtime = self.runtime()?;
+        let deleted = runtime
+            .providers()
+            .service()
+            .delete_model_route(&model_route_id)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(deleted)
+    }
+
+    async fn bind_model_route(
+        &self,
+        _ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        model_route_id: ModelRouteId,
+        make_default: bool,
+    ) -> VibexResult<AgentModelRouteBinding> {
+        let runtime = self.runtime()?;
+        let binding = runtime.providers().service().bind_model_route(
+            &agent_id,
+            &model_route_id,
+            make_default,
+        )?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(binding)
+    }
+
+    async fn unbind_model_route(
+        &self,
+        _ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        model_route_id: ModelRouteId,
+    ) -> VibexResult<bool> {
+        let runtime = self.runtime()?;
+        let removed = runtime
+            .providers()
+            .service()
+            .unbind_model_route(&agent_id, &model_route_id)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(removed)
+    }
+
+    async fn set_agent_default_model_route(
+        &self,
+        _ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        model_route_id: ModelRouteId,
+    ) -> VibexResult<()> {
+        let runtime = self.runtime()?;
+        runtime
+            .providers()
+            .service()
+            .set_agent_default_model_route(&agent_id, &model_route_id)?;
+        runtime.refresh_gateway_catalog()?;
+        Ok(())
+    }
+
+    async fn set_agent_model_source_default(
+        &self,
+        _ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        scope: ProviderProfileDefaultScope,
+        source: Option<AgentModelSourceRef>,
+    ) -> VibexResult<Option<AgentModelSourceDefault>> {
+        let runtime = self.runtime()?;
+        let mgmt = runtime.providers().management();
+        match source {
+            Some(source) => {
+                let updated =
+                    mgmt.set_agent_model_source_default(SetAgentModelSourceDefaultRequest {
+                        agent_id,
+                        scope,
+                        source,
+                    })?;
+                Ok(Some(updated))
+            }
+            None => {
+                let _ =
+                    mgmt.clear_agent_model_source_default(ClearAgentModelSourceDefaultRequest {
+                        agent_id,
+                        scope,
+                    })?;
+                Ok(None)
+            }
+        }
+    }
 }
 
 struct OperatorBackgroundWorkers {
@@ -1195,6 +1536,7 @@ pub struct OperatorRuntimeController {
     db_path: PathBuf,
     manager: Arc<AgentManager>,
     service: Arc<OperatorService>,
+    runtime_slot: Arc<OnceLock<Weak<DesktopRuntime>>>,
     applied_config: AsyncMutex<Option<OperatorConfig>>,
     http_handle: AsyncMutex<Option<OperatorHttpServerHandle>>,
     workers: AsyncMutex<Option<OperatorBackgroundWorkers>>,
@@ -1208,16 +1550,22 @@ impl OperatorRuntimeController {
         port: RuntimeOperatorPort,
     ) -> VibexResult<Arc<Self>> {
         let db = OperatorDb::open(&db_path)?;
+        let runtime_slot = port.runtime_slot();
         let service = OperatorService::new(db, Arc::new(port));
         Ok(Arc::new(Self {
             home_dir,
             db_path,
             manager,
             service,
+            runtime_slot,
             applied_config: AsyncMutex::new(None),
             http_handle: AsyncMutex::new(None),
             workers: AsyncMutex::new(None),
         }))
+    }
+
+    pub fn attach_runtime(&self, runtime: Weak<DesktopRuntime>) {
+        let _ = self.runtime_slot.set(runtime);
     }
 
     pub fn service(&self) -> Arc<OperatorService> {

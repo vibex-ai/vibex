@@ -873,6 +873,159 @@ mod tests {
         ) -> VibexResult<Vec<ScheduledTaskRun>> {
             Ok(vec![])
         }
+        async fn list_providers(
+            &self,
+            _include_hidden: bool,
+            _agent_id: Option<vibex_core::AgentId>,
+        ) -> VibexResult<vibex_core::OperatorProvidersSnapshot> {
+            Ok(vibex_core::OperatorProvidersSnapshot {
+                model_provider_profiles: vec![],
+                provider_profiles: vec![],
+                agent_model_provider_bindings: vec![],
+                model_routes: vec![],
+                agent_model_route_bindings: vec![],
+                agent_model_source_defaults: vec![],
+            })
+        }
+        async fn create_model_provider(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::ModelProviderProfileCreateRequest,
+        ) -> VibexResult<vibex_core::ModelProviderProfile> {
+            Err(unimplemented_err())
+        }
+        async fn update_model_provider(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::ModelProviderProfileUpdateRequest,
+        ) -> VibexResult<vibex_core::ModelProviderProfile> {
+            Err(unimplemented_err())
+        }
+        async fn delete_model_provider(
+            &self,
+            _ctx: &OperatorCallContext,
+            _model_provider_profile_id: vibex_core::ModelProviderProfileId,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+        async fn mutate_provider_secret(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::ProviderCredentialSecretMutationRequest,
+        ) -> VibexResult<vibex_core::ModelProviderProfile> {
+            Err(unimplemented_err())
+        }
+        async fn test_model_provider(
+            &self,
+            _model_provider_profile_id: vibex_core::ModelProviderProfileId,
+        ) -> VibexResult<vibex_core::ModelProviderTestResult> {
+            Err(unimplemented_err())
+        }
+        async fn fetch_model_provider_models(
+            &self,
+            _model_provider_profile_id: vibex_core::ModelProviderProfileId,
+        ) -> VibexResult<vibex_core::ModelProviderFetchModelsResponse> {
+            Err(unimplemented_err())
+        }
+        async fn create_model_provider_binding(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::AgentModelProviderBindingCreateRequest,
+        ) -> VibexResult<vibex_core::AgentModelProviderBinding> {
+            Err(unimplemented_err())
+        }
+        async fn update_model_provider_binding(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::AgentModelProviderBindingUpdateRequest,
+        ) -> VibexResult<vibex_core::AgentModelProviderBinding> {
+            Err(unimplemented_err())
+        }
+        async fn create_provider_profile(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::ProviderProfileCreateRequest,
+        ) -> VibexResult<vibex_core::ProviderProfile> {
+            Err(unimplemented_err())
+        }
+        async fn update_provider_profile(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::ProviderProfileUpdateRequest,
+        ) -> VibexResult<vibex_core::ProviderProfile> {
+            Err(unimplemented_err())
+        }
+        async fn delete_provider_profile(
+            &self,
+            _ctx: &OperatorCallContext,
+            _provider_profile_id: vibex_core::ProviderProfileId,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+        async fn create_model_route(
+            &self,
+            _ctx: &OperatorCallContext,
+            route: vibex_core::ModelRoute,
+        ) -> VibexResult<vibex_core::ModelRoute> {
+            Ok(route)
+        }
+        async fn update_model_route(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::ModelRouteUpdateRequest,
+        ) -> VibexResult<vibex_core::ModelRoute> {
+            Ok(request.route)
+        }
+        async fn delete_model_route(
+            &self,
+            _ctx: &OperatorCallContext,
+            _model_route_id: vibex_core::ModelRouteId,
+        ) -> VibexResult<bool> {
+            Ok(true)
+        }
+        async fn bind_model_route(
+            &self,
+            _ctx: &OperatorCallContext,
+            agent_id: vibex_core::AgentId,
+            model_route_id: vibex_core::ModelRouteId,
+            make_default: bool,
+        ) -> VibexResult<vibex_core::AgentModelRouteBinding> {
+            Ok(vibex_core::AgentModelRouteBinding {
+                id: vibex_core::AgentModelRouteBindingId::new(),
+                agent_id,
+                model_route_id,
+                is_default: make_default,
+                revision: 1,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                deleted_at_ms: None,
+            })
+        }
+        async fn unbind_model_route(
+            &self,
+            _ctx: &OperatorCallContext,
+            _agent_id: vibex_core::AgentId,
+            _model_route_id: vibex_core::ModelRouteId,
+        ) -> VibexResult<bool> {
+            Ok(true)
+        }
+        async fn set_agent_default_model_route(
+            &self,
+            _ctx: &OperatorCallContext,
+            _agent_id: vibex_core::AgentId,
+            _model_route_id: vibex_core::ModelRouteId,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+        async fn set_agent_model_source_default(
+            &self,
+            _ctx: &OperatorCallContext,
+            _agent_id: vibex_core::AgentId,
+            _scope: vibex_core::ProviderProfileDefaultScope,
+            _source: Option<vibex_core::AgentModelSourceRef>,
+        ) -> VibexResult<Option<vibex_core::AgentModelSourceDefault>> {
+            Ok(None)
+        }
     }
 
     fn temp_db(label: &str) -> (PathBuf, OperatorDb) {
@@ -1780,6 +1933,113 @@ mod tests {
         assert_eq!(
             ws_denied.result.unwrap_err().code,
             "operator_workspace_denied"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn providers_manage_scope_and_agent_allowlist() {
+        let (dir, db) = temp_db("providers_manage");
+        let port = Arc::new(FakeOperatorPort::sample());
+        let service = OperatorService::new(db, port);
+
+        let admin = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Admin Without ProvidersManage".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+                ttl_days: 30,
+            })
+            .unwrap();
+
+        // Admin preset does NOT include providers.manage
+        let denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::LIST_PROVIDERS,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(denied.result.unwrap_err().code, "operator_scope_denied");
+
+        let manager = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Provider Manager".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![],
+                custom_scopes: Some(vec![OperatorScope::ProvidersManage]),
+                workspace_allowlist: vec![],
+                agent_allowlist: vec!["codex".to_string()],
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+                ttl_days: 30,
+            })
+            .unwrap();
+
+        // Allowed agent works
+        let list_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&manager.secret),
+                tool_names::LIST_PROVIDERS,
+                serde_json::json!({ "agentId": "codex" }),
+            )
+            .await;
+        assert!(list_ok.result.is_ok(), "{:?}", list_ok.result);
+
+        let route_id = vibex_core::ModelRouteId::new();
+        let bind_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&manager.secret),
+                tool_names::BIND_MODEL_ROUTE,
+                serde_json::json!({
+                    "action": "bind",
+                    "agentId": "codex",
+                    "modelRouteId": route_id,
+                    "makeDefault": true
+                }),
+            )
+            .await;
+        assert!(bind_ok.result.is_ok(), "{:?}", bind_ok.result);
+
+        let default_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&manager.secret),
+                tool_names::SET_AGENT_MODEL_SOURCE_DEFAULT,
+                serde_json::json!({ "agentId": "codex", "source": null }),
+            )
+            .await;
+        assert!(default_ok.result.is_ok(), "{:?}", default_ok.result);
+
+        // Disallowed agent is blocked
+        let agent_denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&manager.secret),
+                tool_names::BIND_MODEL_ROUTE,
+                serde_json::json!({
+                    "action": "bind",
+                    "agentId": "claude-code",
+                    "modelRouteId": route_id
+                }),
+            )
+            .await;
+        assert_eq!(
+            agent_denied.result.unwrap_err().code,
+            "operator_agent_denied"
         );
 
         let _ = std::fs::remove_dir_all(dir);
