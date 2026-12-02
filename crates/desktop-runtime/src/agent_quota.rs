@@ -1263,8 +1263,18 @@ async fn collect_antigravity(
     managed_installs: Option<&crate::AgentInstallService>,
 ) -> AgentSubscriptionQuota {
     let acp_token = read_json_file(&home.join(".gemini/antigravity-acp/acp_token.json"));
+    let acp_business_token =
+        read_json_file(&home.join(".gemini/antigravity-acp/acp_business_token.json"));
+    let acp_settings = read_json_file(&home.join(".gemini/antigravity-acp/settings.json"));
+    let acp_auth_type = non_empty_str(
+        acp_settings
+            .as_ref()
+            .and_then(|v| v.get("auth"))
+            .and_then(|v| v.get("type")),
+    );
     let onboarding = read_json_file(&home.join(".gemini/antigravity-cli/cache/onboarding.json"));
     let google_accounts = read_json_file(&home.join(".gemini/google_accounts.json"));
+    let google_active_email = non_empty_str(google_accounts.as_ref().and_then(|v| v.get("active")));
     let has_cli_credential_scope = home
         .join(".config/antigravity/credential-user-scope")
         .is_file();
@@ -1276,31 +1286,85 @@ async fn collect_antigravity(
         None,
     );
 
-    let (log_email, log_auth_method) = read_antigravity_cli_log_account(home);
-    snapshot.account_label =
-        log_email.or_else(|| non_empty_str(google_accounts.as_ref().and_then(|v| v.get("active"))));
-
-    let has_local_login = acp_token.is_some()
-        || has_cli_credential_scope
+    let has_acp_oauth_login = acp_token.is_some()
+        || acp_business_token.is_some()
+        || matches!(
+            acp_auth_type.as_deref(),
+            Some("oauth-personal" | "oauth-business")
+        );
+    let has_cli_login = has_cli_credential_scope
         || onboarding
             .as_ref()
             .and_then(|v| v.get("onboardingComplete"))
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || snapshot.account_label.is_some();
+            .unwrap_or(false);
 
-    if let Some(ref auth_method) = log_auth_method {
+    if let Some(pid) =
+        non_empty_str(acp_token.as_ref().and_then(|v| v.get("project_id"))).or_else(|| {
+            non_empty_str(
+                acp_business_token
+                    .as_ref()
+                    .and_then(|v| v.get("project_id")),
+            )
+        })
+    {
+        push_detail(&mut snapshot.details, "Project", pid);
+    }
+
+    // 1. Prefer Vibex's managed Antigravity ACP server (`agy_acp_server`) via
+    //    standard ACP JSON-RPC (`/usage`). Vibex authenticates and runs
+    //    Antigravity through its managed ACP runtime (`~/.gemini/antigravity-acp`),
+    //    whose credentials are independent from an externally installed `agy` CLI.
+    let mut ran_acp_server = false;
+    if has_acp_oauth_login
+        && let Some(command) =
+            managed_installs.and_then(|installs| installs.managed_acp_command(agent_id))
+    {
+        ran_acp_server = true;
+        if let Some(acp_quota) = query_antigravity_acp_server_quota(&command, home).await {
+            if snapshot.plan_label.is_none()
+                && let Some(tier) = acp_quota.tier_name
+            {
+                snapshot.plan_label = Some(tier);
+            }
+            parse_antigravity_acp_usage_markdown(&acp_quota.usage_markdown, &mut snapshot);
+            if !snapshot.windows.is_empty() {
+                snapshot.account_label = google_active_email;
+                snapshot.auth_mode = Some(
+                    acp_auth_type
+                        .as_deref()
+                        .map(format_antigravity_acp_auth_mode)
+                        .unwrap_or_else(|| {
+                            if acp_business_token.is_some() {
+                                "Google OAuth (Business)".to_string()
+                            } else {
+                                "Google OAuth".to_string()
+                            }
+                        }),
+                );
+                snapshot.status = AgentQuotaStatus::Available;
+                snapshot.source = "acp_server".to_string();
+                snapshot.note = None;
+                return snapshot;
+            }
+        }
+    }
+
+    // 2. Fallback: query an externally installed `agy` CLI when Vibex's
+    //    managed ACP server is not installed, not signed in, or did not return
+    //    active quota buckets.
+    let (log_email, log_auth_method) = read_antigravity_cli_log_account(home);
+    snapshot.account_label = log_email.or(google_active_email);
+    let has_local_login = has_acp_oauth_login || has_cli_login || snapshot.account_label.is_some();
+
+    if let Some(ref auth_type) = acp_auth_type {
+        snapshot.auth_mode = Some(format_antigravity_acp_auth_mode(auth_type));
+    } else if let Some(ref auth_method) = log_auth_method {
         snapshot.auth_mode = Some(format!("Google OAuth ({})", title_case_plan(auth_method)));
     } else if has_local_login {
         snapshot.auth_mode = Some("Google OAuth".to_string());
     }
 
-    if let Some(pid) = non_empty_str(acp_token.as_ref().and_then(|v| v.get("project_id"))) {
-        push_detail(&mut snapshot.details, "Project", pid);
-    }
-
-    // 1. Prefer the official `agy` CLI binary when available rather than calling
-    //    internal Google HTTP endpoints directly.
     let mut ran_official_cli = false;
     for candidate in cli_launch_candidates(Some(agent_id), &["agy"], home, managed_installs) {
         let Some((success, raw, _)) = run_cli_spec_output(
@@ -1347,46 +1411,29 @@ async fn collect_antigravity(
         break;
     }
 
-    // 2. Fallback: query the official Vibex-managed Antigravity ACP server via
-    //    standard ACP JSON-RPC (`/usage`). This covers headless/remote hosts
-    //    where Antigravity is authenticated and installed through Vibex without
-    //    a separate global `agy` CLI binary.
-    let mut ran_acp_server = false;
-    if has_local_login
-        && let Some(command) =
-            managed_installs.and_then(|installs| installs.managed_acp_command(agent_id))
-    {
-        ran_acp_server = true;
-        if let Some(acp_quota) = query_antigravity_acp_server_quota(&command, home).await {
-            if snapshot.plan_label.is_none()
-                && let Some(tier) = acp_quota.tier_name
-            {
-                snapshot.plan_label = Some(tier);
-            }
-            parse_antigravity_acp_usage_markdown(&acp_quota.usage_markdown, &mut snapshot);
-            if !snapshot.windows.is_empty() {
-                snapshot.status = AgentQuotaStatus::Available;
-                snapshot.source = "acp_server".to_string();
-                snapshot.note = None;
-                return snapshot;
-            }
-        }
-    }
-
     if has_local_login {
         snapshot.status = AgentQuotaStatus::LocalOnly;
-        snapshot.note = Some(if ran_official_cli {
-            "Signed in locally; official agy CLI did not return active quota buckets".to_string()
-        } else if ran_acp_server {
+        snapshot.note = Some(if ran_acp_server {
             "Signed in locally; Antigravity ACP server did not return active quota buckets"
                 .to_string()
+        } else if ran_official_cli {
+            "Signed in locally; official agy CLI did not return active quota buckets".to_string()
         } else {
-            "Signed in locally; install and sign in to the official agy CLI to inspect live quota"
+            "Signed in locally; install Antigravity in Vibex or sign in to the official agy CLI to inspect live quota"
                 .to_string()
         });
     }
 
     snapshot
+}
+
+fn format_antigravity_acp_auth_mode(auth_type: &str) -> String {
+    match auth_type.trim().to_ascii_lowercase().as_str() {
+        "oauth-personal" => "Google OAuth (Personal)".to_string(),
+        "oauth-business" => "Google OAuth (Business)".to_string(),
+        "gemini-api-key" => "Gemini API Key".to_string(),
+        other => format!("Google OAuth ({})", title_case_plan(other)),
+    }
 }
 
 struct AntigravityAcpServerQuota {
@@ -1567,6 +1614,7 @@ fn cleanup_antigravity_acp_probe_conversation(home: &Path, session_id: &str) {
     for suffix in ["db", "db-shm", "db-wal", "meta"] {
         let _ = std::fs::remove_file(dir.join(format!("{trimmed}.{suffix}")));
     }
+    let _ = std::fs::remove_dir_all(home.join(".gemini/antigravity-acp/brain").join(trimmed));
 }
 
 fn parse_antigravity_acp_reset_time(raw: &str) -> Option<i64> {
@@ -3304,19 +3352,158 @@ mod tests {
         );
 
         let conv_dir = temp.path().join(".gemini/antigravity-acp/conversations");
+        let brain_dir = temp.path().join(".gemini/antigravity-acp/brain/probe-123");
         std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&brain_dir).unwrap();
         let db_file = conv_dir.join("probe-123.db");
         let meta_file = conv_dir.join("probe-123.meta");
         std::fs::write(&db_file, b"").unwrap();
         std::fs::write(&meta_file, b"{}").unwrap();
+        std::fs::write(brain_dir.join("artifact.txt"), b"probe").unwrap();
         cleanup_antigravity_acp_probe_conversation(temp.path(), "probe-123");
         assert!(!db_file.exists());
         assert!(!meta_file.exists());
+        assert!(!brain_dir.exists());
 
         // Path traversal ids must be ignored.
         let outside = temp.path().join("outside.db");
         std::fs::write(&outside, b"keep").unwrap();
         cleanup_antigravity_acp_probe_conversation(temp.path(), "../../outside");
         assert!(outside.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_antigravity_prefers_managed_acp_server_over_external_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let acp_dir = home.join(".gemini/antigravity-acp");
+        std::fs::create_dir_all(&acp_dir).unwrap();
+        std::fs::write(
+            acp_dir.join("acp_token.json"),
+            r#"{"project_id":"demo-proj"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            acp_dir.join("settings.json"),
+            r#"{"auth":{"type":"oauth-personal"}}"#,
+        )
+        .unwrap();
+
+        // Install a fake `agy` CLI in user bin that records a marker if invoked.
+        let cli_marker = temp.path().join("cli-invoked");
+        let agy_cli = home.join(".gemini/antigravity-cli/bin/agy");
+        std::fs::create_dir_all(agy_cli.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agy_cli,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho '{{\"groups\":[]}}'\n",
+                cli_marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&agy_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&agy_cli, perms).unwrap();
+
+        // Register a fake Vibex-managed Antigravity ACP server.
+        let db_path = temp.path().join("vibex.db");
+        let managed_root = temp.path().join("managed-agents");
+        let install_service = crate::AgentInstallService::new(
+            &db_path,
+            &managed_root,
+            vibex_config_switch::ProviderConfigService::new(&db_path),
+        )
+        .unwrap();
+        let install_root = managed_root.join("agents/antigravity/1.5.2-fixture");
+        std::fs::create_dir_all(&install_root).unwrap();
+        let acp_server = install_root.join("agy_acp_server.par");
+        let server_script = r####"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"probe-acp-1","_meta":{"antigravity":{"tier":{"name":"Google AI Pro"}}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"### Quota Limits\n- **Gemini Models**\n  - **Five Hour Limit Remaining:** 88% remaining (resets Dec 08, 2026, 08:48 UTC)\n"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      exit 0
+      ;;
+  esac
+done
+"####;
+        std::fs::write(&acp_server, server_script).unwrap();
+        let mut server_perms = std::fs::metadata(&acp_server).unwrap().permissions();
+        server_perms.set_mode(0o755);
+        std::fs::set_permissions(&acp_server, server_perms).unwrap();
+        std::fs::write(
+            install_root.join("vibex-install.json"),
+            serde_json::json!({
+                "registryAgentId": "antigravity-acp",
+                "version": "1.5.2",
+                "fingerprint": "fixture",
+                "distributionKind": "binary",
+                "launch": {
+                    "type": "binary",
+                    "command": "agy_acp_server.par",
+                    "args": ["--uid="]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let mut conn = vibex_db::open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+            vibex_db::AgentManagedInstallationRepository::upsert(
+                &conn,
+                &vibex_db::AgentManagedInstallationRecord {
+                    agent_id: AgentId::parse("antigravity").unwrap(),
+                    registry_agent_id: "antigravity-acp".to_string(),
+                    state: vibex_core::AgentManagedInstallState {
+                        managed: true,
+                        status: vibex_core::AgentManagedInstallStatus::Installed,
+                        distribution_kind: Some(vibex_core::AgentManagedDistributionKind::Binary),
+                        installed_version: Some("1.5.2".to_string()),
+                        available_version: Some("1.5.2".to_string()),
+                        last_error_code: None,
+                        last_error_message: None,
+                        updated_at_ms: Some(1),
+                    },
+                    install_root: Some(install_root.to_string_lossy().into_owned()),
+                    command: Some(vibex_core::AgentCommandConfig {
+                        command: acp_server.to_string_lossy().into_owned(),
+                        args: vec!["--uid=".to_string()],
+                    }),
+                    updated_at_ms: 1,
+                },
+            )
+            .unwrap();
+        }
+
+        let agent_id = AgentId::parse("antigravity").unwrap();
+        let snapshot = collect_antigravity(&agent_id, &home, Some(&install_service)).await;
+        assert_eq!(snapshot.status, AgentQuotaStatus::Available);
+        assert_eq!(snapshot.source, "acp_server");
+        assert_eq!(snapshot.plan_label.as_deref(), Some("Google AI Pro"));
+        assert_eq!(
+            snapshot.auth_mode.as_deref(),
+            Some("Google OAuth (Personal)")
+        );
+        assert_eq!(snapshot.windows.len(), 1);
+        assert_eq!(snapshot.windows[0].label, "Gemini · 5h");
+        assert_eq!(
+            snapshot.windows[0].effective_remaining_percent(),
+            Some(88.0)
+        );
+        assert!(
+            !cli_marker.exists(),
+            "external agy CLI must not be invoked when Vibex-managed ACP server returns quota"
+        );
     }
 }
