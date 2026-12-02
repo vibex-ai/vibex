@@ -213,6 +213,8 @@ impl UsageView {
 
     pub fn set_backend(&mut self, backend: BackendFacade, cx: &mut Context<Self>) {
         self.backend = Some(backend);
+        self.subscription_quotas.clear();
+        self.quotas_loaded = false;
         self.refresh(cx);
         self.refresh_quotas(false, cx);
     }

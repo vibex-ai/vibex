@@ -33,8 +33,9 @@ use vibex_core::{
     AgentModelProviderProfileSecretValueUpdateRequest, AgentModelProviderProfileUpdateRequest,
     AgentNotificationIntent, AgentRefreshSnapshotRequest, AgentRefreshSnapshotResponse,
     AgentRuntimeOptionProbeRequest, AgentRuntimeOptionProbeResult, AgentSession,
-    AgentSessionRuntimeSelectionState, AgentSnapshotEntry, AgentTimelineDisplaySettings,
-    AgentUpdateConfigRequest, AgentUsageStatistics, AgentUsageStatisticsRequest, AutomationGraph,
+    AgentSessionRuntimeSelectionState, AgentSnapshotEntry, AgentSubscriptionQuota,
+    AgentSubscriptionQuotaList, AgentTimelineDisplaySettings, AgentUpdateConfigRequest,
+    AgentUsageStatistics, AgentUsageStatisticsRequest, AutomationGraph,
     AutomationGraphCreateRequest, AutomationGraphDefinitionUpdateRequest, AutomationGraphId,
     AutomationGraphListRequest, AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun,
     AutomationRunCancelRequest, AutomationRunListRequest, AutomationRunResumeRequest,
@@ -2335,6 +2336,58 @@ impl AgentBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<vibex_core::RemoteAgentUsageStatisticsResponse>(value)?.statistics)
+        })
+    }
+
+    fn agent_subscription_quota(
+        &self,
+        agent_id: AgentId,
+        force_refresh: bool,
+    ) -> BackendFuture<'_, AgentSubscriptionQuota> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::GetSubscriptionQuota(
+                vibex_core::RemoteAgentSubscriptionQuotaRequest {
+                    auth: this.auth(),
+                    agent_id,
+                    force_refresh,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentSubscriptionQuotaResponse>(value)?.quota)
+        })
+    }
+
+    fn list_agent_subscription_quotas(
+        &self,
+        force_refresh: bool,
+    ) -> BackendFuture<'_, AgentSubscriptionQuotaList> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::ListSubscriptionQuotas(
+                vibex_core::RemoteAgentSubscriptionQuotaListRequest {
+                    auth: this.auth(),
+                    force_refresh,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<vibex_core::RemoteAgentSubscriptionQuotaListResponse>(value)?.list)
         })
     }
 
@@ -10205,5 +10258,96 @@ mod tests {
             outcome.is_err(),
             "disconnect should invoke transport.disconnect once drained"
         );
+    }
+
+    #[tokio::test]
+    async fn subscription_quota_rpcs_forward_agent_and_force_refresh_flags() {
+        let quota = AgentSubscriptionQuota {
+            agent_id: AgentId::parse("antigravity").unwrap(),
+            agent_label: "Google Antigravity".to_string(),
+            status: vibex_core::AgentQuotaStatus::Available,
+            source: "agy-cli".to_string(),
+            account_label: Some("remote@example.com".to_string()),
+            plan_label: Some("Consumer".to_string()),
+            auth_mode: Some("Google OAuth".to_string()),
+            windows: Vec::new(),
+            balances: Vec::new(),
+            details: Vec::new(),
+            note: None,
+            fetched_at_ms: 1_700_000_000_000,
+        };
+        let list = AgentSubscriptionQuotaList {
+            items: vec![quota.clone()],
+            fetched_at_ms: 1_700_000_000_000,
+        };
+        let responses = vec![
+            vibex_core::RemoteRpcResponseV2 {
+                request_id: vibex_core::RequestId::new(),
+                correlation_id: None,
+                payload: Some(
+                    serde_json::to_value(vibex_core::RemoteAgentSubscriptionQuotaResponse {
+                        quota: quota.clone(),
+                    })
+                    .unwrap(),
+                ),
+                error: None,
+                metadata: Default::default(),
+                completed_at_ms: unix_timestamp_ms(),
+            },
+            vibex_core::RemoteRpcResponseV2 {
+                request_id: vibex_core::RequestId::new(),
+                correlation_id: None,
+                payload: Some(
+                    serde_json::to_value(vibex_core::RemoteAgentSubscriptionQuotaListResponse {
+                        list: list.clone(),
+                    })
+                    .unwrap(),
+                ),
+                error: None,
+                metadata: Default::default(),
+                completed_at_ms: unix_timestamp_ms(),
+            },
+        ];
+        let transport = Arc::new(MockTransport::with_responses(responses));
+        let backend = WebRemoteBackend::new(
+            transport.clone(),
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        let fetched = backend
+            .agent_subscription_quota(AgentId::parse("antigravity").unwrap(), true)
+            .await
+            .unwrap();
+        assert_eq!(fetched, quota);
+
+        let fetched_list = backend.list_agent_subscription_quotas(false).await.unwrap();
+        assert_eq!(fetched_list, list);
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+
+        assert_eq!(requests[0].operation, "agent_session");
+        assert!(requests[0].mutation.is_none());
+        assert_eq!(
+            requests[0].timeout_class,
+            vibex_core::RemoteTimeoutClass::Standard
+        );
+        let single_payload = requests[0].payload.as_ref().unwrap();
+        assert_eq!(single_payload["type"], "get_subscription_quota");
+        assert_eq!(single_payload["data"]["agentId"], "antigravity");
+        assert_eq!(single_payload["data"]["forceRefresh"], true);
+
+        assert_eq!(requests[1].operation, "agent_session");
+        assert!(requests[1].mutation.is_none());
+        assert_eq!(
+            requests[1].timeout_class,
+            vibex_core::RemoteTimeoutClass::LongRunning
+        );
+        let list_payload = requests[1].payload.as_ref().unwrap();
+        assert_eq!(list_payload["type"], "list_subscription_quotas");
+        assert_eq!(list_payload["data"]["forceRefresh"], false);
     }
 }

@@ -22186,6 +22186,8 @@ impl VibexWorkbench {
         self.child_agent_tabs.clear();
         self.child_agent_active_tab = None;
         self.agent_snapshots.clear();
+        self.agent_subscription_quotas.clear();
+        self.agent_quota_loading.clear();
         self.sidebar_projection_cache = None;
         self.sidebar_projection_revision = self.sidebar_projection_revision.wrapping_add(1);
     }
@@ -54637,6 +54639,7 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let authority_generation = self.authority_generation;
         self.agent_quota_loading.insert(key.clone());
         cx.notify();
 
@@ -54650,6 +54653,9 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.authority_generation != authority_generation {
+                        return;
+                    }
                     this.agent_quota_loading.remove(&key);
                     if let Ok(Ok(quota)) = outcome {
                         this.agent_subscription_quotas.insert(key, quota);
@@ -138368,6 +138374,8 @@ mod tests {
         assert!(reset.contains("self.agent_action_pending = false;"));
         assert!(reset.contains("self.agent_action_task = None;"));
         assert!(reset.contains("self.pending_initial_turn_interrupts.clear();"));
+        assert!(reset.contains("self.agent_subscription_quotas.clear();"));
+        assert!(reset.contains("self.agent_quota_loading.clear();"));
     }
 
     #[test]

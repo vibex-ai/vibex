@@ -3312,6 +3312,7 @@ impl DesktopRuntime {
         let manager = Arc::new(manager);
         let team_budget = vibex_use::load_budget_policy(&config.home_dir, &db_path)?;
         let usage = AgentUsageService::new(db_path.clone())?;
+        let agent_quota = AgentSubscriptionQuotaService::new();
         let (usage_sender, usage_receiver) = mpsc::unbounded_channel();
         manager.install_usage_telemetry_sender(usage_sender)?;
         let runtime_switch_bridge = Arc::new(AcpRuntimeSwitchBridge::new(
@@ -3497,6 +3498,7 @@ impl DesktopRuntime {
             .with_agent_runtime_probe_source(Arc::new(providers.clone()))
             .with_agent_usage_source(Arc::new(AgentUsageSource {
                 usage: usage.clone(),
+                agent_quota: agent_quota.clone(),
                 lifecycle: runtime_lifecycle.clone(),
             }))
             .with_sidebar_organization_source(sidebar_organization.clone())
@@ -3691,7 +3693,7 @@ impl DesktopRuntime {
             remote,
             relay,
             usage,
-            agent_quota: AgentSubscriptionQuotaService::new(),
+            agent_quota,
             sidebar_organization,
             session_group_presentation,
             vibex_use,
@@ -5635,6 +5637,7 @@ pub(crate) fn merge_token_usage_snapshots(
 /// paired client and the desktop authority report the same numbers.
 struct AgentUsageSource {
     usage: AgentUsageService,
+    agent_quota: AgentSubscriptionQuotaService,
     lifecycle: Arc<RuntimeLifecycleService>,
 }
 
@@ -5669,6 +5672,24 @@ impl RemoteAgentUsageSource for AgentUsageSource {
                     "Agent usage query task did not complete",
                 )
             })?
+    }
+
+    async fn agent_subscription_quota(
+        &self,
+        agent_id: &vibex_core::AgentId,
+        force_refresh: bool,
+    ) -> VibexResult<vibex_core::AgentSubscriptionQuota> {
+        Ok(self
+            .agent_quota
+            .get_agent_quota(agent_id, force_refresh)
+            .await)
+    }
+
+    async fn list_agent_subscription_quotas(
+        &self,
+        force_refresh: bool,
+    ) -> VibexResult<vibex_core::AgentSubscriptionQuotaList> {
+        Ok(self.agent_quota.list_all_quotas(force_refresh).await)
     }
 }
 

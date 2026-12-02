@@ -588,6 +588,8 @@ pub enum RemoteAgentOperationKind {
     GetRuntimeProcessSnapshot,
     GetSessionTokenUsage,
     UsageStatistics,
+    GetSubscriptionQuota,
+    ListSubscriptionQuotas,
     GetRuntimeEvents,
     AttachRuntime,
     DetachRuntime,
@@ -1246,6 +1248,37 @@ pub struct RemoteAgentUsageStatisticsResponse {
     pub statistics: crate::AgentUsageStatistics,
 }
 
+/// Native logged-in subscription quota snapshot for one Agent on the authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSubscriptionQuotaRequest {
+    pub auth: RemoteAuthProof,
+    pub agent_id: AgentId,
+    #[serde(default)]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSubscriptionQuotaResponse {
+    pub quota: crate::AgentSubscriptionQuota,
+}
+
+/// Native logged-in subscription quota snapshots across supported Agents on the authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSubscriptionQuotaListRequest {
+    pub auth: RemoteAuthProof,
+    #[serde(default)]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSubscriptionQuotaListResponse {
+    pub list: crate::AgentSubscriptionQuotaList,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentRuntimeProcessSnapshotRequest {
@@ -1582,6 +1615,8 @@ pub enum RemoteAgentRequest {
     GetRuntimeProcessSnapshot(RemoteAgentRuntimeProcessSnapshotRequest),
     GetSessionTokenUsage(RemoteAgentSessionTokenUsageRequest),
     UsageStatistics(RemoteAgentUsageStatisticsRequest),
+    GetSubscriptionQuota(RemoteAgentSubscriptionQuotaRequest),
+    ListSubscriptionQuotas(RemoteAgentSubscriptionQuotaListRequest),
     GetRuntimeEvents(RemoteAgentRuntimeEventsRequest),
     AttachRuntime(RemoteAgentAttachRuntimeRequest),
     DetachRuntime(RemoteAgentDetachRuntimeRequest),
@@ -1664,6 +1699,8 @@ impl RemoteAgentRequest {
             }
             Self::GetSessionTokenUsage(_) => RemoteAgentOperationKind::GetSessionTokenUsage,
             Self::UsageStatistics(_) => RemoteAgentOperationKind::UsageStatistics,
+            Self::GetSubscriptionQuota(_) => RemoteAgentOperationKind::GetSubscriptionQuota,
+            Self::ListSubscriptionQuotas(_) => RemoteAgentOperationKind::ListSubscriptionQuotas,
             Self::GetRuntimeEvents(_) => RemoteAgentOperationKind::GetRuntimeEvents,
             Self::AttachRuntime(_) => RemoteAgentOperationKind::AttachRuntime,
             Self::DetachRuntime(_) => RemoteAgentOperationKind::DetachRuntime,
@@ -6723,6 +6760,44 @@ mod tests {
             let decoded: RemoteProviderRequest = serde_json::from_value(value).unwrap();
             assert_eq!(decoded, request);
             assert!(!format!("{request:?}").contains("runtime-probe-auth-token"));
+        }
+    }
+
+    #[test]
+    fn remote_agent_subscription_quota_requests_round_trip() {
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "subscription-quota-auth-token".to_string(),
+        };
+        let requests = [
+            (
+                RemoteAgentRequest::GetSubscriptionQuota(RemoteAgentSubscriptionQuotaRequest {
+                    auth: auth.clone(),
+                    agent_id: AgentId::parse("codex").unwrap(),
+                    force_refresh: true,
+                }),
+                RemoteAgentOperationKind::GetSubscriptionQuota,
+                "get_subscription_quota",
+            ),
+            (
+                RemoteAgentRequest::ListSubscriptionQuotas(
+                    RemoteAgentSubscriptionQuotaListRequest {
+                        auth,
+                        force_refresh: false,
+                    },
+                ),
+                RemoteAgentOperationKind::ListSubscriptionQuotas,
+                "list_subscription_quotas",
+            ),
+        ];
+
+        for (request, operation, tag) in requests {
+            assert_eq!(request.operation_kind(), operation);
+            let value = serde_json::to_value(&request).unwrap();
+            assert_eq!(value["type"], tag);
+            let decoded: RemoteAgentRequest = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, request);
+            assert!(!format!("{request:?}").contains("subscription-quota-auth-token"));
         }
     }
 }

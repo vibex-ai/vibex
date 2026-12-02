@@ -36,6 +36,7 @@ use vibex_core::{
     RemoteAgentSendMessageResponse, RemoteAgentSessionActionResponse,
     RemoteAgentSessionDetailResponse, RemoteAgentSessionListResponse,
     RemoteAgentSessionTokenUsageResponse, RemoteAgentSetDesiredRuntimeResponse,
+    RemoteAgentSubscriptionQuotaListResponse, RemoteAgentSubscriptionQuotaResponse,
     RemoteAgentTimelineCursor, RemoteAgentTimelineDisplaySettingsResponse,
     RemoteAgentTimelineFetchResponse, RemoteAgentTimelineItemFetchResponse,
     RemoteAgentTurnIndexFetchResponse, RemoteAgentUnarchiveSessionResponse,
@@ -307,6 +308,17 @@ pub trait RemoteAgentUsageSource: Send + Sync {
         &self,
         request: vibex_core::AgentUsageStatisticsRequest,
     ) -> VibexResult<vibex_core::AgentUsageStatistics>;
+
+    async fn agent_subscription_quota(
+        &self,
+        agent_id: &vibex_core::AgentId,
+        force_refresh: bool,
+    ) -> VibexResult<vibex_core::AgentSubscriptionQuota>;
+
+    async fn list_agent_subscription_quotas(
+        &self,
+        force_refresh: bool,
+    ) -> VibexResult<vibex_core::AgentSubscriptionQuotaList>;
 }
 
 /// Authority-side scheduled-task management consumed by the gateway.
@@ -6502,6 +6514,36 @@ async fn dispatch_agent_request(
             let source = remote_agent_usage(state)?;
             let statistics = source.usage_statistics(request.request).await?;
             serde_json::to_value(RemoteAgentUsageStatisticsResponse { statistics })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::GetSubscriptionQuota(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let source = remote_agent_usage(state)?;
+            let quota = source
+                .agent_subscription_quota(&request.agent_id, request.force_refresh)
+                .await?;
+            serde_json::to_value(RemoteAgentSubscriptionQuotaResponse { quota })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::ListSubscriptionQuotas(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let source = remote_agent_usage(state)?;
+            let list = source
+                .list_agent_subscription_quotas(request.force_refresh)
+                .await?;
+            serde_json::to_value(RemoteAgentSubscriptionQuotaListResponse { list })
                 .map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::GetRuntimeProcessSnapshot(request) => {
@@ -13499,5 +13541,141 @@ mod tests {
                 .unwrap();
             assert_eq!(fresh_count, count);
         }
+    }
+
+    #[tokio::test]
+    async fn remote_agent_subscription_quota_routes_through_usage_source() {
+        struct TestUsageSource {
+            single_calls: Mutex<Vec<(String, bool)>>,
+            list_calls: Mutex<Vec<bool>>,
+        }
+
+        #[async_trait]
+        impl RemoteAgentUsageSource for TestUsageSource {
+            async fn session_token_usage(
+                &self,
+                _session_id: &vibex_core::VibexSessionId,
+            ) -> VibexResult<Option<vibex_core::AgentTokenUsage>> {
+                Ok(None)
+            }
+
+            async fn usage_statistics(
+                &self,
+                _request: vibex_core::AgentUsageStatisticsRequest,
+            ) -> VibexResult<vibex_core::AgentUsageStatistics> {
+                Err(VibexError::validation(
+                    "not_needed",
+                    "not exercised by quota test",
+                ))
+            }
+
+            async fn agent_subscription_quota(
+                &self,
+                agent_id: &vibex_core::AgentId,
+                force_refresh: bool,
+            ) -> VibexResult<vibex_core::AgentSubscriptionQuota> {
+                self.single_calls
+                    .lock()
+                    .unwrap()
+                    .push((agent_id.as_str().to_string(), force_refresh));
+                Ok(vibex_core::AgentSubscriptionQuota {
+                    agent_id: agent_id.clone(),
+                    agent_label: "Codex".to_string(),
+                    status: vibex_core::AgentQuotaStatus::Available,
+                    source: "codex-app-server".to_string(),
+                    account_label: Some("remote@example.com".to_string()),
+                    plan_label: Some("Pro".to_string()),
+                    auth_mode: Some("ChatGPT".to_string()),
+                    windows: Vec::new(),
+                    balances: Vec::new(),
+                    details: Vec::new(),
+                    note: None,
+                    fetched_at_ms: 1_700_000_000_000,
+                })
+            }
+
+            async fn list_agent_subscription_quotas(
+                &self,
+                force_refresh: bool,
+            ) -> VibexResult<vibex_core::AgentSubscriptionQuotaList> {
+                self.list_calls.lock().unwrap().push(force_refresh);
+                let quota = self
+                    .agent_subscription_quota(
+                        &vibex_core::AgentId::parse("codex").unwrap(),
+                        force_refresh,
+                    )
+                    .await?;
+                Ok(vibex_core::AgentSubscriptionQuotaList {
+                    items: vec![quota],
+                    fetched_at_ms: 1_700_000_000_000,
+                })
+            }
+        }
+
+        let (db_path, manager) = test_agent_manager("subscription-quota");
+        let reader = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
+        let source = Arc::new(TestUsageSource {
+            single_calls: Mutex::new(Vec::new()),
+            list_calls: Mutex::new(Vec::new()),
+        });
+        let dispatcher =
+            RemoteDispatcher::with_agent_manager(RemoteServiceConfig::loopback_disabled(), manager)
+                .with_agent_usage_source(source.clone());
+        let router = build_router_with_dispatcher(dispatcher);
+
+        let single = post_agent(
+            router.clone(),
+            RemoteAgentRequest::GetSubscriptionQuota(
+                vibex_core::RemoteAgentSubscriptionQuotaRequest {
+                    auth: reader.clone(),
+                    agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+                    force_refresh: true,
+                },
+            ),
+        )
+        .await;
+        let single_payload: RemoteAgentSubscriptionQuotaResponse =
+            serde_json::from_value(single.payload.unwrap()).unwrap();
+        assert_eq!(single_payload.quota.agent_id.as_str(), "codex");
+        assert_eq!(
+            single_payload.quota.account_label.as_deref(),
+            Some("remote@example.com")
+        );
+
+        let listed = post_agent(
+            router,
+            RemoteAgentRequest::ListSubscriptionQuotas(
+                vibex_core::RemoteAgentSubscriptionQuotaListRequest {
+                    auth: reader,
+                    force_refresh: false,
+                },
+            ),
+        )
+        .await;
+        let list_payload: RemoteAgentSubscriptionQuotaListResponse =
+            serde_json::from_value(listed.payload.unwrap()).unwrap();
+        assert_eq!(list_payload.list.items.len(), 1);
+        assert_eq!(list_payload.list.items[0].agent_id.as_str(), "codex");
+        assert_eq!(
+            *source.single_calls.lock().unwrap(),
+            vec![("codex".to_string(), true), ("codex".to_string(), false)]
+        );
+        assert_eq!(*source.list_calls.lock().unwrap(), vec![false]);
+
+        // Without a usage source installed, the gateway reports unavailability.
+        let bare = build_router_with_dispatcher(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        let unavailable = post_agent(
+            bare,
+            RemoteAgentRequest::ListSubscriptionQuotas(
+                vibex_core::RemoteAgentSubscriptionQuotaListRequest {
+                    auth: pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader2"),
+                    force_refresh: false,
+                },
+            ),
+        )
+        .await;
+        assert!(unavailable.payload.is_none());
     }
 }
