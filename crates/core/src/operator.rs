@@ -3341,6 +3341,144 @@ fn session_ref_schema(mutating: bool) -> serde_json::Value {
     }
 }
 
+fn resource_provider_matrix_item_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["providerKind", "enabled", "updatedAtMs"],
+        "properties": {
+            "providerKind": { "type": "string", "enum": ["codex", "claude", "acp"] },
+            "enabled": { "type": "boolean" },
+            "updatedAtMs": { "type": "integer", "description": "Epoch timestamp in milliseconds." }
+        }
+    })
+}
+
+fn resource_agent_matrix_item_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["agentId", "enabled", "sourceKind", "updatedAtMs"],
+        "properties": {
+            "agentId": { "type": "string", "description": "Target Agent ID (e.g. `codex`, `claude`, or a custom ACP Agent ID)." },
+            "enabled": { "type": "boolean" },
+            "sourceKind": { "type": "string", "enum": ["manual", "native_import", "legacy_backfill"] },
+            "updatedAtMs": { "type": "integer", "description": "Epoch timestamp in milliseconds." }
+        }
+    })
+}
+
+fn mcp_server_create_schema(nullable: bool, description: &str) -> serde_json::Value {
+    let type_val = if nullable {
+        serde_json::json!(["object", "null"])
+    } else {
+        serde_json::json!("object")
+    };
+    let name_value_entry = serde_json::json!({
+        "type": "object",
+        "required": ["name", "value"],
+        "properties": {
+            "name": { "type": "string" },
+            "value": { "type": "string" }
+        }
+    });
+    serde_json::json!({
+        "type": type_val,
+        "description": description,
+        "required": ["displayName", "transportKind", "status", "scopeKind"],
+        "properties": {
+            "displayName": { "type": "string", "description": "Non-empty display name for the MCP server." },
+            "transportKind": { "type": "string", "enum": ["stdio", "http", "sse"] },
+            "status": { "type": "string", "enum": ["enabled", "disabled"] },
+            "scopeKind": { "type": "string", "enum": ["global", "user", "project", "workspace"] },
+            "projectId": { "type": ["string", "null"], "description": "Optional project ID when `scopeKind` is `project` or `workspace`." },
+            "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID when `scopeKind` is `workspace`." },
+            "command": { "type": ["string", "null"], "description": "Executable command (required when `transportKind` is `stdio`)." },
+            "args": { "type": "array", "items": { "type": "string" }, "default": [], "description": "CLI arguments passed to a `stdio` MCP server." },
+            "env": { "type": "array", "items": name_value_entry, "default": [], "description": "Environment variables (`{ name, value }`) passed to a `stdio` MCP server." },
+            "url": { "type": ["string", "null"], "description": "Endpoint URL (required when `transportKind` is `http` or `sse`)." },
+            "headers": { "type": "array", "items": name_value_entry, "default": [], "description": "HTTP headers (`{ name, value }`) sent to an `http` or `sse` MCP server." },
+            "description": { "type": ["string", "null"] },
+            "tags": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "secretReferences": {
+                "type": "array",
+                "default": [],
+                "items": {
+                    "type": "object",
+                    "required": ["secretKind", "backend", "setupState", "lookupKey", "displayLabel", "redactedHint", "target"],
+                    "properties": {
+                        "secretKind": { "type": "string", "enum": ["api_key", "auth_token", "o_auth_account", "private_key", "header", "environment"] },
+                        "backend": { "type": "string", "enum": ["placeholder", "os_keychain", "host_file", "environment", "external"] },
+                        "setupState": { "type": "string", "enum": ["missing", "referenced", "available", "unsupported"] },
+                        "lookupKey": { "type": "string" },
+                        "displayLabel": { "type": "string" },
+                        "redactedHint": { "type": "string" },
+                        "target": { "type": "string", "enum": ["environment", "header"] }
+                    }
+                }
+            },
+            "providerMatrix": {
+                "type": "array",
+                "default": [],
+                "items": resource_provider_matrix_item_schema()
+            }
+        }
+    })
+}
+
+fn skill_create_schema(nullable: bool, description: &str) -> serde_json::Value {
+    let type_val = if nullable {
+        serde_json::json!(["object", "null"])
+    } else {
+        serde_json::json!("object")
+    };
+    serde_json::json!({
+        "type": type_val,
+        "description": description,
+        "required": ["displayName", "sourceKind", "status", "scopeKind"],
+        "properties": {
+            "displayName": { "type": "string", "description": "Non-empty display name for the Skill." },
+            "sourceKind": { "type": "string", "enum": ["manual", "git_repo", "local_folder", "marketplace"] },
+            "status": { "type": "string", "enum": ["enabled", "disabled"] },
+            "scopeKind": { "type": "string", "enum": ["global", "user", "project", "workspace"] },
+            "projectId": { "type": ["string", "null"] },
+            "workspaceId": { "type": ["string", "null"] },
+            "sourceUri": { "type": ["string", "null"], "description": "Source URI or path (required for `git_repo`, `local_folder`, or `marketplace` skills)." },
+            "description": { "type": ["string", "null"] },
+            "tags": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "contentPreview": { "type": ["string", "null"], "description": "Short preview summary of the Skill instructions." },
+            "body": { "type": ["string", "null"], "description": "Full Skill instructions text (for `manual` skills, at least one of `body`, `contentPreview`, or `description` must be non-empty)." },
+            "providerMatrix": {
+                "type": "array",
+                "default": [],
+                "items": resource_provider_matrix_item_schema()
+            }
+        }
+    })
+}
+
+fn prompt_create_schema(nullable: bool, description: &str) -> serde_json::Value {
+    let type_val = if nullable {
+        serde_json::json!(["object", "null"])
+    } else {
+        serde_json::json!("object")
+    };
+    serde_json::json!({
+        "type": type_val,
+        "description": description,
+        "required": ["displayName", "kind", "status", "scopeKind", "body"],
+        "properties": {
+            "displayName": { "type": "string", "description": "Non-empty display name for the Prompt." },
+            "kind": { "type": "string", "enum": ["reusable_prompt", "slash_command", "system_snippet"] },
+            "status": { "type": "string", "enum": ["enabled", "disabled", "archived"] },
+            "scopeKind": { "type": "string", "enum": ["global", "user", "project", "workspace"] },
+            "projectId": { "type": ["string", "null"] },
+            "workspaceId": { "type": ["string", "null"] },
+            "body": { "type": "string", "description": "Non-empty prompt text body." },
+            "description": { "type": ["string", "null"] },
+            "tags": { "type": "array", "items": { "type": "string" }, "default": [] }
+        }
+    })
+}
+
 pub fn operator_tool_descriptor(name: &str) -> Option<OperatorToolDescriptor> {
     operator_tool_registry()
         .into_iter()
@@ -6259,13 +6397,83 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["create", "update", "delete", "validate", "set_agent_matrix", "discover", "import"] },
-                    "create": { "type": ["object", "null"], "description": "McpServerCreateRequest payload (required for `create`)." },
-                    "update": { "type": ["object", "null"], "description": "McpServerUpdateRequest payload (required for `update`)." },
+                    "create": mcp_server_create_schema(true, "McpServerCreateRequest payload (required for `create`)."),
+                    "update": {
+                        "type": ["object", "null"],
+                        "description": "McpServerUpdateRequest payload (required for `update`). Only supplied fields are updated.",
+                        "required": ["mcpServerId"],
+                        "properties": {
+                            "mcpServerId": { "type": "string", "description": "Target MCP server ID." },
+                            "displayName": { "type": ["string", "null"] },
+                            "transportKind": { "type": ["string", "null"], "enum": ["stdio", "http", "sse", null] },
+                            "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null] },
+                            "scopeKind": { "type": ["string", "null"], "enum": ["global", "user", "project", "workspace", null] },
+                            "projectId": { "type": ["string", "null"] },
+                            "workspaceId": { "type": ["string", "null"] },
+                            "command": { "type": ["string", "null"] },
+                            "args": { "type": ["array", "null"], "items": { "type": "string" } },
+                            "env": {
+                                "type": ["array", "null"],
+                                "items": {
+                                    "type": "object",
+                                    "required": ["name", "value"],
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "value": { "type": "string" }
+                                    }
+                                }
+                            },
+                            "url": { "type": ["string", "null"] },
+                            "headers": {
+                                "type": ["array", "null"],
+                                "items": {
+                                    "type": "object",
+                                    "required": ["name", "value"],
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "value": { "type": "string" }
+                                    }
+                                }
+                            },
+                            "description": { "type": ["string", "null"] },
+                            "tags": { "type": ["array", "null"], "items": { "type": "string" } }
+                        }
+                    },
                     "mcpServerId": { "type": ["string", "null"], "description": "Target MCP server ID (required for `delete`, `set_agent_matrix`; optional for `validate`)." },
-                    "agentMatrix": { "type": ["array", "null"], "items": { "type": "object" }, "description": "Vec<McpServerAgentMatrix> (required for `set_agent_matrix`)." },
-                    "validate": { "type": ["object", "null"], "description": "McpServerValidateRequest payload (optional for `validate`)." },
+                    "agentMatrix": {
+                        "type": ["array", "null"],
+                        "items": resource_agent_matrix_item_schema(),
+                        "description": "List of `McpServerAgentMatrix` rows (required for `set_agent_matrix`)."
+                    },
+                    "validate": {
+                        "type": ["object", "null"],
+                        "description": "McpServerValidateRequest payload (optional for `validate`; provide either `mcpServerId` or `candidate`).",
+                        "properties": {
+                            "mcpServerId": { "type": ["string", "null"] },
+                            "candidate": mcp_server_create_schema(true, "Optional unsaved McpServerCreateRequest candidate to validate.")
+                        }
+                    },
                     "sourceAgentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for `discover`." },
-                    "import": { "type": ["object", "null"], "description": "McpServerImportRequest payload (required for `import`)." },
+                    "import": {
+                        "type": ["object", "null"],
+                        "description": "McpServerImportRequest payload (required for `import`).",
+                        "required": ["selections"],
+                        "properties": {
+                            "selections": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["discoveryId", "sourceAgentId", "candidate", "enableAgentIds"],
+                                    "properties": {
+                                        "discoveryId": { "type": "string" },
+                                        "sourceAgentId": { "type": "string" },
+                                        "candidate": mcp_server_create_schema(false, "Discovered McpServerCreateRequest candidate to import."),
+                                        "enableAgentIds": { "type": "array", "items": { "type": "string" } }
+                                    }
+                                }
+                            }
+                        }
+                    },
                     "idempotencyKey": { "type": ["string", "null"] }
                 }
             }),
@@ -6281,14 +6489,67 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["create", "update", "delete", "validate", "set_agent_matrix", "discover", "import"] },
-                    "create": { "type": ["object", "null"], "description": "SkillCreateRequest payload (required for `create`)." },
-                    "update": { "type": ["object", "null"], "description": "SkillUpdateRequest payload (required for `update`)." },
+                    "create": skill_create_schema(true, "SkillCreateRequest payload (required for `create`)."),
+                    "update": {
+                        "type": ["object", "null"],
+                        "description": "SkillUpdateRequest payload (required for `update`). Only supplied fields are updated.",
+                        "required": ["skillId"],
+                        "properties": {
+                            "skillId": { "type": "string", "description": "Target Skill ID." },
+                            "displayName": { "type": ["string", "null"] },
+                            "sourceKind": { "type": ["string", "null"], "enum": ["manual", "git_repo", "local_folder", "marketplace", null] },
+                            "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null] },
+                            "scopeKind": { "type": ["string", "null"], "enum": ["global", "user", "project", "workspace", null] },
+                            "projectId": { "type": ["string", "null"] },
+                            "workspaceId": { "type": ["string", "null"] },
+                            "sourceUri": { "type": ["string", "null"] },
+                            "description": { "type": ["string", "null"] },
+                            "tags": { "type": ["array", "null"], "items": { "type": "string" } },
+                            "contentPreview": { "type": ["string", "null"] },
+                            "body": { "type": ["string", "null"] }
+                        }
+                    },
                     "skillId": { "type": ["string", "null"], "description": "Target Skill ID (required for `delete`, `set_agent_matrix`; optional for `validate`)." },
-                    "agentMatrix": { "type": ["array", "null"], "items": { "type": "object" }, "description": "Vec<SkillAgentMatrix> (required for `set_agent_matrix`)." },
-                    "validate": { "type": ["object", "null"], "description": "SkillValidateRequest payload (optional for `validate`)." },
+                    "agentMatrix": {
+                        "type": ["array", "null"],
+                        "items": resource_agent_matrix_item_schema(),
+                        "description": "List of `SkillAgentMatrix` rows (required for `set_agent_matrix`)."
+                    },
+                    "validate": {
+                        "type": ["object", "null"],
+                        "description": "SkillValidateRequest payload (optional for `validate`; provide either `skillId` or `candidate`).",
+                        "properties": {
+                            "skillId": { "type": ["string", "null"] },
+                            "candidate": skill_create_schema(true, "Optional unsaved SkillCreateRequest candidate to validate.")
+                        }
+                    },
                     "sourceAgentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for `discover`." },
                     "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID to scan during `discover`." },
-                    "import": { "type": ["object", "null"], "description": "SkillImportRequest payload (required for `import`)." },
+                    "import": {
+                        "type": ["object", "null"],
+                        "description": "SkillImportRequest payload (required for `import`).",
+                        "required": ["selections"],
+                        "properties": {
+                            "selections": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["discoveryId", "sourceAgentId", "sourcePath", "displayName", "commandName", "enableAgentIds"],
+                                    "properties": {
+                                        "discoveryId": { "type": "string" },
+                                        "sourceAgentId": { "type": "string" },
+                                        "sourcePath": { "type": "string" },
+                                        "displayName": { "type": "string" },
+                                        "commandName": { "type": "string" },
+                                        "description": { "type": ["string", "null"] },
+                                        "contentPreview": { "type": ["string", "null"] },
+                                        "body": { "type": ["string", "null"] },
+                                        "enableAgentIds": { "type": "array", "items": { "type": "string" } }
+                                    }
+                                }
+                            }
+                        }
+                    },
                     "idempotencyKey": { "type": ["string", "null"] }
                 }
             }),
@@ -6304,10 +6565,33 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["create", "update", "delete", "validate"] },
-                    "create": { "type": ["object", "null"], "description": "PromptCreateRequest payload (required for `create`)." },
-                    "update": { "type": ["object", "null"], "description": "PromptUpdateRequest payload (required for `update`)." },
+                    "create": prompt_create_schema(true, "PromptCreateRequest payload (required for `create`)."),
+                    "update": {
+                        "type": ["object", "null"],
+                        "description": "PromptUpdateRequest payload (required for `update`). Only supplied fields are updated.",
+                        "required": ["promptId"],
+                        "properties": {
+                            "promptId": { "type": "string", "description": "Target Prompt ID." },
+                            "displayName": { "type": ["string", "null"] },
+                            "kind": { "type": ["string", "null"], "enum": ["reusable_prompt", "slash_command", "system_snippet", null] },
+                            "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", "archived", null] },
+                            "scopeKind": { "type": ["string", "null"], "enum": ["global", "user", "project", "workspace", null] },
+                            "projectId": { "type": ["string", "null"] },
+                            "workspaceId": { "type": ["string", "null"] },
+                            "body": { "type": ["string", "null"] },
+                            "description": { "type": ["string", "null"] },
+                            "tags": { "type": ["array", "null"], "items": { "type": "string" } }
+                        }
+                    },
                     "promptId": { "type": ["string", "null"], "description": "Target Prompt ID (required for `delete`; optional for `validate`)." },
-                    "validate": { "type": ["object", "null"], "description": "PromptValidateRequest payload (optional for `validate`)." },
+                    "validate": {
+                        "type": ["object", "null"],
+                        "description": "PromptValidateRequest payload (optional for `validate`; provide either `promptId` or `candidate`).",
+                        "properties": {
+                            "promptId": { "type": ["string", "null"] },
+                            "candidate": prompt_create_schema(true, "Optional unsaved PromptCreateRequest candidate to validate.")
+                        }
+                    },
                     "idempotencyKey": { "type": ["string", "null"] }
                 }
             }),
@@ -7372,35 +7656,308 @@ mod tests {
             .expect("list_resources kind enum matches DTO");
         }
         let mcp_desc = operator_tool_descriptor(tool_names::MANAGE_MCP_SERVER).unwrap();
-        for action in mcp_desc.input_schema["properties"]["action"]["enum"]
-            .as_array()
-            .unwrap()
-        {
+        let mcp_props = &mcp_desc.input_schema["properties"];
+        for action in mcp_props["action"]["enum"].as_array().unwrap() {
             let _: OperatorManageMcpServerToolRequest = serde_json::from_value(serde_json::json!({
                 "action": action
             }))
             .expect("manage_mcp_server action enum matches DTO");
         }
-        let skill_desc = operator_tool_descriptor(tool_names::MANAGE_SKILL).unwrap();
-        for action in skill_desc.input_schema["properties"]["action"]["enum"]
+        let mcp_create_props = &mcp_props["create"]["properties"];
+        for transport in mcp_create_props["transportKind"]["enum"]
             .as_array()
             .unwrap()
         {
+            for status in mcp_create_props["status"]["enum"].as_array().unwrap() {
+                for scope in mcp_create_props["scopeKind"]["enum"].as_array().unwrap() {
+                    let parsed: OperatorManageMcpServerToolRequest =
+                        serde_json::from_value(serde_json::json!({
+                            "action": "create",
+                            "create": {
+                                "displayName": "Test MCP",
+                                "transportKind": transport,
+                                "status": status,
+                                "scopeKind": scope,
+                                "command": "npx",
+                                "url": "https://example.invalid/mcp"
+                            }
+                        }))
+                        .expect("manage_mcp_server minimal create schema matches DTO");
+                    assert!(parsed.create.is_some());
+                }
+            }
+        }
+        let mcp_secret_props = &mcp_create_props["secretReferences"]["items"]["properties"];
+        for secret_kind in mcp_secret_props["secretKind"]["enum"].as_array().unwrap() {
+            for backend in mcp_secret_props["backend"]["enum"].as_array().unwrap() {
+                for setup_state in mcp_secret_props["setupState"]["enum"].as_array().unwrap() {
+                    for target in mcp_secret_props["target"]["enum"].as_array().unwrap() {
+                        let parsed: OperatorManageMcpServerToolRequest =
+                            serde_json::from_value(serde_json::json!({
+                                "action": "create",
+                                "create": {
+                                    "displayName": "Full MCP",
+                                    "transportKind": "stdio",
+                                    "status": "enabled",
+                                    "scopeKind": "workspace",
+                                    "projectId": crate::ProjectId::new(),
+                                    "workspaceId": workspace_id,
+                                    "command": "npx",
+                                    "args": ["-y", "example-mcp"],
+                                    "env": [{ "name": "TOKEN", "value": "x" }],
+                                    "url": null,
+                                    "headers": [{ "name": "X-Test", "value": "1" }],
+                                    "description": "demo",
+                                    "tags": ["ops"],
+                                    "secretReferences": [{
+                                        "secretKind": secret_kind,
+                                        "backend": backend,
+                                        "setupState": setup_state,
+                                        "lookupKey": "env:TOKEN",
+                                        "displayLabel": "Token",
+                                        "redactedHint": "tok***",
+                                        "target": target
+                                    }],
+                                    "providerMatrix": [{
+                                        "providerKind": "codex",
+                                        "enabled": true,
+                                        "updatedAtMs": 1000
+                                    }]
+                                }
+                            }))
+                            .expect("manage_mcp_server full create schema matches DTO");
+                        assert!(parsed.create.is_some());
+                    }
+                }
+            }
+        }
+        let mcp_id = crate::McpServerId::new();
+        let parsed_mcp_update: OperatorManageMcpServerToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "update",
+                "update": {
+                    "mcpServerId": mcp_id,
+                    "displayName": "Updated MCP",
+                    "transportKind": "http",
+                    "status": "disabled",
+                    "scopeKind": "global",
+                    "url": "https://example.invalid/mcp",
+                    "headers": [{ "name": "Authorization", "value": "Bearer x" }],
+                    "tags": ["v2"]
+                }
+            }))
+            .expect("manage_mcp_server update schema matches DTO");
+        assert!(parsed_mcp_update.update.is_some());
+        for source_kind in mcp_props["agentMatrix"]["items"]["properties"]["sourceKind"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let parsed: OperatorManageMcpServerToolRequest =
+                serde_json::from_value(serde_json::json!({
+                    "action": "set_agent_matrix",
+                    "mcpServerId": mcp_id,
+                    "agentMatrix": [{
+                        "agentId": "codex",
+                        "enabled": true,
+                        "sourceKind": source_kind,
+                        "updatedAtMs": 1234
+                    }]
+                }))
+                .expect("manage_mcp_server agentMatrix schema matches DTO");
+            assert!(parsed.agent_matrix.is_some());
+        }
+        let parsed_mcp_validate: OperatorManageMcpServerToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "validate",
+                "validate": {
+                    "mcpServerId": mcp_id,
+                    "candidate": {
+                        "displayName": "Cand MCP",
+                        "transportKind": "stdio",
+                        "status": "enabled",
+                        "scopeKind": "user",
+                        "command": "node"
+                    }
+                }
+            }))
+            .expect("manage_mcp_server validate schema matches DTO");
+        assert!(parsed_mcp_validate.validate.is_some());
+        let parsed_mcp_import: OperatorManageMcpServerToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "import",
+                "import": {
+                    "selections": [{
+                        "discoveryId": "disc_1",
+                        "sourceAgentId": "claude",
+                        "candidate": {
+                            "displayName": "Imported MCP",
+                            "transportKind": "stdio",
+                            "status": "enabled",
+                            "scopeKind": "user",
+                            "command": "uvx"
+                        },
+                        "enableAgentIds": ["claude", "codex"]
+                    }]
+                }
+            }))
+            .expect("manage_mcp_server import schema matches DTO");
+        assert!(parsed_mcp_import.import.is_some());
+
+        let skill_desc = operator_tool_descriptor(tool_names::MANAGE_SKILL).unwrap();
+        let skill_props = &skill_desc.input_schema["properties"];
+        for action in skill_props["action"]["enum"].as_array().unwrap() {
             let _: OperatorManageSkillToolRequest = serde_json::from_value(serde_json::json!({
                 "action": action
             }))
             .expect("manage_skill action enum matches DTO");
         }
+        let skill_create_props = &skill_props["create"]["properties"];
+        for source_kind in skill_create_props["sourceKind"]["enum"].as_array().unwrap() {
+            for status in skill_create_props["status"]["enum"].as_array().unwrap() {
+                for scope in skill_create_props["scopeKind"]["enum"].as_array().unwrap() {
+                    let parsed: OperatorManageSkillToolRequest =
+                        serde_json::from_value(serde_json::json!({
+                            "action": "create",
+                            "create": {
+                                "displayName": "Test Skill",
+                                "sourceKind": source_kind,
+                                "status": status,
+                                "scopeKind": scope,
+                                "body": "Follow best practices."
+                            }
+                        }))
+                        .expect("manage_skill minimal create schema matches DTO");
+                    assert!(parsed.create.is_some());
+                }
+            }
+        }
+        let skill_id = crate::SkillId::new();
+        let parsed_skill_update: OperatorManageSkillToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "update",
+                "update": {
+                    "skillId": skill_id,
+                    "displayName": "Updated Skill",
+                    "sourceKind": "manual",
+                    "status": "disabled",
+                    "scopeKind": "project",
+                    "description": "desc",
+                    "tags": ["rust"],
+                    "body": "Updated instructions"
+                }
+            }))
+            .expect("manage_skill update schema matches DTO");
+        assert!(parsed_skill_update.update.is_some());
+        let parsed_skill_matrix: OperatorManageSkillToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "set_agent_matrix",
+                "skillId": skill_id,
+                "agentMatrix": [{
+                    "agentId": "codex",
+                    "enabled": true,
+                    "sourceKind": "manual",
+                    "updatedAtMs": 1234
+                }]
+            }))
+            .expect("manage_skill agentMatrix schema matches DTO");
+        assert!(parsed_skill_matrix.agent_matrix.is_some());
+        let parsed_skill_validate: OperatorManageSkillToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "validate",
+                "validate": {
+                    "skillId": skill_id,
+                    "candidate": {
+                        "displayName": "Cand Skill",
+                        "sourceKind": "manual",
+                        "status": "enabled",
+                        "scopeKind": "global",
+                        "body": "Body"
+                    }
+                }
+            }))
+            .expect("manage_skill validate schema matches DTO");
+        assert!(parsed_skill_validate.validate.is_some());
+        let parsed_skill_import: OperatorManageSkillToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "import",
+                "import": {
+                    "selections": [{
+                        "discoveryId": "disc_skill_1",
+                        "sourceAgentId": "codex",
+                        "sourcePath": "/srv/skills/demo/SKILL.md",
+                        "displayName": "Demo Skill",
+                        "commandName": "demo",
+                        "description": "demo",
+                        "body": "# Demo",
+                        "enableAgentIds": ["codex"]
+                    }]
+                }
+            }))
+            .expect("manage_skill import schema matches DTO");
+        assert!(parsed_skill_import.import.is_some());
+
         let prompt_desc = operator_tool_descriptor(tool_names::MANAGE_PROMPT).unwrap();
-        for action in prompt_desc.input_schema["properties"]["action"]["enum"]
-            .as_array()
-            .unwrap()
-        {
+        let prompt_props = &prompt_desc.input_schema["properties"];
+        for action in prompt_props["action"]["enum"].as_array().unwrap() {
             let _: OperatorManagePromptToolRequest = serde_json::from_value(serde_json::json!({
                 "action": action
             }))
             .expect("manage_prompt action enum matches DTO");
         }
+        let prompt_create_props = &prompt_props["create"]["properties"];
+        for kind in prompt_create_props["kind"]["enum"].as_array().unwrap() {
+            for status in prompt_create_props["status"]["enum"].as_array().unwrap() {
+                for scope in prompt_create_props["scopeKind"]["enum"].as_array().unwrap() {
+                    let parsed: OperatorManagePromptToolRequest =
+                        serde_json::from_value(serde_json::json!({
+                            "action": "create",
+                            "create": {
+                                "displayName": "Test Prompt",
+                                "kind": kind,
+                                "status": status,
+                                "scopeKind": scope,
+                                "body": "Summarize the diff."
+                            }
+                        }))
+                        .expect("manage_prompt minimal create schema matches DTO");
+                    assert!(parsed.create.is_some());
+                }
+            }
+        }
+        let prompt_id = crate::PromptId::new();
+        let parsed_prompt_update: OperatorManagePromptToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "update",
+                "update": {
+                    "promptId": prompt_id,
+                    "displayName": "Updated Prompt",
+                    "kind": "slash_command",
+                    "status": "archived",
+                    "scopeKind": "workspace",
+                    "workspaceId": workspace_id,
+                    "body": "Review carefully.",
+                    "description": "desc",
+                    "tags": ["review"]
+                }
+            }))
+            .expect("manage_prompt update schema matches DTO");
+        assert!(parsed_prompt_update.update.is_some());
+        let parsed_prompt_validate: OperatorManagePromptToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "validate",
+                "validate": {
+                    "promptId": prompt_id,
+                    "candidate": {
+                        "displayName": "Cand Prompt",
+                        "kind": "system_snippet",
+                        "status": "enabled",
+                        "scopeKind": "user",
+                        "body": "Always explain tradeoffs."
+                    }
+                }
+            }))
+            .expect("manage_prompt validate schema matches DTO");
+        assert!(parsed_prompt_validate.validate.is_some());
         let _: OperatorGetAgentQuotasToolRequest = serde_json::from_value(serde_json::json!({
             "agentId": "codex",
             "forceRefresh": true

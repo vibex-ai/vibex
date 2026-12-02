@@ -291,6 +291,7 @@ pub struct McpServerCreateRequest {
     pub project_id: Option<ProjectId>,
     pub workspace_id: Option<WorkspaceId>,
     pub command: Option<String>,
+    #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: Vec<McpServerEnvEntry>,
@@ -298,8 +299,11 @@ pub struct McpServerCreateRequest {
     #[serde(default)]
     pub headers: Vec<McpServerHeaderEntry>,
     pub description: Option<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub secret_references: Vec<McpServerSecretReferenceCreateRequest>,
+    #[serde(default)]
     pub provider_matrix: Vec<McpServerProviderMatrix>,
 }
 
@@ -553,10 +557,12 @@ pub struct SkillCreateRequest {
     pub workspace_id: Option<WorkspaceId>,
     pub source_uri: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
     pub content_preview: Option<String>,
     #[serde(default)]
     pub body: Option<String>,
+    #[serde(default)]
     pub provider_matrix: Vec<SkillProviderMatrix>,
 }
 
@@ -797,6 +803,7 @@ pub struct PromptCreateRequest {
     pub workspace_id: Option<WorkspaceId>,
     pub body: String,
     pub description: Option<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
