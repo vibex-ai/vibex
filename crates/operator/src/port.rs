@@ -852,4 +852,30 @@ pub trait OperatorPort: Send + Sync {
         &self,
         force_refresh: bool,
     ) -> VibexResult<vibex_core::AgentSubscriptionQuotaList>;
+
+    // -----------------------------------------------------------------------
+    // App updates, behavior preferences & diagnostics
+    // -----------------------------------------------------------------------
+    async fn manage_app_update(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageAppUpdateToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn get_preferences(
+        &self,
+        request: vibex_core::OperatorGetPreferencesToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn update_preferences(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorUpdatePreferencesToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn export_diagnostics(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorExportDiagnosticsToolRequest,
+    ) -> VibexResult<serde_json::Value>;
 }

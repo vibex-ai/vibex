@@ -3548,6 +3548,518 @@ impl OperatorPort for RuntimeOperatorPort {
             .list_all_quotas(force_refresh)
             .await)
     }
+
+    async fn manage_app_update(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageAppUpdateToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let runtime = self.runtime()?;
+        let service = runtime.app_update();
+        match request.action {
+            vibex_core::OperatorAppUpdateAction::Snapshot => {
+                let snapshot = service.snapshot();
+                Ok(app_update_snapshot_json(&service, &snapshot))
+            }
+            vibex_core::OperatorAppUpdateAction::Check => {
+                let snapshot = service
+                    .check(vibex_app_update::CheckReason::Manual)
+                    .await
+                    .map_err(map_app_update_error)?;
+                Ok(app_update_snapshot_json(&service, &snapshot))
+            }
+            vibex_core::OperatorAppUpdateAction::Download => {
+                let snapshot = service.download().await.map_err(map_app_update_error)?;
+                Ok(app_update_snapshot_json(&service, &snapshot))
+            }
+            vibex_core::OperatorAppUpdateAction::Install => {
+                let snapshot = service.install().await.map_err(map_app_update_error)?;
+                Ok(app_update_snapshot_json(&service, &snapshot))
+            }
+            vibex_core::OperatorAppUpdateAction::Restart => {
+                service.restart().map_err(map_app_update_error)?;
+                let snapshot = app_update_snapshot_json(&service, &service.snapshot());
+                schedule_delayed_runtime_shutdown(Arc::clone(&runtime));
+                Ok(serde_json::json!({
+                    "restarting": true,
+                    "mode": "update_restart",
+                    "snapshot": snapshot,
+                }))
+            }
+            vibex_core::OperatorAppUpdateAction::RestartRuntime => {
+                spawn_runtime_relaunch_helper()?;
+                schedule_delayed_runtime_shutdown(Arc::clone(&runtime));
+                Ok(serde_json::json!({
+                    "restarting": true,
+                    "mode": "runtime_restart",
+                    "pid": std::process::id(),
+                }))
+            }
+        }
+    }
+
+    async fn get_preferences(
+        &self,
+        request: vibex_core::OperatorGetPreferencesToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let runtime = self.runtime()?;
+        let store = vibex_desktop_model::UiStateStore::new(runtime.ui_state_path());
+        let loaded = store.load_read_only().map_err(|error| {
+            VibexError::storage(
+                "operator_ui_state_read_failed",
+                format!("failed to read preferences: {}", error.stable_code()),
+            )
+        })?;
+        preferences_snapshot_json(&runtime, &loaded.state, request.section)
+    }
+
+    async fn update_preferences(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorUpdatePreferencesToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let runtime = self.runtime()?;
+        let store = vibex_desktop_model::UiStateStore::new(runtime.ui_state_path());
+        let mut loaded = store
+            .load_or_default(unix_timestamp_ms())
+            .map_err(|error| {
+                VibexError::storage(
+                    "operator_ui_state_read_failed",
+                    format!("failed to load preferences: {}", error.stable_code()),
+                )
+            })?;
+
+        if let Some(patch) = request.desktop_behavior {
+            loaded.state.desktop_behavior =
+                merge_json_patch(&loaded.state.desktop_behavior, patch, "desktopBehavior")?;
+        }
+        if let Some(patch) = request.session {
+            loaded.state.session = merge_json_patch(&loaded.state.session, patch, "session")?;
+            runtime.set_timeline_display_settings(timeline_display_from_session_ui(
+                &loaded.state.session,
+            ));
+        }
+        if let Some(timeline_display) = request.timeline_display {
+            runtime.set_timeline_display_settings(timeline_display);
+            apply_timeline_display_to_session_ui(&mut loaded.state.session, timeline_display);
+        }
+        if let Some(patch) = request.composer {
+            loaded.state.composer = merge_json_patch(&loaded.state.composer, patch, "composer")?;
+        }
+        if let Some(enabled) = request.message_reactions_enabled {
+            loaded.state.message_reactions.enabled = enabled;
+        }
+        if let Some(patch) = request.terminal_preferences {
+            loaded.state.terminal_preferences = merge_json_patch(
+                &loaded.state.terminal_preferences,
+                patch,
+                "terminalPreferences",
+            )?;
+        }
+        if let Some(patch) = request.developer {
+            loaded.state.developer = merge_json_patch(&loaded.state.developer, patch, "developer")?;
+        }
+
+        let mut proxy_test_result = None;
+        if let Some(patch) = request.network_proxy {
+            let merged: vibex_desktop_model::NetworkProxyUiState =
+                merge_json_patch(&loaded.state.network_proxy, patch, "networkProxy")?;
+            let configured = crate::network_proxy::configure(&merged)
+                .map_err(|message| VibexError::validation("operator_invalid_arguments", message))?;
+            loaded.state.network_proxy = configured;
+            if request.test_network_proxy {
+                let test_outcome =
+                    crate::network_proxy::test_connection(&loaded.state.network_proxy).await;
+                proxy_test_result = Some(match test_outcome {
+                    Ok(latency) => serde_json::json!({
+                        "ok": true,
+                        "latencyMs": latency.as_millis() as u64,
+                    }),
+                    Err(error) => serde_json::json!({
+                        "ok": false,
+                        "error": error,
+                    }),
+                });
+            }
+        }
+
+        store.save(&loaded.state).map_err(|error| {
+            VibexError::storage(
+                "operator_ui_state_save_failed",
+                format!("failed to save preferences: {}", error.stable_code()),
+            )
+        })?;
+
+        let preferences = preferences_snapshot_json(
+            &runtime,
+            &loaded.state,
+            vibex_core::OperatorPreferencesSection::All,
+        )?;
+        Ok(serde_json::json!({
+            "updated": true,
+            "preferences": preferences,
+            "networkProxyTest": proxy_test_result,
+        }))
+    }
+
+    async fn export_diagnostics(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorExportDiagnosticsToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let runtime = self.runtime()?;
+        let diag_request = vibex_core::DiagnosticBundleRequest {
+            record_limit: request.record_limit,
+            include_smoke_references: request.include_smoke_references,
+        };
+        if request.write_to_disk {
+            let destination = request
+                .destination_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| runtime.config.home_dir.join("diagnostics.json"));
+            let bundle = runtime
+                .diagnostics()
+                .export_to_path(diag_request, destination.as_path())?;
+            let metadata = serialize_operator_value(&bundle.metadata)?;
+            let bundle_json = if request.include_bundle {
+                Some(serialize_operator_value(&bundle)?)
+            } else {
+                None
+            };
+            Ok(serde_json::json!({
+                "destination": destination.display().to_string(),
+                "writtenToDisk": true,
+                "redactionVerified": true,
+                "metadata": metadata,
+                "bundle": bundle_json,
+            }))
+        } else {
+            let bundle = runtime.diagnostics().export(diag_request)?;
+            let metadata = serialize_operator_value(&bundle.metadata)?;
+            let bundle_json = serialize_operator_value(&bundle)?;
+            Ok(serde_json::json!({
+                "destination": serde_json::Value::Null,
+                "writtenToDisk": false,
+                "redactionVerified": true,
+                "metadata": metadata,
+                "bundle": bundle_json,
+            }))
+        }
+    }
+}
+
+fn map_app_update_error(error: vibex_app_update::AppUpdateError) -> VibexError {
+    VibexError::process(error.code, error.message)
+}
+
+fn app_update_release_json(release: &vibex_app_update::UpdateRelease) -> serde_json::Value {
+    serde_json::json!({
+        "version": release.version.to_string(),
+        "tag": release.tag,
+        "publishedAt": release.published_at,
+        "notesUrl": release.notes_url.as_str(),
+        "downloadUrl": release.download_url(),
+        "artifact": release.artifact,
+        "notes": release.notes,
+    })
+}
+
+fn app_update_snapshot_json(
+    service: &vibex_app_update::AppUpdateService,
+    snapshot: &vibex_app_update::UpdateSnapshot,
+) -> serde_json::Value {
+    let state = match &snapshot.state {
+        vibex_app_update::UpdateState::Idle => serde_json::json!({ "kind": "idle" }),
+        vibex_app_update::UpdateState::Checking => serde_json::json!({ "kind": "checking" }),
+        vibex_app_update::UpdateState::Available { release } => serde_json::json!({
+            "kind": "available",
+            "release": app_update_release_json(release),
+        }),
+        vibex_app_update::UpdateState::Downloading {
+            release,
+            downloaded_bytes,
+            total_bytes,
+        } => serde_json::json!({
+            "kind": "downloading",
+            "release": app_update_release_json(release),
+            "downloadedBytes": downloaded_bytes,
+            "totalBytes": total_bytes,
+        }),
+        vibex_app_update::UpdateState::Verifying { release } => serde_json::json!({
+            "kind": "verifying",
+            "release": app_update_release_json(release),
+        }),
+        vibex_app_update::UpdateState::Staged { release, path } => serde_json::json!({
+            "kind": "staged",
+            "release": app_update_release_json(release),
+            "path": path.display().to_string(),
+        }),
+        vibex_app_update::UpdateState::Installing { release } => serde_json::json!({
+            "kind": "installing",
+            "release": app_update_release_json(release),
+        }),
+        vibex_app_update::UpdateState::RestartRequired { release } => serde_json::json!({
+            "kind": "restart_required",
+            "release": app_update_release_json(release),
+        }),
+        vibex_app_update::UpdateState::Unsupported { release, reason } => serde_json::json!({
+            "kind": "unsupported",
+            "release": app_update_release_json(release),
+            "reason": reason,
+        }),
+        vibex_app_update::UpdateState::Error { failure, release } => serde_json::json!({
+            "kind": "error",
+            "failure": failure,
+            "release": release.as_ref().map(app_update_release_json),
+        }),
+    };
+    serde_json::json!({
+        "seq": snapshot.seq,
+        "automaticChecksEnabled": service.automatic_checks_enabled(),
+        "state": state,
+        "lastSuccessfulCheckMs": snapshot.last_successful_check_ms,
+        "lastAutomaticFailure": snapshot.last_automatic_failure,
+        "currentNotes": snapshot.current_notes,
+    })
+}
+
+fn schedule_delayed_runtime_shutdown(runtime: Arc<crate::DesktopRuntime>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = crate::DesktopRuntimeFacade::shutdown(runtime.as_ref()).await;
+        std::process::exit(0);
+    });
+}
+
+fn spawn_runtime_relaunch_helper() -> VibexResult<()> {
+    let exe = std::env::current_exe().map_err(|error| {
+        VibexError::process(
+            "runtime_restart_exe_unavailable",
+            format!("failed to resolve current executable: {error}"),
+        )
+    })?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let pid = std::process::id();
+
+    #[cfg(unix)]
+    {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(r#"pid="$1"; shift; while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done; exec "$@""#)
+            .arg("vibex-operator-relaunch")
+            .arg(pid.to_string())
+            .arg(&exe)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn().map_err(|error| {
+            VibexError::process(
+                "runtime_restart_spawn_failed",
+                format!("failed to spawn runtime relaunch helper: {error}"),
+            )
+        })?;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe_str = exe.to_string_lossy().replace('\'', "''");
+        let args_list = args
+            .iter()
+            .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let script = if args_list.is_empty() {
+            format!(
+                "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Process -FilePath '{exe_str}'"
+            )
+        } else {
+            format!(
+                "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Process -FilePath '{exe_str}' -ArgumentList @({args_list})"
+            )
+        };
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                VibexError::process(
+                    "runtime_restart_spawn_failed",
+                    format!("failed to spawn runtime relaunch helper: {error}"),
+                )
+            })?;
+    }
+
+    Ok(())
+}
+
+fn timeline_display_from_session_ui(
+    session: &vibex_desktop_model::SessionUiState,
+) -> vibex_core::AgentTimelineDisplaySettings {
+    vibex_core::AgentTimelineDisplaySettings {
+        show_agent_generation_status: session.show_agent_generation_status,
+        reasoning_display_mode: match session.reasoning_display_mode {
+            vibex_desktop_model::ReasoningDisplayMode::LatestAtBottom => {
+                vibex_core::AgentTimelineReasoningDisplayMode::LatestAtBottom
+            }
+            vibex_desktop_model::ReasoningDisplayMode::Timeline => {
+                vibex_core::AgentTimelineReasoningDisplayMode::Timeline
+            }
+        },
+        reasoning_expanded_by_default: session.reasoning_expanded_by_default,
+        enhanced_command_execution_display: session.enhanced_command_execution_display,
+        enhanced_file_operation_display: session.enhanced_file_operation_display,
+        auto_collapse_tool_calls: session.auto_collapse_tool_calls,
+    }
+}
+
+fn apply_timeline_display_to_session_ui(
+    session: &mut vibex_desktop_model::SessionUiState,
+    settings: vibex_core::AgentTimelineDisplaySettings,
+) {
+    session.show_agent_generation_status = settings.show_agent_generation_status;
+    session.reasoning_display_mode = match settings.reasoning_display_mode {
+        vibex_core::AgentTimelineReasoningDisplayMode::LatestAtBottom => {
+            vibex_desktop_model::ReasoningDisplayMode::LatestAtBottom
+        }
+        vibex_core::AgentTimelineReasoningDisplayMode::Timeline => {
+            vibex_desktop_model::ReasoningDisplayMode::Timeline
+        }
+    };
+    session.reasoning_expanded_by_default = settings.reasoning_expanded_by_default;
+    session.enhanced_command_execution_display = settings.enhanced_command_execution_display;
+    session.enhanced_file_operation_display = settings.enhanced_file_operation_display;
+    session.auto_collapse_tool_calls = settings.auto_collapse_tool_calls;
+}
+
+fn redact_proxy_url(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let Ok(mut parsed) = url::Url::parse(&candidate) else {
+        return (trimmed.to_string(), false);
+    };
+    let has_credentials = !parsed.username().is_empty() || parsed.password().is_some();
+    if has_credentials {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        (parsed.to_string(), true)
+    } else {
+        (trimmed.to_string(), false)
+    }
+}
+
+fn network_proxy_json(settings: &vibex_desktop_model::NetworkProxyUiState) -> serde_json::Value {
+    let (proxy_url, has_credentials) = match settings.proxy_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let (redacted, had_creds) = redact_proxy_url(raw);
+            (Some(redacted), had_creds)
+        }
+        _ => (None, false),
+    };
+    serde_json::json!({
+        "mode": settings.mode,
+        "proxyUrl": proxy_url,
+        "hasCredentials": has_credentials,
+        "bypass": settings.bypass,
+    })
+}
+
+fn merge_json_patch<T>(current: &T, patch: serde_json::Value, field_name: &str) -> VibexResult<T>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let serde_json::Value::Object(patch_map) = patch else {
+        return Err(VibexError::validation(
+            "operator_invalid_arguments",
+            format!("`{field_name}` must be a JSON object"),
+        ));
+    };
+    let mut base_value = serialize_operator_value(current)?;
+    let serde_json::Value::Object(ref mut base_map) = base_value else {
+        return Err(VibexError::storage(
+            "operator_serialize_failed",
+            format!("preference `{field_name}` did not serialize to a JSON object"),
+        ));
+    };
+    for (key, value) in patch_map {
+        base_map.insert(key, value);
+    }
+    serde_json::from_value(base_value).map_err(|error| {
+        VibexError::validation(
+            "operator_invalid_arguments",
+            format!("invalid `{field_name}` preference patch: {error}"),
+        )
+    })
+}
+
+fn preferences_snapshot_json(
+    runtime: &crate::DesktopRuntime,
+    state: &vibex_desktop_model::DesktopUiStateV1,
+    section: vibex_core::OperatorPreferencesSection,
+) -> VibexResult<serde_json::Value> {
+    use vibex_core::OperatorPreferencesSection::*;
+    let mut out = serde_json::Map::new();
+    if matches!(section, All | Behavior) {
+        out.insert(
+            "desktopBehavior".to_string(),
+            serialize_operator_value(&state.desktop_behavior)?,
+        );
+    }
+    if matches!(section, All | Timeline) {
+        out.insert(
+            "timelineDisplay".to_string(),
+            serialize_operator_value(runtime.timeline_display_settings())?,
+        );
+    }
+    if matches!(section, All | Session) {
+        out.insert(
+            "session".to_string(),
+            serialize_operator_value(&state.session)?,
+        );
+    }
+    if matches!(section, All | Composer) {
+        out.insert(
+            "composer".to_string(),
+            serialize_operator_value(&state.composer)?,
+        );
+    }
+    if matches!(section, All | Reactions) {
+        out.insert(
+            "messageReactions".to_string(),
+            serialize_operator_value(state.message_reactions)?,
+        );
+    }
+    if matches!(section, All | Terminal) {
+        out.insert(
+            "terminalPreferences".to_string(),
+            serialize_operator_value(&state.terminal_preferences)?,
+        );
+    }
+    if matches!(section, All | Developer) {
+        out.insert(
+            "developer".to_string(),
+            serialize_operator_value(&state.developer)?,
+        );
+    }
+    if matches!(section, All | NetworkProxy) {
+        out.insert(
+            "networkProxy".to_string(),
+            network_proxy_json(&state.network_proxy),
+        );
+    }
+    Ok(serde_json::Value::Object(out))
 }
 
 fn serialize_operator_value<T: serde::Serialize>(value: T) -> VibexResult<serde_json::Value> {
@@ -4670,5 +5182,47 @@ mod tests {
         assert!(
             !session_is_active_for_approvals(&conn, &mut cache, &VibexSessionId::new()).unwrap()
         );
+    }
+
+    #[test]
+    fn redact_proxy_url_strips_credentials() {
+        let (redacted, had_creds) =
+            redact_proxy_url("http://alice:super-secret@proxy.example.com:8080");
+        assert!(had_creds);
+        assert!(!redacted.contains("alice"));
+        assert!(!redacted.contains("super-secret"));
+        assert!(redacted.contains("proxy.example.com:8080"));
+
+        let (plain, had_plain_creds) = redact_proxy_url("socks5://127.0.0.1:1080");
+        assert!(!had_plain_creds);
+        assert_eq!(plain, "socks5://127.0.0.1:1080");
+    }
+
+    #[test]
+    fn merge_json_patch_updates_selected_fields() {
+        let current = vibex_desktop_model::DesktopBehaviorUiState::default();
+        let patched = merge_json_patch(
+            &current,
+            serde_json::json!({
+                "closeBehavior": "quit",
+                "autoUpdate": false
+            }),
+            "desktopBehavior",
+        )
+        .expect("valid behavior patch");
+        assert_eq!(
+            patched.close_behavior,
+            vibex_desktop_model::CloseBehavior::Quit
+        );
+        assert!(!patched.auto_update);
+        assert_eq!(patched.notifications_enabled, current.notifications_enabled);
+
+        let err = merge_json_patch(
+            &current,
+            serde_json::json!("not-an-object"),
+            "desktopBehavior",
+        )
+        .expect_err("non-object patch rejected");
+        assert_eq!(err.code, "operator_invalid_arguments");
     }
 }

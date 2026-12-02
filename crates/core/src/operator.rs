@@ -7,10 +7,10 @@ use sha2::{Digest, Sha256};
 
 use crate::AgentId;
 use crate::agent::{
-    AgentGoalControlRequest, AgentSession, ContinueAgentTurnRequest, CreateAgentSessionRequest,
-    FetchTimelineRequest, ForkAgentSessionRequest, MessageSubmissionState,
-    RenameAgentSessionRequest, ResolveElicitationRequest, ResolvePermissionRequest,
-    SendAgentMessageRequest,
+    AgentGoalControlRequest, AgentSession, AgentTimelineDisplaySettings, ContinueAgentTurnRequest,
+    CreateAgentSessionRequest, FetchTimelineRequest, ForkAgentSessionRequest,
+    MessageSubmissionState, RenameAgentSessionRequest, ResolveElicitationRequest,
+    ResolvePermissionRequest, SendAgentMessageRequest,
 };
 use crate::agent_auth::{
     AgentAuthCallbackForwardRequest, AgentAuthCatalog, AgentAuthContext,
@@ -253,6 +253,8 @@ pub enum OperatorScope {
     ProjectsManage,
     #[serde(rename = "resources.manage")]
     ResourcesManage,
+    #[serde(rename = "system.manage")]
+    SystemManage,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -287,6 +289,7 @@ impl OperatorScope {
         Self::ImManage,
         Self::ProjectsManage,
         Self::ResourcesManage,
+        Self::SystemManage,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -317,6 +320,7 @@ impl OperatorScope {
             Self::ImManage => "im.manage",
             Self::ProjectsManage => "projects.manage",
             Self::ResourcesManage => "resources.manage",
+            Self::SystemManage => "system.manage",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -348,6 +352,7 @@ impl OperatorScope {
             "im.manage" => Self::ImManage,
             "projects.manage" => Self::ProjectsManage,
             "resources.manage" => Self::ResourcesManage,
+            "system.manage" => Self::SystemManage,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -892,6 +897,12 @@ pub mod tool_names {
     pub const MANAGE_SKILL: &str = "vibex_manage_skill";
     pub const MANAGE_PROMPT: &str = "vibex_manage_prompt";
     pub const GET_AGENT_QUOTAS: &str = "vibex_get_agent_quotas";
+
+    // App update, behavior preferences & diagnostics
+    pub const MANAGE_APP_UPDATE: &str = "vibex_manage_app_update";
+    pub const GET_PREFERENCES: &str = "vibex_get_preferences";
+    pub const UPDATE_PREFERENCES: &str = "vibex_update_preferences";
+    pub const EXPORT_DIAGNOSTICS: &str = "vibex_export_diagnostics";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3052,6 +3063,93 @@ pub struct OperatorGetAgentQuotasToolRequest {
     pub agent_id: Option<AgentId>,
     #[serde(default)]
     pub force_refresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorAppUpdateAction {
+    Snapshot,
+    Check,
+    Download,
+    Install,
+    Restart,
+    RestartRuntime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageAppUpdateToolRequest {
+    pub action: OperatorAppUpdateAction,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorPreferencesSection {
+    #[default]
+    All,
+    Behavior,
+    Timeline,
+    Session,
+    Composer,
+    Reactions,
+    Terminal,
+    Developer,
+    NetworkProxy,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGetPreferencesToolRequest {
+    #[serde(default)]
+    pub section: OperatorPreferencesSection,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorUpdatePreferencesToolRequest {
+    #[serde(default)]
+    pub timeline_display: Option<AgentTimelineDisplaySettings>,
+    #[serde(default)]
+    pub desktop_behavior: Option<serde_json::Value>,
+    #[serde(default)]
+    pub session: Option<serde_json::Value>,
+    #[serde(default)]
+    pub composer: Option<serde_json::Value>,
+    #[serde(default)]
+    pub message_reactions_enabled: Option<bool>,
+    #[serde(default)]
+    pub terminal_preferences: Option<serde_json::Value>,
+    #[serde(default)]
+    pub developer: Option<serde_json::Value>,
+    #[serde(default)]
+    pub network_proxy: Option<serde_json::Value>,
+    #[serde(default)]
+    pub test_network_proxy: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+const fn default_operator_diagnostics_write_to_disk() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorExportDiagnosticsToolRequest {
+    #[serde(default)]
+    pub record_limit: Option<u32>,
+    #[serde(default)]
+    pub include_smoke_references: Option<bool>,
+    #[serde(default)]
+    pub destination_path: Option<String>,
+    #[serde(default = "default_operator_diagnostics_write_to_disk")]
+    pub write_to_disk: bool,
+    #[serde(default)]
+    pub include_bundle: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -6128,6 +6226,109 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 }
             }),
         },
+        OperatorToolDescriptor {
+            name: MANAGE_APP_UPDATE,
+            description: "Inspect or drive Vibex application updates (`snapshot`, `check`, `download`, `install`, `restart`) or trigger a graceful runtime restart (`restart_runtime`).",
+            required_scope: OperatorScope::SystemManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["snapshot", "check", "download", "install", "restart", "restart_runtime"]
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GET_PREFERENCES,
+            description: "Read Vibex behavior, timeline display, session, composer, reactions, terminal, developer, and network proxy preferences (proxy credentials redacted).",
+            required_scope: OperatorScope::SystemManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "enum": ["all", "behavior", "timeline", "session", "composer", "reactions", "terminal", "developer", "network_proxy"],
+                        "default": "all"
+                    }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: UPDATE_PREFERENCES,
+            description: "Update Vibex behavior preferences (timelineDisplay, desktopBehavior, session, composer, messageReactionsEnabled, terminalPreferences, developer, networkProxy) and optionally test the configured network proxy.",
+            required_scope: OperatorScope::SystemManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "timelineDisplay": {
+                        "type": ["object", "null"],
+                        "description": "Live AgentTimelineDisplaySettings (`showAgentGenerationStatus`, `reasoningDisplayMode`, `reasoningExpandedByDefault`, `enhancedCommandExecutionDisplay`, `enhancedFileOperationDisplay`, `autoCollapseToolCalls`)."
+                    },
+                    "desktopBehavior": {
+                        "type": ["object", "null"],
+                        "description": "Partial patch for DesktopBehaviorUiState (`closeBehavior`, `startupDestination`, `launchAtLogin`, `notificationsEnabled`, `notifyAgentCompleted`, `notifyAgentNeedsInput`, `notifyAgentFailed`, `showUpdatePrompts`, `autoUpdate`)."
+                    },
+                    "session": {
+                        "type": ["object", "null"],
+                        "description": "Partial patch for SessionUiState (`turnPreviewRail`, `newSessionTransport`, `reasoningDisplayMode`, `reasoningExpandedByDefault`, `showAgentGenerationStatus`, `enhancedCommandExecutionDisplay`, `enhancedFileOperationDisplay`, `autoCollapseToolCalls`, `autoContinueEnabledByDefault`, `autoArchiveAfterDays`)."
+                    },
+                    "composer": {
+                        "type": ["object", "null"],
+                        "description": "Partial patch for ComposerUiState (`queueSendMode`, `messageSendKey`)."
+                    },
+                    "messageReactionsEnabled": {
+                        "type": ["boolean", "null"],
+                        "description": "Toggle message reactions."
+                    },
+                    "terminalPreferences": {
+                        "type": ["object", "null"],
+                        "description": "Partial patch for TerminalPreferencesUiState (`shell`, `workingDirectory`, `openMode`)."
+                    },
+                    "developer": {
+                        "type": ["object", "null"],
+                        "description": "Partial patch for DeveloperUiState (`showFpsMonitor`, `imChannelsBeta`)."
+                    },
+                    "networkProxy": {
+                        "type": ["object", "null"],
+                        "description": "Partial patch for NetworkProxyUiState (`mode`: `system`|`direct`|`custom`, `proxyUrl`, `bypass`)."
+                    },
+                    "testNetworkProxy": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, test connectivity through `networkProxy` before returning."
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: EXPORT_DIAGNOSTICS,
+            description: "Export a redaction-verified diagnostic bundle to disk (defaulting to Vibex home `diagnostics.json`) and/or return its metadata and optional bundle JSON.",
+            required_scope: OperatorScope::SystemManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "recordLimit": { "type": ["integer", "null"], "minimum": 1, "maximum": 5000, "description": "Optional upper bound on records included per section (1..=5000)." },
+                    "includeSmokeReferences": { "type": ["boolean", "null"], "description": "Include smoke-test references if available." },
+                    "destinationPath": { "type": ["string", "null"], "description": "Optional absolute output file path (constrained by workspaceAllowlist when configured)." },
+                    "writeToDisk": { "type": "boolean", "default": true, "description": "Write the redaction-verified bundle to disk via atomic rename." },
+                    "includeBundle": { "type": "boolean", "default": false, "description": "Include the full redacted DiagnosticBundle JSON in the tool response." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
     ]
 }
 
@@ -6225,6 +6426,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::ResourcesManage),
                 "preset {preset:?} must not grant resources.manage by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::SystemManage),
+                "preset {preset:?} must not grant system.manage by default"
+            );
         }
     }
 
@@ -6260,7 +6465,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 142);
+        assert_eq!(registry.len(), 146);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -6945,6 +7150,52 @@ mod tests {
             "forceRefresh": true
         }))
         .expect("get_agent_quotas DTO parses");
+
+        let app_update_desc = operator_tool_descriptor(tool_names::MANAGE_APP_UPDATE).unwrap();
+        for action in app_update_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageAppUpdateToolRequest = serde_json::from_value(serde_json::json!({
+                "action": action
+            }))
+            .expect("manage_app_update action enum matches DTO");
+        }
+        let get_pref_desc = operator_tool_descriptor(tool_names::GET_PREFERENCES).unwrap();
+        for section in get_pref_desc.input_schema["properties"]["section"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorGetPreferencesToolRequest = serde_json::from_value(serde_json::json!({
+                "section": section
+            }))
+            .expect("get_preferences section enum matches DTO");
+        }
+        let _: OperatorUpdatePreferencesToolRequest = serde_json::from_value(serde_json::json!({
+            "timelineDisplay": {
+                "showAgentGenerationStatus": true,
+                "reasoningDisplayMode": "timeline",
+                "reasoningExpandedByDefault": false,
+                "enhancedCommandExecutionDisplay": true,
+                "enhancedFileOperationDisplay": true,
+                "autoCollapseToolCalls": false
+            },
+            "messageReactionsEnabled": false,
+            "networkProxy": {
+                "mode": "direct"
+            },
+            "testNetworkProxy": true
+        }))
+        .expect("update_preferences DTO parses");
+        let parsed_diag: OperatorExportDiagnosticsToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "recordLimit": 100,
+                "includeSmokeReferences": true,
+                "destinationPath": "/srv/allowed/diag.json",
+                "includeBundle": true
+            }))
+            .expect("export_diagnostics DTO parses");
+        assert!(parsed_diag.write_to_disk);
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

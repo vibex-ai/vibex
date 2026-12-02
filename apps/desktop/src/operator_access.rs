@@ -2847,6 +2847,7 @@ impl OperatorAccessView {
                                     | OperatorScope::ImManage
                                     | OperatorScope::ProjectsManage
                                     | OperatorScope::ResourcesManage
+                                    | OperatorScope::SystemManage
                                     | OperatorScope::SessionsDelete
                             );
                             let chip_bg = if high_risk {
@@ -3670,6 +3671,20 @@ fn scope_groups() -> Vec<ScopeGroup> {
                     ),
                     high_risk: true,
                 },
+                ScopeInfo {
+                    scope: SystemManage,
+                    title: locale::text(
+                        "App updates, preferences & diagnostics",
+                        "应用更新、偏好设置与诊断导出",
+                        "應用程式更新、偏好設定與診斷匯出",
+                    ),
+                    description: locale::text(
+                        "Check/download/install app updates, restart the runtime, edit behavior/proxy preferences, and export redacted diagnostic bundles. Never granted by presets.",
+                        "检查/下载/安装应用更新、重启运行时、修改行为与代理偏好设置并导出脱敏诊断包。绝不随任何预设默认授予。",
+                        "檢查/下載/安裝應用程式更新、重新啟動執行階段、修改行為與代理偏好設定並匯出脫敏診斷包。絕不隨任何預設自動授予。",
+                    ),
+                    high_risk: true,
+                },
             ],
         },
         ScopeGroup {
@@ -3733,6 +3748,7 @@ fn scope_short_label(scope: OperatorScope) -> &'static str {
         ImManage => locale::text("IM channels", "IM 渠道", "IM 管道"),
         ProjectsManage => locale::text("Projects", "项目管理", "專案管理"),
         ResourcesManage => locale::text("MCP/Skills", "资源管理", "資源管理"),
+        SystemManage => locale::text("System/prefs", "系统与偏好", "系統與偏好"),
         ScheduledManage => locale::text("Schedules", "定时任务", "排程任務"),
         AutomationManage => locale::text("Automations", "自动化", "自動化"),
         UsageRead => locale::text("Usage", "用量统计", "用量統計"),

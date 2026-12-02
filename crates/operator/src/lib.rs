@@ -1671,6 +1671,47 @@ mod tests {
                 fetched_at_ms: 100,
             })
         }
+        async fn manage_app_update(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManageAppUpdateToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "ok": true,
+                "action": request.action,
+                "state": { "kind": "idle" }
+            }))
+        }
+        async fn get_preferences(
+            &self,
+            request: vibex_core::OperatorGetPreferencesToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "section": request.section,
+                "messageReactions": { "enabled": true }
+            }))
+        }
+        async fn update_preferences(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorUpdatePreferencesToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "updated": true,
+                "testedProxy": request.test_network_proxy
+            }))
+        }
+        async fn export_diagnostics(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorExportDiagnosticsToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "destination": request.destination_path.unwrap_or_else(|| "/srv/allowed/diagnostics.json".to_string()),
+                "writtenToDisk": request.write_to_disk,
+                "redactionVerified": true
+            }))
+        }
     }
 
     fn temp_db(label: &str) -> (PathBuf, OperatorDb) {
@@ -4051,6 +4092,190 @@ mod tests {
             .result
             .expect("delete prompt");
         assert_eq!(prompt_ok["ok"], true);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn system_manage_app_update_preferences_and_diagnostics_enforcement() {
+        let (dir, db) = temp_db("system_manage");
+        let service = OperatorService::new(db, Arc::new(FakeOperatorPort::sample()));
+
+        // Plain Admin lacks system.manage
+        let admin = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Plain Admin".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec![],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        for (tool, args) in [
+            (
+                tool_names::MANAGE_APP_UPDATE,
+                serde_json::json!({ "action": "snapshot" }),
+            ),
+            (tool_names::GET_PREFERENCES, serde_json::json!({})),
+            (
+                tool_names::UPDATE_PREFERENCES,
+                serde_json::json!({ "messageReactionsEnabled": false }),
+            ),
+            (tool_names::EXPORT_DIAGNOSTICS, serde_json::json!({})),
+        ] {
+            let denied = service
+                .call_with_bearer(OperatorCallSurface::Http, Some(&admin.secret), tool, args)
+                .await;
+            assert_eq!(
+                denied.result.unwrap_err().code,
+                "operator_scope_denied",
+                "plain Admin must be denied {tool}"
+            );
+        }
+
+        // Principal with system.manage + workspace allowlist
+        let sys = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "System Operator".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![OperatorScope::SystemManage],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec![],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        // Validation: empty update_preferences rejected
+        let empty_patch = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&sys.secret),
+                tool_names::UPDATE_PREFERENCES,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(
+            empty_patch.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        // Validation: testNetworkProxy without networkProxy rejected
+        let bad_proxy_test = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&sys.secret),
+                tool_names::UPDATE_PREFERENCES,
+                serde_json::json!({
+                    "messageReactionsEnabled": true,
+                    "testNetworkProxy": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad_proxy_test.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        // Validation: recordLimit=0 rejected
+        let bad_limit = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&sys.secret),
+                tool_names::EXPORT_DIAGNOSTICS,
+                serde_json::json!({ "recordLimit": 0 }),
+            )
+            .await;
+        assert_eq!(
+            bad_limit.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        // Workspace allowlist enforced on custom destinationPath
+        let blocked_dest = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&sys.secret),
+                tool_names::EXPORT_DIAGNOSTICS,
+                serde_json::json!({ "destinationPath": "/srv/secret/diag.json" }),
+            )
+            .await;
+        assert_eq!(
+            blocked_dest.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        // Happy paths
+        let snap = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&sys.secret),
+                tool_names::MANAGE_APP_UPDATE,
+                serde_json::json!({ "action": "check" }),
+            )
+            .await
+            .result
+            .expect("app update check");
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["action"], "check");
+
+        let prefs = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&sys.secret),
+                tool_names::GET_PREFERENCES,
+                serde_json::json!({ "section": "reactions" }),
+            )
+            .await
+            .result
+            .expect("get preferences");
+        assert_eq!(prefs["section"], "reactions");
+
+        let updated = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&sys.secret),
+                tool_names::UPDATE_PREFERENCES,
+                serde_json::json!({
+                    "messageReactionsEnabled": false,
+                    "networkProxy": { "mode": "direct" },
+                    "testNetworkProxy": true
+                }),
+            )
+            .await
+            .result
+            .expect("update preferences");
+        assert_eq!(updated["updated"], true);
+        assert_eq!(updated["testedProxy"], true);
+
+        let diag = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&sys.secret),
+                tool_names::EXPORT_DIAGNOSTICS,
+                serde_json::json!({
+                    "recordLimit": 250,
+                    "destinationPath": "/srv/allowed/diag.json",
+                    "writeToDisk": true
+                }),
+            )
+            .await
+            .result
+            .expect("export diagnostics");
+        assert_eq!(diag["writtenToDisk"], true);
+        assert_eq!(diag["redactionVerified"], true);
+        assert_eq!(diag["destination"], "/srv/allowed/diag.json");
 
         let _ = std::fs::remove_dir_all(dir);
     }

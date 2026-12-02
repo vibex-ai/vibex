@@ -3355,6 +3355,62 @@ impl OperatorService {
                     to_json(list)
                 }
             }
+            MANAGE_APP_UPDATE => {
+                let req: vibex_core::OperatorManageAppUpdateToolRequest = parse_args(args)?;
+                self.port.manage_app_update(ctx, req).await
+            }
+            GET_PREFERENCES => {
+                let req: vibex_core::OperatorGetPreferencesToolRequest = parse_args(args)?;
+                self.port.get_preferences(req).await
+            }
+            UPDATE_PREFERENCES => {
+                let req: vibex_core::OperatorUpdatePreferencesToolRequest = parse_args(args)?;
+                let has_any_patch = req.timeline_display.is_some()
+                    || req.desktop_behavior.is_some()
+                    || req.session.is_some()
+                    || req.composer.is_some()
+                    || req.message_reactions_enabled.is_some()
+                    || req.terminal_preferences.is_some()
+                    || req.developer.is_some()
+                    || req.network_proxy.is_some();
+                if !has_any_patch {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "at least one preference field must be provided",
+                    ));
+                }
+                if req.test_network_proxy && req.network_proxy.is_none() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`networkProxy` must be provided when `testNetworkProxy` is true",
+                    ));
+                }
+                self.port.update_preferences(ctx, req).await
+            }
+            EXPORT_DIAGNOSTICS => {
+                let req: vibex_core::OperatorExportDiagnosticsToolRequest = parse_args(args)?;
+                if let Some(limit) = req.record_limit
+                    && !(1..=5000).contains(&limit)
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`recordLimit` must be between 1 and 5000",
+                    ));
+                }
+                if let Some(ref dest) = req.destination_path {
+                    let trimmed = dest.trim();
+                    if trimmed.is_empty() {
+                        return Err(VibexError::validation(
+                            "operator_invalid_arguments",
+                            "`destinationPath` must not be empty",
+                        ));
+                    }
+                    if !p.workspace_allowlist.is_empty() {
+                        check_workspace_allowed(p, trimmed)?;
+                    }
+                }
+                self.port.export_diagnostics(ctx, req).await
+            }
             other => Err(VibexError::validation(
                 "operator_tool_unknown",
                 format!("unknown operator tool `{other}`"),
