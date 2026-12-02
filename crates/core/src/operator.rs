@@ -6087,16 +6087,116 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                             "discard"
                         ]
                     },
-                    "workspaceId": { "type": "string" },
-                    "newBranch": { "type": ["string", "null"], "description": "Required for rename_branch." },
-                    "readiness": { "type": ["object", "null"], "description": "GitWorktreeReadinessRequest required for set_readiness." },
-                    "merge": { "type": ["object", "null"], "description": "GitWorktreeMergeRequest required for merge_preflight, merge_plan, and merge." },
-                    "operation": { "type": ["object", "null"], "description": "GitWorktreeOperationRequest required for continue_merge and abort_merge." },
-                    "resolveConflict": { "type": ["object", "null"], "description": "GitWorktreeConflictResolveRequest required for resolve_conflict." },
-                    "stageConflicts": { "type": ["object", "null"], "description": "GitWorktreeConflictStageRequest required for stage_conflicts." },
-                    "archive": { "type": ["object", "null"], "description": "GitWorktreeArchiveRequest required for archive_preflight and archive." },
-                    "restore": { "type": ["object", "null"], "description": "GitWorktreeRestoreRequest required for restore_preflight and restore." },
-                    "discard": { "type": ["object", "null"], "description": "GitWorktreeDiscardRequest required for discard_preflight and discard." },
+                    "workspaceId": { "type": "string", "description": "Target worktree workspace ID." },
+                    "newBranch": { "type": ["string", "null"], "description": "New branch name (required for `rename_branch`)." },
+                    "readiness": {
+                        "type": ["object", "null"],
+                        "description": "GitWorktreeReadinessRequest (required for `set_readiness`).",
+                        "required": ["workspaceId", "state"],
+                        "properties": {
+                            "workspaceId": { "type": "string" },
+                            "state": {
+                                "type": "string",
+                                "enum": ["working", "reviewing", "ready_to_merge", "merge_queued", "merge_running"]
+                            },
+                            "expectedSourceHead": { "type": ["string", "null"] },
+                            "expectedDirtyFingerprint": { "type": ["string", "null"] },
+                            "checks": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["command", "outcome", "recordedAtMs"],
+                                    "properties": {
+                                        "command": { "type": "string" },
+                                        "outcome": { "type": "string", "enum": ["passed", "failed"] },
+                                        "recordedAtMs": { "type": "integer" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "merge": {
+                        "type": ["object", "null"],
+                        "description": "GitWorktreeMergeRequest (required for `merge_preflight`, `merge_plan`, and `merge`). For `merge`, pass `preflightRevision`, `expectedSourceHead`, and `expectedTargetHead` copied from `merge_preflight`.",
+                        "required": ["workspaceId", "sourcePath"],
+                        "properties": {
+                            "workspaceId": { "type": "string", "description": "Source worktree workspace ID." },
+                            "sourcePath": { "type": "string", "description": "Absolute path of the source worktree." },
+                            "targetWorkspaceId": { "type": ["string", "null"], "description": "Optional target workspace ID; defaults to the worktree's configured target workspace." },
+                            "strategy": {
+                                "type": ["string", "null"],
+                                "enum": ["no_ff_merge", "rebase_and_merge", null],
+                                "default": "no_ff_merge"
+                            },
+                            "expectedSourceHead": { "type": ["string", "null"], "description": "Required for `merge`; copy `sourceHead` from `merge_preflight`." },
+                            "expectedTargetHead": { "type": ["string", "null"], "description": "Required for `merge`; copy `targetHead` from `merge_preflight`." },
+                            "preflightRevision": { "type": ["string", "null"], "description": "Required for `merge`; copy `revision` from `merge_preflight`." }
+                        }
+                    },
+                    "operation": {
+                        "type": ["object", "null"],
+                        "description": "GitWorktreeOperationRequest (required for `continue_merge` and `abort_merge`).",
+                        "required": ["operationId", "workspaceId"],
+                        "properties": {
+                            "operationId": { "type": "string" },
+                            "workspaceId": { "type": "string" }
+                        }
+                    },
+                    "resolveConflict": {
+                        "type": ["object", "null"],
+                        "description": "GitWorktreeConflictResolveRequest (required for `resolve_conflict`).",
+                        "required": ["operationId", "workspaceId", "path", "version"],
+                        "properties": {
+                            "operationId": { "type": "string" },
+                            "workspaceId": { "type": "string" },
+                            "path": { "type": "string", "description": "Repository-relative conflicted file path." },
+                            "version": { "type": "string", "enum": ["target", "source"] }
+                        }
+                    },
+                    "stageConflicts": {
+                        "type": ["object", "null"],
+                        "description": "GitWorktreeConflictStageRequest (required for `stage_conflicts`).",
+                        "required": ["operationId", "workspaceId", "paths"],
+                        "properties": {
+                            "operationId": { "type": "string" },
+                            "workspaceId": { "type": "string" },
+                            "paths": { "type": "array", "items": { "type": "string" } }
+                        }
+                    },
+                    "archive": {
+                        "type": ["object", "null"],
+                        "description": "GitWorktreeArchiveRequest (required for `archive_preflight` and `archive`). For `archive`, copy `revision` -> `preflightRevision` and `sourceHead` -> `expectedHead` from `archive_preflight`.",
+                        "required": ["workspaceId", "worktreePath"],
+                        "properties": {
+                            "workspaceId": { "type": "string" },
+                            "worktreePath": { "type": "string" },
+                            "expectedHead": { "type": ["string", "null"], "description": "Required for `archive`; copy `sourceHead` from `archive_preflight`." },
+                            "preflightRevision": { "type": ["string", "null"], "description": "Required for `archive`; copy `revision` from `archive_preflight`." }
+                        }
+                    },
+                    "restore": {
+                        "type": ["object", "null"],
+                        "description": "GitWorktreeRestoreRequest (required for `restore_preflight` and `restore`). For `restore`, copy `revision` -> `preflightRevision` from `restore_preflight`.",
+                        "required": ["workspaceId", "worktreeId"],
+                        "properties": {
+                            "workspaceId": { "type": "string" },
+                            "worktreeId": { "type": "string", "description": "Managed worktree ID (`worktreeId` from `vibex_worktree_snapshot`)." },
+                            "preflightRevision": { "type": ["string", "null"], "description": "Required for `restore`; copy `revision` from `restore_preflight`." }
+                        }
+                    },
+                    "discard": {
+                        "type": ["object", "null"],
+                        "description": "GitWorktreeDiscardRequest (required for `discard_preflight` and `discard`). For `discard`, copy `revision` -> `preflightRevision` and `sourceHead` -> `expectedHead` from `discard_preflight`.",
+                        "required": ["workspaceId", "worktreePath", "force"],
+                        "properties": {
+                            "workspaceId": { "type": "string", "description": "Worktree workspace ID." },
+                            "worktreePath": { "type": "string", "description": "Absolute path of the worktree directory to discard." },
+                            "force": { "type": "boolean", "description": "Force removal even with uncommitted changes." },
+                            "deleteBranch": { "type": "boolean", "default": false, "description": "Also delete the local branch after removing the worktree." },
+                            "expectedHead": { "type": ["string", "null"], "description": "Required for `discard`; copy `sourceHead` from `discard_preflight`." },
+                            "preflightRevision": { "type": ["string", "null"], "description": "Required for `discard`; copy `revision` from `discard_preflight`." }
+                        }
+                    },
                     "idempotencyKey": { "type": ["string", "null"] }
                 }
             }),
@@ -7083,16 +7183,172 @@ mod tests {
         }))
         .expect("create_worktree DTO parses");
         let manage_wt_desc = operator_tool_descriptor(tool_names::MANAGE_WORKTREE).unwrap();
-        for action in manage_wt_desc.input_schema["properties"]["action"]["enum"]
-            .as_array()
-            .unwrap()
-        {
+        let wt_props = &manage_wt_desc.input_schema["properties"];
+        for action in wt_props["action"]["enum"].as_array().unwrap() {
             let _: OperatorManageWorktreeToolRequest = serde_json::from_value(serde_json::json!({
                 "action": action,
                 "workspaceId": workspace_id
             }))
             .expect("manage_worktree action enum matches DTO");
         }
+        for state in wt_props["readiness"]["properties"]["state"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            for outcome in wt_props["readiness"]["properties"]["checks"]["items"]["properties"]
+                ["outcome"]["enum"]
+                .as_array()
+                .unwrap()
+            {
+                let parsed: OperatorManageWorktreeToolRequest =
+                    serde_json::from_value(serde_json::json!({
+                        "action": "set_readiness",
+                        "workspaceId": workspace_id,
+                        "readiness": {
+                            "workspaceId": workspace_id,
+                            "state": state,
+                            "expectedSourceHead": "abc123",
+                            "expectedDirtyFingerprint": "clean",
+                            "checks": [{
+                                "command": "cargo test",
+                                "outcome": outcome,
+                                "recordedAtMs": 1234
+                            }]
+                        }
+                    }))
+                    .expect("manage_worktree readiness schema matches DTO");
+                assert!(parsed.readiness.is_some());
+            }
+        }
+        for strategy in wt_props["merge"]["properties"]["strategy"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let parsed: OperatorManageWorktreeToolRequest =
+                serde_json::from_value(serde_json::json!({
+                    "action": "merge",
+                    "workspaceId": workspace_id,
+                    "merge": {
+                        "workspaceId": workspace_id,
+                        "sourcePath": "/srv/wt",
+                        "targetWorkspaceId": workspace_id,
+                        "strategy": strategy,
+                        "expectedSourceHead": "aaa",
+                        "expectedTargetHead": "bbb",
+                        "preflightRevision": "worktree-preflight-v1:1"
+                    }
+                }))
+                .expect("manage_worktree merge schema matches DTO");
+            assert!(parsed.merge.is_some());
+        }
+        let op_id = crate::RequestId::new();
+        let parsed_op: OperatorManageWorktreeToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "continue_merge",
+                "workspaceId": workspace_id,
+                "operation": {
+                    "operationId": op_id,
+                    "workspaceId": workspace_id
+                }
+            }))
+            .expect("manage_worktree operation schema matches DTO");
+        assert!(parsed_op.operation.is_some());
+        for version in wt_props["resolveConflict"]["properties"]["version"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let parsed: OperatorManageWorktreeToolRequest =
+                serde_json::from_value(serde_json::json!({
+                    "action": "resolve_conflict",
+                    "workspaceId": workspace_id,
+                    "resolveConflict": {
+                        "operationId": op_id,
+                        "workspaceId": workspace_id,
+                        "path": "src/lib.rs",
+                        "version": version
+                    }
+                }))
+                .expect("manage_worktree resolveConflict schema matches DTO");
+            assert!(parsed.resolve_conflict.is_some());
+        }
+        let parsed_stage: OperatorManageWorktreeToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "stage_conflicts",
+                "workspaceId": workspace_id,
+                "stageConflicts": {
+                    "operationId": op_id,
+                    "workspaceId": workspace_id,
+                    "paths": ["src/lib.rs"]
+                }
+            }))
+            .expect("manage_worktree stageConflicts schema matches DTO");
+        assert!(parsed_stage.stage_conflicts.is_some());
+        let parsed_archive: OperatorManageWorktreeToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "archive",
+                "workspaceId": workspace_id,
+                "archive": {
+                    "workspaceId": workspace_id,
+                    "worktreePath": "/srv/wt",
+                    "expectedHead": "abc123",
+                    "preflightRevision": "worktree-preflight-v1:2"
+                }
+            }))
+            .expect("manage_worktree archive schema matches DTO");
+        assert_eq!(
+            parsed_archive.archive.unwrap().expected_head.as_deref(),
+            Some("abc123")
+        );
+        let parsed_restore: OperatorManageWorktreeToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "restore",
+                "workspaceId": workspace_id,
+                "restore": {
+                    "workspaceId": workspace_id,
+                    "worktreeId": crate::RequestId::new(),
+                    "preflightRevision": "worktree-preflight-v1:3"
+                }
+            }))
+            .expect("manage_worktree restore schema matches DTO");
+        assert!(parsed_restore.restore.is_some());
+        let parsed_discard: OperatorManageWorktreeToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "discard",
+                "workspaceId": workspace_id,
+                "discard": {
+                    "workspaceId": workspace_id,
+                    "worktreePath": "/srv/wt",
+                    "force": true,
+                    "deleteBranch": true,
+                    "expectedHead": "abc123",
+                    "preflightRevision": "worktree-preflight-v1:4"
+                }
+            }))
+            .expect("manage_worktree discard schema matches DTO");
+        let discard = parsed_discard.discard.unwrap();
+        assert_eq!(discard.expected_head.as_deref(), Some("abc123"));
+        assert!(discard.delete_branch);
+        let parsed_discard_alias: OperatorManageWorktreeToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "action": "discard",
+                "workspaceId": workspace_id,
+                "discard": {
+                    "workspaceId": workspace_id,
+                    "worktreePath": "/srv/wt",
+                    "force": false,
+                    "expectedSourceHead": "def456",
+                    "preflightRevision": "worktree-preflight-v1:5"
+                }
+            }))
+            .expect("manage_worktree discard accepts expectedSourceHead alias");
+        assert_eq!(
+            parsed_discard_alias
+                .discard
+                .unwrap()
+                .expected_head
+                .as_deref(),
+            Some("def456")
+        );
         let _: OperatorOpenProjectToolRequest = serde_json::from_value(serde_json::json!({
             "rootPath": "/srv/repo",
             "mode": "current_checkout"

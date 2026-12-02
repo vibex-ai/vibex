@@ -4419,7 +4419,7 @@ fn validate_lifecycle_confirmation(
     let expected_head = expected_head.ok_or_else(|| {
         VibexError::validation(
             "worktree_expected_source_head_required",
-            "lifecycle operation requires the preflight source head",
+            "lifecycle operation requires `expectedHead` matching the preflight `sourceHead`",
         )
     })?;
     if revision != preflight.revision || preflight.source_head.as_deref() != Some(expected_head) {
@@ -4671,7 +4671,7 @@ fn validate_discard_confirmation(
     let expected_source = request.expected_head.as_deref().ok_or_else(|| {
         VibexError::validation(
             "worktree_expected_source_head_required",
-            "discard requires the preflight source head",
+            "discard requires `expectedHead` matching the preflight `sourceHead`",
         )
     })?;
     if revision != preflight.revision || preflight.source_head.as_deref() != Some(expected_source) {

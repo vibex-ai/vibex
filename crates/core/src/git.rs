@@ -911,7 +911,7 @@ pub struct GitWorktreeConflictStageRequest {
 pub struct GitWorktreeArchiveRequest {
     pub workspace_id: WorkspaceId,
     pub worktree_path: String,
-    #[serde(default)]
+    #[serde(default, alias = "expectedSourceHead")]
     pub expected_head: Option<String>,
     #[serde(default)]
     pub preflight_revision: Option<String>,
@@ -936,7 +936,7 @@ pub struct GitWorktreeDiscardRequest {
     /// are removed. This is explicit because branch deletion is destructive.
     #[serde(default, skip_serializing_if = "is_false")]
     pub delete_branch: bool,
-    #[serde(default)]
+    #[serde(default, alias = "expectedSourceHead")]
     pub expected_head: Option<String>,
     #[serde(default)]
     pub preflight_revision: Option<String>,
