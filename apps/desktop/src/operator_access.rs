@@ -2843,6 +2843,7 @@ impl OperatorAccessView {
                                     | OperatorScope::AgentsManage
                                     | OperatorScope::OperatorAdmin
                                     | OperatorScope::RemoteManage
+                                    | OperatorScope::TerminalsManage
                                     | OperatorScope::SessionsDelete
                             );
                             let chip_bg = if high_risk {
@@ -3610,6 +3611,20 @@ fn scope_groups() -> Vec<ScopeGroup> {
                     ),
                     high_risk: true,
                 },
+                ScopeInfo {
+                    scope: TerminalsManage,
+                    title: locale::text(
+                        "Control PTY terminal sessions",
+                        "控制 PTY 终端会话",
+                        "控制 PTY 終端工作階段",
+                    ),
+                    description: locale::text(
+                        "Create terminals, write input to running shells, resize PTYs, restart/switch shells, and close terminal sessions. Never granted by presets.",
+                        "创建终端、向运行中的 Shell 发送输入、调整 PTY 尺寸、重启/切换 Shell 以及关闭终端会话。绝不随任何预设默认授予。",
+                        "建立終端、向執行中的 Shell 傳送輸入、調整 PTY 尺寸、重啟/切換 Shell 以及關閉終端工作階段。絕不隨任何預設自動授予。",
+                    ),
+                    high_risk: true,
+                },
             ],
         },
         ScopeGroup {
@@ -3669,6 +3684,7 @@ fn scope_short_label(scope: OperatorScope) -> &'static str {
         AgentsManage => locale::text("Agents/auth", "Agent/认证", "Agent/認證"),
         OperatorAdmin => locale::text("Operator admin", "控制管理", "控制管理"),
         RemoteManage => locale::text("Remote/clone", "远程/克隆", "遠端/複製"),
+        TerminalsManage => locale::text("Terminals", "终端控制", "終端控制"),
         ScheduledManage => locale::text("Schedules", "定时任务", "排程任務"),
         AutomationManage => locale::text("Automations", "自动化", "自動化"),
         UsageRead => locale::text("Usage", "用量统计", "用量統計"),

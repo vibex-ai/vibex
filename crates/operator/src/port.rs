@@ -673,4 +673,48 @@ pub trait OperatorPort: Send + Sync {
         ctx: &OperatorCallContext,
         request: OperatorTransferSessionCloneArtifactToolRequest,
     ) -> VibexResult<serde_json::Value>;
+
+    // -----------------------------------------------------------------------
+    // Terminal sessions
+    // -----------------------------------------------------------------------
+    async fn list_terminals(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> VibexResult<Vec<vibex_core::TerminalSession>>;
+
+    async fn read_terminal_output(
+        &self,
+        terminal_id: vibex_core::TerminalId,
+    ) -> VibexResult<vibex_core::TerminalSnapshot>;
+
+    async fn create_terminal(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::TerminalCreateRequest,
+    ) -> VibexResult<vibex_core::TerminalSession>;
+
+    async fn send_terminal_input(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::TerminalWriteRequest,
+    ) -> VibexResult<()>;
+
+    async fn resize_terminal(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::TerminalResizeRequest,
+    ) -> VibexResult<vibex_core::TerminalSession>;
+
+    async fn close_terminal(
+        &self,
+        ctx: &OperatorCallContext,
+        terminal_id: vibex_core::TerminalId,
+    ) -> VibexResult<vibex_core::TerminalSession>;
+
+    async fn restart_terminal(
+        &self,
+        ctx: &OperatorCallContext,
+        terminal_id: vibex_core::TerminalId,
+        shell: Option<String>,
+    ) -> VibexResult<vibex_core::TerminalSession>;
 }

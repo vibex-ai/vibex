@@ -237,6 +237,8 @@ pub enum OperatorScope {
     OperatorAdmin,
     #[serde(rename = "remote.manage")]
     RemoteManage,
+    #[serde(rename = "terminals.manage")]
+    TerminalsManage,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -267,6 +269,7 @@ impl OperatorScope {
         Self::AgentsManage,
         Self::OperatorAdmin,
         Self::RemoteManage,
+        Self::TerminalsManage,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -293,6 +296,7 @@ impl OperatorScope {
             Self::AgentsManage => "agents.manage",
             Self::OperatorAdmin => "operator.admin",
             Self::RemoteManage => "remote.manage",
+            Self::TerminalsManage => "terminals.manage",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -320,6 +324,7 @@ impl OperatorScope {
             "agents.manage" => Self::AgentsManage,
             "operator.admin" => Self::OperatorAdmin,
             "remote.manage" => Self::RemoteManage,
+            "terminals.manage" => Self::TerminalsManage,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -826,6 +831,15 @@ pub mod tool_names {
     pub const EXPORT_SESSION_CLONE_BUNDLE: &str = "vibex_export_session_clone_bundle";
     pub const IMPORT_SESSION_CLONE_BUNDLE: &str = "vibex_import_session_clone_bundle";
     pub const TRANSFER_SESSION_CLONE_ARTIFACT: &str = "vibex_transfer_session_clone_artifact";
+
+    // Terminal sessions
+    pub const LIST_TERMINALS: &str = "vibex_list_terminals";
+    pub const READ_TERMINAL_OUTPUT: &str = "vibex_read_terminal_output";
+    pub const CREATE_TERMINAL: &str = "vibex_create_terminal";
+    pub const SEND_TERMINAL_INPUT: &str = "vibex_send_terminal_input";
+    pub const RESIZE_TERMINAL: &str = "vibex_resize_terminal";
+    pub const CLOSE_TERMINAL: &str = "vibex_close_terminal";
+    pub const RESTART_TERMINAL: &str = "vibex_restart_terminal";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2449,6 +2463,94 @@ impl std::fmt::Debug for OperatorTransferSessionCloneArtifactToolRequest {
             )
             .finish()
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListTerminalsToolRequest {
+    /// Optional workspace ID. When omitted, lists terminals across all allowlisted workspaces.
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorReadTerminalOutputToolRequest {
+    pub terminal_id: crate::TerminalId,
+    /// Only return chunks with `sequence >= sinceSequence`.
+    #[serde(default)]
+    pub since_sequence: Option<i64>,
+    /// Maximum number of most-recent chunks to return (capped at 500).
+    #[serde(default)]
+    pub max_chunks: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateTerminalToolRequest {
+    pub workspace_id: WorkspaceId,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorSendTerminalInputToolRequest {
+    pub terminal_id: crate::TerminalId,
+    pub data: String,
+    /// When true, appends `\r` if `data` does not already end with `\r` or `\n`.
+    #[serde(default)]
+    pub append_newline: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl std::fmt::Debug for OperatorSendTerminalInputToolRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorSendTerminalInputToolRequest")
+            .field("terminal_id", &self.terminal_id)
+            .field("data_len", &self.data.len())
+            .field("append_newline", &self.append_newline)
+            .field("idempotency_key", &self.idempotency_key)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorResizeTerminalToolRequest {
+    pub terminal_id: crate::TerminalId,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCloseTerminalToolRequest {
+    pub terminal_id: crate::TerminalId,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorRestartTerminalToolRequest {
+    pub terminal_id: crate::TerminalId,
+    /// Optional new shell path/name; when omitted, restarts the terminal with its current shell.
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4901,6 +5003,119 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 }
             }),
         },
+        OperatorToolDescriptor {
+            name: LIST_TERMINALS,
+            description: "List workspace PTY terminal sessions (filtered by optional workspaceId and the principal's workspace allowlist).",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID; omit to list across all allowlisted workspaces." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: READ_TERMINAL_OUTPUT,
+            description: "Read buffered terminal session output chunks and current status.",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["terminalId"],
+                "properties": {
+                    "terminalId": { "type": "string" },
+                    "sinceSequence": { "type": ["integer", "null"], "minimum": 1, "description": "Return chunks with sequence >= sinceSequence." },
+                    "maxChunks": { "type": ["integer", "null"], "minimum": 1, "maximum": 500, "description": "Maximum number of trailing chunks to return." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_TERMINAL,
+            description: "Create a new PTY terminal session inside an allowlisted workspace.",
+            required_scope: OperatorScope::TerminalsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId"],
+                "properties": {
+                    "workspaceId": { "type": "string" },
+                    "title": { "type": ["string", "null"] },
+                    "shell": { "type": ["string", "null"] },
+                    "cwd": { "type": ["string", "null"] },
+                    "rows": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 },
+                    "cols": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: SEND_TERMINAL_INPUT,
+            description: "Write UTF-8 text or control sequences into a running terminal PTY.",
+            required_scope: OperatorScope::TerminalsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["terminalId", "data"],
+                "properties": {
+                    "terminalId": { "type": "string" },
+                    "data": { "type": "string" },
+                    "appendNewline": { "type": "boolean", "default": false, "description": "Append carriage return (\\r) when data does not end with a newline." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: RESIZE_TERMINAL,
+            description: "Resize a running terminal PTY (rows and cols).",
+            required_scope: OperatorScope::TerminalsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["terminalId", "rows", "cols"],
+                "properties": {
+                    "terminalId": { "type": "string" },
+                    "rows": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "cols": { "type": "integer", "minimum": 1, "maximum": 500 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CLOSE_TERMINAL,
+            description: "Stop and close a running terminal session.",
+            required_scope: OperatorScope::TerminalsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["terminalId"],
+                "properties": {
+                    "terminalId": { "type": "string" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: RESTART_TERMINAL,
+            description: "Restart a terminal session (optionally switching to a different shell).",
+            required_scope: OperatorScope::TerminalsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["terminalId"],
+                "properties": {
+                    "terminalId": { "type": "string" },
+                    "shell": { "type": ["string", "null"], "description": "Optional shell executable/path; omit to restart with the current shell." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
     ]
 }
 
@@ -4982,6 +5197,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::RemoteManage),
                 "preset {preset:?} must not grant remote.manage by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::TerminalsManage),
+                "preset {preset:?} must not grant terminals.manage by default"
+            );
         }
     }
 
@@ -5017,7 +5236,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 114);
+        assert_eq!(registry.len(), 121);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -5449,6 +5668,43 @@ mod tests {
                 }))
                 .expect("transfer_session_clone_artifact action enum matches DTO");
         }
+
+        let terminal_id = crate::TerminalId::new();
+        let _: OperatorListTerminalsToolRequest =
+            serde_json::from_value(serde_json::json!({ "workspaceId": workspace_id }))
+                .expect("list_terminals DTO parses");
+        let _: OperatorReadTerminalOutputToolRequest = serde_json::from_value(serde_json::json!({
+            "terminalId": terminal_id,
+            "sinceSequence": 1,
+            "maxChunks": 50
+        }))
+        .expect("read_terminal_output DTO parses");
+        let _: OperatorCreateTerminalToolRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "rows": 30,
+            "cols": 120
+        }))
+        .expect("create_terminal DTO parses");
+        let _: OperatorSendTerminalInputToolRequest = serde_json::from_value(serde_json::json!({
+            "terminalId": terminal_id,
+            "data": "echo hi",
+            "appendNewline": true
+        }))
+        .expect("send_terminal_input DTO parses");
+        let _: OperatorResizeTerminalToolRequest = serde_json::from_value(serde_json::json!({
+            "terminalId": terminal_id,
+            "rows": 40,
+            "cols": 100
+        }))
+        .expect("resize_terminal DTO parses");
+        let _: OperatorCloseTerminalToolRequest =
+            serde_json::from_value(serde_json::json!({ "terminalId": terminal_id }))
+                .expect("close_terminal DTO parses");
+        let _: OperatorRestartTerminalToolRequest = serde_json::from_value(serde_json::json!({
+            "terminalId": terminal_id,
+            "shell": "/bin/bash"
+        }))
+        .expect("restart_terminal DTO parses");
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

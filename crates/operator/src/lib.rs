@@ -1207,6 +1207,154 @@ mod tests {
                 "complete": true,
             }))
         }
+        async fn list_terminals(
+            &self,
+            workspace_id: WorkspaceId,
+        ) -> VibexResult<Vec<vibex_core::TerminalSession>> {
+            let cwd = self
+                .workspaces
+                .iter()
+                .find(|w| w.id == workspace_id)
+                .map(|w| w.root_path.clone())
+                .unwrap_or_else(|| "/srv/allowed".to_string());
+            Ok(vec![vibex_core::TerminalSession {
+                id: vibex_core::TerminalId::parse("terminal_allowed").unwrap(),
+                workspace_id,
+                title: "Shell".to_string(),
+                shell: "/bin/bash".to_string(),
+                cwd,
+                rows: 24,
+                cols: 80,
+                status: vibex_core::TerminalStatus::Running,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                closed_at_ms: None,
+            }])
+        }
+        async fn read_terminal_output(
+            &self,
+            terminal_id: vibex_core::TerminalId,
+        ) -> VibexResult<vibex_core::TerminalSnapshot> {
+            let ws_id = if terminal_id.as_str() == "terminal_blocked" {
+                self.workspaces[1].id.clone()
+            } else {
+                self.workspaces[0].id.clone()
+            };
+            Ok(vibex_core::TerminalSnapshot {
+                session: vibex_core::TerminalSession {
+                    id: terminal_id.clone(),
+                    workspace_id: ws_id,
+                    title: "Shell".to_string(),
+                    shell: "/bin/bash".to_string(),
+                    cwd: "/srv/allowed".to_string(),
+                    rows: 24,
+                    cols: 80,
+                    status: vibex_core::TerminalStatus::Running,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    closed_at_ms: None,
+                },
+                chunks: vec![
+                    vibex_core::TerminalOutputChunk {
+                        terminal_id: terminal_id.clone(),
+                        sequence: 1,
+                        data: "line 1\n".to_string(),
+                        timestamp_ms: 10,
+                    },
+                    vibex_core::TerminalOutputChunk {
+                        terminal_id,
+                        sequence: 2,
+                        data: "line 2\n".to_string(),
+                        timestamp_ms: 20,
+                    },
+                ],
+                next_sequence: 3,
+            })
+        }
+        async fn create_terminal(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::TerminalCreateRequest,
+        ) -> VibexResult<vibex_core::TerminalSession> {
+            Ok(vibex_core::TerminalSession {
+                id: vibex_core::TerminalId::new(),
+                workspace_id: request.workspace_id,
+                title: request.title.unwrap_or_else(|| "Shell".to_string()),
+                shell: request.shell.unwrap_or_else(|| "/bin/bash".to_string()),
+                cwd: request.cwd.unwrap_or_else(|| "/srv/allowed".to_string()),
+                rows: request.rows,
+                cols: request.cols,
+                status: vibex_core::TerminalStatus::Running,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                closed_at_ms: None,
+            })
+        }
+        async fn send_terminal_input(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::TerminalWriteRequest,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+        async fn resize_terminal(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::TerminalResizeRequest,
+        ) -> VibexResult<vibex_core::TerminalSession> {
+            Ok(vibex_core::TerminalSession {
+                id: request.terminal_id,
+                workspace_id: self.workspaces[0].id.clone(),
+                title: "Shell".to_string(),
+                shell: "/bin/bash".to_string(),
+                cwd: "/srv/allowed".to_string(),
+                rows: request.rows,
+                cols: request.cols,
+                status: vibex_core::TerminalStatus::Running,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+                closed_at_ms: None,
+            })
+        }
+        async fn close_terminal(
+            &self,
+            _ctx: &OperatorCallContext,
+            terminal_id: vibex_core::TerminalId,
+        ) -> VibexResult<vibex_core::TerminalSession> {
+            Ok(vibex_core::TerminalSession {
+                id: terminal_id,
+                workspace_id: self.workspaces[0].id.clone(),
+                title: "Shell".to_string(),
+                shell: "/bin/bash".to_string(),
+                cwd: "/srv/allowed".to_string(),
+                rows: 24,
+                cols: 80,
+                status: vibex_core::TerminalStatus::Killed,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+                closed_at_ms: Some(2),
+            })
+        }
+        async fn restart_terminal(
+            &self,
+            _ctx: &OperatorCallContext,
+            terminal_id: vibex_core::TerminalId,
+            shell: Option<String>,
+        ) -> VibexResult<vibex_core::TerminalSession> {
+            Ok(vibex_core::TerminalSession {
+                id: terminal_id,
+                workspace_id: self.workspaces[0].id.clone(),
+                title: "Shell".to_string(),
+                shell: shell.unwrap_or_else(|| "/bin/bash".to_string()),
+                cwd: "/srv/allowed".to_string(),
+                rows: 24,
+                cols: 80,
+                status: vibex_core::TerminalStatus::Running,
+                created_at_ms: 1,
+                updated_at_ms: 3,
+                closed_at_ms: None,
+            })
+        }
     }
 
     fn temp_db(label: &str) -> (PathBuf, OperatorDb) {
@@ -2760,6 +2908,211 @@ mod tests {
             .result
             .expect("clone single session");
         assert_eq!(cloned["clonedCount"], 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn terminals_observation_and_manage_scope_enforcement() {
+        let (dir, db) = temp_db("terminals");
+        let fake = FakeOperatorPort::sample();
+        let allowed_ws = fake.workspaces[0].id.clone();
+        let blocked_ws = fake.workspaces[1].id.clone();
+        let service = OperatorService::new(db, Arc::new(fake));
+
+        let observer = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Terminal Observer".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![OperatorScope::WorkbenchRead],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        let listed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&observer.secret),
+                tool_names::LIST_TERMINALS,
+                serde_json::json!({}),
+            )
+            .await
+            .result
+            .expect("observer lists allowlisted terminals");
+        assert_eq!(listed["terminals"].as_array().unwrap().len(), 1);
+
+        let blocked_list = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&observer.secret),
+                tool_names::LIST_TERMINALS,
+                serde_json::json!({ "workspaceId": blocked_ws }),
+            )
+            .await;
+        assert_eq!(
+            blocked_list.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        let output = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&observer.secret),
+                tool_names::READ_TERMINAL_OUTPUT,
+                serde_json::json!({
+                    "terminalId": "terminal_allowed",
+                    "sinceSequence": 2,
+                    "maxChunks": 10
+                }),
+            )
+            .await
+            .result
+            .expect("observer reads terminal output");
+        assert_eq!(output["chunks"].as_array().unwrap().len(), 1);
+        assert_eq!(output["chunks"][0]["sequence"], 2);
+
+        let blocked_output = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&observer.secret),
+                tool_names::READ_TERMINAL_OUTPUT,
+                serde_json::json!({ "terminalId": "terminal_blocked" }),
+            )
+            .await;
+        assert_eq!(
+            blocked_output.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        // Observer & Admin preset must not have terminals.manage
+        let denied_write = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&observer.secret),
+                tool_names::SEND_TERMINAL_INPUT,
+                serde_json::json!({ "terminalId": "terminal_allowed", "data": "ls" }),
+            )
+            .await;
+        assert_eq!(
+            denied_write.result.unwrap_err().code,
+            "operator_scope_denied"
+        );
+
+        let term_mgr = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Terminal Manager".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![OperatorScope::TerminalsManage],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        let created = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&term_mgr.secret),
+                tool_names::CREATE_TERMINAL,
+                serde_json::json!({
+                    "workspaceId": allowed_ws,
+                    "title": "Build",
+                    "rows": 30,
+                    "cols": 120
+                }),
+            )
+            .await
+            .result
+            .expect("create terminal");
+        assert_eq!(created["rows"], 30);
+
+        let sent = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&term_mgr.secret),
+                tool_names::SEND_TERMINAL_INPUT,
+                serde_json::json!({
+                    "terminalId": "terminal_allowed",
+                    "data": "cargo test",
+                    "appendNewline": true
+                }),
+            )
+            .await
+            .result
+            .expect("send input");
+        assert_eq!(sent["bytesWritten"], 11);
+
+        let bad_resize = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&term_mgr.secret),
+                tool_names::RESIZE_TERMINAL,
+                serde_json::json!({
+                    "terminalId": "terminal_allowed",
+                    "rows": 0,
+                    "cols": 80
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad_resize.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let resized = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&term_mgr.secret),
+                tool_names::RESIZE_TERMINAL,
+                serde_json::json!({
+                    "terminalId": "terminal_allowed",
+                    "rows": 40,
+                    "cols": 140
+                }),
+            )
+            .await
+            .result
+            .expect("resize terminal");
+        assert_eq!(resized["rows"], 40);
+
+        let restarted = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&term_mgr.secret),
+                tool_names::RESTART_TERMINAL,
+                serde_json::json!({
+                    "terminalId": "terminal_allowed",
+                    "shell": "/bin/zsh"
+                }),
+            )
+            .await
+            .result
+            .expect("restart terminal");
+        assert_eq!(restarted["shell"], "/bin/zsh");
+
+        let closed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&term_mgr.secret),
+                tool_names::CLOSE_TERMINAL,
+                serde_json::json!({ "terminalId": "terminal_allowed" }),
+            )
+            .await
+            .result
+            .expect("close terminal");
+        assert_eq!(closed["status"], "killed");
 
         let _ = std::fs::remove_dir_all(dir);
     }

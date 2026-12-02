@@ -2488,6 +2488,82 @@ impl OperatorPort for RuntimeOperatorPort {
             }
         }
     }
+
+    async fn list_terminals(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> VibexResult<Vec<vibex_core::TerminalSession>> {
+        self.runtime()?.list_terminals(&workspace_id)
+    }
+
+    async fn read_terminal_output(
+        &self,
+        terminal_id: vibex_core::TerminalId,
+    ) -> VibexResult<vibex_core::TerminalSnapshot> {
+        self.runtime()?.terminals().manager().snapshot(&terminal_id)
+    }
+
+    async fn create_terminal(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::TerminalCreateRequest,
+    ) -> VibexResult<vibex_core::TerminalSession> {
+        let (_, workspace) = self.workspace.get(&request.workspace_id)?;
+        self.runtime()?
+            .create_terminal(workspace.root_path, request)
+    }
+
+    async fn send_terminal_input(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::TerminalWriteRequest,
+    ) -> VibexResult<()> {
+        self.runtime()?.terminals().manager().write(&request)
+    }
+
+    async fn resize_terminal(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::TerminalResizeRequest,
+    ) -> VibexResult<vibex_core::TerminalSession> {
+        self.runtime()?.terminals().manager().resize(&request)
+    }
+
+    async fn close_terminal(
+        &self,
+        _ctx: &OperatorCallContext,
+        terminal_id: vibex_core::TerminalId,
+    ) -> VibexResult<vibex_core::TerminalSession> {
+        self.runtime()?.kill_terminal(&terminal_id)
+    }
+
+    async fn restart_terminal(
+        &self,
+        _ctx: &OperatorCallContext,
+        terminal_id: vibex_core::TerminalId,
+        shell: Option<String>,
+    ) -> VibexResult<vibex_core::TerminalSession> {
+        let runtime = self.runtime()?;
+        let target_shell = match shell
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(explicit) => explicit.to_string(),
+            None => {
+                runtime
+                    .terminals()
+                    .manager()
+                    .snapshot(&terminal_id)?
+                    .session
+                    .shell
+            }
+        };
+        runtime.switch_terminal_shell(&vibex_core::TerminalSwitchShellRequest {
+            terminal_id,
+            shell: target_shell,
+        })
+    }
 }
 
 impl RuntimeOperatorPort {

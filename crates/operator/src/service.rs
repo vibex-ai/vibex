@@ -2395,6 +2395,171 @@ impl OperatorService {
                 }
                 self.port.transfer_session_clone_artifact(ctx, req).await
             }
+            LIST_TERMINALS => {
+                let req: vibex_core::OperatorListTerminalsToolRequest = parse_args(args)?;
+                let mut terminals = Vec::new();
+                if let Some(workspace_id) = req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, &workspace_id).await?;
+                    terminals = self.port.list_terminals(workspace_id).await?;
+                } else {
+                    for ws in self.port.list_workspaces().await? {
+                        if !p.allows_workspace(&ws.root_path) {
+                            continue;
+                        }
+                        if let Ok(list) = self.port.list_terminals(ws.id).await {
+                            terminals.extend(list);
+                        }
+                    }
+                }
+                Ok(serde_json::json!({ "terminals": terminals }))
+            }
+            READ_TERMINAL_OUTPUT => {
+                let req: vibex_core::OperatorReadTerminalOutputToolRequest = parse_args(args)?;
+                if let Some(since) = req.since_sequence
+                    && since < 1
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`sinceSequence` must be >= 1",
+                    ));
+                }
+                if let Some(max) = req.max_chunks
+                    && (max == 0 || max > 500)
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`maxChunks` must be between 1 and 500",
+                    ));
+                }
+                let mut snapshot = self.port.read_terminal_output(req.terminal_id).await?;
+                self.ensure_workspace_id_allowed(p, &snapshot.session.workspace_id)
+                    .await?;
+                if let Some(since) = req.since_sequence {
+                    snapshot.chunks.retain(|chunk| chunk.sequence >= since);
+                }
+                let max_chunks = req.max_chunks.unwrap_or(500);
+                if snapshot.chunks.len() > max_chunks {
+                    let drop_count = snapshot.chunks.len() - max_chunks;
+                    snapshot.chunks.drain(0..drop_count);
+                }
+                to_json(snapshot)
+            }
+            CREATE_TERMINAL => {
+                let req: vibex_core::OperatorCreateTerminalToolRequest = parse_args(args)?;
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                let rows = req.rows.unwrap_or(24);
+                let cols = req.cols.unwrap_or(80);
+                if rows == 0 || rows > 500 || cols == 0 || cols > 500 {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`rows` and `cols` must be between 1 and 500",
+                    ));
+                }
+                if let Some(cwd) = req.cwd.as_deref()
+                    && !cwd.trim().is_empty()
+                    && !p.allows_workspace(cwd)
+                {
+                    return Err(VibexError::permission(
+                        "operator_workspace_denied",
+                        format!("principal is not authorized for terminal cwd `{cwd}`"),
+                    ));
+                }
+                let created = self
+                    .port
+                    .create_terminal(
+                        ctx,
+                        vibex_core::TerminalCreateRequest {
+                            workspace_id: req.workspace_id,
+                            title: req.title,
+                            shell: req.shell,
+                            cwd: req.cwd,
+                            rows,
+                            cols,
+                        },
+                    )
+                    .await?;
+                to_json(created)
+            }
+            SEND_TERMINAL_INPUT => {
+                let req: vibex_core::OperatorSendTerminalInputToolRequest = parse_args(args)?;
+                let snapshot = self
+                    .port
+                    .read_terminal_output(req.terminal_id.clone())
+                    .await?;
+                self.ensure_workspace_id_allowed(p, &snapshot.session.workspace_id)
+                    .await?;
+                let mut data = req.data;
+                if req.append_newline && !data.ends_with('\r') && !data.ends_with('\n') {
+                    data.push('\r');
+                }
+                let bytes_written = data.len();
+                self.port
+                    .send_terminal_input(
+                        ctx,
+                        vibex_core::TerminalWriteRequest {
+                            terminal_id: req.terminal_id.clone(),
+                            data,
+                        },
+                    )
+                    .await?;
+                Ok(serde_json::json!({
+                    "terminalId": req.terminal_id,
+                    "bytesWritten": bytes_written,
+                }))
+            }
+            RESIZE_TERMINAL => {
+                let req: vibex_core::OperatorResizeTerminalToolRequest = parse_args(args)?;
+                if req.rows == 0 || req.rows > 500 || req.cols == 0 || req.cols > 500 {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`rows` and `cols` must be between 1 and 500",
+                    ));
+                }
+                let snapshot = self
+                    .port
+                    .read_terminal_output(req.terminal_id.clone())
+                    .await?;
+                self.ensure_workspace_id_allowed(p, &snapshot.session.workspace_id)
+                    .await?;
+                let session = self
+                    .port
+                    .resize_terminal(
+                        ctx,
+                        vibex_core::TerminalResizeRequest {
+                            terminal_id: req.terminal_id,
+                            rows: req.rows,
+                            cols: req.cols,
+                        },
+                    )
+                    .await?;
+                to_json(session)
+            }
+            CLOSE_TERMINAL => {
+                let req: vibex_core::OperatorCloseTerminalToolRequest = parse_args(args)?;
+                let snapshot = self
+                    .port
+                    .read_terminal_output(req.terminal_id.clone())
+                    .await?;
+                self.ensure_workspace_id_allowed(p, &snapshot.session.workspace_id)
+                    .await?;
+                let session = self.port.close_terminal(ctx, req.terminal_id).await?;
+                to_json(session)
+            }
+            RESTART_TERMINAL => {
+                let req: vibex_core::OperatorRestartTerminalToolRequest = parse_args(args)?;
+                let snapshot = self
+                    .port
+                    .read_terminal_output(req.terminal_id.clone())
+                    .await?;
+                self.ensure_workspace_id_allowed(p, &snapshot.session.workspace_id)
+                    .await?;
+                let session = self
+                    .port
+                    .restart_terminal(ctx, req.terminal_id, req.shell)
+                    .await?;
+                to_json(session)
+            }
             other => Err(VibexError::validation(
                 "operator_tool_unknown",
                 format!("unknown operator tool `{other}`"),
