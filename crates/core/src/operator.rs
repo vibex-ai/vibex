@@ -735,6 +735,9 @@ pub mod tool_names {
     pub const SEND_MESSAGE: &str = "vibex_send_message";
     pub const LIST_MESSAGE_QUEUE: &str = "vibex_list_message_queue";
     pub const MANAGE_MESSAGE_QUEUE: &str = "vibex_manage_message_queue";
+    pub const LIST_SCHEDULED_MESSAGES: &str = "vibex_list_scheduled_messages";
+    pub const CREATE_SCHEDULED_MESSAGE: &str = "vibex_create_scheduled_message";
+    pub const MANAGE_SCHEDULED_MESSAGE: &str = "vibex_manage_scheduled_message";
     pub const CONTINUE_TURN: &str = "vibex_continue_turn";
     pub const INTERRUPT: &str = "vibex_interrupt";
     pub const FORK_SESSION: &str = "vibex_fork_session";
@@ -1199,6 +1202,125 @@ pub struct OperatorManageMessageQueueResponse {
     pub revision: u64,
     pub removed_count: usize,
     pub queue: OperatorSessionMessageQueueState,
+}
+
+/// A pending scheduled message targeting an existing session's pre-send queue.
+///
+/// Distinct from automations and scheduled tasks (which start new runs); a scheduled
+/// message delivers one prompt into an existing session at `scheduledAtMs` following
+/// pre-send queue rules (queuing without interrupting if a turn is already running).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorScheduledMessageItem {
+    pub message_id: u64,
+    pub session_id: VibexSessionId,
+    /// 1-based position within the session's pre-send queue.
+    pub queue_position: usize,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<VibexUseMention>,
+    /// Unix epoch timestamp in milliseconds when the message becomes due for queue delivery.
+    pub scheduled_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_runtime: Option<SessionRuntimeSelection>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListScheduledMessagesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<VibexSessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListScheduledMessagesResponse {
+    pub revision: u64,
+    pub items: Vec<OperatorScheduledMessageItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateScheduledMessageRequest {
+    pub session_id: VibexSessionId,
+    pub text: String,
+    /// Future Unix epoch timestamp in milliseconds when the message becomes due.
+    pub scheduled_at_ms: i64,
+    /// Optional explicit runtime selection matching `vibex_send_message`'s `desiredRuntime`.
+    /// When omitted, the session's active runtime selection is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_runtime: Option<SessionRuntimeSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<MessageAttachment>,
+    #[serde(default)]
+    pub mentions: Vec<VibexUseMention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateScheduledMessageResponse {
+    pub revision: u64,
+    pub message: OperatorScheduledMessageItem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorScheduledMessageAction {
+    Reschedule,
+    Edit,
+    Cancel,
+    ClearSchedule,
+    SendNow,
+}
+
+impl OperatorScheduledMessageAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reschedule => "reschedule",
+            Self::Edit => "edit",
+            Self::Cancel => "cancel",
+            Self::ClearSchedule => "clear_schedule",
+            Self::SendNow => "send_now",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageScheduledMessageRequest {
+    pub session_id: VibexSessionId,
+    pub message_id: u64,
+    pub action: OperatorScheduledMessageAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<MessageAttachment>,
+    #[serde(default)]
+    pub mentions: Vec<VibexUseMention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageScheduledMessageResponse {
+    pub action: OperatorScheduledMessageAction,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<OperatorScheduledMessageItem>,
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4113,6 +4235,67 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                     "mentions": { "type": "array", "items": { "type": "object" }, "description": "For `edit`: replacement @mentions." },
                     "paused": { "type": ["boolean", "null"], "description": "For `set_paused`: true to pause queue advancement, false to resume." },
                     "manual": { "type": ["boolean", "null"], "description": "For `set_manual`: true for manual send mode, false for automatic queue release." },
+                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: LIST_SCHEDULED_MESSAGES,
+            description: "List pending scheduled messages queued for future delivery into existing sessions (or a single session when `sessionId` is provided). Distinct from `vibex_list_scheduled_tasks` / `vibex_list_automations`, which schedule new runs instead of delivering a message into an existing session.",
+            required_scope: OperatorScope::SessionsRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": ["string", "null"], "description": "Optional target session ID. Omit to list pending scheduled messages across all allowed sessions." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_SCHEDULED_MESSAGE,
+            description: "Schedule a one-shot message to be delivered into an existing session at `scheduledAtMs` (future Unix epoch milliseconds). Reuses `desiredRuntime` from `vibex_send_message`. When due, delivery obeys the session's pre-send queue rules (if a turn is running, it waits in queue without interrupting). Distinct from `vibex_create_scheduled_task` and `vibex_create_automation`.",
+            required_scope: OperatorScope::SessionsPrompt,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["sessionId", "text", "scheduledAtMs"],
+                "properties": {
+                    "sessionId": { "type": "string", "description": "Target existing session ID." },
+                    "text": { "type": "string", "description": "Prompt text to deliver when the scheduled time arrives." },
+                    "scheduledAtMs": { "type": "integer", "minimum": 1, "description": "Future Unix epoch timestamp in milliseconds when the message becomes due." },
+                    "desiredRuntime": rt_sel.clone(),
+                    "reasoningEffort": { "type": ["string", "null"], "description": "Optional reasoning effort override (applied to `desiredRuntime` or the session's active runtime selection)." },
+                    "attachments": { "type": "array", "items": { "type": "object" }, "description": "Optional message attachments." },
+                    "mentions": { "type": "array", "items": { "type": "object" }, "description": "Optional @mentions." },
+                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_SCHEDULED_MESSAGE,
+            description: "Manage a pending scheduled message on an existing session: `reschedule` (change `scheduledAtMs`, optionally also updating content), `edit` (update text/attachments/mentions, optionally also updating `scheduledAtMs`), `cancel` (remove before sending), `clear_schedule` (convert to an ordinary after-turn queued message), or `send_now` (promote and send immediately). Distinct from scheduled tasks and automations.",
+            required_scope: OperatorScope::SessionsPrompt,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["sessionId", "messageId", "action"],
+                "properties": {
+                    "sessionId": { "type": "string", "description": "Target session ID." },
+                    "messageId": { "type": "integer", "minimum": 1, "description": "Pending scheduled message ID." },
+                    "action": {
+                        "type": "string",
+                        "enum": ["reschedule", "edit", "cancel", "clear_schedule", "send_now"],
+                        "description": "Scheduled message management action."
+                    },
+                    "scheduledAtMs": { "type": ["integer", "null"], "minimum": 1, "description": "Future Unix epoch timestamp in milliseconds (required for `reschedule`; optional for `edit`)." },
+                    "text": { "type": ["string", "null"], "description": "Replacement prompt text (for `edit`, or optionally alongside `reschedule`)." },
+                    "attachments": { "type": "array", "items": { "type": "object" }, "description": "Replacement attachments (for `edit`, or optionally alongside `reschedule`)." },
+                    "mentions": { "type": "array", "items": { "type": "object" }, "description": "Replacement @mentions (for `edit`, or optionally alongside `reschedule`)." },
                     "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
                     "idempotencyKey": { "type": ["string", "null"] }
                 }
@@ -7399,7 +7582,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 148);
+        assert_eq!(registry.len(), 151);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -8815,6 +8998,67 @@ mod tests {
                     "manual": false
                 }))
                 .expect("manage_message_queue action parses");
+            assert_eq!(parsed.action.as_str(), action.as_str().unwrap());
+        }
+
+        let list_sched_desc =
+            operator_tool_descriptor(tool_names::LIST_SCHEDULED_MESSAGES).unwrap();
+        assert!(
+            list_sched_desc.input_schema["properties"]
+                .get("sessionId")
+                .is_some()
+        );
+        let _: OperatorListScheduledMessagesRequest = serde_json::from_value(serde_json::json!({}))
+            .expect("list_scheduled_messages empty parses");
+        let _: OperatorListScheduledMessagesRequest =
+            serde_json::from_value(serde_json::json!({ "sessionId": VibexSessionId::new() }))
+                .expect("list_scheduled_messages sessionId parses");
+
+        let create_sched_desc =
+            operator_tool_descriptor(tool_names::CREATE_SCHEDULED_MESSAGE).unwrap();
+        assert_eq!(
+            create_sched_desc.input_schema["required"],
+            serde_json::json!(["sessionId", "text", "scheduledAtMs"])
+        );
+        assert!(
+            create_sched_desc.input_schema["properties"]
+                .get("desiredRuntime")
+                .is_some()
+        );
+        let created_sched: OperatorCreateScheduledMessageRequest =
+            serde_json::from_value(serde_json::json!({
+                "sessionId": VibexSessionId::new(),
+                "text": "check deployment after build finishes",
+                "scheduledAtMs": 1_800_000_000_000i64,
+                "desiredRuntime": {
+                    "agentId": "codex",
+                    "authSource": { "kind": "agent_account", "authContextId": AgentAuthContextId::new() },
+                    "model": { "kind": "agent_default" },
+                    "reasoningEffort": "medium"
+                },
+                "reasoningEffort": "high",
+                "expectedRevision": 3
+            }))
+            .expect("create_scheduled_message DTO parses");
+        assert_eq!(created_sched.scheduled_at_ms, 1_800_000_000_000i64);
+        assert!(created_sched.desired_runtime.is_some());
+
+        let manage_sched_desc =
+            operator_tool_descriptor(tool_names::MANAGE_SCHEDULED_MESSAGE).unwrap();
+        let sched_actions = manage_sched_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sched_actions.len(), 5);
+        for action in sched_actions {
+            let parsed: OperatorManageScheduledMessageRequest =
+                serde_json::from_value(serde_json::json!({
+                    "sessionId": VibexSessionId::new(),
+                    "messageId": 7,
+                    "action": action,
+                    "scheduledAtMs": 1_800_000_060_000i64,
+                    "text": "updated scheduled text"
+                }))
+                .expect("manage_scheduled_message action parses");
             assert_eq!(parsed.action.as_str(), action.as_str().unwrap());
         }
 

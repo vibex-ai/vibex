@@ -5110,4 +5110,461 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn scheduled_messages_create_list_manage_and_events_enforcement() {
+        let (dir, db) = temp_db("scheduled_messages");
+        let mut port = FakeOperatorPort::sample();
+        let mut allowed_session = port.sessions[0].clone();
+        allowed_session.id = VibexSessionId::new();
+        let allowed_sid = allowed_session.id.clone();
+
+        let mut denied_session = port.sessions[1].clone();
+        denied_session.id = VibexSessionId::new();
+        let denied_sid = denied_session.id.clone();
+
+        // Seed one unscheduled queued message on allowed_sid and one scheduled message on denied_sid
+        let base_future_ms = vibex_core::unix_timestamp_ms() + 600_000;
+        {
+            let mut sidebar = port.sidebar.lock().unwrap();
+            sidebar.queued_sends.push(vibex_core::RemoteQueuedSend {
+                message_id: 10,
+                session_id: allowed_sid.as_str().to_string(),
+                text: "regular after-turn queued item".into(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                scheduled_at_ms: None,
+                desired_runtime: None,
+            });
+            sidebar.queued_sends.push(vibex_core::RemoteQueuedSend {
+                message_id: 11,
+                session_id: denied_sid.as_str().to_string(),
+                text: "denied session scheduled item".into(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                scheduled_at_ms: Some(base_future_ms),
+                desired_runtime: None,
+            });
+        }
+        port.sessions.push(allowed_session);
+        port.sessions.push(denied_session);
+
+        let service = OperatorService::new(db, Arc::new(port));
+        let reader = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "sched-reader".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![OperatorScope::EventsRead],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue reader");
+        let prompter = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "sched-prompter".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![OperatorScope::SessionsPrompt, OperatorScope::EventsRead],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue prompter");
+
+        // Scope check: reader cannot create or manage scheduled messages
+        let denied_create_scope = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::CREATE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "text": "should fail scope",
+                    "scheduledAtMs": base_future_ms
+                }),
+            )
+            .await
+            .result
+            .expect_err("reader lacks sessions.prompt");
+        assert_eq!(denied_create_scope.code, "operator_scope_denied");
+
+        let denied_manage_scope = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::MANAGE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "messageId": 10,
+                    "action": "cancel"
+                }),
+            )
+            .await
+            .result
+            .expect_err("reader lacks sessions.prompt");
+        assert_eq!(denied_manage_scope.code, "operator_scope_denied");
+
+        // Allowlist checks: denied session hidden in unfiltered list & rejected on explicit session
+        let initial_list = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::LIST_SCHEDULED_MESSAGES,
+                serde_json::json!({}),
+            )
+            .await
+            .result
+            .expect("reader lists scheduled messages");
+        assert!(
+            initial_list["items"].as_array().unwrap().is_empty(),
+            "denied session scheduled message must not leak into unfiltered list"
+        );
+
+        let denied_list_ws = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::LIST_SCHEDULED_MESSAGES,
+                serde_json::json!({ "sessionId": denied_sid }),
+            )
+            .await
+            .result
+            .expect_err("denied workspace session rejected");
+        assert_eq!(denied_list_ws.code, "operator_workspace_denied");
+
+        let denied_agent_create = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::CREATE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "text": "wrong agent",
+                    "scheduledAtMs": base_future_ms,
+                    "desiredRuntime": {
+                        "agentId": "claude",
+                        "authSource": { "kind": "agent_account", "authContextId": vibex_core::AgentAuthContextId::new() },
+                        "model": { "kind": "agent_default" }
+                    }
+                }),
+            )
+            .await
+            .result
+            .expect_err("disallowed desiredRuntime.agentId rejected");
+        assert_eq!(denied_agent_create.code, "operator_agent_denied");
+
+        // Validation: past timestamp and empty text rejected
+        let past_err = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::CREATE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "text": "too late",
+                    "scheduledAtMs": 1_000
+                }),
+            )
+            .await
+            .result
+            .expect_err("past scheduledAtMs rejected");
+        assert_eq!(past_err.code, "invalid_scheduled_time");
+
+        let empty_err = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::CREATE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "text": "   ",
+                    "scheduledAtMs": base_future_ms
+                }),
+            )
+            .await
+            .result
+            .expect_err("blank text rejected");
+        assert_eq!(empty_err.code, "empty_agent_message");
+
+        // Attempting to manage an unscheduled queued message via scheduled-message tool fails cleanly
+        let unscheduled_err = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "messageId": 10,
+                    "action": "cancel"
+                }),
+            )
+            .await
+            .result
+            .expect_err("unscheduled queued item rejected by manage_scheduled_message");
+        assert_eq!(unscheduled_err.code, "message_not_scheduled");
+
+        // Create scheduled message with explicit desiredRuntime + reasoningEffort override
+        let created = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::CREATE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "text": "follow up after build",
+                    "scheduledAtMs": base_future_ms,
+                    "desiredRuntime": {
+                        "agentId": "codex",
+                        "authSource": { "kind": "agent_account", "authContextId": vibex_core::AgentAuthContextId::new() },
+                        "model": { "kind": "agent_default" },
+                        "reasoningEffort": "medium"
+                    },
+                    "reasoningEffort": "high"
+                }),
+            )
+            .await
+            .result
+            .expect("create scheduled message");
+        let msg_id = created["message"]["messageId"].as_u64().unwrap();
+        assert_eq!(created["message"]["queuePosition"], 2);
+        assert_eq!(created["message"]["scheduledAtMs"], base_future_ms);
+        assert_eq!(
+            created["message"]["desiredRuntime"]["reasoningEffort"],
+            "high"
+        );
+
+        // Visible in BOTH vibex_list_scheduled_messages and vibex_list_message_queue
+        let sched_list = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::LIST_SCHEDULED_MESSAGES,
+                serde_json::json!({ "sessionId": allowed_sid }),
+            )
+            .await
+            .result
+            .expect("list scheduled messages for session");
+        assert_eq!(sched_list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(sched_list["items"][0]["messageId"], msg_id);
+
+        let queue_list = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::LIST_MESSAGE_QUEUE,
+                serde_json::json!({ "sessionId": allowed_sid }),
+            )
+            .await
+            .result
+            .expect("list message queue");
+        let queue_items = queue_list["items"].as_array().unwrap();
+        assert_eq!(queue_items.len(), 2);
+        assert_eq!(queue_items[0]["deliveryKind"], "after_turn");
+        assert_eq!(queue_items[1]["deliveryKind"], "scheduled");
+        assert_eq!(queue_items[1]["scheduledAtMs"], base_future_ms);
+
+        // Reschedule + update text
+        let rescheduled_ms = base_future_ms + 300_000;
+        let rescheduled = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "messageId": msg_id,
+                    "action": "reschedule",
+                    "scheduledAtMs": rescheduled_ms,
+                    "text": "follow up after deploy"
+                }),
+            )
+            .await
+            .result
+            .expect("reschedule message");
+        assert_eq!(rescheduled["message"]["scheduledAtMs"], rescheduled_ms);
+        assert_eq!(rescheduled["message"]["text"], "follow up after deploy");
+        assert_eq!(rescheduled["cancelled"], false);
+
+        // Edit text + schedule
+        let edited_ms = rescheduled_ms + 60_000;
+        let edited = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "messageId": msg_id,
+                    "action": "edit",
+                    "text": "verify canary metrics",
+                    "scheduledAtMs": edited_ms
+                }),
+            )
+            .await
+            .result
+            .expect("edit scheduled message");
+        assert_eq!(edited["message"]["text"], "verify canary metrics");
+        assert_eq!(edited["message"]["scheduledAtMs"], edited_ms);
+
+        // Clear schedule -> removed from scheduled list, preserved in message queue as after_turn
+        let cleared = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "messageId": msg_id,
+                    "action": "clear_schedule"
+                }),
+            )
+            .await
+            .result
+            .expect("clear schedule");
+        assert!(cleared["message"].is_null());
+        assert_eq!(cleared["cancelled"], false);
+
+        let after_clear_sched = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::LIST_SCHEDULED_MESSAGES,
+                serde_json::json!({ "sessionId": allowed_sid }),
+            )
+            .await
+            .result
+            .expect("list scheduled after clear_schedule");
+        assert!(after_clear_sched["items"].as_array().unwrap().is_empty());
+
+        let after_clear_queue = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::LIST_MESSAGE_QUEUE,
+                serde_json::json!({ "sessionId": allowed_sid }),
+            )
+            .await
+            .result
+            .expect("list queue after clear_schedule");
+        assert_eq!(after_clear_queue["items"].as_array().unwrap().len(), 2);
+        assert_eq!(after_clear_queue["items"][1]["deliveryKind"], "after_turn");
+
+        // Create two more scheduled messages to test send_now & cancel (plus idempotent cancel)
+        let sched_a = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::CREATE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "text": "send me now",
+                    "scheduledAtMs": base_future_ms + 900_000
+                }),
+            )
+            .await
+            .result
+            .expect("create sched_a");
+        let id_a = sched_a["message"]["messageId"].as_u64().unwrap();
+
+        let sched_b = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::CREATE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "text": "cancel me",
+                    "scheduledAtMs": base_future_ms + 1_200_000
+                }),
+            )
+            .await
+            .result
+            .expect("create sched_b");
+        let id_b = sched_b["message"]["messageId"].as_u64().unwrap();
+
+        let sent_now = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "messageId": id_a,
+                    "action": "send_now"
+                }),
+            )
+            .await
+            .result
+            .expect("send_now scheduled message");
+        assert_eq!(sent_now["cancelled"], false);
+
+        let cancelled = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "messageId": id_b,
+                    "action": "cancel"
+                }),
+            )
+            .await
+            .result
+            .expect("cancel scheduled message");
+        assert_eq!(cancelled["cancelled"], true);
+
+        let cancelled_again = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_SCHEDULED_MESSAGE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "messageId": id_b,
+                    "action": "cancel"
+                }),
+            )
+            .await
+            .result
+            .expect("idempotent second cancel");
+        assert_eq!(cancelled_again["cancelled"], false);
+
+        // Verify message_queue_changed events captured all scheduled lifecycle transitions
+        let polled = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::POLL_EVENTS,
+                serde_json::json!({ "sinceSeq": 0, "limit": 50 }),
+            )
+            .await
+            .result
+            .expect("poll events");
+        let actions: Vec<&str> = polled["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|ev| ev["kind"] == "message_queue_changed")
+            .filter_map(|ev| ev["payload"]["action"].as_str())
+            .collect();
+        assert!(actions.contains(&"scheduled"));
+        assert!(actions.contains(&"scheduled_reschedule"));
+        assert!(actions.contains(&"scheduled_edit"));
+        assert!(actions.contains(&"scheduled_clear_schedule"));
+        assert!(actions.contains(&"scheduled_send_now"));
+        assert!(actions.contains(&"scheduled_cancel"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

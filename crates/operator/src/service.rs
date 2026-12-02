@@ -26,6 +26,7 @@ use vibex_core::{
     OperatorCreateCustomAgentToolRequest, OperatorCreateDirectoryToolRequest,
     OperatorCreateFolderToolRequest, OperatorCreateModelProviderToolRequest,
     OperatorCreateModelRouteToolRequest, OperatorCreateProviderProfileToolRequest,
+    OperatorCreateScheduledMessageRequest, OperatorCreateScheduledMessageResponse,
     OperatorCreateScheduledTaskToolRequest, OperatorCreateSessionToolRequest,
     OperatorDelegateToolRequest, OperatorDeleteCustomAgentToolRequest,
     OperatorDeleteFolderToolRequest, OperatorDeleteModelProviderToolRequest,
@@ -43,10 +44,12 @@ use vibex_core::{
     OperatorListFilesToolRequest, OperatorListMessageQueueRequest,
     OperatorListMessageQueueResponse, OperatorListPendingApprovalsRequest,
     OperatorListProvidersToolRequest, OperatorListRuntimeOptionsRequest,
+    OperatorListScheduledMessagesRequest, OperatorListScheduledMessagesResponse,
     OperatorListScheduledTaskRunsToolRequest, OperatorListScheduledTasksToolRequest,
     OperatorListSessionsRequest, OperatorManageAgentInstallToolRequest,
     OperatorManageMessageQueueRequest, OperatorManageMessageQueueResponse,
-    OperatorManageRemoteInstanceToolRequest, OperatorManageSshConnectionToolRequest,
+    OperatorManageRemoteInstanceToolRequest, OperatorManageScheduledMessageRequest,
+    OperatorManageScheduledMessageResponse, OperatorManageSshConnectionToolRequest,
     OperatorManageWslConnectionToolRequest, OperatorMessageDeliveryDisposition,
     OperatorMessageQueueAction, OperatorMessageQueueItem, OperatorModelProviderBindingAction,
     OperatorModelProviderRefRequest, OperatorModelRouteBindAction,
@@ -58,9 +61,9 @@ use vibex_core::{
     OperatorRenameFolderToolRequest, OperatorRenamePathToolRequest,
     OperatorRenameSessionToolRequest, OperatorResolveElicitationToolRequest,
     OperatorResolvePermissionToolRequest, OperatorRotateTokenRequest,
-    OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
-    OperatorSearchFilesToolRequest, OperatorSendMessageToolRequest,
-    OperatorSessionCloneArtifactAction, OperatorSessionCloneScope,
+    OperatorRunAutomationToolRequest, OperatorScheduledMessageAction, OperatorScheduledMessageItem,
+    OperatorScheduledTaskRefRequest, OperatorSearchFilesToolRequest,
+    OperatorSendMessageToolRequest, OperatorSessionCloneArtifactAction, OperatorSessionCloneScope,
     OperatorSessionMessageQueueState, OperatorSessionRefRequest, OperatorSessionTreeToolRequest,
     OperatorSetAgentModelSourceDefaultToolRequest, OperatorSetRuntimeToolRequest,
     OperatorSetScheduledTaskStatusToolRequest, OperatorSshConnectionAction, OperatorStatusSnapshot,
@@ -1156,6 +1159,373 @@ impl OperatorService {
                     revision: snapshot.revision,
                     removed_count,
                     queue,
+                })
+            }
+            LIST_SCHEDULED_MESSAGES => {
+                let req: OperatorListScheduledMessagesRequest = parse_args(args)?;
+                let snapshot = self.port.sidebar_organization().await?;
+                if let Some(sid) = req.session_id {
+                    self.ensure_session_allowed(p, &sid).await?;
+                    let items = build_session_scheduled_messages(&snapshot, &sid);
+                    return to_json(OperatorListScheduledMessagesResponse {
+                        revision: snapshot.revision,
+                        items,
+                    });
+                }
+                let all_sessions = self.port.list_sessions(true, None).await?;
+                let allowed_ids: HashSet<&str> = all_sessions
+                    .iter()
+                    .filter(|s| check_session_allowed(p, s).is_ok())
+                    .map(|s| s.id.as_str())
+                    .collect();
+                let mut ordered_session_ids: Vec<VibexSessionId> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                for entry in &snapshot.queued_sends {
+                    if entry.scheduled_at_ms.is_some()
+                        && allowed_ids.contains(entry.session_id.as_str())
+                        && seen.insert(entry.session_id.clone())
+                        && let Ok(sid) = VibexSessionId::parse(&entry.session_id)
+                    {
+                        ordered_session_ids.push(sid);
+                    }
+                }
+                let mut items = Vec::new();
+                for sid in ordered_session_ids {
+                    items.extend(build_session_scheduled_messages(&snapshot, &sid));
+                }
+                items.sort_by_key(|item| (item.scheduled_at_ms, item.message_id));
+                to_json(OperatorListScheduledMessagesResponse {
+                    revision: snapshot.revision,
+                    items,
+                })
+            }
+            CREATE_SCHEDULED_MESSAGE => {
+                let req: OperatorCreateScheduledMessageRequest = parse_args(args)?;
+                let session = self.ensure_session_allowed(p, &req.session_id).await?;
+                for mention in &req.mentions {
+                    self.ensure_mention_allowed(p, mention).await?;
+                }
+                if req.text.trim().is_empty() && req.attachments.is_empty() {
+                    return Err(VibexError::validation(
+                        "empty_agent_message",
+                        "text or attachments must not be empty",
+                    ));
+                }
+                let now_ms = unix_timestamp_ms();
+                if req.scheduled_at_ms <= now_ms {
+                    return Err(VibexError::validation(
+                        "invalid_scheduled_time",
+                        "scheduledAtMs must be a future Unix epoch timestamp in milliseconds",
+                    ));
+                }
+                let desired_runtime = match (req.desired_runtime, req.reasoning_effort) {
+                    (Some(mut rt), Some(effort)) => {
+                        check_agent_allowed(p, rt.agent_id.as_str())?;
+                        rt.reasoning_effort = Some(effort);
+                        Some(rt)
+                    }
+                    (Some(rt), None) => {
+                        check_agent_allowed(p, rt.agent_id.as_str())?;
+                        Some(rt)
+                    }
+                    (None, Some(effort)) => {
+                        let opts = self
+                            .port
+                            .list_runtime_options(Some(req.session_id.clone()))
+                            .await
+                            .map_err(|_| {
+                                VibexError::validation(
+                                    "desired_runtime_required",
+                                    "desiredRuntime is required when reasoningEffort is set and session runtime options are unavailable",
+                                )
+                            })?;
+                        let mut rt = opts
+                            .session_selection
+                            .map(|state| state.desired)
+                            .ok_or_else(|| {
+                                VibexError::validation(
+                                    "desired_runtime_required",
+                                    "desiredRuntime is required when reasoningEffort is set on a session without an active runtime selection",
+                                )
+                            })?;
+                        check_agent_allowed(p, rt.agent_id.as_str())?;
+                        rt.reasoning_effort = Some(effort);
+                        Some(rt)
+                    }
+                    (None, None) => None,
+                };
+                let sid_str = req.session_id.as_str().to_string();
+                let before = self.port.sidebar_organization().await?;
+                let existing_ids: HashSet<u64> = before
+                    .queued_sends
+                    .iter()
+                    .filter(|entry| entry.session_id == sid_str)
+                    .map(|entry| entry.message_id)
+                    .collect();
+                let snapshot = self
+                    .port
+                    .mutate_sidebar_organization(
+                        ctx,
+                        RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
+                            session_id: sid_str,
+                            text: req.text,
+                            attachments: req.attachments,
+                            mentions: req.mentions,
+                            scheduled_at_ms: req.scheduled_at_ms,
+                            desired_runtime,
+                        },
+                        req.expected_revision,
+                    )
+                    .await?;
+                let session_scheduled =
+                    build_session_scheduled_messages(&snapshot, &req.session_id);
+                let message = session_scheduled
+                    .iter()
+                    .rev()
+                    .find(|item| !existing_ids.contains(&item.message_id))
+                    .or_else(|| {
+                        session_scheduled
+                            .iter()
+                            .rev()
+                            .find(|item| item.scheduled_at_ms == req.scheduled_at_ms)
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        VibexError::conflict(
+                            "scheduled_message_not_recorded",
+                            "scheduled message was not present in the resulting session queue snapshot",
+                        )
+                    })?;
+                let _ = self.emit_event(
+                    OperatorEventKind::MessageQueueChanged,
+                    Some(req.session_id.clone()),
+                    Some(session.workspace_root),
+                    Some(session.agent_id.as_str().to_string()),
+                    serde_json::json!({
+                        "action": "scheduled",
+                        "messageId": message.message_id,
+                        "queuePosition": message.queue_position,
+                        "deliveryKind": OperatorQueuedMessageDeliveryKind::Scheduled,
+                        "scheduledAtMs": message.scheduled_at_ms,
+                        "revision": snapshot.revision,
+                    }),
+                );
+                to_json(OperatorCreateScheduledMessageResponse {
+                    revision: snapshot.revision,
+                    message,
+                })
+            }
+            MANAGE_SCHEDULED_MESSAGE => {
+                let req: OperatorManageScheduledMessageRequest = parse_args(args)?;
+                let session = self.ensure_session_allowed(p, &req.session_id).await?;
+                for mention in &req.mentions {
+                    self.ensure_mention_allowed(p, mention).await?;
+                }
+                let sid_str = req.session_id.as_str().to_string();
+                let before = self.port.sidebar_organization().await?;
+                let existing = before.queued_sends.iter().find(|entry| {
+                    entry.session_id == sid_str && entry.message_id == req.message_id
+                });
+                match existing {
+                    Some(entry) if entry.scheduled_at_ms.is_none() => {
+                        return Err(VibexError::validation(
+                            "message_not_scheduled",
+                            format!(
+                                "message `{}` is an unscheduled queued message; use `{MANAGE_MESSAGE_QUEUE}` instead",
+                                req.message_id
+                            ),
+                        ));
+                    }
+                    None if req.action == OperatorScheduledMessageAction::Cancel => {
+                        if let Some(expected) = req.expected_revision
+                            && before.revision != expected
+                        {
+                            return Err(VibexError::conflict(
+                                "remote_sidebar_organization_stale_revision",
+                                "stale sidebar revision",
+                            ));
+                        }
+                        return to_json(OperatorManageScheduledMessageResponse {
+                            action: req.action,
+                            revision: before.revision,
+                            message: None,
+                            cancelled: false,
+                        });
+                    }
+                    None => {
+                        return Err(VibexError::validation(
+                            "scheduled_message_not_found",
+                            format!(
+                                "scheduled message `{}` was not found on session",
+                                req.message_id
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                let (snapshot, cancelled) = match req.action {
+                    OperatorScheduledMessageAction::Reschedule => {
+                        let scheduled_at_ms = req.scheduled_at_ms.ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "scheduledAtMs is required for action `reschedule`",
+                            )
+                        })?;
+                        if scheduled_at_ms <= unix_timestamp_ms() {
+                            return Err(VibexError::validation(
+                                "invalid_scheduled_time",
+                                "scheduledAtMs must be a future Unix epoch timestamp in milliseconds",
+                            ));
+                        }
+                        let mut snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::SetScheduledSend {
+                                    session_id: sid_str.clone(),
+                                    message_id: req.message_id,
+                                    scheduled_at_ms: Some(scheduled_at_ms),
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        let wants_content_update = req.text.is_some()
+                            || !req.attachments.is_empty()
+                            || !req.mentions.is_empty();
+                        if wants_content_update {
+                            let text = req.text.unwrap_or_default();
+                            if text.trim().is_empty() && req.attachments.is_empty() {
+                                return Err(VibexError::validation(
+                                    "empty_agent_message",
+                                    "text or attachments must not be empty when updating message content",
+                                ));
+                            }
+                            snap = self
+                                .port
+                                .mutate_sidebar_organization(
+                                    ctx,
+                                    RemoteSidebarOrganizationMutation::SetQueuedSend {
+                                        session_id: sid_str,
+                                        message_id: req.message_id,
+                                        text,
+                                        attachments: req.attachments,
+                                        mentions: req.mentions,
+                                    },
+                                    None,
+                                )
+                                .await?;
+                        }
+                        (snap, false)
+                    }
+                    OperatorScheduledMessageAction::Edit => {
+                        let text = req.text.unwrap_or_default();
+                        if text.trim().is_empty() && req.attachments.is_empty() {
+                            return Err(VibexError::validation(
+                                "empty_agent_message",
+                                "text or attachments must not be empty for action `edit`",
+                            ));
+                        }
+                        if let Some(scheduled_at_ms) = req.scheduled_at_ms
+                            && scheduled_at_ms <= unix_timestamp_ms()
+                        {
+                            return Err(VibexError::validation(
+                                "invalid_scheduled_time",
+                                "scheduledAtMs must be a future Unix epoch timestamp in milliseconds",
+                            ));
+                        }
+                        let mut snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::SetQueuedSend {
+                                    session_id: sid_str.clone(),
+                                    message_id: req.message_id,
+                                    text,
+                                    attachments: req.attachments,
+                                    mentions: req.mentions,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        if let Some(scheduled_at_ms) = req.scheduled_at_ms {
+                            snap = self
+                                .port
+                                .mutate_sidebar_organization(
+                                    ctx,
+                                    RemoteSidebarOrganizationMutation::SetScheduledSend {
+                                        session_id: sid_str,
+                                        message_id: req.message_id,
+                                        scheduled_at_ms: Some(scheduled_at_ms),
+                                    },
+                                    None,
+                                )
+                                .await?;
+                        }
+                        (snap, false)
+                    }
+                    OperatorScheduledMessageAction::Cancel => {
+                        let snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                                    session_id: sid_str,
+                                    message_id: req.message_id,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        (snap, true)
+                    }
+                    OperatorScheduledMessageAction::ClearSchedule => {
+                        let snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::SetScheduledSend {
+                                    session_id: sid_str,
+                                    message_id: req.message_id,
+                                    scheduled_at_ms: None,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        (snap, false)
+                    }
+                    OperatorScheduledMessageAction::SendNow => {
+                        let snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::SendQueuedSendNow {
+                                    session_id: sid_str,
+                                    message_id: req.message_id,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        (snap, false)
+                    }
+                };
+                let message = find_scheduled_message(&snapshot, &req.session_id, req.message_id);
+                let _ = self.emit_event(
+                    OperatorEventKind::MessageQueueChanged,
+                    Some(req.session_id.clone()),
+                    Some(session.workspace_root),
+                    Some(session.agent_id.as_str().to_string()),
+                    serde_json::json!({
+                        "action": format!("scheduled_{}", req.action.as_str()),
+                        "messageId": req.message_id,
+                        "scheduledAtMs": message.as_ref().map(|item| item.scheduled_at_ms),
+                        "cancelled": cancelled,
+                        "revision": snapshot.revision,
+                    }),
+                );
+                to_json(OperatorManageScheduledMessageResponse {
+                    action: req.action,
+                    revision: snapshot.revision,
+                    message,
+                    cancelled,
                 })
             }
             CONTINUE_TURN => {
@@ -4459,4 +4829,40 @@ fn build_session_message_queue_state(
         manual_mode,
         items,
     }
+}
+
+fn build_session_scheduled_messages(
+    snapshot: &RemoteSidebarOrganizationSnapshot,
+    session_id: &VibexSessionId,
+) -> Vec<OperatorScheduledMessageItem> {
+    let sid_str = session_id.as_str();
+    snapshot
+        .queued_sends
+        .iter()
+        .filter(|entry| entry.session_id == sid_str)
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let scheduled_at_ms = entry.scheduled_at_ms?;
+            Some(OperatorScheduledMessageItem {
+                message_id: entry.message_id,
+                session_id: session_id.clone(),
+                queue_position: index + 1,
+                text: entry.text.clone(),
+                attachments: entry.attachments.clone(),
+                mentions: entry.mentions.clone(),
+                scheduled_at_ms,
+                desired_runtime: entry.desired_runtime.clone(),
+            })
+        })
+        .collect()
+}
+
+fn find_scheduled_message(
+    snapshot: &RemoteSidebarOrganizationSnapshot,
+    session_id: &VibexSessionId,
+    message_id: u64,
+) -> Option<OperatorScheduledMessageItem> {
+    build_session_scheduled_messages(snapshot, session_id)
+        .into_iter()
+        .find(|item| item.message_id == message_id)
 }
