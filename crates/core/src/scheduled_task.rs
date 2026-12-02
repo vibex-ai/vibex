@@ -91,17 +91,21 @@ pub struct ScheduledTaskUpdateRequest {
     pub title: Option<String>,
     pub prompt: Option<String>,
     pub project_id: Option<ProjectId>,
+    #[serde(default)]
     pub clear_project_id: bool,
     pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
     pub clear_workspace_id: bool,
     pub workspace_root: Option<String>,
     pub workspace_mode: Option<WorkspaceMode>,
     pub provider_kind: Option<ProviderKind>,
     pub provider_profile_id: Option<ProviderProfileId>,
+    #[serde(default)]
     pub clear_provider_profile_id: bool,
     pub schedule: Option<ScheduledTaskSchedule>,
     pub safety: Option<AgentSessionSafety>,
     pub next_run_at_ms: Option<i64>,
+    #[serde(default)]
     pub clear_next_run_at_ms: bool,
 }
 

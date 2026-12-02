@@ -21,37 +21,41 @@ use vibex_core::{
     AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun, AutomationRunCancelRequest,
     AutomationRunId, AutomationRunListRequest, AutomationRunStartRequest, ContinueAgentTurnRequest,
     CreateAgentSessionRequest, DelegationTaskEventKind, DelegationTaskView, ElicitationRequest,
-    FetchTimelineItemRequest, FetchTimelineRequest, FileReadRequest, FileReadResponse,
-    FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteRequest,
-    ForkAgentSessionRequest, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
+    FetchTimelineItemRequest, FetchTimelineRequest, FileMutationRequest, FileReadRequest,
+    FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
+    FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
     GitHistoryResponse, GitStatusSummary, GoalChangeKind, GoalPhase, HumanAgentMessageRequest,
     HumanDelegationRequest, HumanDelegationResult, MessageProvenance, MessageSubmissionId,
-    MessageSubmissionState, OperatorAuditListRequest, OperatorAuditRecord, OperatorConfig,
-    OperatorCreateSessionResponse, OperatorEventKind, OperatorIssueTokenRequest,
+    MessageSubmissionState, MessageSubmissionStatus, OperatorAuditListRequest, OperatorAuditRecord,
+    OperatorConfig, OperatorCreateSessionResponse, OperatorEventKind, OperatorIssueTokenRequest,
     OperatorIssuedToken, OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorPrincipalId,
     OperatorRotateTokenRequest, OperatorRuntimeOptionsResponse, OperatorSendMessageResponse,
     OperatorSendMessageToolRequest, OperatorStatusSnapshot, OperatorTokenSecret,
-    OperatorUpdatePrincipalRequest, PermissionRequest, RenameAgentSessionRequest, RequestId,
-    ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTask, ScheduledTaskCreateRequest,
-    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
-    ScheduledTaskStatus, ScheduledTaskUpdateRequest, SendAgentMessageRequest, SessionTreePage,
-    SessionTreeRequest, SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
+    OperatorUpdatePrincipalRequest, PermissionRequest, PermissionRequestStatus,
+    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
+    RenameAgentSessionRequest, RequestId, ResolveElicitationRequest, ResolvePermissionRequest,
+    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest,
+    ScheduledTaskRun, ScheduledTaskRunListRequest, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
+    SendAgentMessageRequest, SessionRuntimeSelectionStatus, SessionTreePage, SessionTreeRequest,
+    SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
     TeamSnapshotRequest, TeamTaskControlRequest, TimelineItem, TimelineLiveEvent, TimelinePage,
     TimelinePayload, UserMessageDelivery, VibexError, VibexResult, VibexSessionId, VibexUseMention,
     WorkspaceId, WorkspaceRecord, unix_timestamp_ms,
 };
 use vibex_db::{
     AutomationGraphRepository, ElicitationRepository, OperatorDb, PermissionRepository,
-    ScheduledTaskRepository, VibexUseEventRepository, apply_migrations, database_is_current,
-    open_database,
+    ScheduledTaskRepository, SessionRepository, VibexUseEventRepository, apply_migrations,
+    database_is_current, open_database,
 };
 use vibex_operator::{
     OperatorCallContext, OperatorHttpServerHandle, OperatorPort, OperatorService,
     remove_operator_endpoint_file, spawn_operator_webhook_worker, start_operator_http_server,
     write_operator_endpoint_file,
 };
+use vibex_remote::RemoteSidebarOrganizationSource;
 
 use crate::catalog::RuntimeOptionCatalogService;
+use crate::sidebar_organization::SidebarOrganizationBridge;
 use crate::usage::AgentUsageService;
 use crate::vibex_use::VibexUseService;
 use crate::{
@@ -149,6 +153,96 @@ fn open_migrated_db(db_path: &Path) -> VibexResult<rusqlite::Connection> {
     Ok(conn)
 }
 
+fn check_runtime_selection_ready_for_send(
+    state: &AgentSessionRuntimeSelectionState,
+) -> VibexResult<()> {
+    if state.status == SessionRuntimeSelectionStatus::FailedUsingPrevious
+        && state.pending_switch_id.is_none()
+    {
+        let (code, message, hint) = match state.actionable_error.as_ref() {
+            Some(err) => {
+                let message = match err
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(detail) => format!("{} ({detail})", err.message),
+                    None => err.message.clone(),
+                };
+                let hint = err.recovery_hint.clone().unwrap_or_else(|| {
+                    "Call vibex_set_runtime with an available runtime or reset to the default model before sending another message."
+                        .to_string()
+                });
+                (err.code.clone(), message, hint)
+            }
+            None => (
+                "runtime_selection_failed_using_previous".to_string(),
+                "The session's desired runtime failed to materialize and is currently in failed_using_previous state."
+                    .to_string(),
+                "Call vibex_set_runtime with an available runtime or reset to the default model before sending another message."
+                    .to_string(),
+            ),
+        };
+        return Err(VibexError::conflict(code, message).with_recovery_hint(hint));
+    }
+    Ok(())
+}
+
+fn finalize_submission_outcome(
+    submission: MessageSubmissionState,
+    session: AgentSession,
+) -> VibexResult<(MessageSubmissionState, AgentSession)> {
+    match submission.status {
+        MessageSubmissionStatus::Failed => {
+            let code = submission
+                .error_code
+                .clone()
+                .unwrap_or_else(|| "message_submission_failed".to_string());
+            let message = submission.error_detail_redacted.clone().unwrap_or_else(|| {
+                "Message submission failed before execution; no timeline message was created."
+                    .to_string()
+            });
+            Err(VibexError::provider(code, message)
+                .with_diagnostic("submissionId", submission.submission_id.as_str())
+                .with_diagnostic("sessionId", session.id.as_str()))
+        }
+        MessageSubmissionStatus::Cancelled => {
+            let code = submission
+                .error_code
+                .clone()
+                .unwrap_or_else(|| "message_submission_cancelled".to_string());
+            let message = submission.error_detail_redacted.clone().unwrap_or_else(|| {
+                "Message submission was cancelled before execution.".to_string()
+            });
+            Err(VibexError::conflict(code, message)
+                .with_diagnostic("submissionId", submission.submission_id.as_str())
+                .with_diagnostic("sessionId", session.id.as_str()))
+        }
+        _ => Ok((submission, session)),
+    }
+}
+
+fn session_is_active_for_approvals(
+    conn: &rusqlite::Connection,
+    cache: &mut HashMap<VibexSessionId, bool>,
+    session_id: &VibexSessionId,
+) -> VibexResult<bool> {
+    if let Some(&active) = cache.get(session_id) {
+        return Ok(active);
+    }
+    let active = SessionRepository::get(conn, session_id)?.is_some_and(|session| {
+        session.archived_at_ms.is_none()
+            && session.deleted_at_ms.is_none()
+            && !matches!(
+                session.state,
+                AgentSessionState::Archived | AgentSessionState::Closed
+            )
+    });
+    cache.insert(session_id.clone(), active);
+    Ok(active)
+}
+
 pub struct RuntimeOperatorPort {
     db_path: PathBuf,
     manager: Arc<AgentManager>,
@@ -163,6 +257,7 @@ pub struct RuntimeOperatorPort {
     git: GitHandle,
     scheduled: ScheduledHandle,
     automation: AutomationHandle,
+    sidebar_organization: Arc<SidebarOrganizationBridge>,
 }
 
 impl RuntimeOperatorPort {
@@ -181,6 +276,7 @@ impl RuntimeOperatorPort {
         git: GitHandle,
         scheduled: ScheduledHandle,
         automation: AutomationHandle,
+        sidebar_organization: Arc<SidebarOrganizationBridge>,
     ) -> Self {
         Self {
             db_path,
@@ -196,6 +292,7 @@ impl RuntimeOperatorPort {
             git,
             scheduled,
             automation,
+            sidebar_organization,
         }
     }
 
@@ -211,18 +308,25 @@ impl RuntimeOperatorPort {
     }
 
     fn session_has_pending_interaction(&self, session_id: &VibexSessionId) -> bool {
-        let Ok(conn) = open_migrated_db(&self.db_path) else {
-            return false;
-        };
-        let has_perm = PermissionRepository::pending_for_session(&conn, session_id)
-            .map(|items| !items.is_empty())
-            .unwrap_or(false);
-        if has_perm {
-            return true;
+        if let Ok(conn) = open_migrated_db(&self.db_path) {
+            let has_perm = PermissionRepository::pending_for_session(&conn, session_id)
+                .map(|items| !items.is_empty())
+                .unwrap_or(false);
+            if has_perm {
+                return true;
+            }
+            let has_elicit = ElicitationRepository::pending_for_session(&conn, session_id)
+                .map(|items| !items.is_empty())
+                .unwrap_or(false);
+            if has_elicit {
+                return true;
+            }
         }
-        ElicitationRepository::pending_for_session(&conn, session_id)
-            .map(|items| !items.is_empty())
-            .unwrap_or(false)
+        self.runtime_lifecycle
+            .get_session_attachment_snapshot(session_id)
+            .ok()
+            .and_then(|snap| snap.attachment)
+            .is_some_and(|att| !att.pending_permissions.is_empty())
     }
 
     async fn enqueue_and_optionally_wait(
@@ -280,12 +384,12 @@ impl RuntimeOperatorPort {
                     )
                     || self.session_has_pending_interaction(&session_id)
                 {
-                    return Ok((sub, session));
+                    return finalize_submission_outcome(sub, session);
                 }
 
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
-                    return Ok((sub, session));
+                    return finalize_submission_outcome(sub, session);
                 }
                 let remaining = (deadline - now).min(Duration::from_millis(150));
                 tokio::select! {
@@ -307,7 +411,7 @@ impl RuntimeOperatorPort {
                                 || updated.state != AgentSessionState::Idle
                                 || self.session_has_pending_interaction(&session_id)
                             {
-                                return Ok((latest_sub, updated));
+                                return finalize_submission_outcome(latest_sub, updated);
                             }
                         }
                     }
@@ -317,7 +421,7 @@ impl RuntimeOperatorPort {
                         {
                             let latest_sub = self.message_submission.get_submission_by_id(&submission_id)?;
                             let latest_session = self.manager.get_session(&session_id).await?;
-                            return Ok((latest_sub, latest_session));
+                            return finalize_submission_outcome(latest_sub, latest_session);
                         }
                     }
                 }
@@ -328,7 +432,7 @@ impl RuntimeOperatorPort {
             .message_submission
             .get_submission_by_id(&submission_id)?;
         let session = self.manager.get_session(&session_id).await?;
-        Ok((sub, session))
+        finalize_submission_outcome(sub, session)
     }
 }
 
@@ -457,6 +561,10 @@ impl OperatorPort for RuntimeOperatorPort {
         let wait_ms = request.wait_ms;
         let mentions = request.mentions;
         let send_req = if let Some(mut inner) = request.send {
+            let selection_state = self
+                .runtime_selection
+                .get_selection_state(&inner.session_id)?;
+            check_runtime_selection_ready_for_send(&selection_state)?;
             if inner.message_idempotency_key.trim().is_empty() {
                 inner.message_idempotency_key = ctx.effective_idempotency_key();
             }
@@ -475,14 +583,9 @@ impl OperatorPort for RuntimeOperatorPort {
                     "text or attachments must not be empty",
                 ));
             }
-            let mut desired_runtime = match request.desired_runtime {
-                Some(rt) => rt,
-                None => {
-                    self.runtime_selection
-                        .get_selection_state(&session_id)?
-                        .desired
-                }
-            };
+            let selection_state = self.runtime_selection.get_selection_state(&session_id)?;
+            check_runtime_selection_ready_for_send(&selection_state)?;
+            let mut desired_runtime = request.desired_runtime.unwrap_or(selection_state.desired);
             if let Some(ref effort) = request.reasoning_effort {
                 desired_runtime.reasoning_effort = Some(effort.clone());
             }
@@ -564,6 +667,21 @@ impl OperatorPort for RuntimeOperatorPort {
         session_id: VibexSessionId,
     ) -> VibexResult<()> {
         self.manager.delete_session(&session_id).await
+    }
+
+    async fn sidebar_organization(&self) -> VibexResult<RemoteSidebarOrganizationSnapshot> {
+        self.sidebar_organization.sidebar_organization().await
+    }
+
+    async fn mutate_sidebar_organization(
+        &self,
+        _ctx: &OperatorCallContext,
+        mutation: RemoteSidebarOrganizationMutation,
+        expected_revision: Option<u64>,
+    ) -> VibexResult<RemoteSidebarOrganizationSnapshot> {
+        self.sidebar_organization
+            .mutate_sidebar_organization(mutation, expected_revision)
+            .await
     }
 
     async fn list_runtime_options(
@@ -678,17 +796,80 @@ impl OperatorPort for RuntimeOperatorPort {
         &self,
         session_id: Option<VibexSessionId>,
     ) -> VibexResult<OperatorPendingApprovalsResponse> {
+        let live_session_ids: Vec<VibexSessionId> = match session_id.as_ref() {
+            Some(sid) => vec![sid.clone()],
+            None => self
+                .manager
+                .list_sessions(false)
+                .await?
+                .into_iter()
+                .filter(|session| {
+                    session.archived_at_ms.is_none()
+                        && session.deleted_at_ms.is_none()
+                        && !matches!(
+                            session.state,
+                            AgentSessionState::Archived | AgentSessionState::Closed
+                        )
+                })
+                .map(|session| session.id)
+                .collect(),
+        };
+
         let conn = open_migrated_db(&self.db_path)?;
-        let (permissions, elicitations) = match session_id {
-            Some(ref sid) => (
+        let (mut permissions, mut elicitations) = match session_id.as_ref() {
+            Some(sid) => (
                 PermissionRepository::pending_for_session(&conn, sid)?,
                 ElicitationRepository::pending_for_session(&conn, sid)?,
             ),
-            None => (
-                PermissionRepository::list_all_pending(&conn)?,
-                ElicitationRepository::list_all_pending(&conn)?,
-            ),
+            None => {
+                let mut active_cache: HashMap<VibexSessionId, bool> = HashMap::new();
+                let mut perms = Vec::new();
+                for perm in PermissionRepository::list_all_pending(&conn)? {
+                    if session_is_active_for_approvals(&conn, &mut active_cache, &perm.session_id)?
+                    {
+                        perms.push(perm);
+                    }
+                }
+                let mut elicits = Vec::new();
+                for elicit in ElicitationRepository::list_all_pending(&conn)? {
+                    if session_is_active_for_approvals(
+                        &conn,
+                        &mut active_cache,
+                        &elicit.session_id,
+                    )? {
+                        elicits.push(elicit);
+                    }
+                }
+                (perms, elicits)
+            }
         };
+
+        let mut seen_permission_ids: HashSet<RequestId> =
+            permissions.iter().map(|perm| perm.id.clone()).collect();
+        for sid in live_session_ids {
+            let Ok(snapshot) = self.runtime_lifecycle.get_session_attachment_snapshot(&sid) else {
+                continue;
+            };
+            let Some(attachment) = snapshot.attachment else {
+                continue;
+            };
+            for perm in attachment.pending_permissions {
+                if seen_permission_ids.contains(&perm.id) {
+                    continue;
+                }
+                if let Some(existing) = PermissionRepository::get_request(&conn, &perm.id)?
+                    && existing.status != PermissionRequestStatus::Pending
+                {
+                    continue;
+                }
+                seen_permission_ids.insert(perm.id.clone());
+                permissions.push(perm);
+            }
+        }
+
+        permissions.sort_by_key(|perm| perm.requested_at_ms);
+        elicitations.sort_by_key(|elicit| elicit.requested_at_ms);
+
         Ok(OperatorPendingApprovalsResponse {
             permissions,
             elicitations,
@@ -742,6 +923,30 @@ impl OperatorPort for RuntimeOperatorPort {
         request: FileWriteRequest,
     ) -> VibexResult<FileReadResponse> {
         self.files.write(&request)
+    }
+
+    async fn create_directory(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: FileMutationRequest,
+    ) -> VibexResult<()> {
+        self.files.create_directory(&request).map(|_| ())
+    }
+
+    async fn rename_path(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: FileMutationRequest,
+    ) -> VibexResult<()> {
+        self.files.rename(&request).map(|_| ())
+    }
+
+    async fn delete_path(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: FileMutationRequest,
+    ) -> VibexResult<()> {
+        self.files.delete(&request)
     }
 
     async fn git_status(&self, workspace_id: WorkspaceId) -> VibexResult<GitStatusSummary> {
@@ -1453,4 +1658,195 @@ async fn bridge_task_events_once(
     }
 
     let _ = service.db().set_bridge_task_event_cursor(max_cursor);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{
+        AgentId, AgentSessionSafety, ProjectId, ProviderProfileId, RuntimeSelectionActionableError,
+        RuntimeSwitchId, SessionRuntimeSelection, SessionToolSettings, SessionTransport,
+        WorkspaceMode,
+    };
+    use vibex_db::WorkspaceRepository;
+
+    fn sample_runtime_selection() -> SessionRuntimeSelection {
+        SessionRuntimeSelection::provider(
+            AgentId::parse("gemini-cli").unwrap(),
+            ProviderProfileId::new(),
+            "gemini-2.5-pro",
+        )
+    }
+
+    fn sample_session(
+        project_id: ProjectId,
+        workspace_id: WorkspaceId,
+        state: AgentSessionState,
+        archived_at_ms: Option<i64>,
+        deleted_at_ms: Option<i64>,
+    ) -> AgentSession {
+        AgentSession {
+            id: VibexSessionId::new(),
+            title: "Test Session".to_string(),
+            project_id,
+            workspace_id,
+            workspace_root: "/srv/test/workspace".to_string(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("gemini-cli").unwrap(),
+            state,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            last_message_at_ms: 100,
+            archived_at_ms,
+            deleted_at_ms,
+            tools: SessionToolSettings::default(),
+            transport: SessionTransport::default(),
+            terminal: None,
+        }
+    }
+
+    #[test]
+    fn check_runtime_selection_rejects_failed_using_previous_without_pending_switch() {
+        let mut state = AgentSessionRuntimeSelectionState {
+            desired: sample_runtime_selection(),
+            effective: sample_runtime_selection(),
+            status: SessionRuntimeSelectionStatus::FailedUsingPrevious,
+            session_revision: 1,
+            selection_revision: 2,
+            current_binding_id: None,
+            activation_generation: 1,
+            pending_switch_id: None,
+            actionable_error: Some(
+                RuntimeSelectionActionableError::new(
+                    "runtime_model_unavailable",
+                    "Requested model failed to materialize",
+                    Some("Select a supported model via vibex_set_runtime".to_string()),
+                )
+                .unwrap()
+                .with_detail(Some("unknown model: gemini-3.8-flash")),
+            ),
+        };
+
+        let err = check_runtime_selection_ready_for_send(&state)
+            .expect_err("failed_using_previous without pending switch must reject sends");
+        assert_eq!(err.code, "runtime_model_unavailable");
+        assert!(
+            err.message
+                .contains("Requested model failed to materialize")
+        );
+        assert!(err.message.contains("unknown model: gemini-3.8-flash"));
+        assert!(
+            err.recovery_hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("vibex_set_runtime"))
+        );
+
+        state.pending_switch_id = Some(RuntimeSwitchId::new());
+        check_runtime_selection_ready_for_send(&state)
+            .expect("in-flight switch should allow queueing");
+
+        state.pending_switch_id = None;
+        state.status = SessionRuntimeSelectionStatus::Ready;
+        check_runtime_selection_ready_for_send(&state).expect("ready runtime should allow sends");
+    }
+
+    #[test]
+    fn finalize_submission_outcome_errors_on_failed_or_cancelled_submissions() {
+        let session = sample_session(
+            ProjectId::new(),
+            WorkspaceId::new(),
+            AgentSessionState::Idle,
+            None,
+            None,
+        );
+        let base_sub = MessageSubmissionState {
+            submission_id: MessageSubmissionId::new(),
+            session_id: session.id.clone(),
+            message_idempotency_key: "idem-1".to_string(),
+            submission_sequence: 1,
+            desired_runtime: sample_runtime_selection(),
+            required_switch_id: None,
+            status: MessageSubmissionStatus::Failed,
+            user_message_timeline_item_id: None,
+            error_code: Some("runtime_model_unavailable".to_string()),
+            error_detail_redacted: Some("unknown model: gemini-3.8-flash".to_string()),
+            created_at_ms: 100,
+            updated_at_ms: 101,
+            dispatched_at_ms: None,
+        };
+
+        let failed_err = finalize_submission_outcome(base_sub.clone(), session.clone())
+            .expect_err("failed submission must not return Ok");
+        assert_eq!(failed_err.code, "runtime_model_unavailable");
+        assert!(failed_err.message.contains("gemini-3.8-flash"));
+
+        let mut cancelled_sub = base_sub.clone();
+        cancelled_sub.status = MessageSubmissionStatus::Cancelled;
+        cancelled_sub.error_code = None;
+        cancelled_sub.error_detail_redacted = None;
+        let cancelled_err = finalize_submission_outcome(cancelled_sub, session.clone())
+            .expect_err("cancelled submission must not return Ok");
+        assert_eq!(cancelled_err.code, "message_submission_cancelled");
+
+        let mut ok_sub = base_sub;
+        ok_sub.status = MessageSubmissionStatus::Dispatched;
+        let (returned_sub, _) = finalize_submission_outcome(ok_sub, session)
+            .expect("dispatched submission should return Ok");
+        assert_eq!(returned_sub.status, MessageSubmissionStatus::Dispatched);
+    }
+
+    #[test]
+    fn session_is_active_for_approvals_excludes_archived_deleted_and_closed() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let (project, workspace) = WorkspaceRepository::ensure(
+            &conn,
+            "/srv/test/workspace",
+            WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+
+        let active = sample_session(
+            project.id.clone(),
+            workspace.id.clone(),
+            AgentSessionState::NeedsInput,
+            None,
+            None,
+        );
+        let archived = sample_session(
+            project.id.clone(),
+            workspace.id.clone(),
+            AgentSessionState::Archived,
+            Some(200),
+            None,
+        );
+        let closed = sample_session(
+            project.id.clone(),
+            workspace.id.clone(),
+            AgentSessionState::Closed,
+            None,
+            None,
+        );
+        let deleted = sample_session(
+            project.id.clone(),
+            workspace.id.clone(),
+            AgentSessionState::Idle,
+            None,
+            Some(300),
+        );
+        for s in [&active, &archived, &closed, &deleted] {
+            SessionRepository::insert(&conn, s).unwrap();
+        }
+
+        let mut cache = HashMap::new();
+        assert!(session_is_active_for_approvals(&conn, &mut cache, &active.id).unwrap());
+        assert!(!session_is_active_for_approvals(&conn, &mut cache, &archived.id).unwrap());
+        assert!(!session_is_active_for_approvals(&conn, &mut cache, &closed.id).unwrap());
+        assert!(!session_is_active_for_approvals(&conn, &mut cache, &deleted.id).unwrap());
+        assert!(
+            !session_is_active_for_approvals(&conn, &mut cache, &VibexSessionId::new()).unwrap()
+        );
+    }
 }

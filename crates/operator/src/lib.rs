@@ -99,8 +99,11 @@ mod tests {
 
     struct FakeOperatorPort {
         sessions: Vec<AgentSession>,
+        workspaces: Vec<WorkspaceRecord>,
         permission: PermissionRequest,
         timeline_items: Vec<TimelineItem>,
+        sidebar: std::sync::Mutex<RemoteSidebarOrganizationSnapshot>,
+        file_mutations: std::sync::Mutex<Vec<(&'static str, FileMutationRequest)>>,
     }
 
     impl FakeOperatorPort {
@@ -131,7 +134,7 @@ mod tests {
                 id: VibexSessionId::new(),
                 title: "Blocked Session".to_string(),
                 project_id: proj.clone(),
-                workspace_id: ws_blocked,
+                workspace_id: ws_blocked.clone(),
                 workspace_root: "/srv/secret/project".to_string(),
                 workspace_mode: WorkspaceMode::CurrentCheckout,
                 agent_id: AgentId::parse("claude-code").unwrap(),
@@ -146,6 +149,24 @@ mod tests {
                 transport: SessionTransport::default(),
                 terminal: None,
             };
+            let workspaces = vec![
+                WorkspaceRecord {
+                    id: ws_allowed.clone(),
+                    project_id: proj.clone(),
+                    root_path: "/srv/allowed/project".to_string(),
+                    mode: WorkspaceMode::CurrentCheckout,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                },
+                WorkspaceRecord {
+                    id: ws_blocked,
+                    project_id: proj.clone(),
+                    root_path: "/srv/secret/project".to_string(),
+                    mode: WorkspaceMode::CurrentCheckout,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                },
+            ];
             let permission = PermissionRequest {
                 id: RequestId::new(),
                 session_id: allowed_session.id.clone(),
@@ -166,8 +187,11 @@ mod tests {
             };
             Self {
                 sessions: vec![allowed_session, blocked_session],
+                workspaces,
                 permission,
                 timeline_items: Vec::new(),
+                sidebar: std::sync::Mutex::new(RemoteSidebarOrganizationSnapshot::default()),
+                file_mutations: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -185,8 +209,12 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| VibexError::validation("session_not_found", "session not found"))
         }
-        async fn get_workspace(&self, _id: WorkspaceId) -> VibexResult<WorkspaceRecord> {
-            Err(unimplemented_err())
+        async fn get_workspace(&self, id: WorkspaceId) -> VibexResult<WorkspaceRecord> {
+            self.workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .cloned()
+                .ok_or_else(|| VibexError::validation("workspace_not_found", "workspace not found"))
         }
         async fn get_permission_request(
             &self,
@@ -324,6 +352,93 @@ mod tests {
         ) -> VibexResult<()> {
             Ok(())
         }
+        async fn sidebar_organization(&self) -> VibexResult<RemoteSidebarOrganizationSnapshot> {
+            Ok(self.sidebar.lock().unwrap().clone())
+        }
+        async fn mutate_sidebar_organization(
+            &self,
+            _ctx: &OperatorCallContext,
+            mutation: RemoteSidebarOrganizationMutation,
+            expected_revision: Option<u64>,
+        ) -> VibexResult<RemoteSidebarOrganizationSnapshot> {
+            let mut snap = self.sidebar.lock().unwrap();
+            if let Some(expected) = expected_revision
+                && snap.revision != expected
+            {
+                return Err(VibexError::conflict(
+                    "sidebar_revision_mismatch",
+                    "stale sidebar revision",
+                ));
+            }
+            snap.revision += 1;
+            match mutation {
+                RemoteSidebarOrganizationMutation::SetSessionPinned { session_id, pinned } => {
+                    snap.pinned_session_ids.retain(|id| id != &session_id);
+                    if pinned {
+                        snap.pinned_session_ids.push(session_id);
+                    }
+                }
+                RemoteSidebarOrganizationMutation::CreateFolder {
+                    name,
+                    project_id,
+                    workspace_id,
+                    parent_folder_id,
+                } => {
+                    let id = format!("folder_{}", snap.revision);
+                    snap.folders.push(RemoteSidebarFolder {
+                        id: id.clone(),
+                        name,
+                        project_id,
+                        workspace_id,
+                        auto_archive_after_days: None,
+                    });
+                    snap.placements.push(RemoteSidebarPlacement {
+                        item: RemoteSidebarItemRef {
+                            kind: RemoteSidebarItemKind::Folder,
+                            id,
+                        },
+                        parent_folder_id,
+                    });
+                }
+                RemoteSidebarOrganizationMutation::RenameFolder { folder_id, name } => {
+                    if let Some(folder) = snap.folders.iter_mut().find(|f| f.id == folder_id) {
+                        folder.name = name;
+                    }
+                }
+                RemoteSidebarOrganizationMutation::DeleteFolder { folder_id } => {
+                    snap.folders.retain(|f| f.id != folder_id);
+                    snap.placements.retain(|p| {
+                        !(p.item.kind == RemoteSidebarItemKind::Folder && p.item.id == folder_id)
+                    });
+                }
+                RemoteSidebarOrganizationMutation::MoveItems {
+                    items,
+                    anchor,
+                    position,
+                    ..
+                } => {
+                    let target_parent = match (anchor, position) {
+                        (
+                            Some(RemoteSidebarItemRef {
+                                kind: RemoteSidebarItemKind::Folder,
+                                id,
+                            }),
+                            RemoteSidebarDropPosition::Into,
+                        ) => Some(id),
+                        _ => None,
+                    };
+                    for item in items {
+                        snap.placements.retain(|p| p.item != item);
+                        snap.placements.push(RemoteSidebarPlacement {
+                            item,
+                            parent_folder_id: target_parent.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+            Ok(snap.clone())
+        }
         async fn list_runtime_options(
             &self,
             _session_id: Option<VibexSessionId>,
@@ -422,7 +537,7 @@ mod tests {
             self.get_session(req.session_id).await
         }
         async fn list_workspaces(&self) -> VibexResult<Vec<WorkspaceRecord>> {
-            Ok(vec![])
+            Ok(self.workspaces.clone())
         }
         async fn list_files(&self, _req: FileTreeRequest) -> VibexResult<Vec<FileTreeEntry>> {
             Ok(vec![])
@@ -442,6 +557,39 @@ mod tests {
             _req: FileWriteRequest,
         ) -> VibexResult<FileReadResponse> {
             Err(unimplemented_err())
+        }
+        async fn create_directory(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: FileMutationRequest,
+        ) -> VibexResult<()> {
+            self.file_mutations
+                .lock()
+                .unwrap()
+                .push(("create_directory", req));
+            Ok(())
+        }
+        async fn rename_path(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: FileMutationRequest,
+        ) -> VibexResult<()> {
+            self.file_mutations
+                .lock()
+                .unwrap()
+                .push(("rename_path", req));
+            Ok(())
+        }
+        async fn delete_path(
+            &self,
+            _ctx: &OperatorCallContext,
+            req: FileMutationRequest,
+        ) -> VibexResult<()> {
+            self.file_mutations
+                .lock()
+                .unwrap()
+                .push(("delete_path", req));
+            Ok(())
         }
         async fn git_status(&self, _ws: WorkspaceId) -> VibexResult<GitStatusSummary> {
             Err(unimplemented_err())
@@ -1089,6 +1237,215 @@ mod tests {
         assert_eq!(denied.status().as_u16(), 403);
 
         server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn numeric_bounds_and_sidebar_and_path_mutations_are_enforced() {
+        let dir = std::env::temp_dir().join(format!("vibex-op-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = Arc::new(FakeOperatorPort::sample());
+        let allowed_sid = port.sessions[0].id.clone();
+        let blocked_sid = port.sessions[1].id.clone();
+        let allowed_ws = port.workspaces[0].id.clone();
+        let blocked_ws = port.workspaces[1].id.clone();
+
+        let db = OperatorDb::open(dir.join("vibex.db")).unwrap();
+        let service = OperatorService::new(db, port.clone());
+
+        let issued = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Manager".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![OperatorScope::FilesWrite],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                approval_policy: None,
+                rate_limit_per_minute: Some(200),
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        // 1. Numeric bounds validation rejects limit=0 and out-of-range values
+        let bad_tl_zero = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::FETCH_TIMELINE,
+                serde_json::json!({ "fetch": { "sessionId": allowed_sid, "limit": 0 } }),
+            )
+            .await;
+        assert_eq!(
+            bad_tl_zero.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let bad_tl_high = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::FETCH_TIMELINE,
+                serde_json::json!({ "fetch": { "sessionId": allowed_sid, "limit": 501 } }),
+            )
+            .await;
+        assert_eq!(
+            bad_tl_high.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let bad_poll = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::POLL_EVENTS,
+                serde_json::json!({ "limit": 0 }),
+            )
+            .await;
+        assert_eq!(
+            bad_poll.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        // 2. Sidebar pin, folder CRUD, move items, and allowlist filtering
+        let pin_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::PIN_SESSION,
+                serde_json::json!({ "sessionId": allowed_sid, "pinned": true }),
+            )
+            .await;
+        let pin_val = pin_ok.result.expect("pin allowed session succeeds");
+        assert_eq!(
+            pin_val["pinnedSessionIds"].as_array().unwrap(),
+            &vec![serde_json::json!(allowed_sid.to_string())]
+        );
+
+        let pin_blocked = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::PIN_SESSION,
+                serde_json::json!({ "sessionId": blocked_sid, "pinned": true }),
+            )
+            .await;
+        assert_eq!(
+            pin_blocked.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        let created_folder = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::CREATE_FOLDER,
+                serde_json::json!({ "name": "Ops", "workspaceId": allowed_ws }),
+            )
+            .await
+            .result
+            .expect("create folder succeeds");
+        let folder_id = created_folder["folders"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let renamed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::RENAME_FOLDER,
+                serde_json::json!({ "folderId": folder_id, "name": "Operations" }),
+            )
+            .await
+            .result
+            .expect("rename folder succeeds");
+        assert_eq!(renamed["folders"][0]["name"], "Operations");
+
+        let moved = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::MOVE_SIDEBAR_ITEMS,
+                serde_json::json!({
+                    "items": [{ "kind": "session", "id": allowed_sid.to_string() }],
+                    "anchor": { "kind": "folder", "id": folder_id },
+                    "position": "into"
+                }),
+            )
+            .await
+            .result
+            .expect("move sidebar items succeeds");
+        assert!(moved["placements"].as_array().unwrap().iter().any(|p| {
+            p["item"]["id"] == allowed_sid.to_string() && p["parentFolderId"] == folder_id
+        }));
+
+        let deleted_folder = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::DELETE_FOLDER,
+                serde_json::json!({ "folderId": folder_id }),
+            )
+            .await
+            .result
+            .expect("delete folder succeeds");
+        assert!(deleted_folder["folders"].as_array().unwrap().is_empty());
+
+        // 3. Directory/path mutations honor workspace allowlist
+        let mkdir_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::CREATE_DIRECTORY,
+                serde_json::json!({ "workspaceId": allowed_ws, "path": "src/sub" }),
+            )
+            .await
+            .result
+            .expect("create directory succeeds");
+        assert_eq!(mkdir_ok["created"], true);
+
+        let rename_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::RENAME_PATH,
+                serde_json::json!({ "workspaceId": allowed_ws, "path": "src/sub", "newPath": "src/sub2" }),
+            )
+            .await
+            .result
+            .expect("rename path succeeds");
+        assert_eq!(rename_ok["renamed"], true);
+
+        let del_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::DELETE_PATH,
+                serde_json::json!({ "workspaceId": allowed_ws, "path": "src/sub2", "recursive": true }),
+            )
+            .await
+            .result
+            .expect("delete path succeeds");
+        assert_eq!(del_ok["deleted"], true);
+
+        let blocked_mkdir = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&issued.secret),
+                tool_names::CREATE_DIRECTORY,
+                serde_json::json!({ "workspaceId": blocked_ws, "path": "oops" }),
+            )
+            .await;
+        assert_eq!(
+            blocked_mkdir.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        assert_eq!(port.file_mutations.lock().unwrap().len(), 3);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

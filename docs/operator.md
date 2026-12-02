@@ -37,23 +37,24 @@ Vibex Operator Access lets external orchestrators, CI pipelines, and MCP clients
 
 4 built-in presets (high-risk scopes `files.write` and `sessions.delete` are excluded from all presets and must be granted explicitly via `--scope` or the Desktop permission matrix):
 
-| Preset | Included Scopes |
-| --- | --- |
-| `observer` | `sessions.read`, `team.read`, `approvals.read`, `usage.read`, `events.read` |
-| `operator` | `observer` + `sessions.write`, `sessions.manage`, `sessions.prompt`, `sessions.interrupt`, `runtime.select`, `delegation.manage` |
-| `approver` | `operator` + `approvals.resolve` |
-| `admin` | `approver` + `workbench.read`, `scheduled.manage`, `automation.manage` |
+| Preset | Included Scopes | Default Approval Policy |
+| --- | --- | --- |
+| `observer` | `sessions.read`, `team.read`, `approvals.read`, `usage.read`, `events.read` | `escalate` |
+| `operator` | `observer` + `sessions.write`, `sessions.manage`, `sessions.prompt`, `sessions.interrupt`, `runtime.select`, `delegation.manage` | `escalate` |
+| `approver` | `operator` + `approvals.resolve` | `allow` |
+| `admin` | `approver` + `workbench.read`, `scheduled.manage`, `automation.manage` | `allow` |
 
-## Unified 49-Tool Surface
+## Unified 58-Tool Surface
 
-All 49 tools share identical names, JSON schemas, policy checks, and audit records across HTTP JSON, Streamable HTTP MCP, and MCP stdio.
+All 58 tools share identical names, JSON schemas, server-side argument validation, policy checks, and audit records across HTTP JSON, Streamable HTTP MCP, and MCP stdio.
 
-### Sessions & Turns (13)
+### Sessions, Sidebar Organization & Turns (19)
 - `vibex_list_sessions`, `vibex_get_session`, `vibex_fetch_timeline`, `vibex_read_timeline_attachment`
 - `vibex_create_session`, `vibex_send_message`, `vibex_continue_turn`, `vibex_interrupt`
 - `vibex_fork_session`, `vibex_rename_session`, `vibex_archive_session`, `vibex_unarchive_session`, `vibex_delete_session`
+- `vibex_get_sidebar_organization`, `vibex_pin_session`, `vibex_create_folder`, `vibex_rename_folder`, `vibex_delete_folder`, `vibex_move_sidebar_items`
 
-`vibex_send_message` and `vibex_continue_turn` enqueue work asynchronously and accept an optional `waitMs` (bounded to `25,000ms`), returning early whenever the turn completes, fails, or pauses for `NeedsInput` / pending permission or elicitation approval.
+`vibex_send_message` fails fast with an actionable `409` error when a session's desired runtime previously failed to materialize (`failed_using_previous` without an in-flight switch) and surfaces failed/cancelled submission outcomes as errors instead of silently returning `ok: true`. When runtime selection is ready, `vibex_send_message` and `vibex_continue_turn` enqueue work asynchronously and accept an optional `waitMs` (bounded to `25,000ms`), returning early whenever the turn completes, fails, or pauses for `NeedsInput` / pending permission or elicitation approval.
 
 `vibex_read_timeline_attachment` reads image or file attachment content referenced by a stored `UserMessage` or `ImageGeneration` timeline item (enforcing `sessions.read` plus the session's workspace and agent allowlists, never arbitrary paths). Over MCP `tools/call`, non-truncated `image/*` responses include a native MCP `image` content block alongside metadata. `vibex_fetch_timeline` also accepts `inlineAttachments: true` (default `false`) to materialize local attachment URIs into `data:<mime>;base64,...` within safe per-item and per-page caps.
 
@@ -66,10 +67,11 @@ All 49 tools share identical names, JSON schemas, policy checks, and audit recor
 - `vibex_control_team_task`, `vibex_control_goal`, `vibex_acknowledge_team_events`
 - `vibex_list_pending_approvals`, `vibex_resolve_permission`, `vibex_resolve_elicitation`
 
-`OperatorApprovalPolicy` evaluates ordered `OperatorApprovalRule` entries matching `workspaces`, `agents`, and `PermissionRiskCategory`, checks `allowSessionGrant` before permitting `AlwaysAllowForSession`, and applies `elicitationDecision` to `vibex_resolve_elicitation`.
+`vibex_list_pending_approvals` excludes archived, deleted, and closed sessions on global queries and merges any live runtime attachment pending permissions. `OperatorApprovalPolicy` evaluates ordered `OperatorApprovalRule` entries matching `workspaces`, `agents`, and `PermissionRiskCategory`, checks `allowSessionGrant` before permitting `AlwaysAllowForSession`, and applies `elicitationDecision` to `vibex_resolve_elicitation`. In the Desktop UI, selecting `Approver` or `Admin` (or enabling `approvals.resolve`) defaults external approval authority to `allow` so external approvers can resolve prompts without hitting `operator_approval_escalated`.
 
-### Workbench: Workspaces, Files & Git (8)
+### Workbench: Workspaces, Files & Git (11)
 - `vibex_list_workspaces`, `vibex_list_files`, `vibex_read_file`, `vibex_search_files`, `vibex_write_file`
+- `vibex_create_directory`, `vibex_rename_path`, `vibex_delete_path` (`files.write`)
 - `vibex_git_status`, `vibex_git_diff`, `vibex_git_log`
 
 ### Automation Graphs (9)

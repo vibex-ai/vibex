@@ -2082,15 +2082,30 @@ impl OperatorAccessView {
                                         .disabled(self.busy)
                                         .on_click(cx.listener(
                                             move |this, next_checked: &bool, _, cx| {
-                                                let target = if is_edit {
-                                                    &mut this.edit_scopes
+                                                if is_edit {
+                                                    if *next_checked {
+                                                        this.edit_scopes.insert(scope);
+                                                        if scope == OperatorScope::ApprovalsResolve
+                                                            && this.edit_approval_default
+                                                                == OperatorApprovalDecision::Escalate
+                                                        {
+                                                            this.edit_approval_default =
+                                                                OperatorApprovalDecision::Allow;
+                                                        }
+                                                    } else {
+                                                        this.edit_scopes.remove(&scope);
+                                                    }
+                                                } else if *next_checked {
+                                                    this.token_scopes.insert(scope);
+                                                    if scope == OperatorScope::ApprovalsResolve
+                                                        && this.token_approval_default
+                                                            == OperatorApprovalDecision::Escalate
+                                                    {
+                                                        this.token_approval_default =
+                                                            OperatorApprovalDecision::Allow;
+                                                    }
                                                 } else {
-                                                    &mut this.token_scopes
-                                                };
-                                                if *next_checked {
-                                                    target.insert(scope);
-                                                } else {
-                                                    target.remove(&scope);
+                                                    this.token_scopes.remove(&scope);
                                                 }
                                                 cx.notify();
                                             },
@@ -2220,10 +2235,13 @@ impl OperatorAccessView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let next_set: BTreeSet<OperatorScope> =
                                 preset.scopes().into_iter().collect();
+                            let next_decision = default_approval_decision_for_preset(preset);
                             if is_edit {
                                 this.edit_scopes = next_set;
+                                this.edit_approval_default = next_decision;
                             } else {
                                 this.token_scopes = next_set;
+                                this.token_approval_default = next_decision;
                             }
                             cx.notify();
                         }))
@@ -2256,8 +2274,8 @@ impl OperatorAccessView {
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let decisions = [
-            OperatorApprovalDecision::Escalate,
             OperatorApprovalDecision::Allow,
+            OperatorApprovalDecision::Escalate,
             OperatorApprovalDecision::Deny,
         ];
         v_flex()
@@ -2265,9 +2283,9 @@ impl OperatorAccessView {
             .min_w_0()
             .gap_1()
             .child(div().text_xs().text_color(muted).child(locale::text(
-                "Default approval policy when an agent requests permission",
-                "Agent 请求审批时的默认处理策略",
-                "Agent 請求審批時的預設處理策略",
+                "External approval authority (when this principal calls resolve_permission / resolve_elicitation)",
+                "外部审批裁决策略（此主体调用审批/提问接口时的默认权限）",
+                "外部審批裁決策略（此主體呼叫審批/提問介面時的預設權限）",
             )))
             .child(
                 h_flex()
@@ -2975,6 +2993,33 @@ impl OperatorAccessView {
                     None
                 };
 
+                let approval_blocked_warning = if is_active
+                    && principal_approvals_blocked_by_policy(principal)
+                {
+                    Some(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(warning.opacity(0.45))
+                                .bg(warning.opacity(0.10))
+                                .text_xs()
+                                .whitespace_normal()
+                                .text_color(warning)
+                                .child(locale::text(
+                                    "This principal has `approvals.resolve`, but its approval policy blocks external approvals (Escalate/Deny). Click Edit and set External approval authority to Allow approving.",
+                                    "此主体已授予 `approvals.resolve`，但当前审批策略会拦截外部批复（转交人工/禁止批复）。请点击「编辑权限」将外部审批裁决策略改为「允许批复」。",
+                                    "此主體已授予 `approvals.resolve`，但目前審批策略會攔截外部批覆（轉交人工/禁止批覆）。請點擊「編輯權限」將外部審批裁決策略改為「允許批覆」。",
+                                ))
+                                .into_any_element(),
+                        )
+                } else {
+                    None
+                };
+
                 rows.push(
                     v_flex()
                         .id(SharedString::from(format!("operator-principal-{id_key}")))
@@ -3038,6 +3083,7 @@ impl OperatorAccessView {
                                 )
                                 .child(actions),
                         )
+                        .when_some(approval_blocked_warning, |this, banner| this.child(banner))
                         .when_some(token_strip, |this, strip| this.child(strip))
                         .when(!is_editing, |this| this.child(scope_chips))
                         .when_some(inline_editor, |this, editor| this.child(editor))
@@ -3281,14 +3327,14 @@ fn scope_groups() -> Vec<ScopeGroup> {
                 ScopeInfo {
                     scope: SessionsManage,
                     title: locale::text(
-                        "Rename & archive sessions",
-                        "重命名与归档会话",
-                        "重新命名與封存工作階段",
+                        "Manage sessions & sidebar folders",
+                        "管理会话、置顶与侧栏文件夹",
+                        "管理工作階段、置頂與側欄資料夾",
                     ),
                     description: locale::text(
-                        "Update session titles and archive or restore sessions.",
-                        "修改会话标题、归档或取消归档会话。",
-                        "修改工作階段標題、封存或取消封存工作階段。",
+                        "Rename, pin/unpin, archive/restore sessions, and organize sidebar folders.",
+                        "重命名、置顶/取消置顶、归档/恢复会话，以及创建/重命名/删除/移动侧栏文件夹。",
+                        "重新命名、置頂/取消置頂、封存/復原工作階段，以及建立/重新命名/刪除/移動側欄資料夾。",
                     ),
                     high_risk: false,
                 },
@@ -3435,14 +3481,14 @@ fn scope_groups() -> Vec<ScopeGroup> {
                 ScopeInfo {
                     scope: FilesWrite,
                     title: locale::text(
-                        "Write workspace files",
-                        "直接写入工作区文件",
-                        "直接寫入工作區檔案",
+                        "Write & manage workspace files",
+                        "写入与管理工作区文件/目录",
+                        "寫入與管理工作區檔案/目錄",
                     ),
                     description: locale::text(
-                        "Create or overwrite files inside allowed workspaces directly.",
-                        "直接修改或覆盖允许工作区内的文件内容。",
-                        "直接修改或覆寫允許工作區內的檔案內容。",
+                        "Write files, create directories, rename, or delete paths inside allowed workspaces.",
+                        "在允许的工作区内直接写入文件、创建目录、重命名或删除文件/目录。",
+                        "在允許的工作區內直接寫入檔案、建立目錄、重新命名或刪除檔案/目錄。",
                     ),
                     high_risk: true,
                 },
@@ -3598,6 +3644,27 @@ fn preset_description(preset: OperatorPreset) -> &'static str {
     }
 }
 
+fn default_approval_decision_for_preset(preset: OperatorPreset) -> OperatorApprovalDecision {
+    match preset {
+        OperatorPreset::Approver | OperatorPreset::Admin => OperatorApprovalDecision::Allow,
+        OperatorPreset::Observer | OperatorPreset::Operator => OperatorApprovalDecision::Escalate,
+    }
+}
+
+fn principal_approvals_blocked_by_policy(principal: &OperatorPrincipal) -> bool {
+    if !principal.scopes.contains(&OperatorScope::ApprovalsResolve) {
+        return false;
+    }
+    let Some(policy) = principal.approval_policy.as_ref() else {
+        return false;
+    };
+    policy.default_decision != OperatorApprovalDecision::Allow
+        && !policy
+            .rules
+            .iter()
+            .any(|rule| rule.decision == OperatorApprovalDecision::Allow)
+}
+
 fn decision_key(decision: OperatorApprovalDecision) -> &'static str {
     match decision {
         OperatorApprovalDecision::Escalate => "escalate",
@@ -3611,27 +3678,27 @@ fn decision_label(decision: OperatorApprovalDecision) -> &'static str {
         OperatorApprovalDecision::Escalate => {
             locale::text("Escalate to human", "转交人工", "轉交人工")
         }
-        OperatorApprovalDecision::Allow => locale::text("Auto-allow", "自动允许", "自動允許"),
-        OperatorApprovalDecision::Deny => locale::text("Auto-deny", "自动拒绝", "自動拒絕"),
+        OperatorApprovalDecision::Allow => locale::text("Allow approving", "允许批复", "允許批覆"),
+        OperatorApprovalDecision::Deny => locale::text("Forbid approving", "禁止批复", "禁止批覆"),
     }
 }
 
 fn decision_description(decision: OperatorApprovalDecision) -> &'static str {
     match decision {
         OperatorApprovalDecision::Escalate => locale::text(
-            "Recommended: pause and leave permission prompts in Vibex for you (or an Approver client) to decide.",
-            "推荐：保留审批弹窗，交由你在 Vibex 界面或审批客户端中手动决定。",
-            "推薦：保留審批視窗，交由你在 Vibex 介面或審批用戶端中手動決定。",
+            "This principal can only deny/cancel; any approval call is rejected and escalated so a human decides in Vibex.",
+            "此主体仅可拒绝或取消；尝试通过 API/MCP 批准时会被拦截并转交人工在 Vibex 界面决定。",
+            "此主體僅可拒絕或取消；嘗試透過 API/MCP 核准時會被攔截並轉交人工在 Vibex 介面決定。",
         ),
         OperatorApprovalDecision::Allow => locale::text(
-            "Automatically approve matching permission prompts for this principal's sessions without asking.",
-            "此主体发起或参与的审批请求默认自动放行，适合完全受信任的本地自动化。",
-            "此主體發起或參與的審批請求預設自動放行，適合完全受信任的本機自動化。",
+            "Allows this principal to approve permission requests and accept elicitations via API/MCP (required for Approver/Admin clients).",
+            "允许此主体通过 API/MCP 批准权限请求与回复交互式提问（审批员与管理员需要开启此项）。",
+            "允許此主體透過 API/MCP 核准權限請求與回覆互動式提問（審批員與管理員需要開啟此項）。",
         ),
         OperatorApprovalDecision::Deny => locale::text(
-            "Automatically reject permission prompts by default for strict sandboxed automation.",
-            "默认自动拒绝需要额外权限的操作，适合严格受限的只读/沙盒脚本。",
-            "預設自動拒絕需要額外權限的操作，適合嚴格受限的唯讀/沙盒腳本。",
+            "Strictly forbid this principal from approving permission requests or accepting elicitations.",
+            "严格禁止此主体批准权限请求或接受交互式提问，适合严格受限的只读/沙盒脚本。",
+            "嚴格禁止此主體核准權限請求或接受互動式提問，適合嚴格受限的唯讀/沙盒腳本。",
         ),
     }
 }
@@ -3754,4 +3821,104 @@ fn format_timestamp(ms: i64) -> String {
 
 fn backend_error(error: BackendError) -> String {
     format!("{}: {}", error.code, error.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::OperatorApprovalRule;
+
+    fn sample_principal(
+        scopes: Vec<OperatorScope>,
+        approval_policy: Option<OperatorApprovalPolicy>,
+    ) -> OperatorPrincipal {
+        OperatorPrincipal {
+            principal_id: OperatorPrincipalId::new(),
+            display_name: "approver-bot".to_string(),
+            scopes,
+            workspace_allowlist: Vec::new(),
+            agent_allowlist: Vec::new(),
+            approval_policy,
+            rate_limit_per_minute: None,
+            webhook_url: None,
+            has_webhook_secret: false,
+            webhook_failures: 0,
+            last_acked_seq: 0,
+            status: OperatorPrincipalStatus::Active,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            expires_at_ms: 1_000_000,
+            token_preview: None,
+            can_reveal_secret: false,
+        }
+    }
+
+    #[test]
+    fn preset_approval_defaults_match_approver_and_admin_roles() {
+        assert_eq!(
+            default_approval_decision_for_preset(OperatorPreset::Observer),
+            OperatorApprovalDecision::Escalate
+        );
+        assert_eq!(
+            default_approval_decision_for_preset(OperatorPreset::Operator),
+            OperatorApprovalDecision::Escalate
+        );
+        assert_eq!(
+            default_approval_decision_for_preset(OperatorPreset::Approver),
+            OperatorApprovalDecision::Allow
+        );
+        assert_eq!(
+            default_approval_decision_for_preset(OperatorPreset::Admin),
+            OperatorApprovalDecision::Allow
+        );
+    }
+
+    #[test]
+    fn blocked_approval_policy_is_detected_for_principals_with_resolve_scope() {
+        let blocked = sample_principal(
+            vec![OperatorScope::ApprovalsResolve],
+            Some(OperatorApprovalPolicy {
+                rules: Vec::new(),
+                default_decision: OperatorApprovalDecision::Escalate,
+                elicitation_decision: OperatorApprovalDecision::Escalate,
+            }),
+        );
+        assert!(principal_approvals_blocked_by_policy(&blocked));
+
+        let allowed_by_default = sample_principal(
+            vec![OperatorScope::ApprovalsResolve],
+            Some(OperatorApprovalPolicy {
+                rules: Vec::new(),
+                default_decision: OperatorApprovalDecision::Allow,
+                elicitation_decision: OperatorApprovalDecision::Allow,
+            }),
+        );
+        assert!(!principal_approvals_blocked_by_policy(&allowed_by_default));
+
+        let allowed_by_rule = sample_principal(
+            vec![OperatorScope::ApprovalsResolve],
+            Some(OperatorApprovalPolicy {
+                rules: vec![OperatorApprovalRule {
+                    workspaces: Vec::new(),
+                    agents: Vec::new(),
+                    risk_categories: Vec::new(),
+                    decision: OperatorApprovalDecision::Allow,
+                    allow_session_grant: false,
+                }],
+                default_decision: OperatorApprovalDecision::Escalate,
+                elicitation_decision: OperatorApprovalDecision::Escalate,
+            }),
+        );
+        assert!(!principal_approvals_blocked_by_policy(&allowed_by_rule));
+
+        let without_scope = sample_principal(
+            vec![OperatorScope::SessionsRead],
+            Some(OperatorApprovalPolicy {
+                rules: Vec::new(),
+                default_decision: OperatorApprovalDecision::Escalate,
+                elicitation_decision: OperatorApprovalDecision::Escalate,
+            }),
+        );
+        assert!(!principal_approvals_blocked_by_policy(&without_scope));
+    }
 }

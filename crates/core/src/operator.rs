@@ -18,7 +18,9 @@ use crate::automation_graph::{
 use crate::elicitation::{
     ElicitationAnswerValue, ElicitationRequest, ElicitationResolution, ElicitationResolutionAction,
 };
-use crate::file::{FileReadRequest, FileSearchRequest, FileTreeRequest, FileWriteRequest};
+use crate::file::{
+    FileMutationRequest, FileReadRequest, FileSearchRequest, FileTreeRequest, FileWriteRequest,
+};
 use crate::git::{GitDiffRequest, GitHistoryRequest};
 use crate::ids::{
     AutomationGraphId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, RequestId,
@@ -28,6 +30,7 @@ use crate::permission::{
     ApprovalResponder, PermissionRequest, PermissionResolution, PermissionResponseKind,
     PermissionRiskCategory,
 };
+use crate::remote::{RemoteSidebarDropPosition, RemoteSidebarItemRef};
 use crate::runtime::{
     AgentSessionRuntimeSelectionState, AgentTokenUsage, RuntimeSelectionInteraction,
     SessionRuntimeOptionCatalog, SessionRuntimeSelection, SetDesiredAgentSessionRuntimeRequest,
@@ -652,6 +655,14 @@ pub mod tool_names {
     pub const UNARCHIVE_SESSION: &str = "vibex_unarchive_session";
     pub const DELETE_SESSION: &str = "vibex_delete_session";
 
+    // Sidebar organization (pins & folders)
+    pub const GET_SIDEBAR_ORGANIZATION: &str = "vibex_get_sidebar_organization";
+    pub const PIN_SESSION: &str = "vibex_pin_session";
+    pub const CREATE_FOLDER: &str = "vibex_create_folder";
+    pub const RENAME_FOLDER: &str = "vibex_rename_folder";
+    pub const DELETE_FOLDER: &str = "vibex_delete_folder";
+    pub const MOVE_SIDEBAR_ITEMS: &str = "vibex_move_sidebar_items";
+
     // Runtime, events & usage
     pub const LIST_RUNTIME_OPTIONS: &str = "vibex_list_runtime_options";
     pub const SET_RUNTIME: &str = "vibex_set_runtime";
@@ -675,6 +686,9 @@ pub mod tool_names {
     pub const READ_FILE: &str = "vibex_read_file";
     pub const SEARCH_FILES: &str = "vibex_search_files";
     pub const WRITE_FILE: &str = "vibex_write_file";
+    pub const CREATE_DIRECTORY: &str = "vibex_create_directory";
+    pub const RENAME_PATH: &str = "vibex_rename_path";
+    pub const DELETE_PATH: &str = "vibex_delete_path";
     pub const GIT_STATUS: &str = "vibex_git_status";
     pub const GIT_DIFF: &str = "vibex_git_diff";
     pub const GIT_LOG: &str = "vibex_git_log";
@@ -1176,6 +1190,137 @@ pub struct OperatorWriteFileToolRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OperatorPinSessionToolRequest {
+    pub session_id: VibexSessionId,
+    pub pinned: bool,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateFolderToolRequest {
+    pub name: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub parent_folder_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorRenameFolderToolRequest {
+    pub folder_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorDeleteFolderToolRequest {
+    pub folder_id: String,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorMoveSidebarItemsToolRequest {
+    pub items: Vec<RemoteSidebarItemRef>,
+    #[serde(default)]
+    pub anchor: Option<RemoteSidebarItemRef>,
+    pub position: RemoteSidebarDropPosition,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateDirectoryToolRequest {
+    pub workspace_id: WorkspaceId,
+    pub path: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl OperatorCreateDirectoryToolRequest {
+    pub fn into_mutation_request(self) -> FileMutationRequest {
+        FileMutationRequest {
+            workspace_id: self.workspace_id,
+            path: self.path,
+            new_path: None,
+            recursive: true,
+            overwrite: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorRenamePathToolRequest {
+    pub workspace_id: WorkspaceId,
+    pub path: String,
+    pub new_path: String,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl OperatorRenamePathToolRequest {
+    pub fn into_mutation_request(self) -> FileMutationRequest {
+        FileMutationRequest {
+            workspace_id: self.workspace_id,
+            path: self.path,
+            new_path: Some(self.new_path),
+            recursive: false,
+            overwrite: self.overwrite,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorDeletePathToolRequest {
+    pub workspace_id: WorkspaceId,
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl OperatorDeletePathToolRequest {
+    pub fn into_mutation_request(self) -> FileMutationRequest {
+        FileMutationRequest {
+            workspace_id: self.workspace_id,
+            path: self.path,
+            new_path: None,
+            recursive: self.recursive,
+            overwrite: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OperatorGitDiffToolRequest {
     pub diff: GitDiffRequest,
 }
@@ -1458,11 +1603,13 @@ pub struct OperatorAuditListRequest {
 fn runtime_selection_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
+        "description": "Runtime selection matching a catalog option from vibex_list_runtime_options.",
         "required": ["agentId", "authSource", "model"],
         "properties": {
-            "agentId": { "type": "string", "description": "Agent identifier (e.g. codex, claude-code)" },
+            "agentId": { "type": "string", "description": "Agent identifier (e.g. codex, claude-code, antigravity)" },
             "authSource": {
                 "type": "object",
+                "description": "Set kind='provider_profile' with providerProfileId, kind='agent_account' with authContextId, or kind='model_route' with modelRouteId.",
                 "required": ["kind"],
                 "properties": {
                     "kind": { "type": "string", "enum": ["provider_profile", "agent_account", "model_route"] },
@@ -1473,6 +1620,7 @@ fn runtime_selection_schema() -> serde_json::Value {
             },
             "model": {
                 "type": "object",
+                "description": "Set kind='explicit' with non-empty modelId, or kind='agent_default' without modelId.",
                 "required": ["kind"],
                 "properties": {
                     "kind": { "type": "string", "enum": ["explicit", "agent_default"] },
@@ -1491,9 +1639,129 @@ fn safety_schema() -> serde_json::Value {
         "type": "object",
         "required": ["permissionMode", "askOnRisk", "bypassAllPermissions"],
         "properties": {
-            "permissionMode": { "type": "string", "enum": ["read_only", "workspace_write", "full_access"] },
+            "permissionMode": { "type": "string", "enum": ["workspace_write", "ask_on_risk", "bypass_all"] },
             "askOnRisk": { "type": "boolean" },
             "bypassAllPermissions": { "type": "boolean" }
+        }
+    })
+}
+
+fn sidebar_item_ref_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["kind", "id"],
+        "properties": {
+            "kind": { "type": "string", "enum": ["folder", "project", "session", "group"] },
+            "id": { "type": "string" }
+        }
+    })
+}
+
+fn automation_trigger_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Adjacently tagged trigger: {\"type\":\"manual\"} or {\"type\":\"scheduled_task\",\"data\":{\"scheduledTaskId\":\"...\"}}.",
+        "required": ["type"],
+        "properties": {
+            "type": { "type": "string", "enum": ["manual", "scheduled_task"] },
+            "data": {
+                "type": "object",
+                "properties": {
+                    "scheduledTaskId": { "type": "string" }
+                }
+            }
+        }
+    })
+}
+
+fn automation_node_schema(safety: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["kind", "title", "config"],
+        "properties": {
+            "id": { "type": ["string", "null"] },
+            "kind": {
+                "type": "string",
+                "enum": ["agent_prompt", "approval_gate", "file_check", "git_check", "terminal_check"]
+            },
+            "title": { "type": "string" },
+            "config": {
+                "type": "object",
+                "description": "Adjacently tagged node config matching `kind`: {\"type\": <kind>, \"data\": {...}}. For agent_prompt: {promptTemplate, providerKind?, providerProfileId?, safety?, workspaceRoot?, workspaceMode?}. For approval_gate: {title, details, riskCategory, allowedResponses}. For file_check: {pathPattern, condition}. For git_check: {condition, pathPattern?}. For terminal_check: {commandPreview, condition}.",
+                "required": ["type", "data"],
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["agent_prompt", "approval_gate", "file_check", "git_check", "terminal_check"]
+                    },
+                    "data": {
+                        "type": "object",
+                        "properties": {
+                            "promptTemplate": { "type": "string" },
+                            "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
+                            "providerProfileId": { "type": ["string", "null"] },
+                            "safety": safety,
+                            "workspaceRoot": { "type": ["string", "null"] },
+                            "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
+                            "title": { "type": "string" },
+                            "details": { "type": "array", "items": { "type": "object" } },
+                            "riskCategory": { "type": "string" },
+                            "allowedResponses": { "type": "array", "items": { "type": "string", "enum": ["approve", "deny", "always_allow_for_session"] } },
+                            "pathPattern": { "type": ["string", "null"] },
+                            "commandPreview": { "type": "string" },
+                            "condition": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            "position": {
+                "type": ["object", "null"],
+                "properties": {
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" }
+                }
+            }
+        }
+    })
+}
+
+fn automation_edge_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["sourceNodeId", "targetNodeId", "condition"],
+        "properties": {
+            "sourceNodeId": { "type": "string" },
+            "targetNodeId": { "type": "string" },
+            "condition": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["always", "on_success", "on_failure", "on_approval"] },
+                    "expression": { "type": ["string", "null"] }
+                }
+            }
+        }
+    })
+}
+
+fn scheduled_task_schedule_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Adjacently tagged schedule: {\"type\":\"one_shot\",\"data\":{\"runAtMs\":...}}, {\"type\":\"interval\",\"data\":{\"everySeconds\":...,\"startAtMs\":...,\"endAtMs\":null}}, or {\"type\":\"daily\",\"data\":{\"localTimeMinutes\":...,\"timezone\":\"UTC\",\"startAtMs\":...,\"endAtMs\":null}}.",
+        "required": ["type", "data"],
+        "properties": {
+            "type": { "type": "string", "enum": ["one_shot", "interval", "daily"] },
+            "data": {
+                "type": "object",
+                "properties": {
+                    "runAtMs": { "type": "integer" },
+                    "everySeconds": { "type": "integer", "minimum": 1 },
+                    "localTimeMinutes": { "type": "integer", "minimum": 0, "maximum": 1439 },
+                    "timezone": { "type": "string" },
+                    "startAtMs": { "type": "integer" },
+                    "endAtMs": { "type": ["integer", "null"] }
+                }
+            }
         }
     })
 }
@@ -1598,7 +1866,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: CREATE_SESSION,
-            description: "Create a new agent session and optionally enqueue an initial prompt.",
+            description: "Create a new agent session and optionally enqueue an initial prompt. Wrap session parameters under `create` (`runtime`, `workspaceRoot`, `workspaceMode`).",
             required_scope: OperatorScope::SessionsWrite,
             mutating: true,
             exempt_from_rate_limit: false,
@@ -1608,10 +1876,11 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 "properties": {
                     "create": {
                         "type": "object",
+                        "description": "Required wrapper for new session parameters.",
                         "required": ["runtime", "workspaceRoot", "workspaceMode"],
                         "properties": {
                             "runtime": rt_sel.clone(),
-                            "workspaceRoot": { "type": "string" },
+                            "workspaceRoot": { "type": "string", "description": "Absolute workspace directory path permitted for this principal." },
                             "workspaceMode": { "type": "string", "enum": ["current_checkout", "managed_worktree"] },
                             "title": { "type": ["string", "null"] },
                             "safety": safety.clone(),
@@ -1628,21 +1897,22 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: SEND_MESSAGE,
-            description: "Enqueue a prompt on an existing session with optional @mentions and bounded wait.",
+            description: "Enqueue a prompt on an existing session with optional @mentions and bounded wait. Pass either top-level `sessionId` + `text` (optional `desiredRuntime`) or a full nested `send` object.",
             required_scope: OperatorScope::SessionsPrompt,
             mutating: true,
             exempt_from_rate_limit: false,
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "sessionId": { "type": "string" },
-                    "text": { "type": "string" },
+                    "sessionId": { "type": "string", "description": "Shorthand target session ID (use with top-level `text`)." },
+                    "text": { "type": "string", "description": "Shorthand prompt text (use with top-level `sessionId`)." },
                     "desiredRuntime": rt_sel.clone(),
                     "attachments": { "type": "array", "items": { "type": "object" } },
                     "reasoningEffort": { "type": "string" },
                     "mentions": { "type": "array", "items": { "type": "object" } },
                     "send": {
                         "type": "object",
+                        "description": "Full message envelope alternative to top-level `sessionId`/`text`.",
                         "required": ["sessionId", "messageIdempotencyKey", "desiredRuntime", "text"],
                         "properties": {
                             "sessionId": { "type": "string" },
@@ -1759,6 +2029,111 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
             input_schema: session_ref_schema(true),
         },
         OperatorToolDescriptor {
+            name: GET_SIDEBAR_ORGANIZATION,
+            description: "Read the sidebar organization snapshot (pinned sessions, folders, and item placements).",
+            required_scope: OperatorScope::SessionsRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+        OperatorToolDescriptor {
+            name: PIN_SESSION,
+            description: "Pin or unpin an authorized session in the sidebar.",
+            required_scope: OperatorScope::SessionsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["sessionId", "pinned"],
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "pinned": { "type": "boolean" },
+                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                    "idempotencyKey": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_FOLDER,
+            description: "Create a sidebar organization folder (optionally scoped to a project, workspace, or parent folder).",
+            required_scope: OperatorScope::SessionsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "projectId": { "type": ["string", "null"] },
+                    "workspaceId": { "type": ["string", "null"] },
+                    "parentFolderId": { "type": ["string", "null"] },
+                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                    "idempotencyKey": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: RENAME_FOLDER,
+            description: "Rename a sidebar organization folder.",
+            required_scope: OperatorScope::SessionsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["folderId", "name"],
+                "properties": {
+                    "folderId": { "type": "string", "minLength": 1 },
+                    "name": { "type": "string", "minLength": 1 },
+                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                    "idempotencyKey": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: DELETE_FOLDER,
+            description: "Delete a sidebar organization folder.",
+            required_scope: OperatorScope::SessionsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["folderId"],
+                "properties": {
+                    "folderId": { "type": "string", "minLength": 1 },
+                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                    "idempotencyKey": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MOVE_SIDEBAR_ITEMS,
+            description: "Move or reorder sidebar items (sessions, folders, projects, groups) relative to an optional anchor item.",
+            required_scope: OperatorScope::SessionsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["items", "position"],
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": sidebar_item_ref_schema()
+                    },
+                    "anchor": {
+                        "oneOf": [
+                            sidebar_item_ref_schema(),
+                            { "type": "null" }
+                        ]
+                    },
+                    "position": { "type": "string", "enum": ["before", "after", "into"] },
+                    "projectId": { "type": ["string", "null"] },
+                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0 },
+                    "idempotencyKey": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
             name: LIST_RUNTIME_OPTIONS,
             description: "List selectable Agent/AuthSource/Model runtime options and optional session selection state.",
             required_scope: OperatorScope::SessionsRead,
@@ -1812,14 +2187,37 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "statistics": { "type": "object" },
+                    "statistics": {
+                        "type": "object",
+                        "description": "Optional aggregated usage statistics filter.",
+                        "properties": {
+                            "range": { "type": "string", "enum": ["today", "last7_days", "last30_days", "all_time"] },
+                            "agentIds": { "type": "array", "items": { "type": "string" } },
+                            "projectIds": { "type": "array", "items": { "type": "string" } },
+                            "providerProfileIds": { "type": "array", "items": { "type": "string" } },
+                            "modelIds": { "type": "array", "items": { "type": "string" } },
+                            "sessionIds": { "type": "array", "items": { "type": "string" } },
+                            "dimension": { "type": "string", "enum": ["time", "agent", "project", "model_provider", "model"] },
+                            "trendMetric": { "type": "string", "enum": ["requests", "total_tokens", "input_tokens", "output_tokens", "cached_tokens"] },
+                            "sortMetric": { "type": "string", "enum": ["requests", "total_tokens", "input_tokens", "output_tokens", "cached_tokens", "cache_hit_rate", "last_activity"] },
+                            "sortDirection": { "type": "string", "enum": ["ascending", "descending"] },
+                            "timeZone": {
+                                "type": "object",
+                                "required": ["kind"],
+                                "properties": {
+                                    "kind": { "type": "string", "enum": ["system", "fixed_offset"] },
+                                    "offset_minutes": { "type": "integer" }
+                                }
+                            }
+                        }
+                    },
                     "sessionId": { "type": "string" }
                 }
             }),
         },
         OperatorToolDescriptor {
             name: DELEGATE_SESSION,
-            description: "Delegate a subtask from a parent session to a child or existing session.",
+            description: "Delegate a subtask from a parent session to a child or existing session. Wrap parameters under `delegate`.",
             required_scope: OperatorScope::DelegationManage,
             mutating: true,
             exempt_from_rate_limit: false,
@@ -1839,7 +2237,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                             "modeId": { "type": "string" },
                             "configValues": { "type": "object", "additionalProperties": { "type": "string" } },
                             "existingSessionId": { "type": "string" },
-                            "completionPolicy": { "type": "string", "enum": ["owner_review", "auto_accept"] },
+                            "completionPolicy": { "type": "string", "enum": ["single_turn_legacy", "owner_review"] },
                             "acceptanceCriteria": { "type": "array", "items": { "type": "string" } },
                             "attachments": { "type": "array", "items": { "type": "object" } },
                             "contextRefs": { "type": "array", "items": { "type": "object" } },
@@ -1928,7 +2326,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: CONTROL_GOAL,
-            description: "Mutate or control a session goal (set, edit, pause, resume, complete, cancel).",
+            description: "Mutate or control a session goal (set, edit, pause, resume, clear).",
             required_scope: OperatorScope::DelegationManage,
             mutating: true,
             exempt_from_rate_limit: false,
@@ -1941,7 +2339,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "required": ["sessionId", "action"],
                         "properties": {
                             "sessionId": { "type": "string" },
-                            "action": { "type": "string" },
+                            "action": { "type": "string", "enum": ["set", "edit", "pause", "resume", "clear"] },
                             "objective": { "type": "string" },
                             "expectedRevision": { "type": "integer", "minimum": 0 },
                             "correlationId": { "type": ["string", "null"] }
@@ -1986,7 +2384,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: RESOLVE_PERMISSION,
-            description: "Resolve a pending permission request within the principal's approval policy.",
+            description: "Resolve a pending permission request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `response` or a nested `resolve` object.",
             required_scope: OperatorScope::ApprovalsResolve,
             mutating: true,
             exempt_from_rate_limit: true,
@@ -1998,14 +2396,24 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                     "response": { "type": "string", "enum": ["approve", "always_allow_for_session", "deny"] },
                     "providerResolutionId": { "type": "string" },
                     "note": { "type": "string" },
-                    "resolve": { "type": "object" },
+                    "resolve": {
+                        "type": "object",
+                        "required": ["sessionId", "requestId", "response"],
+                        "properties": {
+                            "sessionId": { "type": "string" },
+                            "requestId": { "type": "string" },
+                            "response": { "type": "string", "enum": ["approve", "always_allow_for_session", "deny"] },
+                            "providerResolutionId": { "type": ["string", "null"] },
+                            "note": { "type": ["string", "null"] }
+                        }
+                    },
                     "idempotencyKey": { "type": "string" }
                 }
             }),
         },
         OperatorToolDescriptor {
             name: RESOLVE_ELICITATION,
-            description: "Resolve a pending elicitation request within the principal's approval policy.",
+            description: "Resolve a pending elicitation request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `action` or a nested `resolve` object.",
             required_scope: OperatorScope::ApprovalsResolve,
             mutating: true,
             exempt_from_rate_limit: true,
@@ -2016,14 +2424,23 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                     "requestId": { "type": "string" },
                     "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
                     "answers": { "type": "object" },
-                    "resolve": { "type": "object" },
+                    "resolve": {
+                        "type": "object",
+                        "required": ["sessionId", "requestId", "action"],
+                        "properties": {
+                            "sessionId": { "type": "string" },
+                            "requestId": { "type": "string" },
+                            "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
+                            "answers": { "type": ["object", "null"] }
+                        }
+                    },
                     "idempotencyKey": { "type": "string" }
                 }
             }),
         },
         OperatorToolDescriptor {
             name: LIST_WORKSPACES,
-            description: "List projects and workspaces permitted for this operator principal.",
+            description: "List projects and workspaces permitted for this operator principal (returns `workspaceId` values required by file and git tools).",
             required_scope: OperatorScope::WorkbenchRead,
             mutating: false,
             exempt_from_rate_limit: false,
@@ -2031,7 +2448,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: LIST_FILES,
-            description: "List files in a workspace directory tree.",
+            description: "List files in a workspace directory tree. Wrap parameters under `tree` with `workspaceId` (from vibex_list_workspaces) and `includeHidden`.",
             required_scope: OperatorScope::WorkbenchRead,
             mutating: false,
             exempt_from_rate_limit: false,
@@ -2043,7 +2460,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "type": "object",
                         "required": ["workspaceId", "includeHidden"],
                         "properties": {
-                            "workspaceId": { "type": "string" },
+                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
                             "path": { "type": ["string", "null"] },
                             "maxDepth": { "type": ["integer", "null"], "minimum": 1 },
                             "includeHidden": { "type": "boolean" }
@@ -2054,7 +2471,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: READ_FILE,
-            description: "Read file contents from an allowed workspace.",
+            description: "Read file contents from an allowed workspace. Wrap parameters under `read` with `workspaceId` (from vibex_list_workspaces) and workspace-relative `path`.",
             required_scope: OperatorScope::WorkbenchRead,
             mutating: false,
             exempt_from_rate_limit: false,
@@ -2066,8 +2483,8 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "type": "object",
                         "required": ["workspaceId", "path"],
                         "properties": {
-                            "workspaceId": { "type": "string" },
-                            "path": { "type": "string" },
+                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                            "path": { "type": "string", "description": "Workspace-relative file path." },
                             "maxBytes": { "type": ["integer", "null"], "minimum": 1 }
                         }
                     }
@@ -2076,7 +2493,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: SEARCH_FILES,
-            description: "Search file names or file contents in an allowed workspace.",
+            description: "Search file names or file contents in an allowed workspace. Wrap parameters under `search` with `workspaceId`, `query`, and `includeContent`.",
             required_scope: OperatorScope::WorkbenchRead,
             mutating: false,
             exempt_from_rate_limit: false,
@@ -2088,7 +2505,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "type": "object",
                         "required": ["workspaceId", "query", "includeContent"],
                         "properties": {
-                            "workspaceId": { "type": "string" },
+                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
                             "query": { "type": "string" },
                             "includeContent": { "type": "boolean" },
                             "caseSensitive": { "type": "boolean" },
@@ -2102,7 +2519,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: WRITE_FILE,
-            description: "Write file contents inside an allowed workspace.",
+            description: "Write file contents inside an allowed workspace. Wrap parameters under `write` with `workspaceId`, `path`, `content`, and `createIfMissing`.",
             required_scope: OperatorScope::FilesWrite,
             mutating: true,
             exempt_from_rate_limit: false,
@@ -2114,8 +2531,8 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "type": "object",
                         "required": ["workspaceId", "path", "content", "createIfMissing"],
                         "properties": {
-                            "workspaceId": { "type": "string" },
-                            "path": { "type": "string" },
+                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                            "path": { "type": "string", "description": "Workspace-relative file path." },
                             "content": { "type": "string" },
                             "createIfMissing": { "type": "boolean" },
                             "expectedRevision": { "type": "string" },
@@ -2123,6 +2540,57 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                             "lineEnding": { "type": "string", "enum": ["none", "lf", "crlf", "mixed"] }
                         }
                     },
+                    "idempotencyKey": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_DIRECTORY,
+            description: "Create a directory (including missing parent directories) inside an allowed workspace.",
+            required_scope: OperatorScope::FilesWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "path"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative directory path to create." },
+                    "idempotencyKey": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: RENAME_PATH,
+            description: "Rename or move a file or directory inside an allowed workspace.",
+            required_scope: OperatorScope::FilesWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "path", "newPath"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "path": { "type": "string", "minLength": 1, "description": "Existing workspace-relative file or directory path." },
+                    "newPath": { "type": "string", "minLength": 1, "description": "Target workspace-relative path." },
+                    "overwrite": { "type": "boolean" },
+                    "idempotencyKey": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: DELETE_PATH,
+            description: "Delete a file or directory inside an allowed workspace (pass recursive=true to delete a non-empty directory).",
+            required_scope: OperatorScope::FilesWrite,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["workspaceId", "path"],
+                "properties": {
+                    "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
+                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative file or directory path to delete." },
+                    "recursive": { "type": "boolean" },
                     "idempotencyKey": { "type": "string" }
                 }
             }),
@@ -2136,12 +2604,12 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
             input_schema: json!({
                 "type": "object",
                 "required": ["workspaceId"],
-                "properties": { "workspaceId": { "type": "string" } }
+                "properties": { "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." } }
             }),
         },
         OperatorToolDescriptor {
             name: GIT_DIFF,
-            description: "Get staged or unstaged git diff for a path in an allowed workspace.",
+            description: "Get staged or unstaged git diff for a path in an allowed workspace. Wrap parameters under `diff`.",
             required_scope: OperatorScope::WorkbenchRead,
             mutating: false,
             exempt_from_rate_limit: false,
@@ -2153,7 +2621,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "type": "object",
                         "required": ["workspaceId", "path", "staged"],
                         "properties": {
-                            "workspaceId": { "type": "string" },
+                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
                             "path": { "type": "string" },
                             "staged": { "type": "boolean" }
                         }
@@ -2163,7 +2631,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: GIT_LOG,
-            description: "Get git commit history for an allowed workspace.",
+            description: "Get git commit history for an allowed workspace. Wrap parameters under `history`.",
             required_scope: OperatorScope::WorkbenchRead,
             mutating: false,
             exempt_from_rate_limit: false,
@@ -2175,7 +2643,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "type": "object",
                         "required": ["workspaceId"],
                         "properties": {
-                            "workspaceId": { "type": "string" },
+                            "workspaceId": { "type": "string", "description": "Workspace ID from vibex_list_workspaces." },
                             "limit": { "type": ["integer", "null"], "minimum": 1 },
                             "beforeCommit": { "type": ["string", "null"] },
                             "refName": { "type": ["string", "null"] },
@@ -2203,7 +2671,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "required": ["includeDeleted"],
                         "properties": {
                             "workspaceId": { "type": ["string", "null"] },
-                            "status": { "type": ["string", "null"], "enum": ["active", "paused", "archived", null] },
+                            "status": { "type": ["string", "null"], "enum": ["active", "paused", "deleted", null] },
                             "includeDeleted": { "type": "boolean" },
                             "limit": { "type": ["integer", "null"], "minimum": 1 }
                         }
@@ -2231,11 +2699,11 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                             "workspaceId": { "type": ["string", "null"] },
                             "workspaceRoot": { "type": "string" },
                             "workspaceMode": { "type": "string", "enum": ["current_checkout", "managed_worktree"] },
-                            "providerKind": { "type": ["string", "null"] },
+                            "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
                             "providerProfileId": { "type": ["string", "null"] },
-                            "trigger": { "type": "object" },
-                            "nodes": { "type": "array", "items": { "type": "object" } },
-                            "edges": { "type": "array", "items": { "type": "object" } }
+                            "trigger": automation_trigger_schema(),
+                            "nodes": { "type": "array", "items": automation_node_schema(&safety) },
+                            "edges": { "type": "array", "items": automation_edge_schema() }
                         }
                     },
                     "idempotencyKey": { "type": "string" }
@@ -2252,7 +2720,28 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 "type": "object",
                 "required": ["update"],
                 "properties": {
-                    "update": { "type": "object", "required": ["id"] },
+                    "update": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": {
+                            "id": { "type": "string" },
+                            "title": { "type": ["string", "null"] },
+                            "description": { "type": ["string", "null"] },
+                            "clearDescription": { "type": "boolean" },
+                            "projectId": { "type": ["string", "null"] },
+                            "clearProjectId": { "type": "boolean" },
+                            "workspaceId": { "type": ["string", "null"] },
+                            "clearWorkspaceId": { "type": "boolean" },
+                            "workspaceRoot": { "type": ["string", "null"] },
+                            "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
+                            "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
+                            "clearProviderKind": { "type": "boolean" },
+                            "providerProfileId": { "type": ["string", "null"] },
+                            "clearProviderProfileId": { "type": "boolean" },
+                            "trigger": automation_trigger_schema(),
+                            "status": { "type": ["string", "null"], "enum": ["active", "paused", "deleted", null] }
+                        }
+                    },
                     "idempotencyKey": { "type": "string" }
                 }
             }),
@@ -2338,7 +2827,19 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "type": "object",
                         "properties": {
                             "graphId": { "type": ["string", "null"] },
-                            "status": { "type": ["string", "null"] },
+                            "status": {
+                                "type": ["string", "null"],
+                                "enum": [
+                                    "queued",
+                                    "running",
+                                    "waiting_for_approval",
+                                    "succeeded",
+                                    "failed",
+                                    "canceled",
+                                    "recovered",
+                                    null
+                                ]
+                            },
                             "limit": { "type": ["integer", "null"], "minimum": 1 }
                         }
                     }
@@ -2407,10 +2908,10 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                             "workspaceId": { "type": ["string", "null"] },
                             "workspaceRoot": { "type": "string" },
                             "workspaceMode": { "type": "string", "enum": ["current_checkout", "managed_worktree"] },
-                            "providerKind": { "type": "string" },
+                            "providerKind": { "type": "string", "enum": ["codex", "claude", "acp"] },
                             "providerProfileId": { "type": ["string", "null"] },
-                            "schedule": { "type": "object" },
-                            "safety": safety,
+                            "schedule": scheduled_task_schedule_schema(),
+                            "safety": safety.clone(),
                             "nextRunAtMs": { "type": ["integer", "null"] }
                         }
                     },
@@ -2428,7 +2929,28 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 "type": "object",
                 "required": ["update"],
                 "properties": {
-                    "update": { "type": "object", "required": ["id"] },
+                    "update": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": {
+                            "id": { "type": "string" },
+                            "title": { "type": ["string", "null"] },
+                            "prompt": { "type": ["string", "null"] },
+                            "projectId": { "type": ["string", "null"] },
+                            "clearProjectId": { "type": "boolean" },
+                            "workspaceId": { "type": ["string", "null"] },
+                            "clearWorkspaceId": { "type": "boolean" },
+                            "workspaceRoot": { "type": ["string", "null"] },
+                            "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
+                            "providerKind": { "type": ["string", "null"], "enum": ["codex", "claude", "acp", null] },
+                            "providerProfileId": { "type": ["string", "null"] },
+                            "clearProviderProfileId": { "type": "boolean" },
+                            "schedule": scheduled_task_schedule_schema(),
+                            "safety": safety,
+                            "nextRunAtMs": { "type": ["integer", "null"] },
+                            "clearNextRunAtMs": { "type": "boolean" }
+                        }
+                    },
                     "idempotencyKey": { "type": "string" }
                 }
             }),
@@ -2479,7 +3001,10 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "properties": {
                             "taskId": { "type": ["string", "null"] },
                             "sessionId": { "type": ["string", "null"] },
-                            "status": { "type": ["string", "null"] },
+                            "status": {
+                                "type": ["string", "null"],
+                                "enum": ["queued", "running", "succeeded", "failed", "skipped", "canceled", null]
+                            },
                             "limit": { "type": ["integer", "null"], "minimum": 1 }
                         }
                     }
@@ -2584,9 +3109,10 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 49);
+        assert_eq!(registry.len(), 58);
 
         let session_id = VibexSessionId::new();
+        let workspace_id = WorkspaceId::new();
         let continue_sample = serde_json::json!({
             "continueTurn": { "sessionId": session_id }
         });
@@ -2610,6 +3136,129 @@ mod tests {
         assert_eq!(converted.expected_revision, 1);
         assert_eq!(converted.expected_selection_revision, 2);
         assert_eq!(converted.idempotency_key, "fallback-key");
+
+        // Verify schema enum values match exact DTO deserialization
+        let delegate_desc = operator_tool_descriptor(tool_names::DELEGATE_SESSION).unwrap();
+        let completion_policies =
+            delegate_desc.input_schema["properties"]["delegate"]["properties"]["completionPolicy"]
+                ["enum"]
+                .as_array()
+                .unwrap();
+        for policy in completion_policies {
+            let sample = serde_json::json!({
+                "delegate": {
+                    "parentSessionId": session_id,
+                    "task": "check parity",
+                    "completionPolicy": policy
+                }
+            });
+            let _: OperatorDelegateToolRequest =
+                serde_json::from_value(sample).expect("completionPolicy enum matches DTO");
+        }
+
+        let goal_desc = operator_tool_descriptor(tool_names::CONTROL_GOAL).unwrap();
+        for action in goal_desc.input_schema["properties"]["goal"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let sample = serde_json::json!({
+                "goal": {
+                    "sessionId": session_id,
+                    "action": action
+                }
+            });
+            let _: OperatorControlGoalToolRequest =
+                serde_json::from_value(sample).expect("goal action enum matches DTO");
+        }
+
+        let create_desc = operator_tool_descriptor(tool_names::CREATE_SESSION).unwrap();
+        for mode in create_desc.input_schema["properties"]["create"]["properties"]["safety"]
+            ["properties"]["permissionMode"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let sample = serde_json::json!({
+                "permissionMode": mode,
+                "askOnRisk": false,
+                "bypassAllPermissions": false
+            });
+            let _: crate::AgentSessionSafety =
+                serde_json::from_value(sample).expect("permissionMode enum matches DTO");
+        }
+
+        let list_auto_desc = operator_tool_descriptor(tool_names::LIST_AUTOMATIONS).unwrap();
+        for status in
+            list_auto_desc.input_schema["properties"]["list"]["properties"]["status"]["enum"]
+                .as_array()
+                .unwrap()
+        {
+            let sample = serde_json::json!({
+                "list": {
+                    "status": status,
+                    "includeDeleted": false
+                }
+            });
+            let _: OperatorListAutomationsToolRequest =
+                serde_json::from_value(sample).expect("automation status enum matches DTO");
+        }
+
+        let update_auto: OperatorUpdateAutomationToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "update": { "id": AutomationGraphId::new(), "title": "Renamed" }
+            }))
+            .expect("partial automation update parses without clear_* booleans");
+        assert!(!update_auto.update.clear_description);
+
+        let update_sched: OperatorUpdateScheduledTaskToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "update": { "id": ScheduledTaskId::new(), "title": "Renamed" }
+            }))
+            .expect("partial scheduled task update parses without clear_* booleans");
+        assert!(!update_sched.update.clear_next_run_at_ms);
+
+        // Verify new sidebar & path mutation DTOs parse from schema-shaped JSON
+        let _: OperatorPinSessionToolRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": session_id,
+            "pinned": true
+        }))
+        .expect("pin_session DTO parses");
+        let _: OperatorCreateFolderToolRequest = serde_json::from_value(serde_json::json!({
+            "name": "Backend"
+        }))
+        .expect("create_folder DTO parses");
+        let _: OperatorRenameFolderToolRequest = serde_json::from_value(serde_json::json!({
+            "folderId": "folder-1",
+            "name": "Core"
+        }))
+        .expect("rename_folder DTO parses");
+        let _: OperatorDeleteFolderToolRequest = serde_json::from_value(serde_json::json!({
+            "folderId": "folder-1"
+        }))
+        .expect("delete_folder DTO parses");
+        let _: OperatorMoveSidebarItemsToolRequest = serde_json::from_value(serde_json::json!({
+            "items": [{ "kind": "session", "id": session_id.to_string() }],
+            "anchor": { "kind": "folder", "id": "folder-1" },
+            "position": "into"
+        }))
+        .expect("move_sidebar_items DTO parses");
+        let _: OperatorCreateDirectoryToolRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "path": "src/new_dir"
+        }))
+        .expect("create_directory DTO parses");
+        let _: OperatorRenamePathToolRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "path": "src/a.rs",
+            "newPath": "src/b.rs",
+            "overwrite": false
+        }))
+        .expect("rename_path DTO parses");
+        let _: OperatorDeletePathToolRequest = serde_json::from_value(serde_json::json!({
+            "workspaceId": workspace_id,
+            "path": "src/old_dir",
+            "recursive": true
+        }))
+        .expect("delete_path DTO parses");
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

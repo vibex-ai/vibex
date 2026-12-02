@@ -5801,6 +5801,10 @@ impl AgentManager {
             TimelineRedactionState::None,
         )?;
         SessionRepository::update_state(&conn, &session.id, AgentSessionState::NeedsInput)?;
+        if let Some(updated) = self.client_session_snapshot(&conn, &session.id)? {
+            self.publish_root_session_update(&conn, updated);
+        }
+        self.publish_attention_notification(&item);
         Ok(item)
     }
 
@@ -5916,6 +5920,10 @@ impl AgentManager {
             TimelineRedactionState::None,
         )?;
         SessionRepository::update_state(&conn, &session.id, AgentSessionState::NeedsInput)?;
+        if let Some(updated) = self.client_session_snapshot(&conn, &session.id)? {
+            self.publish_root_session_update(&conn, updated);
+        }
+        self.publish_attention_notification(&item);
         Ok(item)
     }
 
@@ -7344,21 +7352,34 @@ impl AgentManager {
         needs_input: &mut bool,
     ) -> VibexResult<TimelineItem> {
         let item = self.with_stream_writer(|conn| {
+            let mut parked_for_input = false;
             if let TimelinePayload::PermissionRequest(permission) = &event.payload {
                 PermissionRepository::insert_request(conn, permission)?;
                 *needs_input = true;
+                parked_for_input = true;
             }
             if let TimelinePayload::ElicitationRequest(elicitation) = &event.payload {
                 ElicitationRepository::insert_request(conn, elicitation)?;
                 *needs_input = true;
+                parked_for_input = true;
             }
-            self.append_provider_event(
+            let item = self.append_provider_event(
                 conn,
                 session_id,
                 event,
                 coalesce_after_sequence,
                 execution_attribution,
-            )
+            )?;
+            if parked_for_input
+                && SessionRepository::get(conn, session_id)?
+                    .is_some_and(|session| session.state == AgentSessionState::Running)
+            {
+                SessionRepository::update_state(conn, session_id, AgentSessionState::NeedsInput)?;
+                if let Some(updated) = self.client_session_snapshot(conn, session_id)? {
+                    self.publish_root_session_update(conn, updated);
+                }
+            }
+            Ok(item)
         })?;
         self.publish_attention_notification(&item);
         Ok(item)

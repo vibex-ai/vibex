@@ -184,16 +184,21 @@ pub struct AutomationGraphUpdateRequest {
     pub id: AutomationGraphId,
     pub title: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
     pub clear_description: bool,
     pub project_id: Option<ProjectId>,
+    #[serde(default)]
     pub clear_project_id: bool,
     pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
     pub clear_workspace_id: bool,
     pub workspace_root: Option<String>,
     pub workspace_mode: Option<WorkspaceMode>,
     pub provider_kind: Option<ProviderKind>,
+    #[serde(default)]
     pub clear_provider_kind: bool,
     pub provider_profile_id: Option<ProviderProfileId>,
+    #[serde(default)]
     pub clear_provider_profile_id: bool,
     pub trigger: Option<AutomationGraphTrigger>,
     pub status: Option<AutomationGraphStatus>,

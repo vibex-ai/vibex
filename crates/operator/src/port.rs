@@ -9,12 +9,13 @@ use vibex_core::{
     AutomationRunCancelRequest, AutomationRunId, AutomationRunListRequest,
     AutomationRunStartRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
     DelegationTaskView, ElicitationRequest, FetchTimelineItemRequest, FetchTimelineRequest,
-    FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
-    FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest, GitDiffResponse,
-    GitHistoryRequest, GitHistoryResponse, GitStatusSummary, HumanDelegationRequest,
-    HumanDelegationResult, OperatorAuditId, OperatorCreateSessionResponse,
+    FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
+    FileTreeEntry, FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GitDiffRequest,
+    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitStatusSummary,
+    HumanDelegationRequest, HumanDelegationResult, OperatorAuditId, OperatorCreateSessionResponse,
     OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorRuntimeOptionsResponse,
     OperatorSendMessageResponse, OperatorSendMessageToolRequest, PermissionRequest,
+    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
     RenameAgentSessionRequest, RequestId, ResolveElicitationRequest, ResolvePermissionRequest,
     ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest,
     ScheduledTaskRun, ScheduledTaskRunListRequest, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
@@ -140,6 +141,15 @@ pub trait OperatorPort: Send + Sync {
         session_id: VibexSessionId,
     ) -> VibexResult<()>;
 
+    async fn sidebar_organization(&self) -> VibexResult<RemoteSidebarOrganizationSnapshot>;
+
+    async fn mutate_sidebar_organization(
+        &self,
+        ctx: &OperatorCallContext,
+        mutation: RemoteSidebarOrganizationMutation,
+        expected_revision: Option<u64>,
+    ) -> VibexResult<RemoteSidebarOrganizationSnapshot>;
+
     // -----------------------------------------------------------------------
     // Runtime options & usage
     // -----------------------------------------------------------------------
@@ -236,6 +246,24 @@ pub trait OperatorPort: Send + Sync {
         ctx: &OperatorCallContext,
         request: FileWriteRequest,
     ) -> VibexResult<FileReadResponse>;
+
+    async fn create_directory(
+        &self,
+        ctx: &OperatorCallContext,
+        request: FileMutationRequest,
+    ) -> VibexResult<()>;
+
+    async fn rename_path(
+        &self,
+        ctx: &OperatorCallContext,
+        request: FileMutationRequest,
+    ) -> VibexResult<()>;
+
+    async fn delete_path(
+        &self,
+        ctx: &OperatorCallContext,
+        request: FileMutationRequest,
+    ) -> VibexResult<()>;
 
     async fn git_status(&self, workspace_id: WorkspaceId) -> VibexResult<GitStatusSummary>;
 

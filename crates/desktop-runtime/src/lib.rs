@@ -3658,6 +3658,7 @@ impl DesktopRuntime {
                 git.clone(),
                 scheduled_handle.clone(),
                 automation_handle.clone(),
+                sidebar_organization.clone(),
             ),
         )?;
         let runtime = Arc::new(Self {

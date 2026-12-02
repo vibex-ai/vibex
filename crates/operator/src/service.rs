@@ -1,8 +1,8 @@
 //! Core `OperatorService`: authentication, scope + workspace/agent allowlist
 //! enforcement, payload-fingerprinted idempotency, rate limiting, audit logging,
-//! live event fan-out, and dispatch across all 49 registered Operator tools.
+//! live event fan-out, and dispatch across all registered Operator tools.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -18,17 +18,20 @@ use vibex_core::{
     OperatorAuditOutcome, OperatorAuditRecord, OperatorAutomationRefRequest,
     OperatorCancelAutomationRunToolRequest, OperatorConfig, OperatorContinueTurnToolRequest,
     OperatorControlGoalToolRequest, OperatorControlTeamTaskToolRequest,
-    OperatorCreateAutomationToolRequest, OperatorCreateScheduledTaskToolRequest,
-    OperatorCreateSessionToolRequest, OperatorDelegateToolRequest, OperatorEmptyRequest,
-    OperatorEvent, OperatorEventKind, OperatorFetchTimelineToolRequest,
-    OperatorForkSessionToolRequest, OperatorGetUsageRequest, OperatorGitDiffToolRequest,
-    OperatorGitLogToolRequest, OperatorIssueTokenRequest, OperatorIssuedToken,
-    OperatorListAutomationRunsToolRequest, OperatorListAutomationsToolRequest,
+    OperatorCreateAutomationToolRequest, OperatorCreateDirectoryToolRequest,
+    OperatorCreateFolderToolRequest, OperatorCreateScheduledTaskToolRequest,
+    OperatorCreateSessionToolRequest, OperatorDelegateToolRequest, OperatorDeleteFolderToolRequest,
+    OperatorDeletePathToolRequest, OperatorEmptyRequest, OperatorEvent, OperatorEventKind,
+    OperatorFetchTimelineToolRequest, OperatorForkSessionToolRequest, OperatorGetUsageRequest,
+    OperatorGitDiffToolRequest, OperatorGitLogToolRequest, OperatorIssueTokenRequest,
+    OperatorIssuedToken, OperatorListAutomationRunsToolRequest, OperatorListAutomationsToolRequest,
     OperatorListFilesToolRequest, OperatorListPendingApprovalsRequest,
     OperatorListRuntimeOptionsRequest, OperatorListScheduledTaskRunsToolRequest,
     OperatorListScheduledTasksToolRequest, OperatorListSessionsRequest,
-    OperatorPendingApprovalsResponse, OperatorPollEventsRequest, OperatorPrincipal,
+    OperatorMoveSidebarItemsToolRequest, OperatorPendingApprovalsResponse,
+    OperatorPinSessionToolRequest, OperatorPollEventsRequest, OperatorPrincipal,
     OperatorPrincipalId, OperatorReadFileToolRequest, OperatorReadTimelineAttachmentToolRequest,
+    OperatorRenameFolderToolRequest, OperatorRenamePathToolRequest,
     OperatorRenameSessionToolRequest, OperatorResolveElicitationToolRequest,
     OperatorResolvePermissionToolRequest, OperatorRotateTokenRequest,
     OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
@@ -38,8 +41,9 @@ use vibex_core::{
     OperatorTeamSnapshotToolRequest, OperatorTimelineAttachmentContent, OperatorTokenSecret,
     OperatorToolDescriptor, OperatorUpdateAutomationToolRequest, OperatorUpdatePrincipalRequest,
     OperatorUpdateScheduledTaskToolRequest, OperatorUsageResponse, OperatorWorkspaceRefRequest,
-    OperatorWriteFileToolRequest, ScheduledTask, ScheduledTaskStatus, TimelineItem, TimelinePage,
-    TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId,
+    OperatorWriteFileToolRequest, RemoteSidebarItemKind, RemoteSidebarOrganizationMutation,
+    RemoteSidebarOrganizationSnapshot, ScheduledTask, ScheduledTaskStatus, TimelineItem,
+    TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId,
     agent_id_for_provider_kind, operator_tool_descriptor, operator_tool_registry, tool_names,
     unix_timestamp_ms,
 };
@@ -710,6 +714,14 @@ impl OperatorService {
         match tool_name {
             LIST_SESSIONS => {
                 let req: OperatorListSessionsRequest = parse_args(args)?;
+                if let Some(limit) = req.timeline_limit
+                    && limit > 500
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "timelineLimit must be <= 500",
+                    ));
+                }
                 let sessions = self
                     .port
                     .list_sessions(req.include_archived, req.timeline_limit)
@@ -727,6 +739,24 @@ impl OperatorService {
             }
             FETCH_TIMELINE => {
                 let req: OperatorFetchTimelineToolRequest = parse_args(args)?;
+                if req.fetch.limit == 0 || req.fetch.limit > 500 {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "fetch.limit must be between 1 and 500",
+                    ));
+                }
+                if req.fetch.max_turns == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "fetch.maxTurns must be >= 1",
+                    ));
+                }
+                if req.fetch.max_bytes == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "fetch.maxBytes must be >= 1",
+                    ));
+                }
                 self.ensure_session_allowed(p, &req.fetch.session_id)
                     .await?;
                 let mut page = self.port.fetch_timeline(req.fetch).await?;
@@ -737,6 +767,20 @@ impl OperatorService {
             }
             READ_TIMELINE_ATTACHMENT => {
                 let req: OperatorReadTimelineAttachmentToolRequest = parse_args(args)?;
+                if req.sequence < 1 {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "sequence must be >= 1",
+                    ));
+                }
+                if let Some(max_bytes) = req.max_bytes
+                    && (max_bytes == 0 || max_bytes > HARD_ATTACHMENT_MAX_BYTES)
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        format!("maxBytes must be between 1 and {HARD_ATTACHMENT_MAX_BYTES}"),
+                    ));
+                }
                 self.ensure_session_allowed(p, &req.session_id).await?;
                 let sequence_i64 = i64::try_from(req.sequence).map_err(|_| {
                     VibexError::validation(
@@ -847,6 +891,140 @@ impl OperatorService {
                     .await?;
                 to_json(serde_json::json!({ "deleted": true, "sessionId": req.session_id }))
             }
+            GET_SIDEBAR_ORGANIZATION => {
+                let _: OperatorEmptyRequest = parse_args(args)?;
+                let snapshot = self.port.sidebar_organization().await?;
+                let filtered = self.filter_sidebar_organization(p, snapshot).await?;
+                to_json(filtered)
+            }
+            PIN_SESSION => {
+                let req: OperatorPinSessionToolRequest = parse_args(args)?;
+                self.ensure_session_allowed(p, &req.session_id).await?;
+                let snapshot = self
+                    .port
+                    .mutate_sidebar_organization(
+                        ctx,
+                        RemoteSidebarOrganizationMutation::SetSessionPinned {
+                            session_id: req.session_id.to_string(),
+                            pinned: req.pinned,
+                        },
+                        req.expected_revision,
+                    )
+                    .await?;
+                let filtered = self.filter_sidebar_organization(p, snapshot).await?;
+                to_json(filtered)
+            }
+            CREATE_FOLDER => {
+                let req: OperatorCreateFolderToolRequest = parse_args(args)?;
+                let name = req.name.trim();
+                if name.is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "folder name must not be empty",
+                    ));
+                }
+                if let Some(ref ws_id) = req.workspace_id
+                    && let Ok(parsed_ws) = WorkspaceId::parse(ws_id.clone())
+                {
+                    self.ensure_workspace_id_allowed(p, &parsed_ws).await?;
+                }
+                let snapshot = self
+                    .port
+                    .mutate_sidebar_organization(
+                        ctx,
+                        RemoteSidebarOrganizationMutation::CreateFolder {
+                            name: name.to_string(),
+                            project_id: req.project_id,
+                            workspace_id: req.workspace_id,
+                            parent_folder_id: req.parent_folder_id,
+                        },
+                        req.expected_revision,
+                    )
+                    .await?;
+                let filtered = self.filter_sidebar_organization(p, snapshot).await?;
+                to_json(filtered)
+            }
+            RENAME_FOLDER => {
+                let req: OperatorRenameFolderToolRequest = parse_args(args)?;
+                let folder_id = req.folder_id.trim();
+                let name = req.name.trim();
+                if folder_id.is_empty() || name.is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "folderId and name must not be empty",
+                    ));
+                }
+                self.ensure_sidebar_folder_allowed(p, folder_id).await?;
+                let snapshot = self
+                    .port
+                    .mutate_sidebar_organization(
+                        ctx,
+                        RemoteSidebarOrganizationMutation::RenameFolder {
+                            folder_id: folder_id.to_string(),
+                            name: name.to_string(),
+                        },
+                        req.expected_revision,
+                    )
+                    .await?;
+                let filtered = self.filter_sidebar_organization(p, snapshot).await?;
+                to_json(filtered)
+            }
+            DELETE_FOLDER => {
+                let req: OperatorDeleteFolderToolRequest = parse_args(args)?;
+                let folder_id = req.folder_id.trim();
+                if folder_id.is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "folderId must not be empty",
+                    ));
+                }
+                self.ensure_sidebar_folder_allowed(p, folder_id).await?;
+                let snapshot = self
+                    .port
+                    .mutate_sidebar_organization(
+                        ctx,
+                        RemoteSidebarOrganizationMutation::DeleteFolder {
+                            folder_id: folder_id.to_string(),
+                        },
+                        req.expected_revision,
+                    )
+                    .await?;
+                let filtered = self.filter_sidebar_organization(p, snapshot).await?;
+                to_json(filtered)
+            }
+            MOVE_SIDEBAR_ITEMS => {
+                let req: OperatorMoveSidebarItemsToolRequest = parse_args(args)?;
+                if req.items.is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "items must not be empty",
+                    ));
+                }
+                for item in req.items.iter().chain(req.anchor.iter()) {
+                    if item.kind == RemoteSidebarItemKind::Session
+                        && let Ok(sid) = VibexSessionId::parse(item.id.clone())
+                    {
+                        self.ensure_session_allowed(p, &sid).await?;
+                    } else if item.kind == RemoteSidebarItemKind::Folder {
+                        self.ensure_sidebar_folder_allowed(p, &item.id).await?;
+                    }
+                }
+                let snapshot = self
+                    .port
+                    .mutate_sidebar_organization(
+                        ctx,
+                        RemoteSidebarOrganizationMutation::MoveItems {
+                            items: req.items,
+                            anchor: req.anchor,
+                            position: req.position,
+                            project_id: req.project_id,
+                        },
+                        req.expected_revision,
+                    )
+                    .await?;
+                let filtered = self.filter_sidebar_organization(p, snapshot).await?;
+                to_json(filtered)
+            }
             LIST_RUNTIME_OPTIONS => {
                 let req: OperatorListRuntimeOptionsRequest = parse_args(args)?;
                 if let Some(ref sid) = req.session_id {
@@ -876,6 +1054,14 @@ impl OperatorService {
             }
             POLL_EVENTS => {
                 let req: OperatorPollEventsRequest = parse_args(args)?;
+                if let Some(limit) = req.limit
+                    && (limit == 0 || limit > 500)
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "limit must be between 1 and 500",
+                    ));
+                }
                 let page = self.db.poll_events(p, &req)?;
                 to_json(page)
             }
@@ -952,6 +1138,14 @@ impl OperatorService {
             }
             GET_TEAM_SNAPSHOT => {
                 let req: OperatorTeamSnapshotToolRequest = parse_args(args)?;
+                if let Some(limit) = req.snapshot.limit
+                    && (limit == 0 || limit > 100)
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "snapshot.limit must be between 1 and 100",
+                    ));
+                }
                 self.ensure_session_allowed(p, &req.snapshot.session_id)
                     .await?;
                 let snapshot = self.port.team_snapshot(ctx, req.snapshot).await?;
@@ -959,6 +1153,14 @@ impl OperatorService {
             }
             GET_SESSION_TREE => {
                 let req: OperatorSessionTreeToolRequest = parse_args(args)?;
+                if let Some(limit) = req.tree.limit
+                    && (limit == 0 || limit > 100)
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "tree.limit must be between 1 and 100",
+                    ));
+                }
                 if let Some(ref parent) = req.tree.parent_session_id {
                     self.ensure_session_allowed(p, parent).await?;
                 }
@@ -966,7 +1168,7 @@ impl OperatorService {
                 if !p.workspace_allowlist.is_empty() || !p.agent_allowlist.is_empty() {
                     page.registry
                         .retain(|s| check_session_allowed(p, s).is_ok());
-                    let allowed_ids: std::collections::HashSet<&str> =
+                    let allowed_ids: HashSet<&str> =
                         page.registry.iter().map(|s| s.id.as_str()).collect();
                     page.nodes
                         .retain(|n| allowed_ids.contains(n.session_ref.id.as_str()));
@@ -1074,18 +1276,36 @@ impl OperatorService {
             }
             LIST_FILES => {
                 let req: OperatorListFilesToolRequest = parse_args(args)?;
+                if req.tree.max_depth == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "tree.maxDepth must be >= 1",
+                    ));
+                }
                 self.ensure_workspace_id_allowed(p, &req.tree.workspace_id)
                     .await?;
                 to_json(self.port.list_files(req.tree).await?)
             }
             READ_FILE => {
                 let req: OperatorReadFileToolRequest = parse_args(args)?;
+                if req.read.max_bytes == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "read.maxBytes must be >= 1",
+                    ));
+                }
                 self.ensure_workspace_id_allowed(p, &req.read.workspace_id)
                     .await?;
                 to_json(self.port.read_file(req.read).await?)
             }
             SEARCH_FILES => {
                 let req: OperatorSearchFilesToolRequest = parse_args(args)?;
+                if req.search.limit == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "search.limit must be >= 1",
+                    ));
+                }
                 self.ensure_workspace_id_allowed(p, &req.search.workspace_id)
                     .await?;
                 to_json(self.port.search_files(req.search).await?)
@@ -1095,6 +1315,71 @@ impl OperatorService {
                 self.ensure_workspace_id_allowed(p, &req.write.workspace_id)
                     .await?;
                 to_json(self.port.write_file(ctx, req.write).await?)
+            }
+            CREATE_DIRECTORY => {
+                let req: OperatorCreateDirectoryToolRequest = parse_args(args)?;
+                if req.path.trim().is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "path must not be empty",
+                    ));
+                }
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                let workspace_id = req.workspace_id.clone();
+                let path = req.path.clone();
+                self.port
+                    .create_directory(ctx, req.into_mutation_request())
+                    .await?;
+                to_json(serde_json::json!({
+                    "created": true,
+                    "workspaceId": workspace_id,
+                    "path": path
+                }))
+            }
+            RENAME_PATH => {
+                let req: OperatorRenamePathToolRequest = parse_args(args)?;
+                if req.path.trim().is_empty() || req.new_path.trim().is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "path and newPath must not be empty",
+                    ));
+                }
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                let workspace_id = req.workspace_id.clone();
+                let path = req.path.clone();
+                let new_path = req.new_path.clone();
+                self.port
+                    .rename_path(ctx, req.into_mutation_request())
+                    .await?;
+                to_json(serde_json::json!({
+                    "renamed": true,
+                    "workspaceId": workspace_id,
+                    "path": path,
+                    "newPath": new_path
+                }))
+            }
+            DELETE_PATH => {
+                let req: OperatorDeletePathToolRequest = parse_args(args)?;
+                if req.path.trim().is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "path must not be empty",
+                    ));
+                }
+                self.ensure_workspace_id_allowed(p, &req.workspace_id)
+                    .await?;
+                let workspace_id = req.workspace_id.clone();
+                let path = req.path.clone();
+                self.port
+                    .delete_path(ctx, req.into_mutation_request())
+                    .await?;
+                to_json(serde_json::json!({
+                    "deleted": true,
+                    "workspaceId": workspace_id,
+                    "path": path
+                }))
             }
             GIT_STATUS => {
                 let req: OperatorWorkspaceRefRequest = parse_args(args)?;
@@ -1110,12 +1395,24 @@ impl OperatorService {
             }
             GIT_LOG => {
                 let req: OperatorGitLogToolRequest = parse_args(args)?;
+                if req.history.limit == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "history.limit must be >= 1",
+                    ));
+                }
                 self.ensure_workspace_id_allowed(p, &req.history.workspace_id)
                     .await?;
                 to_json(self.port.git_log(req.history).await?)
             }
             LIST_AUTOMATIONS => {
                 let req: OperatorListAutomationsToolRequest = parse_args(args)?;
+                if req.list.limit == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "list.limit must be >= 1",
+                    ));
+                }
                 if let Some(ref ws_id) = req.list.workspace_id {
                     self.ensure_workspace_id_allowed(p, ws_id).await?;
                 }
@@ -1175,6 +1472,12 @@ impl OperatorService {
             }
             LIST_AUTOMATION_RUNS => {
                 let req: OperatorListAutomationRunsToolRequest = parse_args(args)?;
+                if req.list.limit == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "list.limit must be >= 1",
+                    ));
+                }
                 if let Some(ref gid) = req.list.graph_id {
                     self.ensure_graph_allowed(p, gid).await?;
                 }
@@ -1209,6 +1512,12 @@ impl OperatorService {
             }
             LIST_SCHEDULED_TASKS => {
                 let req: OperatorListScheduledTasksToolRequest = parse_args(args)?;
+                if req.list.limit == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "list.limit must be >= 1",
+                    ));
+                }
                 if let Some(ref ws_id) = req.list.workspace_id {
                     self.ensure_workspace_id_allowed(p, ws_id).await?;
                 }
@@ -1268,6 +1577,12 @@ impl OperatorService {
             }
             LIST_SCHEDULED_TASK_RUNS => {
                 let req: OperatorListScheduledTaskRunsToolRequest = parse_args(args)?;
+                if req.list.limit == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "list.limit must be >= 1",
+                    ));
+                }
                 if let Some(ref tid) = req.list.task_id {
                     self.ensure_scheduled_task_allowed(p, tid).await?;
                 }
@@ -1302,6 +1617,88 @@ impl OperatorService {
                 format!("unknown operator tool `{other}`"),
             )),
         }
+    }
+
+    async fn ensure_sidebar_folder_allowed(
+        &self,
+        principal: &OperatorPrincipal,
+        folder_id: &str,
+    ) -> VibexResult<()> {
+        if principal.workspace_allowlist.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.port.sidebar_organization().await?;
+        if let Some(folder) = snapshot.folders.iter().find(|f| f.id == folder_id)
+            && let Some(ref ws_id) = folder.workspace_id
+            && let Ok(parsed_ws) = WorkspaceId::parse(ws_id.clone())
+        {
+            self.ensure_workspace_id_allowed(principal, &parsed_ws)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn filter_sidebar_organization(
+        &self,
+        principal: &OperatorPrincipal,
+        mut snapshot: RemoteSidebarOrganizationSnapshot,
+    ) -> VibexResult<RemoteSidebarOrganizationSnapshot> {
+        if principal.workspace_allowlist.is_empty() && principal.agent_allowlist.is_empty() {
+            return Ok(snapshot);
+        }
+        let sessions = self.port.list_sessions(true, None).await?;
+        let allowed_session_ids: HashSet<String> = sessions
+            .into_iter()
+            .filter(|s| check_session_allowed(principal, s).is_ok())
+            .map(|s| s.id.to_string())
+            .collect();
+        let allowed_workspace_ids: HashSet<String> = if principal.workspace_allowlist.is_empty() {
+            HashSet::new()
+        } else {
+            self.port
+                .list_workspaces()
+                .await?
+                .into_iter()
+                .filter(|w| principal.allows_workspace(&w.root_path))
+                .map(|w| w.id.to_string())
+                .collect()
+        };
+
+        snapshot
+            .pinned_session_ids
+            .retain(|sid| allowed_session_ids.contains(sid));
+        snapshot
+            .session_order
+            .retain(|sid| allowed_session_ids.contains(sid));
+        if !principal.workspace_allowlist.is_empty() {
+            snapshot.folders.retain(|folder| {
+                folder
+                    .workspace_id
+                    .as_ref()
+                    .is_none_or(|ws_id| allowed_workspace_ids.contains(ws_id))
+            });
+            snapshot
+                .groups
+                .retain(|group| allowed_workspace_ids.contains(&group.workspace_id));
+        }
+        for group in &mut snapshot.groups {
+            group
+                .member_session_ids
+                .retain(|sid| allowed_session_ids.contains(sid));
+        }
+        let allowed_folder_ids: HashSet<String> =
+            snapshot.folders.iter().map(|f| f.id.clone()).collect();
+        let allowed_group_ids: HashSet<String> =
+            snapshot.groups.iter().map(|g| g.id.clone()).collect();
+        snapshot
+            .placements
+            .retain(|placement| match placement.item.kind {
+                RemoteSidebarItemKind::Session => allowed_session_ids.contains(&placement.item.id),
+                RemoteSidebarItemKind::Folder => allowed_folder_ids.contains(&placement.item.id),
+                RemoteSidebarItemKind::Group => allowed_group_ids.contains(&placement.item.id),
+                RemoteSidebarItemKind::Project => true,
+            });
+        Ok(snapshot)
     }
 
     async fn ensure_mention_allowed(
