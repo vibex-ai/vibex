@@ -3341,57 +3341,118 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: RESOLVE_PERMISSION,
-            description: "Resolve a pending permission request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `response` or a nested `resolve` object.",
+            description: "Resolve a pending permission request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `response` OR a nested `resolve` object matching `ResolvePermissionRequest` (`{ sessionId, requestId, resolution: PermissionResolution }`).",
             required_scope: OperatorScope::ApprovalsResolve,
             mutating: true,
             exempt_from_rate_limit: true,
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "sessionId": { "type": "string" },
-                    "requestId": { "type": "string" },
+                    "sessionId": { "type": "string", "description": "Shorthand top-level session ID (use with requestId and response)." },
+                    "requestId": { "type": "string", "description": "Shorthand top-level permission request ID." },
                     "response": { "type": "string", "enum": ["approve", "always_allow_for_session", "deny"] },
-                    "providerResolutionId": { "type": "string" },
-                    "note": { "type": "string" },
+                    "providerResolutionId": { "type": ["string", "null"] },
+                    "note": { "type": ["string", "null"] },
                     "resolve": {
                         "type": "object",
-                        "required": ["sessionId", "requestId", "response"],
+                        "description": "Full `ResolvePermissionRequest` payload carrying a `PermissionResolution` under `resolution`.",
+                        "required": ["sessionId", "requestId", "resolution"],
                         "properties": {
                             "sessionId": { "type": "string" },
                             "requestId": { "type": "string" },
-                            "response": { "type": "string", "enum": ["approve", "always_allow_for_session", "deny"] },
-                            "providerResolutionId": { "type": ["string", "null"] },
-                            "note": { "type": ["string", "null"] }
+                            "resolution": {
+                                "type": "object",
+                                "description": "`PermissionResolution` object.",
+                                "required": [
+                                    "requestId",
+                                    "sessionId",
+                                    "response",
+                                    "responderDeviceId",
+                                    "providerResolutionId",
+                                    "note",
+                                    "resolvedAtMs"
+                                ],
+                                "properties": {
+                                    "requestId": { "type": "string" },
+                                    "sessionId": { "type": "string" },
+                                    "response": { "type": "string", "enum": ["approve", "always_allow_for_session", "deny"] },
+                                    "responderDeviceId": { "type": ["string", "null"] },
+                                    "providerResolutionId": { "type": ["string", "null"] },
+                                    "note": { "type": ["string", "null"] },
+                                    "resolvedAtMs": { "type": "integer", "description": "Unix timestamp in ms; values <= 0 are filled by the server." },
+                                    "responder": { "type": ["object", "null"], "description": "Optional responder attribution (overridden by the authenticated operator principal)." }
+                                }
+                            }
                         }
                     },
-                    "idempotencyKey": { "type": "string" }
+                    "idempotencyKey": { "type": ["string", "null"] }
                 }
             }),
         },
         OperatorToolDescriptor {
             name: RESOLVE_ELICITATION,
-            description: "Resolve a pending elicitation request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `action` or a nested `resolve` object.",
+            description: "Resolve a pending elicitation request within the principal's approval policy. Pass either top-level `sessionId`, `requestId`, `action`, `answers` OR a nested `resolve` object matching `ResolveElicitationRequest` (`{ sessionId, requestId, resolution: ElicitationResolution }`).",
             required_scope: OperatorScope::ApprovalsResolve,
             mutating: true,
             exempt_from_rate_limit: true,
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "sessionId": { "type": "string" },
-                    "requestId": { "type": "string" },
+                    "sessionId": { "type": "string", "description": "Shorthand top-level session ID (use with requestId and action)." },
+                    "requestId": { "type": "string", "description": "Shorthand top-level elicitation request ID." },
                     "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
-                    "answers": { "type": "object" },
+                    "answers": {
+                        "type": "object",
+                        "description": "Map of fieldId -> tagged `ElicitationAnswerValue` (`{ type: string|integer|number|boolean|string_array, value }`).",
+                        "additionalProperties": {
+                            "type": "object",
+                            "required": ["type", "value"],
+                            "properties": {
+                                "type": { "type": "string", "enum": ["string", "integer", "number", "boolean", "string_array"] },
+                                "value": {}
+                            }
+                        }
+                    },
                     "resolve": {
                         "type": "object",
-                        "required": ["sessionId", "requestId", "action"],
+                        "description": "Full `ResolveElicitationRequest` payload carrying an `ElicitationResolution` under `resolution`.",
+                        "required": ["sessionId", "requestId", "resolution"],
                         "properties": {
                             "sessionId": { "type": "string" },
                             "requestId": { "type": "string" },
-                            "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
-                            "answers": { "type": ["object", "null"] }
+                            "resolution": {
+                                "type": "object",
+                                "description": "`ElicitationResolution` object.",
+                                "required": [
+                                    "requestId",
+                                    "sessionId",
+                                    "action",
+                                    "responderDeviceId",
+                                    "resolvedAtMs"
+                                ],
+                                "properties": {
+                                    "requestId": { "type": "string" },
+                                    "sessionId": { "type": "string" },
+                                    "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
+                                    "answers": {
+                                        "type": "object",
+                                        "description": "Map of fieldId -> tagged `ElicitationAnswerValue` (`{ type, value }`).",
+                                        "additionalProperties": {
+                                            "type": "object",
+                                            "required": ["type", "value"],
+                                            "properties": {
+                                                "type": { "type": "string", "enum": ["string", "integer", "number", "boolean", "string_array"] },
+                                                "value": {}
+                                            }
+                                        }
+                                    },
+                                    "responderDeviceId": { "type": ["string", "null"] },
+                                    "resolvedAtMs": { "type": "integer", "description": "Unix timestamp in ms; values <= 0 are filled by the server." }
+                                }
+                            }
                         }
                     },
-                    "idempotencyKey": { "type": "string" }
+                    "idempotencyKey": { "type": ["string", "null"] }
                 }
             }),
         },
@@ -5705,6 +5766,56 @@ mod tests {
             "shell": "/bin/bash"
         }))
         .expect("restart_terminal DTO parses");
+
+        let perm_desc = operator_tool_descriptor(tool_names::RESOLVE_PERMISSION).unwrap();
+        assert_eq!(
+            perm_desc.input_schema["properties"]["resolve"]["required"],
+            serde_json::json!(["sessionId", "requestId", "resolution"])
+        );
+        let req_id = RequestId::new();
+        let nested_perm: OperatorResolvePermissionToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "resolve": {
+                    "sessionId": session_id,
+                    "requestId": req_id,
+                    "resolution": {
+                        "requestId": req_id,
+                        "sessionId": session_id,
+                        "response": "approve",
+                        "responderDeviceId": null,
+                        "providerResolutionId": null,
+                        "note": "approved via schema",
+                        "resolvedAtMs": 0
+                    }
+                }
+            }))
+            .expect("nested resolve.resolution PermissionResolution parses");
+        assert!(nested_perm.resolve.is_some());
+
+        let elicit_desc = operator_tool_descriptor(tool_names::RESOLVE_ELICITATION).unwrap();
+        assert_eq!(
+            elicit_desc.input_schema["properties"]["resolve"]["required"],
+            serde_json::json!(["sessionId", "requestId", "resolution"])
+        );
+        let nested_elicit: OperatorResolveElicitationToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "resolve": {
+                    "sessionId": session_id,
+                    "requestId": req_id,
+                    "resolution": {
+                        "requestId": req_id,
+                        "sessionId": session_id,
+                        "action": "accept",
+                        "answers": {
+                            "branch": { "type": "string", "value": "main" }
+                        },
+                        "responderDeviceId": null,
+                        "resolvedAtMs": 0
+                    }
+                }
+            }))
+            .expect("nested resolve.resolution ElicitationResolution parses");
+        assert!(nested_elicit.resolve.is_some());
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");
