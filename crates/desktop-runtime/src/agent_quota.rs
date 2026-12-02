@@ -31,6 +31,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const CLI_TIMEOUT: Duration = Duration::from_secs(4);
 const CODEX_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(8);
 const ANTIGRAVITY_CLI_TIMEOUT: Duration = Duration::from_secs(15);
+const ANTIGRAVITY_ACP_SERVER_TIMEOUT: Duration = Duration::from_secs(14);
 const USER_AGENT: &str = "Vibex-Desktop/0.1";
 
 #[derive(Debug, Clone)]
@@ -42,11 +43,19 @@ struct CachedQuota {
 #[derive(Clone, Default)]
 pub struct AgentSubscriptionQuotaService {
     cache: Arc<Mutex<HashMap<String, CachedQuota>>>,
+    managed_installs: Option<Arc<crate::AgentInstallService>>,
 }
 
 impl AgentSubscriptionQuotaService {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_managed_installs(managed_installs: Arc<crate::AgentInstallService>) -> Self {
+        Self {
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            managed_installs: Some(managed_installs),
+        }
     }
 
     pub async fn get_agent_quota(
@@ -63,7 +72,7 @@ impl AgentSubscriptionQuotaService {
             return entry.snapshot.clone();
         }
 
-        let snapshot = collect_for_agent(agent_id).await;
+        let snapshot = collect_for_agent(agent_id, self.managed_installs.as_deref()).await;
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(
                 agent_id.as_str().to_string(),
@@ -139,7 +148,10 @@ fn empty_snapshot(
     }
 }
 
-async fn collect_for_agent(agent_id: &AgentId) -> AgentSubscriptionQuota {
+async fn collect_for_agent(
+    agent_id: &AgentId,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
     let Some(home) = home_dir() else {
         return empty_snapshot(
             agent_id,
@@ -149,8 +161,11 @@ async fn collect_for_agent(agent_id: &AgentId) -> AgentSubscriptionQuota {
         );
     };
 
-    let result =
-        tokio::time::timeout(COLLECTOR_TIMEOUT, dispatch_agent_collector(agent_id, &home)).await;
+    let result = tokio::time::timeout(
+        COLLECTOR_TIMEOUT,
+        dispatch_agent_collector(agent_id, &home, managed_installs),
+    )
+    .await;
 
     match result {
         Ok(snapshot) => snapshot,
@@ -163,24 +178,28 @@ async fn collect_for_agent(agent_id: &AgentId) -> AgentSubscriptionQuota {
     }
 }
 
-async fn dispatch_agent_collector(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+async fn dispatch_agent_collector(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
     match agent_id.as_str() {
-        "claude" => collect_claude(agent_id, home).await,
-        "codex" => collect_codex(agent_id, home).await,
+        "claude" => collect_claude(agent_id, home, managed_installs).await,
+        "codex" => collect_codex(agent_id, home, managed_installs).await,
         "gemini" => collect_gemini(agent_id, home).await,
-        "antigravity" => collect_antigravity(agent_id, home).await,
+        "antigravity" => collect_antigravity(agent_id, home, managed_installs).await,
         "copilot" => collect_copilot(agent_id, home).await,
-        "cursor" => collect_cursor(agent_id, home).await,
-        "grok" => collect_grok(agent_id, home).await,
+        "cursor" => collect_cursor(agent_id, home, managed_installs).await,
+        "grok" => collect_grok(agent_id, home, managed_installs).await,
         "zcode" => collect_zcode(agent_id, home).await,
         "kimi" => collect_kimi(agent_id, home).await,
         "deepseek-harness" => collect_deepseek_harness(agent_id, home).await,
         "hermes" => collect_hermes(agent_id, home).await,
         "cline" => collect_cline(agent_id, home).await,
-        "opencode" => collect_opencode(agent_id, home).await,
+        "opencode" => collect_opencode(agent_id, home, managed_installs).await,
         "pi" => collect_pi(agent_id, home).await,
         "codebuddy-code" => collect_codebuddy(agent_id, home).await,
-        "devin" => collect_devin(agent_id, home).await,
+        "devin" => collect_devin(agent_id, home, managed_installs).await,
         _ => empty_snapshot(
             agent_id,
             AgentQuotaStatus::Unavailable,
@@ -293,27 +312,135 @@ fn title_case_plan(raw: &str) -> String {
         .join(" ")
 }
 
-async fn run_cli_capture(program: &str, args: &[&str]) -> Option<String> {
-    run_cli_capture_with_timeout(program, args, CLI_TIMEOUT).await
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliLaunchSpec {
+    program: String,
+    prefix_args: Vec<String>,
+    path_entries: Vec<String>,
 }
 
-async fn run_cli_capture_with_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<String> {
-    let (success, stdout, _) = run_cli_capture_output(program, args, timeout).await?;
-    success.then_some(stdout)
+impl CliLaunchSpec {
+    fn bare(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            prefix_args: Vec::new(),
+            path_entries: Vec::new(),
+        }
+    }
+
+    fn from_path(path: PathBuf) -> Self {
+        let mut path_entries = Vec::new();
+        if let Some(parent) = path.parent() {
+            path_entries.push(parent.to_string_lossy().into_owned());
+        }
+        Self {
+            program: path.to_string_lossy().into_owned(),
+            prefix_args: Vec::new(),
+            path_entries,
+        }
+    }
+
+    fn build_command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.prefix_args).args(args);
+        if !self.path_entries.is_empty() {
+            let separator = if cfg!(windows) { ';' } else { ':' };
+            let inherited = std::env::var("PATH").unwrap_or_default();
+            let mut path = self.path_entries.join(&separator.to_string());
+            if !inherited.is_empty() {
+                path.push(separator);
+                path.push_str(&inherited);
+            }
+            cmd.env("PATH", path);
+        }
+        cmd
+    }
 }
 
-async fn run_cli_capture_output(
-    program: &str,
+fn push_unique_cli_spec(candidates: &mut Vec<CliLaunchSpec>, candidate: CliLaunchSpec) {
+    if !candidates.iter().any(|existing| {
+        existing.program == candidate.program && existing.prefix_args == candidate.prefix_args
+    }) {
+        candidates.push(candidate);
+    }
+}
+
+fn executable_name_variants(name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        if name.to_ascii_lowercase().ends_with(".exe") {
+            vec![name.to_string()]
+        } else {
+            vec![format!("{name}.exe"), name.to_string()]
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        vec![name.to_string()]
+    }
+}
+
+fn common_user_bin_dirs(home: &Path, agent_id: Option<&AgentId>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if agent_id.is_some_and(|id| id.as_str() == "antigravity") {
+        dirs.push(home.join(".gemini/antigravity-cli/bin"));
+        dirs.push(home.join(".gemini/antigravity/bin"));
+    }
+    dirs.push(home.join(".local/bin"));
+    dirs.push(home.join(".npm-global/bin"));
+    dirs.push(home.join(".bun/bin"));
+    dirs.push(home.join(".volta/bin"));
+    dirs.push(home.join(".cargo/bin"));
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    }
+    dirs
+}
+
+fn cli_launch_candidates(
+    agent_id: Option<&AgentId>,
+    binary_names: &[&str],
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> Vec<CliLaunchSpec> {
+    let mut candidates = Vec::new();
+    for &binary in binary_names {
+        push_unique_cli_spec(&mut candidates, CliLaunchSpec::bare(binary));
+    }
+    if let (Some(agent_id), Some(installs)) = (agent_id, managed_installs)
+        && let Some(managed) = installs.native_cli_launch(agent_id)
+    {
+        push_unique_cli_spec(
+            &mut candidates,
+            CliLaunchSpec {
+                program: managed.program,
+                prefix_args: managed.arguments,
+                path_entries: managed.path_entries,
+            },
+        );
+    }
+    for dir in common_user_bin_dirs(home, agent_id) {
+        for &binary in binary_names {
+            for variant in executable_name_variants(binary) {
+                let candidate = dir.join(variant);
+                if candidate.is_file() {
+                    push_unique_cli_spec(&mut candidates, CliLaunchSpec::from_path(candidate));
+                }
+            }
+        }
+    }
+    candidates
+}
+
+async fn run_cli_spec_output(
+    spec: &CliLaunchSpec,
     args: &[&str],
     timeout: Duration,
 ) -> Option<(bool, String, String)> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
+    let mut cmd = spec.build_command(args);
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -324,6 +451,28 @@ async fn run_cli_capture_output(
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Some((output.status.success(), stdout, stderr))
+}
+
+async fn run_cli_candidates_output(
+    candidates: &[CliLaunchSpec],
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(bool, String, String)> {
+    for candidate in candidates {
+        if let Some(output) = run_cli_spec_output(candidate, args, timeout).await {
+            return Some(output);
+        }
+    }
+    None
+}
+
+async fn run_cli_candidates_capture(
+    candidates: &[CliLaunchSpec],
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    let (success, stdout, _) = run_cli_candidates_output(candidates, args, timeout).await?;
+    success.then_some(stdout)
 }
 
 fn push_detail(details: &mut Vec<AgentQuotaDetailItem>, label: impl Into<String>, value: String) {
@@ -362,7 +511,11 @@ fn is_file_fresh(path: &Path, max_age: Duration) -> bool {
 // 1. Claude Code
 // ============================================================================
 
-async fn collect_claude(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+async fn collect_claude(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
     let mut claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"));
@@ -379,8 +532,14 @@ async fn collect_claude(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
 
     // Query official `claude auth status --json` rather than extracting OAuth
     // tokens or calling undocumented Anthropic OAuth endpoints directly.
-    if let Some((_, stdout, _)) =
-        run_cli_capture_output("claude", &["auth", "status", "--json"], CLI_TIMEOUT).await
+    let claude_candidates =
+        cli_launch_candidates(Some(agent_id), &["claude"], home, managed_installs);
+    if let Some((_, stdout, _)) = run_cli_candidates_output(
+        &claude_candidates,
+        &["auth", "status", "--json"],
+        CLI_TIMEOUT,
+    )
+    .await
         && let Ok(status_json) = serde_json::from_str::<Value>(stdout.trim())
     {
         cli_logged_in = status_json
@@ -588,7 +747,11 @@ fn parse_claude_rate_limits_payload(payload: &Value, snapshot: &mut AgentSubscri
 // 2. Codex CLI
 // ============================================================================
 
-async fn collect_codex(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+async fn collect_codex(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
@@ -600,10 +763,13 @@ async fn collect_codex(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuot
         None,
     );
 
+    let codex_candidates =
+        cli_launch_candidates(Some(agent_id), &["codex"], home, managed_installs);
+
     // 1. Prefer official `codex app-server` JSON-RPC (`account/read` and
     //    `account/rateLimits/read`) so Codex CLI itself handles auth & quota
     //    without extracting OAuth tokens or calling private ChatGPT endpoints.
-    if let Some(rpc_result) = query_codex_app_server_quota().await {
+    if let Some(rpc_result) = query_codex_app_server_quota(&codex_candidates).await {
         let mut saw_account = false;
         if let Some(account_res) = rpc_result.account.as_ref() {
             saw_account = parse_codex_app_server_account(account_res, &mut snapshot);
@@ -677,7 +843,7 @@ async fn collect_codex(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuot
     // 4. Fallback: check `codex login status` CLI output or OPENAI_API_KEY env.
     if snapshot.status == AgentQuotaStatus::Unauthenticated
         && let Some((success, stdout, stderr)) =
-            run_cli_capture_output("codex", &["login", "status"], CLI_TIMEOUT).await
+            run_cli_candidates_output(&codex_candidates, &["login", "status"], CLI_TIMEOUT).await
     {
         let combined = format!("{stdout}\n{stderr}");
         let lower = combined.to_ascii_lowercase();
@@ -720,16 +886,21 @@ struct CodexAppServerQuota {
     rate_limits: Option<Value>,
 }
 
-async fn query_codex_app_server_quota() -> Option<CodexAppServerQuota> {
+async fn query_codex_app_server_quota(candidates: &[CliLaunchSpec]) -> Option<CodexAppServerQuota> {
     tokio::time::timeout(CODEX_APP_SERVER_TIMEOUT, async {
-        let mut child = Command::new("codex")
-            .arg("app-server")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
+        let mut child = None;
+        for spec in candidates {
+            let mut cmd = spec.build_command(&["app-server"]);
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            if let Ok(spawned) = cmd.spawn() {
+                child = Some(spawned);
+                break;
+            }
+        }
+        let mut child = child?;
 
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
@@ -1086,7 +1257,11 @@ async fn collect_gemini(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
     snapshot
 }
 
-async fn collect_antigravity(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+async fn collect_antigravity(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
     let acp_token = read_json_file(&home.join(".gemini/antigravity-acp/acp_token.json"));
     let onboarding = read_json_file(&home.join(".gemini/antigravity-cli/cache/onboarding.json"));
     let google_accounts = read_json_file(&home.join(".gemini/google_accounts.json"));
@@ -1124,11 +1299,11 @@ async fn collect_antigravity(agent_id: &AgentId, home: &Path) -> AgentSubscripti
         push_detail(&mut snapshot.details, "Project", pid);
     }
 
-    // Query live quota strictly through the official `agy` CLI binary rather than
-    // calling internal Google HTTP endpoints directly.
+    // 1. Prefer the official `agy` CLI binary when available rather than calling
+    //    internal Google HTTP endpoints directly.
     let mut ran_official_cli = false;
-    for candidate in antigravity_cli_candidates(home) {
-        let Some(raw) = run_cli_capture_with_timeout(
+    for candidate in cli_launch_candidates(Some(agent_id), &["agy"], home, managed_installs) {
+        let Some((success, raw, _)) = run_cli_spec_output(
             &candidate,
             &[
                 "--print",
@@ -1144,6 +1319,9 @@ async fn collect_antigravity(agent_id: &AgentId, home: &Path) -> AgentSubscripti
         else {
             continue;
         };
+        if !success {
+            continue;
+        }
         ran_official_cli = true;
         if let Ok(payload) = serde_json::from_str::<Value>(&raw) {
             parse_antigravity_cli_quota_payload(&payload, &mut snapshot);
@@ -1169,10 +1347,39 @@ async fn collect_antigravity(agent_id: &AgentId, home: &Path) -> AgentSubscripti
         break;
     }
 
+    // 2. Fallback: query the official Vibex-managed Antigravity ACP server via
+    //    standard ACP JSON-RPC (`/usage`). This covers headless/remote hosts
+    //    where Antigravity is authenticated and installed through Vibex without
+    //    a separate global `agy` CLI binary.
+    let mut ran_acp_server = false;
+    if has_local_login
+        && let Some(command) =
+            managed_installs.and_then(|installs| installs.managed_acp_command(agent_id))
+    {
+        ran_acp_server = true;
+        if let Some(acp_quota) = query_antigravity_acp_server_quota(&command, home).await {
+            if snapshot.plan_label.is_none()
+                && let Some(tier) = acp_quota.tier_name
+            {
+                snapshot.plan_label = Some(tier);
+            }
+            parse_antigravity_acp_usage_markdown(&acp_quota.usage_markdown, &mut snapshot);
+            if !snapshot.windows.is_empty() {
+                snapshot.status = AgentQuotaStatus::Available;
+                snapshot.source = "acp_server".to_string();
+                snapshot.note = None;
+                return snapshot;
+            }
+        }
+    }
+
     if has_local_login {
         snapshot.status = AgentQuotaStatus::LocalOnly;
         snapshot.note = Some(if ran_official_cli {
             "Signed in locally; official agy CLI did not return active quota buckets".to_string()
+        } else if ran_acp_server {
+            "Signed in locally; Antigravity ACP server did not return active quota buckets"
+                .to_string()
         } else {
             "Signed in locally; install and sign in to the official agy CLI to inspect live quota"
                 .to_string()
@@ -1182,27 +1389,303 @@ async fn collect_antigravity(agent_id: &AgentId, home: &Path) -> AgentSubscripti
     snapshot
 }
 
-fn antigravity_cli_candidates(home: &Path) -> Vec<String> {
-    let mut candidates = vec!["agy".to_string()];
-    #[cfg(windows)]
-    let binary_name = "agy.exe";
-    #[cfg(not(windows))]
-    let binary_name = "agy";
+struct AntigravityAcpServerQuota {
+    tier_name: Option<String>,
+    usage_markdown: String,
+}
 
-    for path in [
-        home.join(".gemini/antigravity-cli/bin").join(binary_name),
-        home.join(".gemini/antigravity/bin").join(binary_name),
-        home.join(".local/bin").join(binary_name),
-        #[cfg(unix)]
-        PathBuf::from("/usr/local/bin/agy"),
-        #[cfg(unix)]
-        PathBuf::from("/opt/homebrew/bin/agy"),
-    ] {
-        if path.is_file() {
-            candidates.push(path.to_string_lossy().into_owned());
+async fn query_antigravity_acp_server_quota(
+    command: &vibex_core::AgentCommandConfig,
+    home: &Path,
+) -> Option<AntigravityAcpServerQuota> {
+    let probe_session_id = Arc::new(Mutex::new(None::<String>));
+    let session_slot = Arc::clone(&probe_session_id);
+    let home_owned = home.to_path_buf();
+    let result = tokio::time::timeout(ANTIGRAVITY_ACP_SERVER_TIMEOUT, async move {
+        let mut cmd = Command::new(&command.command);
+        cmd.args(&command.args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().ok()?;
+        let mut stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "vibex-quota",
+                    "version": "0.1.0"
+                }
+            }
+        });
+        stdin
+            .write_all(format!("{init_req}\n").as_bytes())
+            .await
+            .ok()?;
+        stdin.flush().await.ok()?;
+
+        loop {
+            let line = lines.next_line().await.ok()??;
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg.get("id").and_then(Value::as_i64) == Some(1) {
+                if msg.get("error").is_some() {
+                    return None;
+                }
+                break;
+            }
+        }
+
+        let new_session_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": home_owned.to_string_lossy(),
+                "mcpServers": []
+            }
+        });
+        stdin
+            .write_all(format!("{new_session_req}\n").as_bytes())
+            .await
+            .ok()?;
+        stdin.flush().await.ok()?;
+
+        let (session_id, tier_name) = loop {
+            let line = lines.next_line().await.ok()??;
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg.get("id").and_then(Value::as_i64) == Some(2) {
+                if msg.get("error").is_some() {
+                    return None;
+                }
+                let result = msg.get("result")?;
+                let sid = non_empty_str(result.get("sessionId"))?;
+                let tier = non_empty_str(
+                    result
+                        .get("_meta")
+                        .and_then(|meta| meta.get("antigravity"))
+                        .and_then(|agy| agy.get("tier"))
+                        .and_then(|tier| tier.get("name")),
+                );
+                break (sid, tier);
+            }
+        };
+
+        if let Ok(mut guard) = session_slot.lock() {
+            *guard = Some(session_id.clone());
+        }
+
+        let prompt_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{
+                    "type": "text",
+                    "text": "/usage"
+                }]
+            }
+        });
+        stdin
+            .write_all(format!("{prompt_req}\n").as_bytes())
+            .await
+            .ok()?;
+        stdin.flush().await.ok()?;
+
+        let mut usage_markdown = String::new();
+        loop {
+            let line = lines.next_line().await.ok()??;
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+                let update = msg.get("params").and_then(|p| p.get("update"));
+                if update
+                    .and_then(|u| u.get("sessionUpdate"))
+                    .and_then(Value::as_str)
+                    == Some("agent_message_chunk")
+                    && let Some(content) = update.and_then(|u| u.get("content"))
+                    && content.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = content.get("text").and_then(Value::as_str)
+                {
+                    usage_markdown.push_str(text);
+                }
+                continue;
+            }
+            if msg.get("id").and_then(Value::as_i64) == Some(3) {
+                if msg.get("error").is_some() {
+                    return None;
+                }
+                break;
+            }
+        }
+
+        drop(stdin);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+
+        Some(AntigravityAcpServerQuota {
+            tier_name,
+            usage_markdown,
+        })
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Ok(mut guard) = probe_session_id.lock()
+        && let Some(sid) = guard.take()
+    {
+        cleanup_antigravity_acp_probe_conversation(home, &sid);
+    }
+
+    result
+}
+
+fn cleanup_antigravity_acp_probe_conversation(home: &Path, session_id: &str) {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return;
+    }
+    let dir = home.join(".gemini/antigravity-acp/conversations");
+    for suffix in ["db", "db-shm", "db-wal", "meta"] {
+        let _ = std::fs::remove_file(dir.join(format!("{trimmed}.{suffix}")));
+    }
+}
+
+fn parse_antigravity_acp_reset_time(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for format in ["%b %d, %Y, %H:%M UTC", "%b %d, %Y %H:%M UTC"] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, format) {
+            return Some(dt.and_utc().timestamp_millis());
         }
     }
-    candidates
+    parse_timestamp_ms(Some(&Value::String(trimmed.to_string()))).filter(|&ms| ms > 0)
+}
+
+fn parse_antigravity_acp_usage_markdown(markdown: &str, snapshot: &mut AgentSubscriptionQuota) {
+    let mut in_quota_section = false;
+    let mut current_group: Option<String> = None;
+    let mut group_windows: Vec<(u8, AgentQuotaWindow)> = Vec::new();
+
+    let flush_group = |windows: &mut Vec<(u8, AgentQuotaWindow)>,
+                       snapshot: &mut AgentSubscriptionQuota| {
+        windows.sort_by_key(|(rank, _)| *rank);
+        snapshot
+            .windows
+            .extend(windows.drain(..).map(|(_, window)| window));
+    };
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix("###") {
+            let heading = heading.trim();
+            if heading.eq_ignore_ascii_case("quota limits") {
+                in_quota_section = true;
+                continue;
+            }
+            if in_quota_section {
+                break;
+            }
+            continue;
+        }
+        if !in_quota_section {
+            continue;
+        }
+
+        // Model group summary line: `*(Models within this group: ...)*`
+        if let Some(group_short) = current_group.as_deref()
+            && let Some(inner) = trimmed
+                .strip_prefix("*(")
+                .and_then(|s| s.strip_suffix(")*"))
+            && let Some(models) = inner.strip_prefix("Models within this group:")
+        {
+            let models_summary = models.trim();
+            if !models_summary.is_empty() {
+                push_detail(
+                    &mut snapshot.details,
+                    group_short.to_string(),
+                    models_summary.to_string(),
+                );
+            }
+            continue;
+        }
+
+        // Top-level group header: `- **Gemini Models**`
+        if let Some(rest) = raw_line.strip_prefix("- **")
+            && let Some(group_name) = rest.strip_suffix("**")
+            && !group_name.contains("**")
+            && !group_name.trim_end().ends_with(':')
+        {
+            flush_group(&mut group_windows, snapshot);
+            current_group = Some(shorten_antigravity_group_label(group_name));
+            continue;
+        }
+
+        // Bucket line: `  - **Weekly Limit Remaining:** 93% remaining (resets Dec 08, 2026, 08:48 UTC)`
+        let Some(group_short) = current_group.as_deref() else {
+            continue;
+        };
+        let Some(rest) = trimmed.strip_prefix("- **") else {
+            continue;
+        };
+        let Some((label_part, value_part)) = rest.split_once("**") else {
+            continue;
+        };
+        let name_raw = label_part.trim().trim_end_matches(':').trim();
+        let value_trimmed = value_part.trim().trim_start_matches(':').trim();
+        let Some((pct_str, after_pct)) = value_trimmed.split_once('%') else {
+            continue;
+        };
+        let Some(remaining_pct) = pct_str
+            .split_whitespace()
+            .last()
+            .and_then(|token| token.parse::<f64>().ok())
+            .filter(|pct| pct.is_finite())
+        else {
+            continue;
+        };
+
+        let (win_short, window_seconds, sort_rank) = parse_antigravity_window_meta("", name_raw);
+        let mut window = AgentQuotaWindow::from_remaining_percent(
+            format!("{group_short}:{win_short}"),
+            format!("{group_short} · {win_short}"),
+            AgentQuotaWindowKind::RollingWindow,
+            remaining_pct.clamp(0.0, 100.0),
+        );
+        window.window_seconds = window_seconds;
+        if let Some(resets_start) = after_pct.find("(resets ") {
+            let after_prefix = &after_pct[resets_start + "(resets ".len()..];
+            if let Some(end_paren) = after_prefix.find(')') {
+                window.resets_at_ms = parse_antigravity_acp_reset_time(&after_prefix[..end_paren]);
+            }
+        }
+        group_windows.push((sort_rank, window));
+    }
+
+    flush_group(&mut group_windows, snapshot);
 }
 
 fn read_antigravity_cli_log_account(home: &Path) -> (Option<String>, Option<String>) {
@@ -1374,8 +1857,9 @@ async fn collect_copilot(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQu
     // 1. Prefer official `gh auth status` CLI output rather than extracting
     //    OAuth tokens or calling undocumented internal GitHub endpoints.
     let mut gh_logged_in = false;
+    let gh_candidates = cli_launch_candidates(None, &["gh"], home, None);
     if let Some((success, stdout, stderr)) =
-        run_cli_capture_output("gh", &["auth", "status"], CLI_TIMEOUT).await
+        run_cli_candidates_output(&gh_candidates, &["auth", "status"], CLI_TIMEOUT).await
     {
         let combined = format!("{stdout}\n{stderr}");
         if let Some((user, ok)) = parse_gh_auth_status_user(&combined) {
@@ -1470,7 +1954,11 @@ fn discover_github_copilot_local_user(home: &Path) -> Option<String> {
 // 6. Cursor
 // ============================================================================
 
-async fn collect_cursor(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+async fn collect_cursor(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
     let mut snapshot = empty_snapshot(
         agent_id,
         AgentQuotaStatus::Unauthenticated,
@@ -1491,10 +1979,20 @@ async fn collect_cursor(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
     // Query official Cursor CLI (`cursor-agent` / `agent`) rather than reading
     // editor SQLite databases or calling internal web endpoints.
     let mut cli_authenticated = false;
-    for binary in ["cursor-agent", "agent"] {
-        let Some(raw) = run_cli_capture(binary, &["about", "--format", "json"]).await else {
+    for candidate in cli_launch_candidates(
+        Some(agent_id),
+        &["cursor-agent", "agent"],
+        home,
+        managed_installs,
+    ) {
+        let Some((success, raw, _)) =
+            run_cli_spec_output(&candidate, &["about", "--format", "json"], CLI_TIMEOUT).await
+        else {
             continue;
         };
+        if !success {
+            continue;
+        }
         if let Ok(about) = serde_json::from_str::<Value>(&raw) {
             if let Some(email) = non_empty_str(about.get("userEmail")) {
                 snapshot.account_label = Some(email);
@@ -1514,7 +2012,7 @@ async fn collect_cursor(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
         }
         if !cli_authenticated
             && let Some((_, stdout, _)) =
-                run_cli_capture_output(binary, &["status", "--format", "json"], CLI_TIMEOUT).await
+                run_cli_spec_output(&candidate, &["status", "--format", "json"], CLI_TIMEOUT).await
             && let Ok(status_json) = serde_json::from_str::<Value>(stdout.trim())
             && status_json
                 .get("isAuthenticated")
@@ -1548,7 +2046,11 @@ async fn collect_cursor(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuo
 // 7. Grok CLI
 // ============================================================================
 
-async fn collect_grok(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+async fn collect_grok(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
     let mut snapshot = empty_snapshot(
         agent_id,
         AgentQuotaStatus::Unauthenticated,
@@ -1576,7 +2078,9 @@ async fn collect_grok(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota
     }
 
     // Try live `grok usage --json` when Grok's background leader daemon is active.
-    if let Some(raw) = run_cli_capture("grok", &["usage", "--json"]).await
+    let grok_candidates = cli_launch_candidates(Some(agent_id), &["grok"], home, managed_installs);
+    if let Some(raw) =
+        run_cli_candidates_capture(&grok_candidates, &["usage", "--json"], CLI_TIMEOUT).await
         && let Ok(payload) = serde_json::from_str::<Value>(&raw)
     {
         parse_grok_usage_payload(&payload, &mut snapshot);
@@ -2132,7 +2636,11 @@ async fn collect_cline(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuot
 // 13. OpenCode
 // ============================================================================
 
-async fn collect_opencode(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+async fn collect_opencode(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
     let mut snapshot = empty_snapshot(
         agent_id,
         AgentQuotaStatus::Unauthenticated,
@@ -2180,7 +2688,12 @@ async fn collect_opencode(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQ
     }
 
     // Optionally surface 7d stats reported by OpenCode CLI itself.
-    if let Some(raw) = run_cli_capture("opencode", &["stats", "--days", "7"]).await {
+    let opencode_candidates =
+        cli_launch_candidates(Some(agent_id), &["opencode"], home, managed_installs);
+    if let Some(raw) =
+        run_cli_candidates_capture(&opencode_candidates, &["stats", "--days", "7"], CLI_TIMEOUT)
+            .await
+    {
         parse_opencode_stats_text(&raw, &mut snapshot);
     }
 
@@ -2356,7 +2869,11 @@ async fn collect_codebuddy(agent_id: &AgentId, home: &Path) -> AgentSubscription
 // 16. Devin CLI
 // ============================================================================
 
-async fn collect_devin(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+async fn collect_devin(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
     let mut snapshot = empty_snapshot(
         agent_id,
         AgentQuotaStatus::Unauthenticated,
@@ -2393,7 +2910,11 @@ async fn collect_devin(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuot
         }
     }
 
-    if let Some(raw) = run_cli_capture("devin", &["auth", "status"]).await {
+    let devin_candidates =
+        cli_launch_candidates(Some(agent_id), &["devin"], home, managed_installs);
+    if let Some(raw) =
+        run_cli_candidates_capture(&devin_candidates, &["auth", "status"], CLI_TIMEOUT).await
+    {
         for line in raw.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("Logged in as")
@@ -2696,5 +3217,106 @@ mod tests {
         assert_eq!(hermes.status, AgentQuotaStatus::Available);
         assert_eq!(hermes.windows.len(), 1);
         assert_eq!(hermes.windows[0].effective_remaining_percent(), Some(50.0));
+    }
+
+    #[test]
+    fn parses_antigravity_acp_usage_markdown() {
+        let markdown = "\
+### Session Usage
+- **Session total:** data not available yet
+
+### Quota Limits
+- **Gemini Models**
+  *(Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen)*
+  - **Weekly Limit Remaining:** 93% remaining (resets Dec 08, 2026, 08:48 UTC)
+  - **Five Hour Limit Remaining:** 97% remaining (resets Dec 02, 2026, 16:31 UTC)
+- **Claude and GPT models**
+  *(Models within this group: Claude Opus 5.5, Claude Sonnet 5.5)*
+  - **Weekly Limit Remaining:** 100% remaining (resets Dec 07, 2026, 08:27 UTC)
+  - **Five Hour Limit Remaining:** 100% remaining
+";
+        let mut snapshot = empty_snapshot(
+            &AgentId::parse("antigravity").unwrap(),
+            AgentQuotaStatus::Unauthenticated,
+            "acp_server",
+            None,
+        );
+        parse_antigravity_acp_usage_markdown(markdown, &mut snapshot);
+        assert_eq!(snapshot.windows.len(), 4);
+        assert_eq!(snapshot.windows[0].label, "Gemini · 5h");
+        assert_eq!(
+            snapshot.windows[0].effective_remaining_percent(),
+            Some(97.0)
+        );
+        assert_eq!(snapshot.windows[0].window_seconds, Some(5 * 3600));
+        assert!(snapshot.windows[0].resets_at_ms.is_some());
+
+        assert_eq!(snapshot.windows[1].label, "Gemini · 7d");
+        assert_eq!(
+            snapshot.windows[1].effective_remaining_percent(),
+            Some(93.0)
+        );
+        assert_eq!(snapshot.windows[1].window_seconds, Some(7 * 86_400));
+        assert!(snapshot.windows[1].resets_at_ms.is_some());
+
+        assert_eq!(snapshot.windows[2].label, "Claude & GPT · 5h");
+        assert_eq!(
+            snapshot.windows[2].effective_remaining_percent(),
+            Some(100.0)
+        );
+        assert_eq!(snapshot.windows[2].resets_at_ms, None);
+
+        assert_eq!(snapshot.windows[3].label, "Claude & GPT · 7d");
+        assert_eq!(
+            snapshot.windows[3].effective_remaining_percent(),
+            Some(100.0)
+        );
+        assert!(snapshot.windows[3].resets_at_ms.is_some());
+
+        assert!(
+            snapshot
+                .details
+                .iter()
+                .any(|item| item.label == "Gemini" && item.value.contains("Gemini 4 Neon"))
+        );
+        assert!(
+            snapshot
+                .details
+                .iter()
+                .any(|item| item.label == "Claude & GPT" && item.value.contains("Claude Opus 5.5"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_launch_candidates_includes_user_bin_paths_and_probe_cleanup_is_safe() {
+        let temp = tempfile::tempdir().unwrap();
+        let agy_bin = temp.path().join(".gemini/antigravity-cli/bin/agy");
+        std::fs::create_dir_all(agy_bin.parent().unwrap()).unwrap();
+        std::fs::write(&agy_bin, b"#!/bin/sh\n").unwrap();
+
+        let agy = AgentId::parse("antigravity").unwrap();
+        let candidates = cli_launch_candidates(Some(&agy), &["agy"], temp.path(), None);
+        assert!(
+            candidates
+                .iter()
+                .any(|spec| spec.program == agy_bin.to_string_lossy())
+        );
+
+        let conv_dir = temp.path().join(".gemini/antigravity-acp/conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let db_file = conv_dir.join("probe-123.db");
+        let meta_file = conv_dir.join("probe-123.meta");
+        std::fs::write(&db_file, b"").unwrap();
+        std::fs::write(&meta_file, b"{}").unwrap();
+        cleanup_antigravity_acp_probe_conversation(temp.path(), "probe-123");
+        assert!(!db_file.exists());
+        assert!(!meta_file.exists());
+
+        // Path traversal ids must be ignored.
+        let outside = temp.path().join("outside.db");
+        std::fs::write(&outside, b"keep").unwrap();
+        cleanup_antigravity_acp_probe_conversation(temp.path(), "../../outside");
+        assert!(outside.exists());
     }
 }

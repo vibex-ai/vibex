@@ -1534,12 +1534,26 @@ impl AgentManager {
             Err(error) => {
                 // The row survives: a reader must see "this session exists but
                 // its Agent did not start", which is also what lets them retry.
+                // Persist the launch metadata (argv + profile) alongside a
+                // placeholder terminal id so clicking "Restart Agent" replays
+                // the exact same configuration instead of failing with
+                // `session_terminal_missing`.
+                let _ = SessionTerminalRepository::upsert_with_profile(
+                    &conn,
+                    &session.id,
+                    &vibex_core::TerminalId::new(),
+                    &spec.workspace_id,
+                    &argv,
+                    &spec.workspace_root,
+                    request.provider_profile_id.as_ref(),
+                );
                 // The state is written directly rather than through the
                 // transition validator, which models an ACP turn lifecycle and
                 // has no edge from the `Idle` a terminal session is born in.
                 SessionRepository::update_state(&conn, &session.id, AgentSessionState::Error)?;
-                let failed =
-                    SessionRepository::get(&conn, &session.id)?.unwrap_or_else(|| session.clone());
+                let failed = self
+                    .client_session_snapshot(&conn, &session.id)?
+                    .unwrap_or_else(|| session.clone());
                 self.publish_root_session_update(&conn, failed.clone());
                 return Err(error.with_diagnostic("sessionId", session.id.as_str().to_string()));
             }
@@ -3603,12 +3617,7 @@ impl AgentManager {
             )
             .with_diagnostic("sessionId", session_id.as_str()));
         }
-        let record = SessionTerminalRepository::get(&conn, session_id)?.ok_or_else(|| {
-            VibexError::validation(
-                "session_terminal_missing",
-                "the session has no recorded terminal to restart",
-            )
-        })?;
+        let record = SessionTerminalRepository::get(&conn, session_id)?;
         // A session whose Agent already ended can still have a live process:
         // Codex and Claude print an exit notice and then sit behind the prompt
         // waiting for a second interrupt, and the screen rule retires the
@@ -3621,7 +3630,9 @@ impl AgentManager {
             session.state,
             AgentSessionState::Closed | AgentSessionState::Error
         );
-        if launcher.is_running(&record.terminal_id) {
+        if let Some(record) = record.as_ref()
+            && launcher.is_running(&record.terminal_id)
+        {
             if !ended {
                 return Ok(session);
             }
@@ -3668,12 +3679,18 @@ impl AgentManager {
                 ));
             }
         }
+        vibex_core::workspace::restore_temporary_session_root(&session.workspace_root)?;
+        let workspace_id = record
+            .as_ref()
+            .map(|r| r.workspace_id.clone())
+            .unwrap_or_else(|| session.workspace_id.clone());
+        let provider_profile_id = record.as_ref().and_then(|r| r.provider_profile_id.clone());
         // The environment is re-resolved from the Profile rather than kept: the
         // credentials never touched the database, so this is the only way the
         // restarted Agent reaches the same provider. A Claude session also gets
         // its settings file rewritten, because the projection it names can have
         // changed since the first launch.
-        let mut environment = match record.provider_profile_id.as_ref() {
+        let mut environment = match provider_profile_id.as_ref() {
             Some(profile_id) => self.terminal_session_env_overlays(profile_id, &session)?,
             None => crate::session_terminal::TerminalSessionEnvironment::default(),
         };
@@ -3683,7 +3700,25 @@ impl AgentManager {
         // can continue the most recent conversation in this directory, which is
         // this session unless the reader ran another one there since. Each CLI
         // spells both paths differently, so the table owns the spelling.
-        let mut recorded_argv = record.argv.clone();
+        let mut recorded_argv = match record.as_ref() {
+            Some(record) => record.argv.clone(),
+            None => {
+                // Legacy or previously failed terminal sessions may not have a
+                // `session_terminals` row at all. Reconstruct the default CLI
+                // invocation for the session's Agent so "Restart Agent" can
+                // recover the session instead of failing with
+                // `session_terminal_missing`.
+                let Some(executable) = vibex_core::native_cli_executable(&session.agent_id) else {
+                    return Err(VibexError::validation(
+                        "session_terminal_missing",
+                        "the session has no recorded terminal to restart",
+                    ));
+                };
+                let mut synthesized = vec![executable.to_string()];
+                synthesized.extend(vibex_core::native_cli_launch_arguments(&session.agent_id));
+                synthesized
+            }
+        };
         if let Some(settings_path) = environment.claude_settings_path.as_deref() {
             crate::terminal_settings::apply_claude_settings_argument(
                 &mut recorded_argv,
@@ -3694,18 +3729,23 @@ impl AgentManager {
         // A session recorded before the projected spelling was applied still
         // names the catalogue id. Rewriting on restart repairs it instead of
         // replaying a command the CLI rejects.
-        let projections =
-            self.terminal_model_id_projections(record.provider_profile_id.as_ref())?;
+        let projections = self.terminal_model_id_projections(provider_profile_id.as_ref())?;
         vibex_core::native_cli_project_model_arguments(&mut recorded_argv, &projections);
         let mut argv = recorded_argv.clone();
-        argv.extend(vibex_core::native_cli_resume_arguments(
-            &session.agent_id,
-            record
-                .facts
-                .native_session_id
-                .as_deref()
-                .filter(|id| !id.trim().is_empty()),
-        ));
+        let native_session_id = record
+            .as_ref()
+            .and_then(|r| r.facts.native_session_id.as_deref())
+            .filter(|id| !id.trim().is_empty());
+        // Skip resume flags when retrying a session whose initial spawn failed
+        // and therefore never established a native conversation on disk.
+        let should_resume = record.is_some()
+            && (native_session_id.is_some() || session.state != AgentSessionState::Error);
+        if should_resume {
+            argv.extend(vibex_core::native_cli_resume_arguments(
+                &session.agent_id,
+                native_session_id,
+            ));
+        }
         crate::terminal_settings::move_opencode_model_to_config(
             &mut argv,
             &mut environment.env,
@@ -3715,7 +3755,7 @@ impl AgentManager {
         self.apply_terminal_session_mcp(&session, &mut argv, &mut environment.env);
         let spec = vibex_core::TerminalSessionLaunchSpec {
             agent_id: session.agent_id.clone(),
-            workspace_id: record.workspace_id.clone(),
+            workspace_id: workspace_id.clone(),
             workspace_root: session.workspace_root.clone(),
             argv,
             env: environment.env,
@@ -3723,23 +3763,26 @@ impl AgentManager {
             rows: 24,
             cols: 100,
         };
-        let handle = match launcher.restore(&spec, &record.terminal_id)? {
-            Some(handle) => handle,
-            None => {
-                return Err(VibexError::capability(
-                    "terminal_session_restart_unsupported",
-                    "this runtime cannot restart the session's terminal",
-                ));
-            }
+        let handle = match record.as_ref() {
+            Some(record) => match launcher.restore(&spec, &record.terminal_id)? {
+                Some(handle) => handle,
+                None => {
+                    return Err(VibexError::capability(
+                        "terminal_session_restart_unsupported",
+                        "this runtime cannot restart the session's terminal",
+                    ));
+                }
+            },
+            None => launcher.launch(&spec)?,
         };
         SessionTerminalRepository::upsert_with_profile(
             &conn,
             session_id,
             &handle.terminal_id,
-            &record.workspace_id,
+            &workspace_id,
             &recorded_argv,
             &session.workspace_root,
-            record.provider_profile_id.as_ref(),
+            provider_profile_id.as_ref(),
         )?;
         launcher.watch_session(
             &handle.terminal_id,
@@ -16908,5 +16951,114 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, "session_transport_mismatch");
+    }
+
+    #[tokio::test]
+    async fn a_failed_terminal_session_launch_can_be_restarted_without_resume_flags() {
+        struct FlakyLauncher {
+            fail_next: std::sync::atomic::AtomicBool,
+            recorded: std::sync::Mutex<Vec<Vec<String>>>,
+        }
+        impl crate::session_terminal::SessionTerminalLauncher for FlakyLauncher {
+            fn launch(
+                &self,
+                spec: &vibex_core::TerminalSessionLaunchSpec,
+            ) -> VibexResult<vibex_core::TerminalSessionHandle> {
+                if self
+                    .fail_next
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(VibexError::process(
+                        "pty_spawn_failed",
+                        "terminal executable 'claude' was not found",
+                    ));
+                }
+                self.recorded.lock().unwrap().push(spec.argv.clone());
+                Ok(vibex_core::TerminalSessionHandle {
+                    terminal_id: vibex_core::TerminalId::new(),
+                })
+            }
+            fn restore(
+                &self,
+                spec: &vibex_core::TerminalSessionLaunchSpec,
+                _: &vibex_core::TerminalId,
+            ) -> VibexResult<Option<vibex_core::TerminalSessionHandle>> {
+                self.launch(spec).map(Some)
+            }
+            fn kill(&self, _: &vibex_core::TerminalId) -> VibexResult<()> {
+                Ok(())
+            }
+            fn is_running(&self, _: &vibex_core::TerminalId) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-terminal-retry-{}",
+            RequestId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = AgentManager::new(dir.join("vibex.db")).unwrap();
+        let flaky = Arc::new(FlakyLauncher {
+            fail_next: std::sync::atomic::AtomicBool::new(true),
+            recorded: std::sync::Mutex::new(Vec::new()),
+        });
+        let launcher: Arc<dyn crate::session_terminal::SessionTerminalLauncher> = flaky.clone();
+        manager
+            .install_session_terminal_launcher(&launcher)
+            .unwrap();
+
+        let mut request = terminal_request("claude", &dir);
+        request.args = vec!["--model".to_string(), "claude-sonnet-4-5".to_string()];
+        let error = manager.create_terminal_session(request).await.unwrap_err();
+        assert_eq!(error.code, "pty_spawn_failed");
+
+        let sessions = manager.list_sessions(true).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].state, AgentSessionState::Error);
+
+        let restarted = manager
+            .restart_terminal_session(&sessions[0].id)
+            .await
+            .expect("restarting a failed terminal session should succeed");
+        assert_eq!(restarted.state, AgentSessionState::Idle);
+        assert!(restarted.terminal.is_some());
+        let launches = flaky.recorded.lock().unwrap();
+        assert_eq!(launches.len(), 1);
+        assert!(launches[0].iter().any(|arg| arg == "claude-sonnet-4-5"));
+        assert!(
+            !launches[0].iter().any(|arg| arg == "--continue"),
+            "a session whose initial launch failed must not pass --continue: {:?}",
+            launches[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn restarting_a_legacy_terminal_session_without_terminal_record_recovers() {
+        let (manager, launcher, dir) = terminal_manager();
+        let session = manager
+            .create_terminal_session(terminal_request("claude", &dir))
+            .await
+            .unwrap();
+        {
+            let conn = open_database(&dir.join("vibex.db")).unwrap();
+            vibex_db::SessionTerminalRepository::delete(&conn, &session.id).unwrap();
+            vibex_db::SessionRepository::update_state(&conn, &session.id, AgentSessionState::Error)
+                .unwrap();
+        }
+        let restarted = manager
+            .restart_terminal_session(&session.id)
+            .await
+            .expect("restarting a terminal session with no recorded terminal row should synthesize default CLI argv");
+        assert_eq!(restarted.state, AgentSessionState::Idle);
+        assert!(restarted.terminal.is_some());
+        let launches = launcher.launches();
+        let last = launches.last().expect("expected recovery launch");
+        assert_eq!(last.argv.first().map(String::as_str), Some("claude"));
+        assert!(
+            !last.argv.iter().any(|arg| arg == "--continue"),
+            "legacy recovery without a recorded terminal must not pass --continue: {:?}",
+            last.argv
+        );
     }
 }

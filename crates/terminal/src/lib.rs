@@ -540,9 +540,40 @@ impl TerminalManager {
             })?;
 
         let child = pair.slave.spawn_command(command).map_err(|err| {
-            VibexError::process("pty_spawn_failed", "failed to spawn PTY process")
+            let reason = err.to_string();
+            let lower_reason = reason.to_ascii_lowercase();
+            let mut has_not_found_source = false;
+            let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+            while let Some(current) = source {
+                if current
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    has_not_found_source = true;
+                    break;
+                }
+                source = current.source();
+            }
+            let missing_executable = has_not_found_source
+                || lower_reason.contains("no such file or directory")
+                || lower_reason.contains("not on your path")
+                || lower_reason.contains("not found in path")
+                || lower_reason.contains("cannot find the file");
+            let message = if missing_executable {
+                format!(
+                    "terminal executable '{}' was not found: {}",
+                    session.shell, reason
+                )
+            } else {
+                format!(
+                    "failed to spawn PTY process '{}': {}",
+                    session.shell, reason
+                )
+            };
+            VibexError::process("pty_spawn_failed", message)
+                .with_diagnostic("command", session.shell.clone())
                 .with_diagnostic("cwd", cwd.display().to_string())
-                .with_diagnostic("error", err.to_string())
+                .with_diagnostic("error", reason)
         })?;
         let reader = pair.master.try_clone_reader().map_err(|err| {
             VibexError::process("pty_reader_failed", "failed to clone PTY reader")

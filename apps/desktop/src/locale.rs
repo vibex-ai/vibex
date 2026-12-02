@@ -3413,9 +3413,7 @@ pub fn localize_error_message_for(locale: ResolvedLocale, message: &str) -> Stri
     {
         let translated_detail = translated_message(locale, detail)
             .map(|value| value.into_owned())
-            .or_else(|| {
-                vibex_ui::error_copy::known_message(locale.shared(), detail).map(str::to_string)
-            });
+            .or_else(|| vibex_ui::error_copy::known_error_message(locale.shared(), code, detail));
         let detail = translated_detail.unwrap_or_else(|| match locale {
             ResolvedLocale::En if !contains_han(detail) => detail.to_string(),
             ResolvedLocale::ZhCn | ResolvedLocale::ZhTw if contains_han(detail) => {

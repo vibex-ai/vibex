@@ -54645,6 +54645,7 @@ impl VibexWorkbench {
         }
         if !force_refresh
             && let Some(cached) = self.agent_subscription_quotas.get(&key)
+            && cached.status != vibex_core::AgentQuotaStatus::Error
             && unix_timestamp_ms().saturating_sub(cached.fetched_at_ms) < 60_000
         {
             return;
@@ -54656,10 +54657,11 @@ impl VibexWorkbench {
         self.agent_quota_loading.insert(key.clone());
         cx.notify();
 
+        let request_agent_id = agent_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .agent()
-                .agent_subscription_quota(agent_id, force_refresh)
+                .agent_subscription_quota(request_agent_id, force_refresh)
                 .await
         });
         cx.spawn(
@@ -54670,8 +54672,75 @@ impl VibexWorkbench {
                         return;
                     }
                     this.agent_quota_loading.remove(&key);
-                    if let Ok(Ok(quota)) = outcome {
-                        this.agent_subscription_quotas.insert(key, quota);
+                    match outcome {
+                        Ok(Ok(quota)) => {
+                            this.agent_subscription_quotas.insert(key, quota);
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                target: "vibex_desktop",
+                                agent_id = %agent_id.as_str(),
+                                error_code = %error.code,
+                                error_message = %error.message,
+                                "failed to fetch agent subscription quota"
+                            );
+                            let note = locale::localize_error_message(&format!(
+                                "{}: {}",
+                                error.code, error.message
+                            ));
+                            let agent_label = vibex_core::builtin_agent_definitions()
+                                .into_iter()
+                                .find(|def| def.id == agent_id)
+                                .map(|def| def.label)
+                                .unwrap_or_else(|| agent_id.as_str().to_string());
+                            this.agent_subscription_quotas.insert(
+                                key,
+                                vibex_core::AgentSubscriptionQuota {
+                                    agent_id: agent_id.clone(),
+                                    agent_label,
+                                    status: vibex_core::AgentQuotaStatus::Error,
+                                    source: "error".to_string(),
+                                    account_label: None,
+                                    plan_label: None,
+                                    auth_mode: None,
+                                    windows: Vec::new(),
+                                    balances: Vec::new(),
+                                    details: Vec::new(),
+                                    note: Some(note),
+                                    fetched_at_ms: unix_timestamp_ms(),
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "vibex_desktop",
+                                agent_id = %agent_id.as_str(),
+                                error = %error,
+                                "agent subscription quota task failed"
+                            );
+                            let agent_label = vibex_core::builtin_agent_definitions()
+                                .into_iter()
+                                .find(|def| def.id == agent_id)
+                                .map(|def| def.label)
+                                .unwrap_or_else(|| agent_id.as_str().to_string());
+                            this.agent_subscription_quotas.insert(
+                                key,
+                                vibex_core::AgentSubscriptionQuota {
+                                    agent_id: agent_id.clone(),
+                                    agent_label,
+                                    status: vibex_core::AgentQuotaStatus::Error,
+                                    source: "error".to_string(),
+                                    account_label: None,
+                                    plan_label: None,
+                                    auth_mode: None,
+                                    windows: Vec::new(),
+                                    balances: Vec::new(),
+                                    details: Vec::new(),
+                                    note: Some(error.to_string()),
+                                    fetched_at_ms: unix_timestamp_ms(),
+                                },
+                            );
+                        }
                     }
                     cx.notify();
                 });

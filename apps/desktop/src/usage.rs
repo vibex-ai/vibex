@@ -161,6 +161,7 @@ pub struct UsageView {
     subscription_quotas: Vec<AgentSubscriptionQuota>,
     quotas_loading: bool,
     quotas_loaded: bool,
+    quotas_error: Option<String>,
     quotas_show_all: bool,
     quota_generation: u64,
     quota_task: Option<Task<()>>,
@@ -202,6 +203,7 @@ impl UsageView {
             subscription_quotas: Vec::new(),
             quotas_loading: false,
             quotas_loaded: false,
+            quotas_error: None,
             quotas_show_all: false,
             quota_generation: 0,
             quota_task: None,
@@ -215,6 +217,7 @@ impl UsageView {
         self.backend = Some(backend);
         self.subscription_quotas.clear();
         self.quotas_loaded = false;
+        self.quotas_error = None;
         self.refresh(cx);
         self.refresh_quotas(false, cx);
     }
@@ -228,6 +231,7 @@ impl UsageView {
         self.subscription_quotas.clear();
         self.quotas_loading = false;
         self.quotas_loaded = false;
+        self.quotas_error = None;
         self.quota_generation = self.quota_generation.saturating_add(1);
         self.quota_task = None;
         self.generation = self.generation.saturating_add(1);
@@ -271,6 +275,7 @@ impl UsageView {
         self.quota_generation = self.quota_generation.saturating_add(1);
         let generation = self.quota_generation;
         self.quotas_loading = true;
+        self.quotas_error = None;
         let entity = cx.weak_entity();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -285,9 +290,32 @@ impl UsageView {
                     return;
                 }
                 this.quotas_loading = false;
-                this.quotas_loaded = true;
-                if let Ok(Ok(list)) = outcome {
-                    this.subscription_quotas = list.items;
+                match outcome {
+                    Ok(Ok(list)) => {
+                        this.subscription_quotas = list.items;
+                        this.quotas_loaded = true;
+                        this.quotas_error = None;
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            error_code = %error.code,
+                            error_message = %error.message,
+                            "failed to fetch agent subscription quotas"
+                        );
+                        this.quotas_error = Some(locale::localize_error_message(&format!(
+                            "{}: {}",
+                            error.code, error.message
+                        )));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            error = %error,
+                            "subscription quota refresh task failed"
+                        );
+                        this.quotas_error = Some(error.to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -1299,6 +1327,50 @@ impl UsageView {
                 .w_full()
                 .gap_3()
                 .children((0..3).map(|_| skeleton::skeleton_bar(116.0, 1.0, cx)))
+                .into_any_element()
+        } else if visible_quotas.is_empty()
+            && let Some(error_detail) = self.quotas_error.as_ref()
+        {
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3p5()
+                .py_3()
+                .rounded_md()
+                .bg(cx.theme().danger.opacity(0.08))
+                .border_1()
+                .border_color(cx.theme().danger.opacity(0.35))
+                .child(
+                    v_flex()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(locale::text(
+                                    "Failed to load native agent subscription quotas",
+                                    "获取原生 Agent 订阅额度失败",
+                                    "取得原生 Agent 訂閱額度失敗",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(error_detail.clone()),
+                        ),
+                )
+                .child(
+                    Button::new("usage-quota-retry-cta")
+                        .small()
+                        .outline()
+                        .border_color(cx.theme().border)
+                        .label(locale::text("Retry", "重试", "重試"))
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_quotas(true, cx))),
+                )
                 .into_any_element()
         } else if visible_quotas.is_empty() {
             h_flex()

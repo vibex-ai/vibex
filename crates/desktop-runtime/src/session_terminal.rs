@@ -11,12 +11,12 @@
 //! kill escalation stay in `vibex-terminal`, which already owns process groups
 //! and the PTY actor.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use vibex_agent::SessionTerminalLauncher;
 use vibex_core::{
-    TerminalCli, TerminalId, TerminalSessionHandle, TerminalSessionLaunchSpec, VibexError,
+    AgentId, TerminalCli, TerminalId, TerminalSessionHandle, TerminalSessionLaunchSpec, VibexError,
     VibexResult,
 };
 use vibex_terminal::{TerminalCommandRequest, TerminalManager};
@@ -89,31 +89,36 @@ impl TerminalManagerSessionLauncher {
             // command is already explicit; do not reinterpret it.
             return (normalized_argv, spec.env.clone());
         }
-        let Some(launch) = managed_clis.native_cli_launch(&spec.agent_id) else {
-            return (normalized_argv, spec.env.clone());
-        };
-        let mut argv = Vec::with_capacity(launch.arguments.len() + normalized_argv.len());
-        argv.push(launch.program);
-        argv.extend(launch.arguments);
-        argv.extend(normalized_argv.into_iter().skip(1));
-        let mut env = spec.env.clone();
-        if !launch.path_entries.is_empty() {
-            let separator = if cfg!(windows) { ';' } else { ':' };
-            let inherited = env
-                .iter()
-                .find(|(key, _)| key == "PATH")
-                .map(|(_, value)| value.clone())
-                .or_else(|| std::env::var("PATH").ok())
-                .unwrap_or_default();
-            let mut path = launch.path_entries.join(&separator.to_string());
-            if !inherited.is_empty() {
-                path.push(separator);
-                path.push_str(&inherited);
-            }
-            env.retain(|(key, _)| key != "PATH");
-            env.push(("PATH".to_string(), path));
+        if let Some(launch) = managed_clis.native_cli_launch(&spec.agent_id) {
+            let mut argv = Vec::with_capacity(launch.arguments.len() + normalized_argv.len());
+            argv.push(launch.program);
+            argv.extend(launch.arguments);
+            argv.extend(normalized_argv.into_iter().skip(1));
+            let env = prepend_path_entries(spec.env.clone(), &launch.path_entries);
+            return (argv, env);
         }
-        (argv, env)
+        let current_path = spec
+            .env
+            .iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value.as_str());
+        if let Some(resolved) = resolve_user_bin_executable(
+            &spec.agent_id,
+            command,
+            user_home_dir().as_deref(),
+            current_path,
+        ) {
+            let mut path_entries = Vec::new();
+            if let Some(parent) = resolved.parent() {
+                path_entries.push(parent.to_string_lossy().into_owned());
+            }
+            let mut argv = Vec::with_capacity(normalized_argv.len());
+            argv.push(resolved.to_string_lossy().into_owned());
+            argv.extend(normalized_argv.into_iter().skip(1));
+            let env = prepend_path_entries(spec.env.clone(), &path_entries);
+            return (argv, env);
+        }
+        (normalized_argv, spec.env.clone())
     }
 
     fn request_for(&self, spec: &TerminalSessionLaunchSpec) -> VibexResult<TerminalCommandRequest> {
@@ -150,6 +155,113 @@ fn request_from_argv(
         rows: spec.rows.clamp(1, u16::MAX),
         cols: spec.cols.clamp(1, u16::MAX),
     })
+}
+
+fn prepend_path_entries(
+    mut env: Vec<(String, String)>,
+    path_entries: &[String],
+) -> Vec<(String, String)> {
+    if path_entries.is_empty() {
+        return env;
+    }
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let inherited = env
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    let mut path = path_entries.join(&separator.to_string());
+    if !inherited.is_empty() {
+        path.push(separator);
+        path.push_str(&inherited);
+    }
+    env.retain(|(key, _)| key != "PATH");
+    env.push(("PATH".to_string(), path));
+    env
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn executable_names(command: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        if command.to_ascii_lowercase().ends_with(".exe") {
+            vec![command.to_string()]
+        } else {
+            vec![format!("{command}.exe"), command.to_string()]
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        vec![command.to_string()]
+    }
+}
+
+fn executable_in_path(command: &str, path_override: Option<&str>) -> bool {
+    let raw_path = path_override
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    let Some(raw_path) = raw_path else {
+        return false;
+    };
+    let names = executable_names(command);
+    for dir in std::env::split_paths(&raw_path) {
+        for name in &names {
+            if dir.join(name).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolves a bare CLI name from common user installation directories when a
+/// non-login server environment (such as an SSH-hosted `vibex-server`) does not
+/// include user bin directories on `PATH`.
+fn resolve_user_bin_executable(
+    agent_id: &AgentId,
+    command: &str,
+    home: Option<&Path>,
+    path_override: Option<&str>,
+) -> Option<PathBuf> {
+    if command.is_empty() || command.contains('/') || command.contains('\\') {
+        return None;
+    }
+    if executable_in_path(command, path_override) {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        if agent_id.as_str() == "antigravity" {
+            dirs.push(home.join(".gemini/antigravity-cli/bin"));
+            dirs.push(home.join(".gemini/antigravity/bin"));
+        }
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".npm-global/bin"));
+        dirs.push(home.join(".bun/bin"));
+        dirs.push(home.join(".volta/bin"));
+        dirs.push(home.join(".cargo/bin"));
+    }
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    }
+    let names = executable_names(command);
+    for dir in dirs {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Registers a session's terminal for observation.
@@ -464,5 +576,18 @@ mod tests {
                 "hello".to_string(),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_bin_fallback_resolves_antigravity_cli_outside_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let agy_bin = temp.path().join(".gemini/antigravity-cli/bin/agy");
+        std::fs::create_dir_all(agy_bin.parent().unwrap()).unwrap();
+        std::fs::write(&agy_bin, b"#!/bin/sh\n").unwrap();
+        let agent = AgentId::parse("antigravity").unwrap();
+        let resolved =
+            resolve_user_bin_executable(&agent, "agy", Some(temp.path()), Some("/nonexistent"));
+        assert_eq!(resolved, Some(agy_bin));
     }
 }

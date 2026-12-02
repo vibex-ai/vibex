@@ -308,6 +308,18 @@ const RUNTIME_ERRORS: &[ErrorCopy] = &[
         zh_cn: "当前后端不支持重启原生终端会话",
         zh_tw: "目前後端不支援重新啟動原生終端工作階段",
     },
+    ErrorCopy {
+        code: "pty_spawn_failed",
+        en: "failed to spawn PTY process",
+        zh_cn: "无法启动终端进程",
+        zh_tw: "無法啟動終端處理程序",
+    },
+    ErrorCopy {
+        code: "session_terminal_missing",
+        en: "the session has no recorded terminal to restart",
+        zh_cn: "该会话未记录可重启的终端",
+        zh_tw: "此工作階段未記錄可重新啟動的終端",
+    },
 ];
 
 /// The message a timeline error row should show.
@@ -360,6 +372,22 @@ pub fn known_message(locale: Locale, message: &str) -> Option<&'static str> {
         .iter()
         .find(|copy| copy.en == message)
         .map(|copy| copy.text(locale))
+}
+
+/// The translation of a known runtime error when both code and detail are
+/// available, including parameterized runtime templates such as
+/// `pty_spawn_failed` and `agent_workspace_missing`.
+pub fn known_error_message(locale: Locale, code: &str, message: &str) -> Option<String> {
+    if let Some(text) = formatted_error(locale, code, message) {
+        return Some(text);
+    }
+    if let Some(copy) = RUNTIME_ERRORS
+        .iter()
+        .find(|copy| copy.code == code && copy.en == message)
+    {
+        return Some(copy.text(locale).to_string());
+    }
+    known_message(locale, message).map(str::to_string)
 }
 
 fn formatted_error(locale: Locale, code: &str, message: &str) -> Option<String> {
@@ -425,8 +453,51 @@ fn formatted_error(locale: Locale, code: &str, message: &str) -> Option<String> 
         "acp_retry_exhausted" => retry_exhausted(locale, message, "ACP"),
         "agent_retry_exhausted" => retry_exhausted(locale, message, "Agent"),
         "agent_workspace_missing" => workspace_missing(locale, message),
+        "pty_spawn_failed" => pty_spawn_failed(locale, message),
         _ => None,
     }
+}
+
+fn pty_spawn_failed(locale: Locale, message: &str) -> Option<String> {
+    if let Some(rest) = message.strip_prefix("terminal executable '") {
+        let (command, tail) = rest.split_once("' was not found")?;
+        let detail = tail.strip_prefix(": ").unwrap_or_default().trim();
+        let body = match locale {
+            Locale::En => unreachable!(),
+            Locale::ZhCn => format!("未找到终端可执行文件 '{command}'"),
+            Locale::ZhTw => format!("找不到終端執行檔 '{command}'"),
+            other => crate::locale_copy::fill(
+                other,
+                "terminal executable '{command}' was not found",
+                &[("command", command.to_string())],
+            ),
+        };
+        return if detail.is_empty() {
+            Some(body)
+        } else {
+            Some(format!("{body}{}{detail}", locale.text(": ", "：", "：")))
+        };
+    }
+    if let Some(rest) = message.strip_prefix("failed to spawn PTY process '") {
+        let (command, tail) = rest.split_once('\'')?;
+        let detail = tail.strip_prefix(": ").unwrap_or_default().trim();
+        let body = match locale {
+            Locale::En => unreachable!(),
+            Locale::ZhCn => format!("无法启动终端进程 '{command}'"),
+            Locale::ZhTw => format!("無法啟動終端處理程序 '{command}'"),
+            other => crate::locale_copy::fill(
+                other,
+                "failed to spawn PTY process '{command}'",
+                &[("command", command.to_string())],
+            ),
+        };
+        return if detail.is_empty() {
+            Some(body)
+        } else {
+            Some(format!("{body}{}{detail}", locale.text(": ", "：", "：")))
+        };
+    }
+    None
 }
 
 /// A session whose persisted workspace is gone.
@@ -716,6 +787,37 @@ mod tests {
                 "this backend cannot restart terminal-mode sessions",
             ),
             Some("当前后端不支持重启原生终端会话")
+        );
+    }
+
+    #[test]
+    fn pty_spawn_failed_and_missing_terminal_translate() {
+        assert_eq!(
+            super::known_error_message(
+                Locale::ZhCn,
+                "pty_spawn_failed",
+                "terminal executable 'agy' was not found: No such file or directory",
+            )
+            .as_deref(),
+            Some("未找到终端可执行文件 'agy'：No such file or directory")
+        );
+        assert_eq!(
+            super::known_error_message(
+                Locale::ZhTw,
+                "pty_spawn_failed",
+                "failed to spawn PTY process 'claude': Permission denied",
+            )
+            .as_deref(),
+            Some("無法啟動終端處理程序 'claude'：Permission denied")
+        );
+        assert_eq!(
+            super::known_error_message(
+                Locale::ZhCn,
+                "session_terminal_missing",
+                "the session has no recorded terminal to restart",
+            )
+            .as_deref(),
+            Some("该会话未记录可重启的终端")
         );
     }
 }

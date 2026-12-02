@@ -3312,7 +3312,8 @@ impl DesktopRuntime {
         let manager = Arc::new(manager);
         let team_budget = vibex_use::load_budget_policy(&config.home_dir, &db_path)?;
         let usage = AgentUsageService::new(db_path.clone())?;
-        let agent_quota = AgentSubscriptionQuotaService::new();
+        let agent_quota =
+            AgentSubscriptionQuotaService::with_managed_installs(install_service.clone());
         let (usage_sender, usage_receiver) = mpsc::unbounded_channel();
         manager.install_usage_telemetry_sender(usage_sender)?;
         let runtime_switch_bridge = Arc::new(AcpRuntimeSwitchBridge::new(
@@ -5196,12 +5197,13 @@ impl DesktopRuntime {
             if !session.transport.is_terminal() {
                 continue;
             }
-            // A closed session keeps its link so a restart can offer the same
-            // command, but it must not get a process back: nothing can reach the
-            // PTY (the page draws the "Agent has exited" placeholder for this
-            // state), and a live process beside a closed row is what made the
-            // restart button answer "already running" and do nothing.
-            if session.state == vibex_core::AgentSessionState::Closed {
+            // Closed and Error sessions keep their link row so a manual restart
+            // can replay the same command and profile, but they must not get a
+            // process back automatically on startup.
+            if matches!(
+                session.state,
+                vibex_core::AgentSessionState::Closed | vibex_core::AgentSessionState::Error
+            ) {
                 continue;
             }
             // Already running: the caller restored it earlier in this process.

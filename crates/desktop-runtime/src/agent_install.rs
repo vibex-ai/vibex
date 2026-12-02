@@ -443,6 +443,19 @@ impl AgentInstallService {
         })
     }
 
+    /// Returns the launch command for a usable Vibex-managed ACP installation.
+    ///
+    /// Used by runtime subsystems (such as subscription quota collectors) that
+    /// communicate with an Agent's official managed ACP server when a separate
+    /// global CLI binary is not installed on `PATH`.
+    pub fn managed_acp_command(&self, agent_id: &AgentId) -> Option<AgentCommandConfig> {
+        let record = self.read_record(agent_id).ok().flatten()?;
+        if !record_has_usable_installation(&record) {
+            return None;
+        }
+        record.command
+    }
+
     fn http_client(&self) -> VibexResult<Client> {
         Self::build_http_client()
     }
@@ -4790,44 +4803,86 @@ fn managed_adapter_native_cli(
     root: &Path,
     manifest: &InstallManifest,
 ) -> Option<ManagedCliLaunch> {
-    let node = match &manifest.launch {
-        ManifestLaunch::Node { node, .. } => PathBuf::from(node),
-        _ => return None,
-    };
-    if !node.is_file() {
-        return None;
-    }
-    let mut path_entries = Vec::new();
-    if let Some(parent) = node.parent() {
-        path_entries.push(parent.to_string_lossy().into_owned());
-    }
-    path_entries.push(
-        root.join("node_modules")
-            .join(".bin")
-            .to_string_lossy()
-            .into_owned(),
-    );
-    let (program, arguments) = match agent_id.as_str() {
-        "claude" => (managed_claude_sdk_binary(root)?, Vec::new()),
-        "codex" => {
-            let script = root.join("node_modules/@openai/codex/bin/codex.js");
-            if !script.is_file() {
+    match &manifest.launch {
+        ManifestLaunch::Binary { command, .. } => {
+            let binary_name = match agent_id.as_str() {
+                "claude" => {
+                    if cfg!(windows) {
+                        "claude.exe"
+                    } else {
+                        "claude"
+                    }
+                }
+                "codex" => {
+                    if cfg!(windows) {
+                        "codex.exe"
+                    } else {
+                        "codex"
+                    }
+                }
+                _ => return None,
+            };
+            let adapter = root.join(safe_relative_path(command, "binary command").ok()?);
+            let candidate = adapter
+                .parent()
+                .map(|parent| parent.join(binary_name))
+                .filter(|path| path.is_file())
+                .or_else(|| {
+                    let at_root = root.join(binary_name);
+                    at_root.is_file().then_some(at_root)
+                })?;
+            let mut path_entries = Vec::new();
+            if let Some(parent) = candidate.parent() {
+                path_entries.push(parent.to_string_lossy().into_owned());
+            }
+            path_entries.retain(|entry| !entry.trim().is_empty());
+            path_entries.sort();
+            path_entries.dedup();
+            Some(ManagedCliLaunch {
+                program: candidate.to_string_lossy().into_owned(),
+                arguments: Vec::new(),
+                path_entries,
+            })
+        }
+        ManifestLaunch::Node { node, .. } => {
+            let node = PathBuf::from(node);
+            if !node.is_file() {
                 return None;
             }
-            (
-                node.to_string_lossy().into_owned(),
-                vec![script.to_string_lossy().into_owned()],
-            )
+            let mut path_entries = Vec::new();
+            if let Some(parent) = node.parent() {
+                path_entries.push(parent.to_string_lossy().into_owned());
+            }
+            path_entries.push(
+                root.join("node_modules")
+                    .join(".bin")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            let (program, arguments) = match agent_id.as_str() {
+                "claude" => (managed_claude_sdk_binary(root)?, Vec::new()),
+                "codex" => {
+                    let script = root.join("node_modules/@openai/codex/bin/codex.js");
+                    if !script.is_file() {
+                        return None;
+                    }
+                    (
+                        node.to_string_lossy().into_owned(),
+                        vec![script.to_string_lossy().into_owned()],
+                    )
+                }
+                _ => return None,
+            };
+            path_entries.sort();
+            path_entries.dedup();
+            Some(ManagedCliLaunch {
+                program,
+                arguments,
+                path_entries,
+            })
         }
-        _ => return None,
-    };
-    path_entries.sort();
-    path_entries.dedup();
-    Some(ManagedCliLaunch {
-        program,
-        arguments,
-        path_entries,
-    })
+        ManifestLaunch::Python { .. } => None,
+    }
 }
 
 /// The Claude Code binary bundled with the Claude Agent SDK.
@@ -8001,5 +8056,58 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
             "uv-x86_64-apple-darwin.tar.gz"
         );
         assert_eq!(resolve_host_arch("linux", "x86_64", true), "x86_64");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_binary_claude_adapter_resolves_sibling_native_cli_and_acp_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("vibex.db");
+        let root = temp.path().join("managed-agents");
+        let service =
+            AgentInstallService::new(&db_path, &root, ProviderConfigService::new(&db_path))
+                .unwrap();
+        let install_root = root.join("agents/claude/0.113.0-fixture");
+        let adapter = install_root.join("claude-agent-acp");
+        let sibling_cli = install_root.join("claude");
+        fs::create_dir_all(&install_root).unwrap();
+        fs::write(&adapter, b"#!/bin/sh\n").unwrap();
+        fs::write(&sibling_cli, b"#!/bin/sh\n").unwrap();
+        write_json_private(
+            &install_root.join("vibex-install.json"),
+            &InstallManifest {
+                registry_agent_id: "claude-acp".to_string(),
+                version: "0.113.0".to_string(),
+                fingerprint: "fixture".to_string(),
+                runtime_version: None,
+                runtime_dependencies: BTreeMap::new(),
+                distribution_kind: AgentManagedDistributionKind::Binary,
+                launch: ManifestLaunch::Binary {
+                    command: "claude-agent-acp".to_string(),
+                    args: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        let claude = AgentId::parse("claude").unwrap();
+        let acp_cmd = AgentCommandConfig {
+            command: adapter.to_string_lossy().into_owned(),
+            args: Vec::new(),
+        };
+        record_managed_install(
+            &db_path,
+            &claude,
+            "claude-acp",
+            &install_root,
+            acp_cmd.clone(),
+            AgentManagedDistributionKind::Binary,
+        );
+
+        let launch = service
+            .native_cli_launch(&claude)
+            .expect("binary-distributed claude-acp should resolve sibling claude CLI");
+        assert_eq!(launch.program, sibling_cli.to_string_lossy());
+        assert!(launch.arguments.is_empty());
+        assert_eq!(service.managed_acp_command(&claude), Some(acp_cmd));
     }
 }
