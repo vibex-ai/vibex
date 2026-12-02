@@ -1297,8 +1297,9 @@ impl OperatorAccessView {
                     };
                     let badge_fg = if done { success } else { accent };
                     h_flex()
-                        .flex_1()
-                        .min_w(px(180.0))
+                        .w_full()
+                        .h_full()
+                        .min_w_0()
                         .items_start()
                         .gap_2()
                         .p_3()
@@ -1341,10 +1342,12 @@ impl OperatorAccessView {
                         )
                 };
 
-            let steps = h_flex()
+            let steps = div()
+                .grid()
+                .grid_cols(3)
                 .w_full()
                 .min_w_0()
-                .flex_wrap()
+                .items_stretch()
                 .gap_3()
                 .child(step_badge(
                     is_running,
@@ -3253,9 +3256,9 @@ impl Render for OperatorAccessView {
                     )
                     .child(div().text_xs().whitespace_normal().text_color(muted).child(
                         locale::text(
-                            "Allow external scripts, orchestrators, and MCP clients to drive Vibex with scoped tokens, approval policies, attachment reads, and audit logs.",
-                            "允许外部脚本、编排器和 MCP 客户端使用可控权限令牌、审批策略、附件读取与审计日志控制 Vibex。",
-                            "允許外部腳本、編排器與 MCP 用戶端使用可控權限權杖、審批策略、附件讀取與稽核日誌控制 Vibex。",
+                            "Allow external AI, scripts, orchestrators, and MCP clients to drive Vibex with scoped tokens, approval policies, attachment reads, and audit logs.",
+                            "允许外部 AI、外部脚本、编排器和 MCP 客户端使用可控权限令牌、审批策略、附件读取与审计日志控制 Vibex。",
+                            "允許外部 AI、外部腳本、編排器與 MCP 用戶端使用可控權限權杖、審批策略、附件讀取與稽核日誌控制 Vibex。",
                         ),
                     )),
             )
