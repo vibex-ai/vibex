@@ -40,38 +40,43 @@ use vibex_core::{
     OperatorImportSessionCloneBundleToolRequest, OperatorIssueTokenRequest,
     OperatorIssueTokenToolRequest, OperatorIssuedToken, OperatorListAgentsToolRequest,
     OperatorListAutomationRunsToolRequest, OperatorListAutomationsToolRequest,
-    OperatorListFilesToolRequest, OperatorListPendingApprovalsRequest,
+    OperatorListFilesToolRequest, OperatorListMessageQueueRequest,
+    OperatorListMessageQueueResponse, OperatorListPendingApprovalsRequest,
     OperatorListProvidersToolRequest, OperatorListRuntimeOptionsRequest,
     OperatorListScheduledTaskRunsToolRequest, OperatorListScheduledTasksToolRequest,
     OperatorListSessionsRequest, OperatorManageAgentInstallToolRequest,
+    OperatorManageMessageQueueRequest, OperatorManageMessageQueueResponse,
     OperatorManageRemoteInstanceToolRequest, OperatorManageSshConnectionToolRequest,
-    OperatorManageWslConnectionToolRequest, OperatorModelProviderBindingAction,
+    OperatorManageWslConnectionToolRequest, OperatorMessageDeliveryDisposition,
+    OperatorMessageQueueAction, OperatorMessageQueueItem, OperatorModelProviderBindingAction,
     OperatorModelProviderRefRequest, OperatorModelRouteBindAction,
     OperatorMoveSidebarItemsToolRequest, OperatorMutateProviderSecretToolRequest,
     OperatorPendingApprovalsResponse, OperatorPinSessionToolRequest, OperatorPollEventsRequest,
     OperatorPrincipal, OperatorPrincipalId, OperatorPrincipalIdToolRequest,
-    OperatorReadFileToolRequest, OperatorReadTimelineAttachmentToolRequest,
-    OperatorRemoteInstanceAction, OperatorRenameFolderToolRequest, OperatorRenamePathToolRequest,
+    OperatorQueuedMessageDeliveryKind, OperatorReadFileToolRequest,
+    OperatorReadTimelineAttachmentToolRequest, OperatorRemoteInstanceAction,
+    OperatorRenameFolderToolRequest, OperatorRenamePathToolRequest,
     OperatorRenameSessionToolRequest, OperatorResolveElicitationToolRequest,
     OperatorResolvePermissionToolRequest, OperatorRotateTokenRequest,
     OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
     OperatorSearchFilesToolRequest, OperatorSendMessageToolRequest,
-    OperatorSessionCloneArtifactAction, OperatorSessionCloneScope, OperatorSessionRefRequest,
-    OperatorSessionTreeToolRequest, OperatorSetAgentModelSourceDefaultToolRequest,
-    OperatorSetRuntimeToolRequest, OperatorSetScheduledTaskStatusToolRequest,
-    OperatorSshConnectionAction, OperatorStatusSnapshot, OperatorTeamSnapshotToolRequest,
-    OperatorTimelineAttachmentContent, OperatorTokenSecret, OperatorToolDescriptor,
-    OperatorTransferSessionCloneArtifactToolRequest, OperatorUpdateAgentConfigToolRequest,
-    OperatorUpdateAutomationToolRequest, OperatorUpdateConfigToolRequest,
-    OperatorUpdateModelProviderToolRequest, OperatorUpdateModelRouteToolRequest,
-    OperatorUpdatePrincipalRequest, OperatorUpdateProviderProfileToolRequest,
-    OperatorUpdateScheduledTaskToolRequest, OperatorUsageResponse, OperatorWorkspaceRefRequest,
-    OperatorWriteFileToolRequest, OperatorWslConnectionAction, ProviderProfileDefaultScope,
-    RemoteSidebarItemKind, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
-    ScheduledTask, ScheduledTaskStatus, SessionCloneExportRequest, SessionCloneImportRequest,
-    TimelineItem, TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId,
-    WorkspaceId, WorkspaceMode, agent_id_for_provider_kind, operator_tool_descriptor,
-    operator_tool_registry, tool_names, unix_timestamp_ms,
+    OperatorSessionCloneArtifactAction, OperatorSessionCloneScope,
+    OperatorSessionMessageQueueState, OperatorSessionRefRequest, OperatorSessionTreeToolRequest,
+    OperatorSetAgentModelSourceDefaultToolRequest, OperatorSetRuntimeToolRequest,
+    OperatorSetScheduledTaskStatusToolRequest, OperatorSshConnectionAction, OperatorStatusSnapshot,
+    OperatorTeamSnapshotToolRequest, OperatorTimelineAttachmentContent, OperatorTokenSecret,
+    OperatorToolDescriptor, OperatorTransferSessionCloneArtifactToolRequest,
+    OperatorUpdateAgentConfigToolRequest, OperatorUpdateAutomationToolRequest,
+    OperatorUpdateConfigToolRequest, OperatorUpdateModelProviderToolRequest,
+    OperatorUpdateModelRouteToolRequest, OperatorUpdatePrincipalRequest,
+    OperatorUpdateProviderProfileToolRequest, OperatorUpdateScheduledTaskToolRequest,
+    OperatorUsageResponse, OperatorWorkspaceRefRequest, OperatorWriteFileToolRequest,
+    OperatorWslConnectionAction, ProviderProfileDefaultScope, RemoteSidebarItemKind,
+    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, ScheduledTask,
+    ScheduledTaskStatus, SessionCloneExportRequest, SessionCloneImportRequest, TimelineItem,
+    TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId,
+    WorkspaceMode, agent_id_for_provider_kind, operator_tool_descriptor, operator_tool_registry,
+    tool_names, unix_timestamp_ms,
 };
 use vibex_db::{OperatorDb, OperatorIdempotencyOutcome, fingerprint_operator_payload};
 
@@ -869,7 +874,289 @@ impl OperatorService {
                     self.ensure_mention_allowed(p, mention).await?;
                 }
                 let resp = self.port.send_message(ctx, req).await?;
+                if resp.disposition == OperatorMessageDeliveryDisposition::Queued {
+                    let _ = self.emit_event(
+                        OperatorEventKind::MessageQueueChanged,
+                        Some(sid),
+                        Some(resp.session.workspace_root.clone()),
+                        Some(resp.session.agent_id.as_str().to_string()),
+                        serde_json::json!({
+                            "action": "enqueued",
+                            "messageId": resp.queued_message_id,
+                            "queuePosition": resp.queue_position,
+                            "deliveryKind": OperatorQueuedMessageDeliveryKind::AfterTurn,
+                        }),
+                    );
+                }
                 to_json(resp)
+            }
+            LIST_MESSAGE_QUEUE => {
+                let req: OperatorListMessageQueueRequest = parse_args(args)?;
+                let snapshot = self.port.sidebar_organization().await?;
+                if let Some(sid) = req.session_id {
+                    self.ensure_session_allowed(p, &sid).await?;
+                    let state = build_session_message_queue_state(&snapshot, &sid);
+                    let items = state.items.clone();
+                    return to_json(OperatorListMessageQueueResponse {
+                        revision: snapshot.revision,
+                        sessions: vec![state],
+                        items,
+                    });
+                }
+                let all_sessions = self.port.list_sessions(true, None).await?;
+                let allowed_ids: HashSet<&str> = all_sessions
+                    .iter()
+                    .filter(|s| check_session_allowed(p, s).is_ok())
+                    .map(|s| s.id.as_str())
+                    .collect();
+                let mut ordered_session_ids: Vec<VibexSessionId> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                for sid_str in snapshot
+                    .queued_sends
+                    .iter()
+                    .map(|entry| entry.session_id.as_str())
+                    .chain(snapshot.paused_queue_session_ids.iter().map(String::as_str))
+                    .chain(snapshot.manual_queue_session_ids.iter().map(String::as_str))
+                {
+                    if allowed_ids.contains(sid_str)
+                        && seen.insert(sid_str.to_string())
+                        && let Ok(sid) = VibexSessionId::parse(sid_str)
+                    {
+                        ordered_session_ids.push(sid);
+                    }
+                }
+                let mut sessions = Vec::with_capacity(ordered_session_ids.len());
+                let mut items = Vec::new();
+                for sid in ordered_session_ids {
+                    let state = build_session_message_queue_state(&snapshot, &sid);
+                    items.extend(state.items.iter().cloned());
+                    sessions.push(state);
+                }
+                to_json(OperatorListMessageQueueResponse {
+                    revision: snapshot.revision,
+                    sessions,
+                    items,
+                })
+            }
+            MANAGE_MESSAGE_QUEUE => {
+                let req: OperatorManageMessageQueueRequest = parse_args(args)?;
+                let session = self.ensure_session_allowed(p, &req.session_id).await?;
+                for mention in &req.mentions {
+                    self.ensure_mention_allowed(p, mention).await?;
+                }
+                let sid_str = req.session_id.as_str().to_string();
+                let (snapshot, removed_count) = match req.action {
+                    OperatorMessageQueueAction::Remove => {
+                        let message_id = req.message_id.ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "messageId is required for action `remove`",
+                            )
+                        })?;
+                        let before = self.port.sidebar_organization().await?;
+                        let existed = before.queued_sends.iter().any(|entry| {
+                            entry.session_id == sid_str && entry.message_id == message_id
+                        });
+                        let snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                                    session_id: sid_str,
+                                    message_id,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        (snap, usize::from(existed))
+                    }
+                    OperatorMessageQueueAction::Clear => {
+                        let current = self.port.sidebar_organization().await?;
+                        let ids: Vec<u64> = current
+                            .queued_sends
+                            .iter()
+                            .filter(|entry| entry.session_id == sid_str)
+                            .map(|entry| entry.message_id)
+                            .collect();
+                        if ids.is_empty() {
+                            if let Some(expected) = req.expected_revision
+                                && current.revision != expected
+                            {
+                                return Err(VibexError::conflict(
+                                    "remote_sidebar_organization_stale_revision",
+                                    "stale sidebar revision",
+                                ));
+                            }
+                            (current, 0)
+                        } else {
+                            let removed = ids.len();
+                            let mut latest = current;
+                            for (index, message_id) in ids.into_iter().enumerate() {
+                                let expected = if index == 0 {
+                                    req.expected_revision
+                                } else {
+                                    None
+                                };
+                                latest = self
+                                    .port
+                                    .mutate_sidebar_organization(
+                                        ctx,
+                                        RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                                            session_id: sid_str.clone(),
+                                            message_id,
+                                        },
+                                        expected,
+                                    )
+                                    .await?;
+                            }
+                            (latest, removed)
+                        }
+                    }
+                    OperatorMessageQueueAction::Edit => {
+                        let message_id = req.message_id.ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "messageId is required for action `edit`",
+                            )
+                        })?;
+                        let text = req.text.unwrap_or_default();
+                        if text.trim().is_empty() && req.attachments.is_empty() {
+                            return Err(VibexError::validation(
+                                "empty_agent_message",
+                                "text or attachments must not be empty for action `edit`",
+                            ));
+                        }
+                        let snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::SetQueuedSend {
+                                    session_id: sid_str,
+                                    message_id,
+                                    text,
+                                    attachments: req.attachments,
+                                    mentions: req.mentions,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        (snap, 0)
+                    }
+                    OperatorMessageQueueAction::Move => {
+                        let message_id = req.message_id.ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "messageId is required for action `move`",
+                            )
+                        })?;
+                        let snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::MoveQueuedSend {
+                                    session_id: sid_str,
+                                    message_id,
+                                    before_message_id: req.before_message_id,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        (snap, 0)
+                    }
+                    OperatorMessageQueueAction::SendNow => {
+                        let message_id = req.message_id.ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "messageId is required for action `send_now`",
+                            )
+                        })?;
+                        let before = self.port.sidebar_organization().await?;
+                        let exists = before.queued_sends.iter().any(|entry| {
+                            entry.session_id == sid_str && entry.message_id == message_id
+                        });
+                        if !exists {
+                            return Err(VibexError::validation(
+                                "queued_message_not_found",
+                                format!("queued message `{message_id}` was not found on session"),
+                            ));
+                        }
+                        let snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::SendQueuedSendNow {
+                                    session_id: sid_str,
+                                    message_id,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        (snap, 0)
+                    }
+                    OperatorMessageQueueAction::SetPaused => {
+                        let paused = req.paused.ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "paused is required for action `set_paused`",
+                            )
+                        })?;
+                        let snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::SetQueuePaused {
+                                    session_id: sid_str,
+                                    paused,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        (snap, 0)
+                    }
+                    OperatorMessageQueueAction::SetManual => {
+                        let manual = req.manual.ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "manual is required for action `set_manual`",
+                            )
+                        })?;
+                        let snap = self
+                            .port
+                            .mutate_sidebar_organization(
+                                ctx,
+                                RemoteSidebarOrganizationMutation::SetQueueManual {
+                                    session_id: sid_str,
+                                    manual,
+                                },
+                                req.expected_revision,
+                            )
+                            .await?;
+                        (snap, 0)
+                    }
+                };
+                let queue = build_session_message_queue_state(&snapshot, &req.session_id);
+                let _ = self.emit_event(
+                    OperatorEventKind::MessageQueueChanged,
+                    Some(req.session_id.clone()),
+                    Some(session.workspace_root),
+                    Some(session.agent_id.as_str().to_string()),
+                    serde_json::json!({
+                        "action": req.action.as_str(),
+                        "messageId": req.message_id,
+                        "beforeMessageId": req.before_message_id,
+                        "removedCount": removed_count,
+                        "queueLength": queue.items.len(),
+                        "paused": queue.paused,
+                        "manualMode": queue.manual_mode,
+                        "revision": snapshot.revision,
+                    }),
+                );
+                to_json(OperatorManageMessageQueueResponse {
+                    action: req.action,
+                    revision: snapshot.revision,
+                    removed_count,
+                    queue,
+                })
             }
             CONTINUE_TURN => {
                 let req: OperatorContinueTurnToolRequest = parse_args(args)?;
@@ -4130,4 +4417,46 @@ fn is_text_like_mime(mime: &str) -> bool {
                 | "application/x-sh"
                 | "image/svg+xml"
         )
+}
+
+fn build_session_message_queue_state(
+    snapshot: &RemoteSidebarOrganizationSnapshot,
+    session_id: &VibexSessionId,
+) -> OperatorSessionMessageQueueState {
+    let sid_str = session_id.as_str();
+    let items: Vec<OperatorMessageQueueItem> = snapshot
+        .queued_sends
+        .iter()
+        .filter(|entry| entry.session_id == sid_str)
+        .enumerate()
+        .map(|(index, entry)| OperatorMessageQueueItem {
+            message_id: entry.message_id,
+            session_id: session_id.clone(),
+            position: index + 1,
+            text: entry.text.clone(),
+            attachments: entry.attachments.clone(),
+            mentions: entry.mentions.clone(),
+            delivery_kind: if entry.scheduled_at_ms.is_some() {
+                OperatorQueuedMessageDeliveryKind::Scheduled
+            } else {
+                OperatorQueuedMessageDeliveryKind::AfterTurn
+            },
+            scheduled_at_ms: entry.scheduled_at_ms,
+            desired_runtime: entry.desired_runtime.clone(),
+        })
+        .collect();
+    let paused = snapshot
+        .paused_queue_session_ids
+        .iter()
+        .any(|id| id == sid_str);
+    let manual_mode = snapshot
+        .manual_queue_session_ids
+        .iter()
+        .any(|id| id == sid_str);
+    OperatorSessionMessageQueueState {
+        session_id: session_id.clone(),
+        paused,
+        manual_mode,
+        items,
+    }
 }

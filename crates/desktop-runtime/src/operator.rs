@@ -38,11 +38,11 @@ use vibex_core::{
     GitStageRequest, GitStashRequest, GitStashResult, GitStatusSummary, GoalChangeKind, GoalPhase,
     HumanAgentMessageRequest, HumanDelegationRequest, HumanDelegationResult,
     ImportCloneSessionEntry, MAX_CLONE_SESSIONS_PER_BUNDLE, MessageProvenance, MessageSubmissionId,
-    MessageSubmissionState, MessageSubmissionStatus, ModelProviderFetchModelsRequest,
-    ModelProviderFetchModelsResponse, ModelProviderProfile, ModelProviderProfileCreateRequest,
-    ModelProviderProfileId, ModelProviderProfileUpdateRequest, ModelProviderTestRequest,
-    ModelProviderTestResult, ModelRoute, ModelRouteId, ModelRouteUpdateRequest,
-    OperatorAgentAuthActionKind, OperatorAgentAuthActionToolRequest,
+    MessageSubmissionLiveEvent, MessageSubmissionState, MessageSubmissionStatus,
+    ModelProviderFetchModelsRequest, ModelProviderFetchModelsResponse, ModelProviderProfile,
+    ModelProviderProfileCreateRequest, ModelProviderProfileId, ModelProviderProfileUpdateRequest,
+    ModelProviderTestRequest, ModelProviderTestResult, ModelRoute, ModelRouteId,
+    ModelRouteUpdateRequest, OperatorAgentAuthActionKind, OperatorAgentAuthActionToolRequest,
     OperatorAgentAuthLoginToolRequest, OperatorAgentAuthStatusResponse,
     OperatorAgentAuthStatusToolRequest, OperatorAgentInstallAction, OperatorAgentsSnapshot,
     OperatorAuditListRequest, OperatorAuditRecord, OperatorCloneSessionsToolRequest,
@@ -4493,6 +4493,7 @@ pub struct OperatorRuntimeController {
     home_dir: PathBuf,
     db_path: PathBuf,
     manager: Arc<AgentManager>,
+    message_submission: Arc<MessageSubmissionCoordinator>,
     service: Arc<OperatorService>,
     runtime_slot: Arc<OnceLock<Weak<DesktopRuntime>>>,
     applied_config: AsyncMutex<Option<OperatorConfig>>,
@@ -4509,11 +4510,13 @@ impl OperatorRuntimeController {
     ) -> VibexResult<Arc<Self>> {
         let db = OperatorDb::open(&db_path)?;
         let runtime_slot = port.runtime_slot();
+        let message_submission = Arc::clone(&port.message_submission);
         let service = OperatorService::new(db, Arc::new(port));
         Ok(Arc::new(Self {
             home_dir,
             db_path,
             manager,
+            message_submission,
             service,
             runtime_slot,
             applied_config: AsyncMutex::new(None),
@@ -4555,6 +4558,7 @@ impl OperatorRuntimeController {
         let bridge_handle = spawn_runtime_event_bridge(
             Arc::clone(&self.service),
             Arc::clone(&self.manager),
+            Arc::clone(&self.message_submission),
             self.db_path.clone(),
             shutdown_rx.clone(),
         );
@@ -4783,12 +4787,14 @@ fn run_prune_once(service: &OperatorService) {
 fn spawn_runtime_event_bridge(
     service: Arc<OperatorService>,
     manager: Arc<AgentManager>,
+    message_submission: Arc<MessageSubmissionCoordinator>,
     db_path: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     let mut session_rx = manager.subscribe_session_updates();
     let mut notif_rx = manager.subscribe_notifications();
     let mut timeline_rx = manager.subscribe();
+    let mut submission_rx = message_submission.subscribe_events();
 
     tokio::spawn(async move {
         let mut known_states: HashMap<VibexSessionId, AgentSessionState> = HashMap::new();
@@ -4876,12 +4882,92 @@ fn spawn_runtime_event_bridge(
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                sub_ev = submission_rx.recv() => {
+                    match sub_ev {
+                        Ok(live) => {
+                            bridge_queued_submission_event(&service, &manager, live).await;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
                 _ = task_poll.tick() => {
                     bridge_task_events_once(&service, &manager, &db_path).await;
                 }
             }
         }
     })
+}
+
+fn is_queued_dispatch_key(key: &str) -> bool {
+    key.starts_with("gpui:queued:") || key.starts_with("queued:")
+}
+
+async fn bridge_queued_submission_event(
+    service: &OperatorService,
+    manager: &AgentManager,
+    event: MessageSubmissionLiveEvent,
+) {
+    match event {
+        MessageSubmissionLiveEvent::Queued(pending) => {
+            if !is_queued_dispatch_key(&pending.message_idempotency_key) {
+                return;
+            }
+            let (workspace_root, agent_id) = match manager.get_session(&pending.session_id).await {
+                Ok(session) => (
+                    Some(session.workspace_root),
+                    Some(session.agent_id.as_str().to_string()),
+                ),
+                Err(_) => (None, None),
+            };
+            let _ = service.emit_event(
+                OperatorEventKind::MessageQueueChanged,
+                Some(pending.session_id),
+                workspace_root,
+                agent_id,
+                serde_json::json!({
+                    "action": "dispatched",
+                    "submissionId": pending.submission_id,
+                    "dispatchKey": pending.message_idempotency_key,
+                    "text": pending.text,
+                }),
+            );
+        }
+        MessageSubmissionLiveEvent::Settled {
+            submission_id,
+            session_id,
+            message_idempotency_key,
+            status,
+        } => {
+            if !is_queued_dispatch_key(&message_idempotency_key) {
+                return;
+            }
+            let action = match status {
+                MessageSubmissionStatus::Failed => "dispatch_failed",
+                MessageSubmissionStatus::Cancelled => "dispatch_cancelled",
+                _ => return,
+            };
+            let (workspace_root, agent_id) = match manager.get_session(&session_id).await {
+                Ok(session) => (
+                    Some(session.workspace_root),
+                    Some(session.agent_id.as_str().to_string()),
+                ),
+                Err(_) => (None, None),
+            };
+            let _ = service.emit_event(
+                OperatorEventKind::MessageQueueChanged,
+                Some(session_id),
+                workspace_root,
+                agent_id,
+                serde_json::json!({
+                    "action": action,
+                    "submissionId": submission_id,
+                    "dispatchKey": message_idempotency_key,
+                    "status": status,
+                }),
+            );
+        }
+    }
 }
 
 async fn bridge_notification_intent(
@@ -5298,5 +5384,13 @@ mod tests {
         )
         .expect_err("non-object patch rejected");
         assert_eq!(err.code, "operator_invalid_arguments");
+    }
+
+    #[test]
+    fn is_queued_dispatch_key_recognizes_desktop_and_headless_prefixes() {
+        assert!(is_queued_dispatch_key("gpui:queued:req_123"));
+        assert!(is_queued_dispatch_key("queued:req_456"));
+        assert!(!is_queued_dispatch_key("op:idem_789"));
+        assert!(!is_queued_dispatch_key(""));
     }
 }

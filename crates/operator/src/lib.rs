@@ -563,6 +563,193 @@ mod tests {
                         });
                     }
                 }
+                RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+                    session_id,
+                    text,
+                    attachments,
+                    mentions,
+                    desired_runtime,
+                } => {
+                    let next_id = snap
+                        .queued_sends
+                        .iter()
+                        .map(|entry| entry.message_id)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    snap.queued_sends.push(vibex_core::RemoteQueuedSend {
+                        message_id: next_id,
+                        session_id,
+                        text,
+                        attachments,
+                        mentions,
+                        scheduled_at_ms: None,
+                        desired_runtime,
+                    });
+                }
+                RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
+                    session_id,
+                    text,
+                    attachments,
+                    mentions,
+                    scheduled_at_ms,
+                    desired_runtime,
+                } => {
+                    let next_id = snap
+                        .queued_sends
+                        .iter()
+                        .map(|entry| entry.message_id)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    snap.queued_sends.push(vibex_core::RemoteQueuedSend {
+                        message_id: next_id,
+                        session_id: session_id.clone(),
+                        text: text.clone(),
+                        attachments: attachments.clone(),
+                        mentions,
+                        scheduled_at_ms: Some(scheduled_at_ms),
+                        desired_runtime,
+                    });
+                    snap.scheduled_sends.push(vibex_core::RemoteScheduledSend {
+                        session_id,
+                        message_id: next_id,
+                        text,
+                        attachments,
+                        scheduled_at_ms,
+                    });
+                }
+                RemoteSidebarOrganizationMutation::SetQueuedSend {
+                    session_id,
+                    message_id,
+                    text,
+                    attachments,
+                    mentions,
+                } => {
+                    if let Some(entry) = snap.queued_sends.iter_mut().find(|entry| {
+                        entry.session_id == session_id && entry.message_id == message_id
+                    }) {
+                        entry.text = text.clone();
+                        entry.attachments = attachments.clone();
+                        entry.mentions = mentions;
+                    } else {
+                        return Err(VibexError::validation(
+                            "queued_message_not_found",
+                            "queued message was not found",
+                        ));
+                    }
+                    if let Some(sched) = snap.scheduled_sends.iter_mut().find(|entry| {
+                        entry.session_id == session_id && entry.message_id == message_id
+                    }) {
+                        sched.text = text;
+                        sched.attachments = attachments;
+                    }
+                }
+                RemoteSidebarOrganizationMutation::SetScheduledSend {
+                    session_id,
+                    message_id,
+                    scheduled_at_ms,
+                } => {
+                    let Some(entry) = snap.queued_sends.iter_mut().find(|entry| {
+                        entry.session_id == session_id && entry.message_id == message_id
+                    }) else {
+                        return Err(VibexError::validation(
+                            "queued_message_not_found",
+                            "queued message was not found",
+                        ));
+                    };
+                    entry.scheduled_at_ms = scheduled_at_ms;
+                    let text = entry.text.clone();
+                    let attachments = entry.attachments.clone();
+                    snap.scheduled_sends.retain(|sched| {
+                        !(sched.session_id == session_id && sched.message_id == message_id)
+                    });
+                    if let Some(at_ms) = scheduled_at_ms {
+                        snap.scheduled_sends.push(vibex_core::RemoteScheduledSend {
+                            session_id,
+                            message_id,
+                            text,
+                            attachments,
+                            scheduled_at_ms: at_ms,
+                        });
+                    }
+                }
+                RemoteSidebarOrganizationMutation::RemoveQueuedSend {
+                    session_id,
+                    message_id,
+                } => {
+                    snap.queued_sends.retain(|entry| {
+                        !(entry.session_id == session_id && entry.message_id == message_id)
+                    });
+                    snap.scheduled_sends.retain(|entry| {
+                        !(entry.session_id == session_id && entry.message_id == message_id)
+                    });
+                }
+                RemoteSidebarOrganizationMutation::MoveQueuedSend {
+                    session_id,
+                    message_id,
+                    before_message_id,
+                } => {
+                    let positions: Vec<usize> = snap
+                        .queued_sends
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.session_id == session_id)
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    let Some(from_rel) = positions
+                        .iter()
+                        .position(|idx| snap.queued_sends[*idx].message_id == message_id)
+                    else {
+                        return Err(VibexError::validation(
+                            "queued_message_not_found",
+                            "queued message was not found",
+                        ));
+                    };
+                    let moved = snap.queued_sends.remove(positions[from_rel]);
+                    if let Some(anchor) = before_message_id {
+                        let Some(anchor_idx) = snap.queued_sends.iter().position(|entry| {
+                            entry.session_id == session_id && entry.message_id == anchor
+                        }) else {
+                            snap.queued_sends.insert(positions[from_rel], moved);
+                            return Err(VibexError::validation(
+                                "queued_anchor_not_found",
+                                "anchor message was not found in session queue",
+                            ));
+                        };
+                        snap.queued_sends.insert(anchor_idx, moved);
+                    } else {
+                        let insert_at = snap
+                            .queued_sends
+                            .iter()
+                            .rposition(|entry| entry.session_id == session_id)
+                            .map_or(snap.queued_sends.len(), |last| last + 1);
+                        snap.queued_sends.insert(insert_at, moved);
+                    }
+                }
+                RemoteSidebarOrganizationMutation::SendQueuedSendNow {
+                    session_id,
+                    message_id,
+                } => {
+                    snap.queued_sends.retain(|entry| {
+                        !(entry.session_id == session_id && entry.message_id == message_id)
+                    });
+                    snap.scheduled_sends.retain(|entry| {
+                        !(entry.session_id == session_id && entry.message_id == message_id)
+                    });
+                }
+                RemoteSidebarOrganizationMutation::SetQueuePaused { session_id, paused } => {
+                    snap.paused_queue_session_ids.retain(|id| id != &session_id);
+                    if paused {
+                        snap.paused_queue_session_ids.push(session_id);
+                    }
+                }
+                RemoteSidebarOrganizationMutation::SetQueueManual { session_id, manual } => {
+                    snap.manual_queue_session_ids.retain(|id| id != &session_id);
+                    if manual {
+                        snap.manual_queue_session_ids.push(session_id);
+                    }
+                }
                 _ => {}
             }
             Ok(snap.clone())
@@ -4639,6 +4826,287 @@ mod tests {
         assert_eq!(steered["interruptedPreviousTurn"], true);
         assert!(steered.get("submission").is_some());
         assert!(steered.get("queuedMessageId").is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn message_queue_list_manage_and_events_enforcement() {
+        let (dir, db) = temp_db("message_queue_control");
+        let mut port = FakeOperatorPort::sample();
+        let mut allowed_running = port.sessions[0].clone();
+        allowed_running.id = VibexSessionId::new();
+        allowed_running.state = AgentSessionState::Running;
+        let allowed_sid = allowed_running.id.clone();
+
+        let mut denied_running = port.sessions[1].clone();
+        denied_running.id = VibexSessionId::new();
+        denied_running.state = AgentSessionState::Running;
+        let denied_sid = denied_running.id.clone();
+
+        // Seed a queued message on the denied session to ensure listing filters it out.
+        port.sidebar
+            .lock()
+            .unwrap()
+            .queued_sends
+            .push(vibex_core::RemoteQueuedSend {
+                message_id: 99,
+                session_id: denied_sid.as_str().to_string(),
+                text: "secret denied".to_string(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                scheduled_at_ms: None,
+                desired_runtime: None,
+            });
+        port.sessions.push(allowed_running);
+        port.sessions.push(denied_running);
+
+        let service = OperatorService::new(db, Arc::new(port));
+        let reader = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "queue-reader".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![OperatorScope::EventsRead],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue reader");
+        let prompter = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "queue-prompter".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![OperatorScope::SessionsPrompt, OperatorScope::EventsRead],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue prompter");
+
+        // Scope check: reader cannot manage queue
+        let denied_manage = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::MANAGE_MESSAGE_QUEUE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "action": "clear"
+                }),
+            )
+            .await;
+        assert_eq!(
+            denied_manage.result.unwrap_err().code,
+            "operator_scope_denied"
+        );
+
+        // Allowlist check: denied session rejected for list and manage
+        let denied_list = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::LIST_MESSAGE_QUEUE,
+                serde_json::json!({ "sessionId": denied_sid }),
+            )
+            .await;
+        assert_eq!(
+            denied_list.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        // Enqueue 3 messages via vibex_send_message on running session
+        let mut ids = Vec::new();
+        for text in ["first", "second", "third"] {
+            let resp = service
+                .call_with_bearer(
+                    OperatorCallSurface::Http,
+                    Some(&prompter.secret),
+                    tool_names::SEND_MESSAGE,
+                    serde_json::json!({
+                        "sessionId": allowed_sid,
+                        "text": text
+                    }),
+                )
+                .await
+                .result
+                .expect("enqueue succeeds");
+            assert_eq!(resp["disposition"], "queued");
+            ids.push(resp["queuedMessageId"].as_u64().unwrap());
+        }
+
+        // List all allowed queues: denied session's message must NOT appear
+        let all_q = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::LIST_MESSAGE_QUEUE,
+                serde_json::json!({}),
+            )
+            .await
+            .result
+            .expect("list all allowed queues");
+        assert_eq!(all_q["items"].as_array().unwrap().len(), 3);
+        assert_eq!(all_q["items"][0]["position"], 1);
+        assert_eq!(all_q["items"][0]["text"], "first");
+        assert_eq!(all_q["items"][0]["deliveryKind"], "after_turn");
+        assert_eq!(all_q["items"][2]["position"], 3);
+
+        // Edit second message
+        let edited = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_MESSAGE_QUEUE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "action": "edit",
+                    "messageId": ids[1],
+                    "text": "second-edited"
+                }),
+            )
+            .await
+            .result
+            .expect("edit queued message");
+        assert_eq!(edited["queue"]["items"][1]["text"], "second-edited");
+
+        // Reorder: move third before first -> [third, first, second-edited]
+        let moved = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_MESSAGE_QUEUE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "action": "move",
+                    "messageId": ids[2],
+                    "beforeMessageId": ids[0]
+                }),
+            )
+            .await
+            .result
+            .expect("move queued message");
+        assert_eq!(moved["queue"]["items"][0]["text"], "third");
+        assert_eq!(moved["queue"]["items"][0]["position"], 1);
+        assert_eq!(moved["queue"]["items"][1]["text"], "first");
+
+        // Pause and toggle manual mode
+        let paused = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_MESSAGE_QUEUE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "action": "set_paused",
+                    "paused": true
+                }),
+            )
+            .await
+            .result
+            .expect("pause queue");
+        assert_eq!(paused["queue"]["paused"], true);
+
+        let manual = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_MESSAGE_QUEUE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "action": "set_manual",
+                    "manual": true
+                }),
+            )
+            .await
+            .result
+            .expect("set manual queue");
+        assert_eq!(manual["queue"]["manualMode"], true);
+
+        // Remove one message, then send_now another, then clear remaining
+        let removed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_MESSAGE_QUEUE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "action": "remove",
+                    "messageId": ids[1]
+                }),
+            )
+            .await
+            .result
+            .expect("remove queued message");
+        assert_eq!(removed["removedCount"], 1);
+        assert_eq!(removed["queue"]["items"].as_array().unwrap().len(), 2);
+
+        let sent_now = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_MESSAGE_QUEUE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "action": "send_now",
+                    "messageId": ids[2]
+                }),
+            )
+            .await
+            .result
+            .expect("send_now queued message");
+        assert_eq!(sent_now["queue"]["items"].as_array().unwrap().len(), 1);
+
+        let cleared = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&prompter.secret),
+                tool_names::MANAGE_MESSAGE_QUEUE,
+                serde_json::json!({
+                    "sessionId": allowed_sid,
+                    "action": "clear"
+                }),
+            )
+            .await
+            .result
+            .expect("clear queue");
+        assert_eq!(cleared["removedCount"], 1);
+        assert!(cleared["queue"]["items"].as_array().unwrap().is_empty());
+
+        // Poll operator events and confirm message_queue_changed events captured enqueue + mutations
+        let polled = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&reader.secret),
+                tool_names::POLL_EVENTS,
+                serde_json::json!({ "sinceSeq": 0, "limit": 50 }),
+            )
+            .await
+            .result
+            .expect("poll events");
+        let events = polled["events"].as_array().unwrap();
+        let queue_actions: Vec<&str> = events
+            .iter()
+            .filter(|ev| ev["kind"] == "message_queue_changed")
+            .filter_map(|ev| ev["payload"]["action"].as_str())
+            .collect();
+        assert!(queue_actions.contains(&"enqueued"));
+        assert!(queue_actions.contains(&"edit"));
+        assert!(queue_actions.contains(&"move"));
+        assert!(queue_actions.contains(&"set_paused"));
+        assert!(queue_actions.contains(&"set_manual"));
+        assert!(queue_actions.contains(&"remove"));
+        assert!(queue_actions.contains(&"send_now"));
+        assert!(queue_actions.contains(&"clear"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

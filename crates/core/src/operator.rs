@@ -733,6 +733,8 @@ pub mod tool_names {
     pub const READ_TIMELINE_ATTACHMENT: &str = "vibex_read_timeline_attachment";
     pub const CREATE_SESSION: &str = "vibex_create_session";
     pub const SEND_MESSAGE: &str = "vibex_send_message";
+    pub const LIST_MESSAGE_QUEUE: &str = "vibex_list_message_queue";
+    pub const MANAGE_MESSAGE_QUEUE: &str = "vibex_manage_message_queue";
     pub const CONTINUE_TURN: &str = "vibex_continue_turn";
     pub const INTERRUPT: &str = "vibex_interrupt";
     pub const FORK_SESSION: &str = "vibex_fork_session";
@@ -1084,6 +1086,119 @@ pub struct OperatorSendMessageResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<MessageSubmissionState>,
     pub session: AgentSession,
+}
+
+/// Scheduled delivery mode of a message waiting in a session's pre-send queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorQueuedMessageDeliveryKind {
+    /// Dispatches automatically when the active turn completes (or manually when `manualMode` is on).
+    AfterTurn,
+    /// Waits until `scheduledAtMs`, then obeys pre-send queue rules without interrupting a running turn.
+    Scheduled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorMessageQueueItem {
+    pub message_id: u64,
+    pub session_id: VibexSessionId,
+    /// 1-based position within this session's pre-send queue.
+    pub position: usize,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<VibexUseMention>,
+    pub delivery_kind: OperatorQueuedMessageDeliveryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_runtime: Option<SessionRuntimeSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorSessionMessageQueueState {
+    pub session_id: VibexSessionId,
+    pub paused: bool,
+    pub manual_mode: bool,
+    pub items: Vec<OperatorMessageQueueItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListMessageQueueRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<VibexSessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListMessageQueueResponse {
+    pub revision: u64,
+    pub sessions: Vec<OperatorSessionMessageQueueState>,
+    pub items: Vec<OperatorMessageQueueItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorMessageQueueAction {
+    Remove,
+    Clear,
+    Edit,
+    Move,
+    SendNow,
+    SetPaused,
+    SetManual,
+}
+
+impl OperatorMessageQueueAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Remove => "remove",
+            Self::Clear => "clear",
+            Self::Edit => "edit",
+            Self::Move => "move",
+            Self::SendNow => "send_now",
+            Self::SetPaused => "set_paused",
+            Self::SetManual => "set_manual",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageMessageQueueRequest {
+    pub session_id: VibexSessionId,
+    pub action: OperatorMessageQueueAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_message_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<MessageAttachment>,
+    #[serde(default)]
+    pub mentions: Vec<VibexUseMention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageMessageQueueResponse {
+    pub action: OperatorMessageQueueAction,
+    pub revision: u64,
+    pub removed_count: usize,
+    pub queue: OperatorSessionMessageQueueState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2265,6 +2380,7 @@ pub enum OperatorEventKind {
     DelegationCompleted,
     GoalBlocked,
     TeamTaskChanged,
+    MessageQueueChanged,
 }
 
 impl OperatorEventKind {
@@ -2279,6 +2395,7 @@ impl OperatorEventKind {
             Self::DelegationCompleted => "delegation_completed",
             Self::GoalBlocked => "goal_blocked",
             Self::TeamTaskChanged => "team_task_changed",
+            Self::MessageQueueChanged => "message_queue_changed",
         }
     }
 
@@ -2293,6 +2410,7 @@ impl OperatorEventKind {
             "delegation_completed" => Some(Self::DelegationCompleted),
             "goal_blocked" => Some(Self::GoalBlocked),
             "team_task_changed" => Some(Self::TeamTaskChanged),
+            "message_queue_changed" => Some(Self::MessageQueueChanged),
             _ => None,
         }
     }
@@ -3956,6 +4074,47 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                     },
                     "waitMs": { "type": "integer", "minimum": 0, "maximum": MAX_OPERATOR_WAIT_MS },
                     "idempotencyKey": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: LIST_MESSAGE_QUEUE,
+            description: "Inspect a session's pre-send message queue (or all allowed sessions' queues when `sessionId` is omitted), including 1-based queue order, message content, scheduled delivery kind (`after_turn` | `scheduled`), `scheduledAtMs`, `desiredRuntime`, and per-session `paused`/`manualMode` flags.",
+            required_scope: OperatorScope::SessionsRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": ["string", "null"], "description": "Optional target session ID. Omit to list queues across all allowed sessions." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_MESSAGE_QUEUE,
+            description: "Control a session's pre-send message queue: remove one queued message, clear all queued messages for the session, edit a queued message in place, reorder (`move`), promote and send immediately (`send_now`), pause/resume queue advancement (`set_paused`), or toggle manual send mode (`set_manual`). Emits `message_queue_changed` operator events.",
+            required_scope: OperatorScope::SessionsPrompt,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["sessionId", "action"],
+                "properties": {
+                    "sessionId": { "type": "string", "description": "Target session ID." },
+                    "action": {
+                        "type": "string",
+                        "enum": ["remove", "clear", "edit", "move", "send_now", "set_paused", "set_manual"],
+                        "description": "Queue control action."
+                    },
+                    "messageId": { "type": ["integer", "null"], "minimum": 1, "description": "Queued message ID (required for `remove`, `edit`, `move`, `send_now`)." },
+                    "beforeMessageId": { "type": ["integer", "null"], "minimum": 1, "description": "For `move`: place `messageId` before this message ID, or omit/null to move to the end of the session's queue." },
+                    "text": { "type": ["string", "null"], "description": "For `edit`: replacement prompt text." },
+                    "attachments": { "type": "array", "items": { "type": "object" }, "description": "For `edit`: replacement attachments." },
+                    "mentions": { "type": "array", "items": { "type": "object" }, "description": "For `edit`: replacement @mentions." },
+                    "paused": { "type": ["boolean", "null"], "description": "For `set_paused`: true to pause queue advancement, false to resume." },
+                    "manual": { "type": ["boolean", "null"], "description": "For `set_manual`: true for manual send mode, false for automatic queue release." },
+                    "expectedRevision": { "type": ["integer", "null"], "minimum": 0, "description": "Optional sidebar/queue revision for optimistic concurrency." },
+                    "idempotencyKey": { "type": ["string", "null"] }
                 }
             }),
         },
@@ -7240,7 +7399,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 146);
+        assert_eq!(registry.len(), 148);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -8620,6 +8779,43 @@ mod tests {
             } else {
                 assert_eq!(parsed.delivery_mode, OperatorMessageDeliveryMode::Queue);
             }
+        }
+
+        assert_eq!(
+            OperatorEventKind::parse(OperatorEventKind::MessageQueueChanged.as_str()),
+            Some(OperatorEventKind::MessageQueueChanged)
+        );
+
+        let list_queue_desc = operator_tool_descriptor(tool_names::LIST_MESSAGE_QUEUE).unwrap();
+        assert!(
+            list_queue_desc.input_schema["properties"]
+                .get("sessionId")
+                .is_some()
+        );
+        let _: OperatorListMessageQueueRequest =
+            serde_json::from_value(serde_json::json!({})).expect("list_message_queue empty parses");
+        let _: OperatorListMessageQueueRequest =
+            serde_json::from_value(serde_json::json!({ "sessionId": VibexSessionId::new() }))
+                .expect("list_message_queue sessionId parses");
+
+        let manage_queue_desc = operator_tool_descriptor(tool_names::MANAGE_MESSAGE_QUEUE).unwrap();
+        let queue_actions = manage_queue_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(queue_actions.len(), 7);
+        for action in queue_actions {
+            let parsed: OperatorManageMessageQueueRequest =
+                serde_json::from_value(serde_json::json!({
+                    "sessionId": VibexSessionId::new(),
+                    "action": action,
+                    "messageId": 1,
+                    "beforeMessageId": 2,
+                    "text": "updated text",
+                    "paused": true,
+                    "manual": false
+                }))
+                .expect("manage_message_queue action parses");
+            assert_eq!(parsed.action.as_str(), action.as_str().unwrap());
         }
 
         for descriptor in &registry {
