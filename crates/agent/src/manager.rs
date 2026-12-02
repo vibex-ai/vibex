@@ -4170,7 +4170,7 @@ impl AgentManager {
     ///
     /// A poisoned lock reports `true`: resolving a permission must not mistake
     /// an unknown turn for a finished one and prematurely settle the session.
-    fn session_turn_in_flight(&self, session_id: &VibexSessionId) -> bool {
+    pub fn session_turn_in_flight(&self, session_id: &VibexSessionId) -> bool {
         self.active_turn_sessions
             .lock()
             .map(|sessions| sessions.contains(session_id.as_str()))

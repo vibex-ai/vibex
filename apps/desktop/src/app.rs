@@ -16946,6 +16946,7 @@ impl VibexWorkbench {
                                 text,
                                 attachments,
                                 mentions,
+                                desired_runtime,
                             } => {
                                 let accepted = VibexSessionId::parse(session_id).ok().is_some_and(
                                     |session_id| {
@@ -16954,6 +16955,7 @@ impl VibexWorkbench {
                                             text,
                                             attachments,
                                             mentions,
+                                            desired_runtime.as_ref(),
                                         ) {
                                             // A message that is already due — a client
                                             // asking for it now — is released by the
@@ -17031,6 +17033,7 @@ impl VibexWorkbench {
                             attachments,
                             mentions,
                             scheduled_at_ms,
+                            desired_runtime,
                         } = &mutation
                         {
                             // The queue is this shell's, so a client's scheduled
@@ -17045,8 +17048,9 @@ impl VibexWorkbench {
                                 )));
                                 return;
                             };
-                            let Some(desired_runtime) =
-                                self.runtime_selection_for_queued_session(&session_id)
+                            let Some(desired_runtime) = desired_runtime
+                                .clone()
+                                .or_else(|| self.runtime_selection_for_queued_session(&session_id))
                             else {
                                 request.respond(Err(vibex_core::VibexError::conflict(
                                     "composer_queue_runtime_unavailable",

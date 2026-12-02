@@ -603,8 +603,9 @@ impl OperatorPort for RuntimeOperatorPort {
         request: OperatorSendMessageToolRequest,
     ) -> VibexResult<OperatorSendMessageResponse> {
         let wait_ms = request.wait_ms;
+        let delivery_mode = request.delivery_mode;
         let mentions = request.mentions;
-        let send_req = if let Some(mut inner) = request.send {
+        let mut send_req = if let Some(mut inner) = request.send {
             let selection_state = self
                 .runtime_selection
                 .get_selection_state(&inner.session_id)?;
@@ -649,11 +650,84 @@ impl OperatorPort for RuntimeOperatorPort {
             }
         };
 
+        let session_id = send_req.session_id.clone();
+        let current_session = self.manager.get_session(&session_id).await?;
+        let is_running = current_session.state == AgentSessionState::Running
+            || self.manager.session_turn_in_flight(&session_id);
+
+        if is_running {
+            match delivery_mode {
+                vibex_core::OperatorMessageDeliveryMode::Queue => {
+                    let effective_mentions = if !mentions.is_empty() {
+                        mentions
+                    } else {
+                        std::mem::take(&mut send_req.mentions)
+                    };
+                    let snapshot = self
+                        .sidebar_organization
+                        .mutate_sidebar_organization(
+                            RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+                                session_id: session_id.as_str().to_string(),
+                                text: send_req.text.clone(),
+                                attachments: send_req.attachments.clone(),
+                                mentions: effective_mentions,
+                                desired_runtime: Some(send_req.desired_runtime.clone()),
+                            },
+                            None,
+                        )
+                        .await?;
+                    let session_queue: Vec<&vibex_core::RemoteQueuedSend> = snapshot
+                        .queued_sends
+                        .iter()
+                        .filter(|entry| entry.session_id == session_id.as_str())
+                        .collect();
+                    let queued_message_id = session_queue.last().map(|entry| entry.message_id);
+                    let queue_position = if session_queue.is_empty() {
+                        None
+                    } else {
+                        Some(session_queue.len())
+                    };
+                    let session = self
+                        .manager
+                        .get_session(&session_id)
+                        .await
+                        .unwrap_or(current_session);
+                    return Ok(OperatorSendMessageResponse {
+                        disposition: vibex_core::OperatorMessageDeliveryDisposition::Queued,
+                        interrupted_previous_turn: false,
+                        queued_message_id,
+                        queue_position,
+                        submission: None,
+                        session,
+                    });
+                }
+                vibex_core::OperatorMessageDeliveryMode::Steer => {
+                    self.manager.interrupt(&session_id).await?;
+                    send_req.delivery = UserMessageDelivery::Steer;
+                    let (submission, session) = self
+                        .enqueue_and_optionally_wait(ctx, send_req, mentions, wait_ms)
+                        .await?;
+                    return Ok(OperatorSendMessageResponse {
+                        disposition: vibex_core::OperatorMessageDeliveryDisposition::Steered,
+                        interrupted_previous_turn: true,
+                        queued_message_id: None,
+                        queue_position: None,
+                        submission: Some(submission),
+                        session,
+                    });
+                }
+            }
+        }
+
         let (submission, session) = self
             .enqueue_and_optionally_wait(ctx, send_req, mentions, wait_ms)
             .await?;
         Ok(OperatorSendMessageResponse {
-            submission,
+            disposition: vibex_core::OperatorMessageDeliveryDisposition::Dispatched,
+            interrupted_previous_turn: false,
+            queued_message_id: None,
+            queue_position: None,
+            submission: Some(submission),
             session,
         })
     }

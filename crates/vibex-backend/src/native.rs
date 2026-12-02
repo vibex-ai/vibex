@@ -1493,20 +1493,26 @@ impl SidebarBackend for NativeBackend {
                     text,
                     attachments,
                     mentions,
+                    desired_runtime,
                 } => {
-                    // Prefer the session's durable runtime selection over the
-                    // shell default so headless servers can queue messages even
-                    // when no desktop composer default has been saved yet.
-                    let desired_runtime = VibexSessionId::parse(session_id)
-                        .ok()
-                        .and_then(|id| {
-                            runtime
-                                .agent()
-                                .runtime_selection()
-                                .get_selection_state(&id)
+                    // Prefer an explicit runtime selection, then the session's
+                    // durable runtime selection, then the shell default so
+                    // headless servers can queue messages even when no desktop
+                    // composer default has been saved yet.
+                    let desired_runtime = desired_runtime
+                        .clone()
+                        .or_else(|| {
+                            VibexSessionId::parse(session_id)
                                 .ok()
+                                .and_then(|id| {
+                                    runtime
+                                        .agent()
+                                        .runtime_selection()
+                                        .get_selection_state(&id)
+                                        .ok()
+                                })
+                                .map(|selection| selection.desired)
                         })
-                        .map(|selection| selection.desired)
                         .or_else(|| state.composer.default_runtime_selection.clone());
                     let Some(desired_runtime) = desired_runtime else {
                         return Err(sidebar_mutation_error(
@@ -1537,6 +1543,61 @@ impl SidebarBackend for NativeBackend {
                             // Minted with the entry, so a hand-back that
                             // replays this message is the same submission
                             // instead of a second one.
+                            dispatch_key: Some(format!(
+                                "queued:{}",
+                                vibex_core::RequestId::new().as_str()
+                            )),
+                        });
+                }
+                RemoteSidebarOrganizationMutation::EnqueueScheduledSend {
+                    session_id,
+                    text,
+                    attachments,
+                    mentions,
+                    scheduled_at_ms,
+                    desired_runtime,
+                } => {
+                    let desired_runtime = desired_runtime
+                        .clone()
+                        .or_else(|| {
+                            VibexSessionId::parse(session_id)
+                                .ok()
+                                .and_then(|id| {
+                                    runtime
+                                        .agent()
+                                        .runtime_selection()
+                                        .get_selection_state(&id)
+                                        .ok()
+                                })
+                                .map(|selection| selection.desired)
+                        })
+                        .or_else(|| state.composer.default_runtime_selection.clone());
+                    let Some(desired_runtime) = desired_runtime else {
+                        return Err(sidebar_mutation_error(
+                            "composer_queue_runtime_unavailable",
+                            "the session's runtime selection is not ready to schedule a message",
+                        ));
+                    };
+                    let id = state
+                        .composer
+                        .queue
+                        .iter()
+                        .map(|entry| entry.id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    state
+                        .composer
+                        .queue
+                        .push(vibex_desktop_model::ComposerQueueEntry {
+                            id,
+                            session_id: session_id.clone(),
+                            desired_runtime,
+                            text: text.clone(),
+                            attachments: attachments.clone(),
+                            mentions: mentions.clone(),
+                            command: None,
+                            scheduled_at_ms: Some(*scheduled_at_ms),
                             dispatch_key: Some(format!(
                                 "queued:{}",
                                 vibex_core::RequestId::new().as_str()

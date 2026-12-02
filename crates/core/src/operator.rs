@@ -1025,11 +1025,41 @@ pub struct OperatorSendMessageToolRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<VibexUseMention>,
+    /// Explicit delivery mode when the session already has a running turn:
+    /// `queue` (default, safe) appends to the session pre-send queue; `steer`
+    /// interrupts the active turn and dispatches immediately. Idle sessions
+    /// always dispatch immediately.
+    #[serde(default)]
+    pub delivery_mode: OperatorMessageDeliveryMode,
     /// Optional bounded wait (up to 25,000ms) for the submitted turn to settle or request input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+}
+
+/// How `vibex_send_message` handles a session that already has a running turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorMessageDeliveryMode {
+    /// Safe default: append to the session's pre-send queue when a turn is
+    /// running, or dispatch immediately when the session is idle.
+    #[default]
+    Queue,
+    /// Interrupt the currently running turn and dispatch immediately.
+    Steer,
+}
+
+/// How `vibex_send_message` actually disposed of the submitted message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorMessageDeliveryDisposition {
+    /// Dispatched immediately to an idle session.
+    Dispatched,
+    /// Enqueued in the session's pre-send queue to run after the active turn.
+    Queued,
+    /// Interrupted the active turn and dispatched immediately.
+    Steered,
 }
 
 impl OperatorSendMessageToolRequest {
@@ -1044,7 +1074,15 @@ impl OperatorSendMessageToolRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorSendMessageResponse {
-    pub submission: MessageSubmissionState,
+    pub disposition: OperatorMessageDeliveryDisposition,
+    #[serde(default)]
+    pub interrupted_previous_turn: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_message_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<MessageSubmissionState>,
     pub session: AgentSession,
 }
 
@@ -3883,7 +3921,7 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: SEND_MESSAGE,
-            description: "Enqueue a prompt on an existing session with optional @mentions and bounded wait. Pass either top-level `sessionId` + `text` (optional `desiredRuntime`) or a full nested `send` object.",
+            description: "Send a prompt to an existing session with optional @mentions, deliveryMode (`queue` safe default when running, or `steer` to interrupt and dispatch immediately), and bounded wait. Idle sessions always dispatch immediately. Returns explicit delivery disposition (`dispatched` | `queued` | `steered`), `interruptedPreviousTurn`, and queue position when queued.",
             required_scope: OperatorScope::SessionsPrompt,
             mutating: true,
             exempt_from_rate_limit: false,
@@ -3896,6 +3934,12 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                     "attachments": { "type": "array", "items": { "type": "object" } },
                     "reasoningEffort": { "type": "string" },
                     "mentions": { "type": "array", "items": { "type": "object" } },
+                    "deliveryMode": {
+                        "type": "string",
+                        "enum": ["queue", "steer"],
+                        "default": "queue",
+                        "description": "Delivery policy when the session already has a running turn: `queue` (default) appends to the session pre-send queue and dispatches when the turn completes; `steer` interrupts the active turn and dispatches immediately. For idle sessions, both modes dispatch immediately."
+                    },
                     "send": {
                         "type": "object",
                         "description": "Full message envelope alternative to top-level `sessionId`/`text`.",
@@ -8547,6 +8591,36 @@ mod tests {
             .expect("resolves legacy full profile");
         let merged_full = full_patch.apply_to_profile(base_profile.clone(), full_rev);
         assert_eq!(merged_full.profile, base_profile);
+
+        let send_desc = operator_tool_descriptor(tool_names::SEND_MESSAGE).unwrap();
+        let delivery_mode_schema = &send_desc.input_schema["properties"]["deliveryMode"];
+        assert_eq!(delivery_mode_schema["default"], "queue");
+        let delivery_modes = delivery_mode_schema["enum"].as_array().unwrap();
+        assert_eq!(delivery_modes.len(), 2);
+        let default_send: OperatorSendMessageToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "sessionId": VibexSessionId::new(),
+                "text": "hello"
+            }))
+            .expect("send_message defaults deliveryMode to queue");
+        assert_eq!(
+            default_send.delivery_mode,
+            OperatorMessageDeliveryMode::Queue
+        );
+        for mode in delivery_modes {
+            let parsed: OperatorSendMessageToolRequest =
+                serde_json::from_value(serde_json::json!({
+                    "sessionId": VibexSessionId::new(),
+                    "text": "hello",
+                    "deliveryMode": mode
+                }))
+                .expect("send_message deliveryMode enum value parses");
+            if mode == "steer" {
+                assert_eq!(parsed.delivery_mode, OperatorMessageDeliveryMode::Steer);
+            } else {
+                assert_eq!(parsed.delivery_mode, OperatorMessageDeliveryMode::Queue);
+            }
+        }
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

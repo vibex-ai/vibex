@@ -186,6 +186,8 @@ pub struct SidebarQueuedSend {
     pub mentions: Vec<vibex_core::VibexUseMention>,
     /// The deadline of a scheduled message; `None` waits only for the session.
     pub scheduled_at_ms: Option<i64>,
+    /// Optional explicit runtime selection bound to this queued message.
+    pub desired_runtime: Option<vibex_core::SessionRuntimeSelection>,
 }
 
 /// One message waiting for its hour, as the holder publishes it.
@@ -458,6 +460,7 @@ impl SidebarOrganizationView {
                     attachments: send.attachments.clone(),
                     mentions: send.mentions.clone(),
                     scheduled_at_ms: send.scheduled_at_ms,
+                    desired_runtime: send.desired_runtime.clone(),
                 })
                 .collect(),
             paused_queue_session_ids: self.paused_queue_session_ids.iter().cloned().collect(),
@@ -605,6 +608,7 @@ impl SidebarOrganizationView {
                     attachments: send.attachments.clone(),
                     mentions: send.mentions.clone(),
                     scheduled_at_ms: send.scheduled_at_ms,
+                    desired_runtime: send.desired_runtime.clone(),
                 })
                 .collect(),
             paused_queue_session_ids: snapshot.paused_queue_session_ids.iter().cloned().collect(),
@@ -690,6 +694,7 @@ impl SidebarOrganizationView {
                     attachments: entry.attachments.clone(),
                     mentions: entry.mentions.clone(),
                     scheduled_at_ms: entry.scheduled_at_ms,
+                    desired_runtime: Some(entry.desired_runtime.clone()),
                 })
                 .collect(),
             // The send mode is a persisted preference, but it is stored for the
@@ -1005,6 +1010,7 @@ impl SidebarOrganizationView {
         text: &str,
         attachments: &[MessageAttachment],
         mentions: &[vibex_core::VibexUseMention],
+        desired_runtime: Option<&vibex_core::SessionRuntimeSelection>,
     ) -> Result<SidebarMutationOutcome, SidebarMutationRejection> {
         // Behind everything already waiting for that session, never behind
         // another session's messages: the queue is one list across sessions, and
@@ -1030,6 +1036,7 @@ impl SidebarOrganizationView {
                 attachments: attachments.to_vec(),
                 mentions: mentions.to_vec(),
                 scheduled_at_ms: None,
+                desired_runtime: desired_runtime.cloned(),
             },
         );
         Ok(SidebarMutationEffect::ENQUEUE.into())
@@ -1589,7 +1596,14 @@ impl SidebarOrganizationView {
                 text,
                 attachments,
                 mentions,
-            } => self.enqueue_queued_send(session_id, text, attachments, mentions)?,
+                desired_runtime,
+            } => self.enqueue_queued_send(
+                session_id,
+                text,
+                attachments,
+                mentions,
+                desired_runtime.as_ref(),
+            )?,
             RemoteSidebarOrganizationMutation::MoveQueuedSend {
                 session_id,
                 message_id,
@@ -2762,6 +2776,7 @@ mod tests {
             attachments: Vec::new(),
             mentions: Vec::new(),
             scheduled_at_ms,
+            desired_runtime: None,
         }
     }
 
@@ -2976,6 +2991,7 @@ mod tests {
                     text: "three".to_string(),
                     attachments: Vec::new(),
                     mentions: Vec::new(),
+                    desired_runtime: None,
                 },
                 &session_projects(),
                 &session_workspaces(),
@@ -3097,6 +3113,7 @@ mod tests {
                     attachments: Vec::new(),
                     mentions: Vec::new(),
                     scheduled_at_ms: 1_800_000_000_000,
+                    desired_runtime: None,
                 },
                 &session_projects(),
                 &session_workspaces(),
@@ -3120,6 +3137,7 @@ mod tests {
                     attachments: Vec::new(),
                     mentions: Vec::new(),
                     scheduled_at_ms: 1_800_000_000_000,
+                    desired_runtime: None,
                 },
                 &session_projects(),
                 &session_workspaces(),

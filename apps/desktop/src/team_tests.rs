@@ -4347,6 +4347,7 @@ fn remote_enqueue_resolves_runtime_for_unopened_running_session(cx: &mut TestApp
                 "Follow up from mobile",
                 &[],
                 &[],
+                None,
             ));
             assert_eq!(workbench.composer_queue.len(), 1);
             assert_eq!(workbench.composer_queue[0].session_id, unopened_running.id);

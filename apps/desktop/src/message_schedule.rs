@@ -1048,6 +1048,7 @@ impl VibexWorkbench {
                 attachments: message.attachments.clone(),
                 mentions: message.mentions.clone(),
                 scheduled_at_ms: message.scheduled_at_ms,
+                desired_runtime: Some(message.desired_runtime.clone()),
             })
             .collect()
     }
@@ -1150,8 +1151,12 @@ impl VibexWorkbench {
         text: &str,
         attachments: &[MessageAttachment],
         mentions: &[vibex_core::VibexUseMention],
+        desired_runtime: Option<&SessionRuntimeSelection>,
     ) -> bool {
-        let Some(desired_runtime) = self.runtime_selection_for_queued_session(session_id) else {
+        let Some(desired_runtime) = desired_runtime
+            .cloned()
+            .or_else(|| self.runtime_selection_for_queued_session(session_id))
+        else {
             return false;
         };
         self.composer_queue_serial = self.composer_queue_serial.saturating_add(1).max(1);

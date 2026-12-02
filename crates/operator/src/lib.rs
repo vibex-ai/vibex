@@ -315,10 +315,125 @@ mod tests {
         }
         async fn send_message(
             &self,
-            _ctx: &OperatorCallContext,
-            _req: OperatorSendMessageToolRequest,
+            ctx: &OperatorCallContext,
+            req: OperatorSendMessageToolRequest,
         ) -> VibexResult<OperatorSendMessageResponse> {
-            Err(unimplemented_err())
+            let sid = req.target_session_id().cloned().ok_or_else(|| {
+                VibexError::validation(
+                    "operator_invalid_arguments",
+                    "sessionId (or send.sessionId) is required",
+                )
+            })?;
+            let text = req
+                .send
+                .as_ref()
+                .map(|inner| inner.text.clone())
+                .or(req.text.clone())
+                .unwrap_or_default();
+            if text.trim().is_empty() && req.attachments.is_empty() {
+                return Err(VibexError::validation(
+                    "empty_agent_message",
+                    "text or attachments must not be empty",
+                ));
+            }
+            let session = self.get_session(sid.clone()).await?;
+            let desired_runtime = req
+                .send
+                .as_ref()
+                .map(|inner| inner.desired_runtime.clone())
+                .or(req.desired_runtime.clone())
+                .unwrap_or_else(|| {
+                    vibex_core::SessionRuntimeSelection::provider(
+                        session.agent_id.clone(),
+                        vibex_core::ProviderProfileId::new(),
+                        "test-model",
+                    )
+                });
+            if session.state == AgentSessionState::Running {
+                match req.delivery_mode {
+                    vibex_core::OperatorMessageDeliveryMode::Queue => {
+                        let mut snap = self.sidebar.lock().unwrap();
+                        let next_id = snap
+                            .queued_sends
+                            .iter()
+                            .map(|entry| entry.message_id)
+                            .max()
+                            .unwrap_or(0)
+                            + 1;
+                        snap.queued_sends.push(vibex_core::RemoteQueuedSend {
+                            message_id: next_id,
+                            session_id: sid.as_str().to_string(),
+                            text,
+                            attachments: req.attachments,
+                            mentions: req.mentions,
+                            scheduled_at_ms: None,
+                            desired_runtime: Some(desired_runtime),
+                        });
+                        snap.revision += 1;
+                        let queue_position = snap
+                            .queued_sends
+                            .iter()
+                            .filter(|entry| entry.session_id == sid.as_str())
+                            .count();
+                        return Ok(OperatorSendMessageResponse {
+                            disposition: vibex_core::OperatorMessageDeliveryDisposition::Queued,
+                            interrupted_previous_turn: false,
+                            queued_message_id: Some(next_id),
+                            queue_position: Some(queue_position),
+                            submission: None,
+                            session,
+                        });
+                    }
+                    vibex_core::OperatorMessageDeliveryMode::Steer => {
+                        let sub = vibex_core::MessageSubmissionState {
+                            submission_id: vibex_core::MessageSubmissionId::new(),
+                            session_id: sid,
+                            message_idempotency_key: ctx.effective_idempotency_key(),
+                            submission_sequence: 1,
+                            desired_runtime,
+                            required_switch_id: None,
+                            status: vibex_core::MessageSubmissionStatus::Dispatched,
+                            user_message_timeline_item_id: None,
+                            error_code: None,
+                            error_detail_redacted: None,
+                            created_at_ms: 100,
+                            updated_at_ms: 100,
+                            dispatched_at_ms: Some(100),
+                        };
+                        return Ok(OperatorSendMessageResponse {
+                            disposition: vibex_core::OperatorMessageDeliveryDisposition::Steered,
+                            interrupted_previous_turn: true,
+                            queued_message_id: None,
+                            queue_position: None,
+                            submission: Some(sub),
+                            session,
+                        });
+                    }
+                }
+            }
+            let sub = vibex_core::MessageSubmissionState {
+                submission_id: vibex_core::MessageSubmissionId::new(),
+                session_id: sid,
+                message_idempotency_key: ctx.effective_idempotency_key(),
+                submission_sequence: 1,
+                desired_runtime,
+                required_switch_id: None,
+                status: vibex_core::MessageSubmissionStatus::Dispatched,
+                user_message_timeline_item_id: None,
+                error_code: None,
+                error_detail_redacted: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                dispatched_at_ms: Some(100),
+            };
+            Ok(OperatorSendMessageResponse {
+                disposition: vibex_core::OperatorMessageDeliveryDisposition::Dispatched,
+                interrupted_previous_turn: false,
+                queued_message_id: None,
+                queue_position: None,
+                submission: Some(sub),
+                session,
+            })
         }
         async fn continue_turn(
             &self,
@@ -4410,6 +4525,120 @@ mod tests {
         assert_eq!(diag["writtenToDisk"], true);
         assert_eq!(diag["redactionVerified"], true);
         assert_eq!(diag["destination"], "/srv/allowed/diag.json");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn send_message_honors_explicit_queue_and_steer_delivery_modes() {
+        let (dir, db) = temp_db("send_message_delivery_mode");
+        let mut port = FakeOperatorPort::sample();
+        let mut idle_session = port.sessions[0].clone();
+        idle_session.id = VibexSessionId::new();
+        idle_session.state = AgentSessionState::Idle;
+        let mut running_session = port.sessions[0].clone();
+        running_session.id = VibexSessionId::new();
+        running_session.state = AgentSessionState::Running;
+        let idle_sid = idle_session.id.clone();
+        let running_sid = running_session.id.clone();
+        port.sessions.push(idle_session);
+        port.sessions.push(running_session);
+
+        let service = OperatorService::new(db, Arc::new(port));
+        let token = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "prompter".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![OperatorScope::SessionsPrompt],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue token");
+
+        // 1. Idle session with default deliveryMode ("queue") dispatches immediately.
+        let idle_resp = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&token.secret),
+                tool_names::SEND_MESSAGE,
+                serde_json::json!({
+                    "sessionId": idle_sid,
+                    "text": "hello idle"
+                }),
+            )
+            .await
+            .result
+            .expect("idle send succeeds");
+        assert_eq!(idle_resp["disposition"], "dispatched");
+        assert_eq!(idle_resp["interruptedPreviousTurn"], false);
+        assert!(idle_resp.get("submission").is_some());
+        assert!(idle_resp.get("queuedMessageId").is_none());
+
+        // 2. Running session with omitted deliveryMode defaults safely to "queue".
+        let q1 = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&token.secret),
+                tool_names::SEND_MESSAGE,
+                serde_json::json!({
+                    "sessionId": running_sid,
+                    "text": "follow up 1"
+                }),
+            )
+            .await
+            .result
+            .expect("running default queue succeeds");
+        assert_eq!(q1["disposition"], "queued");
+        assert_eq!(q1["interruptedPreviousTurn"], false);
+        assert_eq!(q1["queuePosition"], 1);
+        assert_eq!(q1["queuedMessageId"], 1);
+        assert!(q1.get("submission").is_none());
+
+        // 3. Second queued message reports position 2.
+        let q2 = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&token.secret),
+                tool_names::SEND_MESSAGE,
+                serde_json::json!({
+                    "sessionId": running_sid,
+                    "text": "follow up 2",
+                    "deliveryMode": "queue"
+                }),
+            )
+            .await
+            .result
+            .expect("running explicit queue succeeds");
+        assert_eq!(q2["disposition"], "queued");
+        assert_eq!(q2["interruptedPreviousTurn"], false);
+        assert_eq!(q2["queuePosition"], 2);
+        assert_eq!(q2["queuedMessageId"], 2);
+
+        // 4. Running session with deliveryMode "steer" reports interruptedPreviousTurn = true.
+        let steered = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&token.secret),
+                tool_names::SEND_MESSAGE,
+                serde_json::json!({
+                    "sessionId": running_sid,
+                    "text": "stop and do this instead",
+                    "deliveryMode": "steer"
+                }),
+            )
+            .await
+            .result
+            .expect("running steer succeeds");
+        assert_eq!(steered["disposition"], "steered");
+        assert_eq!(steered["interruptedPreviousTurn"], true);
+        assert!(steered.get("submission").is_some());
+        assert!(steered.get("queuedMessageId").is_none());
 
         let _ = std::fs::remove_dir_all(dir);
     }

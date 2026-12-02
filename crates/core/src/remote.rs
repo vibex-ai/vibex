@@ -91,7 +91,7 @@ use crate::runtime::{
     AgentSessionRuntimeSelectionState, AgentSessionRuntimeSnapshot, AttachRuntimeRequest,
     AttachRuntimeResponse, CancelAgentSessionRuntimeSwitchRequest, DetachRuntimeRequest,
     DetachRuntimeResponse, GetRuntimeEventsRequest, RuntimeEventBatch, RuntimeProcessSnapshot,
-    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SetDesiredAgentSessionRuntimeRequest,
 };
 use crate::scheduled_task::{
     ScheduledTask, ScheduledTaskAttentionListRequest, ScheduledTaskAttentionSummary,
@@ -5537,6 +5537,9 @@ pub struct RemoteQueuedSend {
     /// message that only waits for its session to be ready.
     #[serde(default)]
     pub scheduled_at_ms: Option<i64>,
+    /// Optional explicit runtime selection bound to this queued message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_runtime: Option<SessionRuntimeSelection>,
 }
 
 /// One message a client armed for a later hour.
@@ -5682,6 +5685,8 @@ pub enum RemoteSidebarOrganizationMutation {
         #[serde(default)]
         mentions: Vec<VibexUseMention>,
         scheduled_at_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desired_runtime: Option<SessionRuntimeSelection>,
     },
     /// Suspends or lifts the automatic continuation of the listed sessions.
     ///
@@ -5838,6 +5843,8 @@ pub enum RemoteSidebarOrganizationMutation {
         attachments: Vec<MessageAttachment>,
         #[serde(default)]
         mentions: Vec<VibexUseMention>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desired_runtime: Option<SessionRuntimeSelection>,
     },
     /// Moves one session's queued message to a new position among that
     /// session's messages.

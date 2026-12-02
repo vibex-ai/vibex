@@ -4185,6 +4185,7 @@ impl SessionService {
                     .collect(),
                 mentions,
                 scheduled_at_ms: due,
+                desired_runtime: None,
             };
             if let Err(error) = service.submit_sidebar(mutation, None).await {
                 service.restore_composer_after_failed_send(&active, raw_draft, raw_attachments);
@@ -4364,6 +4365,7 @@ impl SessionService {
                     })
                     .collect(),
                 mentions,
+                desired_runtime: None,
             };
             if let Err(error) = service.submit_sidebar(mutation, None).await {
                 service.restore_composer_after_failed_send(&session, raw_draft, raw_attachments);
@@ -14334,6 +14336,7 @@ mod queue_view_tests {
                     attachments: Vec::new(),
                     mentions: Vec::new(),
                     scheduled_at_ms: None,
+                    desired_runtime: None,
                 },
                 vibex_core::RemoteQueuedSend {
                     message_id: 2,
@@ -14342,6 +14345,7 @@ mod queue_view_tests {
                     attachments: Vec::new(),
                     mentions: Vec::new(),
                     scheduled_at_ms: None,
+                    desired_runtime: None,
                 },
                 vibex_core::RemoteQueuedSend {
                     message_id: 3,
@@ -14350,6 +14354,7 @@ mod queue_view_tests {
                     attachments: Vec::new(),
                     mentions: Vec::new(),
                     scheduled_at_ms: None,
+                    desired_runtime: None,
                 },
             ],
             ..RemoteSidebarOrganizationSnapshot::default()
@@ -15986,6 +15991,7 @@ mod optimistic_send_tests {
                     text,
                     attachments,
                     mentions,
+                    desired_runtime,
                 } = mutation
                 {
                     let next_id = snapshot
@@ -16002,6 +16008,7 @@ mod optimistic_send_tests {
                         attachments,
                         mentions,
                         scheduled_at_ms: None,
+                        desired_runtime,
                     });
                     snapshot.revision += 1;
                 }
