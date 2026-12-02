@@ -50,7 +50,8 @@ const RELEASED_VERSION_CODES = new Map([
   ["0.1.0-rc.10", 100510],
   ["0.1.9", 109999],
   ["0.1.10", 110999],
-  ["0.1.11", 111999]
+  ["0.1.11", 111999],
+  ["0.1.12", 112999]
 ]);
 
 /** The legacy files the upgrade has to keep reading. */
