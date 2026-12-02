@@ -1107,6 +1107,106 @@ mod tests {
         ) -> VibexResult<serde_json::Value> {
             Ok(serde_json::json!({ "ok": true }))
         }
+        async fn list_remote_instances(&self) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "activeRuntimeId": "local",
+                "instances": [],
+                "sshProfiles": [],
+                "wslProfiles": [],
+            }))
+        }
+        async fn manage_remote_instance(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManageRemoteInstanceToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "action": request.action,
+                "instanceId": request.instance_id.unwrap_or_else(|| "local".to_string()),
+                "activeRuntimeId": "local",
+            }))
+        }
+        async fn manage_ssh_connection(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManageSshConnectionToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "action": request.action,
+                "profiles": [],
+            }))
+        }
+        async fn manage_wsl_connection(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManageWslConnectionToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "action": request.action,
+                "profiles": [],
+            }))
+        }
+        async fn clone_sessions(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorCloneSessionsToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "scope": request.scope,
+                "targetInstanceId": request.target_instance_id.unwrap_or_else(|| "local".to_string()),
+                "clonedCount": request.session_ids.len(),
+                "importedSessions": [],
+            }))
+        }
+        async fn export_session_clone_bundle(
+            &self,
+            request: vibex_core::SessionCloneExportRequest,
+        ) -> VibexResult<vibex_core::SessionCloneBundle> {
+            Ok(vibex_core::SessionCloneBundle {
+                source_project_id: vibex_core::ProjectId::new(),
+                source_workspace_root: self.sessions[0].workspace_root.clone(),
+                sessions: vec![vibex_core::ExportedCloneSession {
+                    source_session_id: request.session_ids[0].clone(),
+                    title: "Exported".to_string(),
+                    agent_id: self.sessions[0].agent_id.clone(),
+                    safety: self.sessions[0].safety.clone(),
+                    tools: self.sessions[0].tools.clone(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    last_message_at_ms: 1,
+                    archived_at_ms: None,
+                    runtime_selection: None,
+                    provider_hint: None,
+                    timeline_items: vec![],
+                    native_artifact: None,
+                    native_artifact_omitted: false,
+                }],
+            })
+        }
+        async fn import_session_clone_bundle(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::SessionCloneImportRequest,
+        ) -> VibexResult<vibex_core::SessionCloneImportResult> {
+            Ok(vibex_core::SessionCloneImportResult {
+                target_project_id: vibex_core::ProjectId::new(),
+                target_workspace_id: self.sessions[0].workspace_id.clone(),
+                target_workspace_root: request.target_workspace_root,
+                imported_sessions: vec![],
+            })
+        }
+        async fn transfer_session_clone_artifact(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorTransferSessionCloneArtifactToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "action": request.action,
+                "transferId": request.transfer_id,
+                "chunkIndex": request.chunk_index,
+                "complete": true,
+            }))
+        }
     }
 
     fn temp_db(label: &str) -> (PathBuf, OperatorDb) {
@@ -2487,6 +2587,179 @@ mod tests {
             missing.result.unwrap_err().code,
             "operator_principal_not_found"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_manage_scope_validation_and_session_clone() {
+        let (dir, db) = temp_db("remote_manage");
+        let fake = FakeOperatorPort::sample();
+        let allowed_sid = fake.sessions[0].id.clone();
+        let blocked_sid = fake.sessions[1].id.clone();
+        let service = OperatorService::new(db, Arc::new(fake));
+
+        let admin = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Admin Preset Only".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+        let denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::LIST_REMOTE_INSTANCES,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(denied.result.unwrap_err().code, "operator_scope_denied");
+
+        let remote_mgr = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Remote Manager".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![OperatorScope::RemoteManage],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        let listed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&remote_mgr.secret),
+                tool_names::LIST_REMOTE_INSTANCES,
+                serde_json::json!({}),
+            )
+            .await
+            .result
+            .expect("list remote instances");
+        assert_eq!(listed["activeRuntimeId"], "local");
+
+        let bad_switch = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&remote_mgr.secret),
+                tool_names::MANAGE_REMOTE_INSTANCE,
+                serde_json::json!({ "action": "switch" }),
+            )
+            .await;
+        assert_eq!(
+            bad_switch.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let ssh_list = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&remote_mgr.secret),
+                tool_names::MANAGE_SSH_CONNECTION,
+                serde_json::json!({ "action": "list_profiles" }),
+            )
+            .await
+            .result
+            .expect("list ssh profiles");
+        assert_eq!(ssh_list["action"], "list_profiles");
+
+        let wsl_list = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&remote_mgr.secret),
+                tool_names::MANAGE_WSL_CONNECTION,
+                serde_json::json!({ "action": "list_profiles" }),
+            )
+            .await
+            .result
+            .expect("list wsl profiles");
+        assert_eq!(wsl_list["action"], "list_profiles");
+
+        let blocked_export = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&remote_mgr.secret),
+                tool_names::EXPORT_SESSION_CLONE_BUNDLE,
+                serde_json::json!({ "sessionIds": [blocked_sid] }),
+            )
+            .await;
+        assert_eq!(
+            blocked_export.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        let exported = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&remote_mgr.secret),
+                tool_names::EXPORT_SESSION_CLONE_BUNDLE,
+                serde_json::json!({ "sessionIds": [allowed_sid.clone()] }),
+            )
+            .await
+            .result
+            .expect("export bundle");
+        assert_eq!(exported["sessions"].as_array().unwrap().len(), 1);
+
+        let blocked_import = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&remote_mgr.secret),
+                tool_names::IMPORT_SESSION_CLONE_BUNDLE,
+                serde_json::json!({
+                    "bundle": exported,
+                    "targetWorkspaceRoot": "/srv/secret/project"
+                }),
+            )
+            .await;
+        assert_eq!(
+            blocked_import.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        let imported = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&remote_mgr.secret),
+                tool_names::IMPORT_SESSION_CLONE_BUNDLE,
+                serde_json::json!({
+                    "bundle": exported,
+                    "targetWorkspaceRoot": "/srv/allowed/cloned"
+                }),
+            )
+            .await
+            .result
+            .expect("import bundle");
+        assert_eq!(imported["targetWorkspaceRoot"], "/srv/allowed/cloned");
+
+        let cloned = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&remote_mgr.secret),
+                tool_names::CLONE_SESSIONS,
+                serde_json::json!({
+                    "scope": "single",
+                    "sessionIds": [allowed_sid],
+                    "targetWorkspaceRoot": "/srv/allowed/cloned2"
+                }),
+            )
+            .await
+            .result
+            .expect("clone single session");
+        assert_eq!(cloned["clonedCount"], 1);
 
         let _ = std::fs::remove_dir_all(dir);
     }

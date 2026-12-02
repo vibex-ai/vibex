@@ -36,33 +36,40 @@ use vibex_core::{
     GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult,
     GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
     GitStageRequest, GitStashRequest, GitStashResult, GitStatusSummary, GoalChangeKind, GoalPhase,
-    HumanAgentMessageRequest, HumanDelegationRequest, HumanDelegationResult, MessageProvenance,
-    MessageSubmissionId, MessageSubmissionState, MessageSubmissionStatus,
-    ModelProviderFetchModelsRequest, ModelProviderFetchModelsResponse, ModelProviderProfile,
-    ModelProviderProfileCreateRequest, ModelProviderProfileId, ModelProviderProfileUpdateRequest,
-    ModelProviderTestRequest, ModelProviderTestResult, ModelRoute, ModelRouteId,
-    ModelRouteUpdateRequest, OperatorAgentAuthActionKind, OperatorAgentAuthActionToolRequest,
+    HumanAgentMessageRequest, HumanDelegationRequest, HumanDelegationResult,
+    ImportCloneSessionEntry, MAX_CLONE_SESSIONS_PER_BUNDLE, MessageProvenance, MessageSubmissionId,
+    MessageSubmissionState, MessageSubmissionStatus, ModelProviderFetchModelsRequest,
+    ModelProviderFetchModelsResponse, ModelProviderProfile, ModelProviderProfileCreateRequest,
+    ModelProviderProfileId, ModelProviderProfileUpdateRequest, ModelProviderTestRequest,
+    ModelProviderTestResult, ModelRoute, ModelRouteId, ModelRouteUpdateRequest,
+    OperatorAgentAuthActionKind, OperatorAgentAuthActionToolRequest,
     OperatorAgentAuthLoginToolRequest, OperatorAgentAuthStatusResponse,
     OperatorAgentAuthStatusToolRequest, OperatorAgentInstallAction, OperatorAgentsSnapshot,
-    OperatorAuditListRequest, OperatorAuditRecord, OperatorConfig, OperatorCreateSessionResponse,
-    OperatorEventKind, OperatorIssueTokenRequest, OperatorIssuedToken,
+    OperatorAuditListRequest, OperatorAuditRecord, OperatorCloneSessionsToolRequest,
+    OperatorConfig, OperatorCreateSessionResponse, OperatorEventKind, OperatorIssueTokenRequest,
+    OperatorIssuedToken, OperatorManageRemoteInstanceToolRequest,
+    OperatorManageSshConnectionToolRequest, OperatorManageWslConnectionToolRequest,
     OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorPrincipalId,
-    OperatorProvidersSnapshot, OperatorRotateTokenRequest, OperatorRuntimeOptionsResponse,
-    OperatorSendMessageResponse, OperatorSendMessageToolRequest, OperatorStatusSnapshot,
-    OperatorTokenSecret, OperatorUpdatePrincipalRequest, PermissionRequest,
+    OperatorProvidersSnapshot, OperatorRemoteInstanceAction, OperatorRotateTokenRequest,
+    OperatorRuntimeOptionsResponse, OperatorSendMessageResponse, OperatorSendMessageToolRequest,
+    OperatorSessionCloneArtifactAction, OperatorSessionCloneScope, OperatorSshConnectionAction,
+    OperatorStatusSnapshot, OperatorTokenSecret, OperatorTransferSessionCloneArtifactToolRequest,
+    OperatorUpdatePrincipalRequest, OperatorWslConnectionAction, PermissionRequest,
     PermissionRequestStatus, ProviderCredentialSecretMutationRequest, ProviderProfile,
     ProviderProfileCreateRequest, ProviderProfileDefaultScope, ProviderProfileDeleteRequest,
-    ProviderProfileId, ProviderProfileUpdateRequest, RemoteSidebarOrganizationMutation,
-    RemoteSidebarOrganizationSnapshot, RenameAgentSessionRequest, RequestId,
-    ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTask, ScheduledTaskCreateRequest,
-    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
-    ScheduledTaskStatus, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
-    SessionRuntimeSelectionStatus, SessionTreePage, SessionTreeRequest,
-    SetAgentModelSourceDefaultRequest, SetDesiredAgentSessionRuntimeRequest,
+    ProviderProfileId, ProviderProfileUpdateRequest, RemoteSidebarItemKind,
+    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
+    RenameAgentSessionRequest, RequestId, ResolveElicitationRequest, ResolvePermissionRequest,
+    ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest,
+    ScheduledTaskRun, ScheduledTaskRunListRequest, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
+    SendAgentMessageRequest, SessionCloneBundle, SessionCloneDownloadArtifactChunkRequest,
+    SessionCloneExportRequest, SessionCloneImportRequest, SessionCloneImportResult,
+    SessionCloneUploadArtifactChunkRequest, SessionRuntimeSelectionStatus, SessionTreePage,
+    SessionTreeRequest, SetAgentModelSourceDefaultRequest, SetDesiredAgentSessionRuntimeRequest,
     TeamAcknowledgeRequest, TeamSnapshot, TeamSnapshotRequest, TeamTaskControlRequest,
     TimelineItem, TimelineLiveEvent, TimelinePage, TimelinePayload, UserMessageDelivery,
-    VibexError, VibexResult, VibexSessionId, VibexUseMention, WorkspaceId, WorkspaceRecord,
-    unix_timestamp_ms,
+    VibexError, VibexResult, VibexSessionId, VibexUseMention, WorkspaceId, WorkspaceMode,
+    WorkspaceRecord, unix_timestamp_ms,
 };
 use vibex_db::{
     AutomationGraphRepository, ElicitationRepository, OperatorDb, PermissionRepository,
@@ -1826,6 +1833,998 @@ impl OperatorPort for RuntimeOperatorPort {
         });
         Ok(())
     }
+
+    async fn list_remote_instances(&self) -> VibexResult<serde_json::Value> {
+        let home_dir = self.runtime()?.operator().home_dir().to_path_buf();
+        let registry = load_remote_runtimes_json(&home_dir)?;
+        let active_runtime_id = registry
+            .get("activeRuntimeId")
+            .and_then(|value| value.as_str())
+            .unwrap_or("local")
+            .to_string();
+        let instances: Vec<serde_json::Value> = registry
+            .get("runtimes")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().map(redact_remote_runtime_entry).collect())
+            .unwrap_or_default();
+        let ssh_profiles = load_json_profile_list(&home_dir.join("ssh-connections.json"))?;
+        let wsl_profiles = load_json_profile_list(&home_dir.join("wsl-connections.json"))?;
+        Ok(serde_json::json!({
+            "activeRuntimeId": active_runtime_id,
+            "instances": instances,
+            "sshProfiles": ssh_profiles,
+            "wslProfiles": wsl_profiles,
+        }))
+    }
+
+    async fn manage_remote_instance(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: OperatorManageRemoteInstanceToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let home_dir = self.runtime()?.operator().home_dir().to_path_buf();
+        let registry_path = home_dir.join("remote-runtimes.json");
+        match request.action {
+            OperatorRemoteInstanceAction::AddPairingCode => Err(VibexError::validation(
+                "remote_pairing_claim_requires_desktop_client",
+                "Claiming a remote pairing code or link requires the Desktop remote-client pairing flow; use the Vibex Desktop Add Remote Instance dialog, or manage already-paired instances (rename/switch/remove) via this tool.",
+            )),
+            OperatorRemoteInstanceAction::Switch => {
+                let target_id = request.instance_id.as_deref().unwrap_or("").trim();
+                let mut registry = load_remote_runtimes_json(&home_dir)?;
+                if target_id != "local" {
+                    let exists = registry
+                        .get("runtimes")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item.get("id").and_then(|v| v.as_str()) == Some(target_id)
+                            })
+                        });
+                    if !exists {
+                        return Err(VibexError::validation(
+                            "remote_instance_not_found",
+                            format!("paired remote instance `{target_id}` was not found"),
+                        ));
+                    }
+                }
+                if let Some(obj) = registry.as_object_mut() {
+                    obj.insert(
+                        "activeRuntimeId".to_string(),
+                        serde_json::Value::String(target_id.to_string()),
+                    );
+                }
+                write_json_atomic_0600(&registry_path, &registry)?;
+                Ok(serde_json::json!({
+                    "action": "switch",
+                    "activeRuntimeId": target_id,
+                }))
+            }
+            OperatorRemoteInstanceAction::Rename => {
+                let target_id = request.instance_id.as_deref().unwrap_or("").trim();
+                if target_id == "local" {
+                    return Err(VibexError::validation(
+                        "remote_instance_local_immutable",
+                        "the synthetic `local` runtime cannot be renamed via remote-runtimes.json",
+                    ));
+                }
+                let display_name = request.display_name.as_deref().unwrap_or("").trim();
+                let mut registry = load_remote_runtimes_json(&home_dir)?;
+                let mut updated_entry = None;
+                if let Some(items) = registry.get_mut("runtimes").and_then(|v| v.as_array_mut()) {
+                    for item in items.iter_mut() {
+                        if item.get("id").and_then(|v| v.as_str()) == Some(target_id) {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert(
+                                    "displayName".to_string(),
+                                    serde_json::Value::String(display_name.to_string()),
+                                );
+                            }
+                            updated_entry = Some(redact_remote_runtime_entry(item));
+                            break;
+                        }
+                    }
+                }
+                let Some(entry) = updated_entry else {
+                    return Err(VibexError::validation(
+                        "remote_instance_not_found",
+                        format!("paired remote instance `{target_id}` was not found"),
+                    ));
+                };
+                write_json_atomic_0600(&registry_path, &registry)?;
+                Ok(serde_json::json!({
+                    "action": "rename",
+                    "instance": entry,
+                }))
+            }
+            OperatorRemoteInstanceAction::Remove => {
+                let target_id = request.instance_id.as_deref().unwrap_or("").trim();
+                if target_id == "local" {
+                    return Err(VibexError::validation(
+                        "remote_instance_local_immutable",
+                        "the synthetic `local` runtime cannot be removed",
+                    ));
+                }
+                let mut registry = load_remote_runtimes_json(&home_dir)?;
+                let mut removed = false;
+                if let Some(items) = registry.get_mut("runtimes").and_then(|v| v.as_array_mut()) {
+                    let before = items.len();
+                    items.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(target_id));
+                    removed = items.len() < before;
+                }
+                if !removed {
+                    return Err(VibexError::validation(
+                        "remote_instance_not_found",
+                        format!("paired remote instance `{target_id}` was not found"),
+                    ));
+                }
+                let reset_active =
+                    registry.get("activeRuntimeId").and_then(|v| v.as_str()) == Some(target_id);
+                if reset_active && let Some(obj) = registry.as_object_mut() {
+                    obj.insert(
+                        "activeRuntimeId".to_string(),
+                        serde_json::Value::String("local".to_string()),
+                    );
+                }
+                write_json_atomic_0600(&registry_path, &registry)?;
+                Ok(serde_json::json!({
+                    "action": "remove",
+                    "removedInstanceId": target_id,
+                    "activeRuntimeId": registry
+                        .get("activeRuntimeId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("local"),
+                }))
+            }
+        }
+    }
+
+    async fn manage_ssh_connection(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: OperatorManageSshConnectionToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let home_dir = self.runtime()?.operator().home_dir().to_path_buf();
+        let store_path = home_dir.join("ssh-connections.json");
+        match request.action {
+            OperatorSshConnectionAction::ListProfiles => {
+                let profiles = load_json_profile_list(&store_path)?;
+                Ok(serde_json::json!({
+                    "action": "list_profiles",
+                    "profiles": profiles,
+                }))
+            }
+            OperatorSshConnectionAction::DiscoverConfig => {
+                let config_path = match request.ssh_config_path.as_deref() {
+                    Some(path) if !path.trim().is_empty() => PathBuf::from(path.trim()),
+                    _ => default_ssh_config_path()?,
+                };
+                let hosts = parse_ssh_config_hosts(&config_path)?;
+                Ok(serde_json::json!({
+                    "action": "discover_config",
+                    "sshConfigPath": config_path.to_string_lossy(),
+                    "hosts": hosts,
+                }))
+            }
+            OperatorSshConnectionAction::UpsertProfile => {
+                let mut profile = request.profile.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "profile object is required for upsert_profile",
+                    )
+                })?;
+                let obj = profile.as_object_mut().ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "profile must be a JSON object",
+                    )
+                })?;
+                let host = obj
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if host.is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "SSH profile requires a non-empty `host`",
+                    ));
+                }
+                let id = obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!("ssh-{}", vibex_core::new_session_clone_transfer_id())
+                    });
+                obj.insert("id".to_string(), serde_json::Value::String(id.clone()));
+                if obj
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    obj.insert("displayName".to_string(), serde_json::Value::String(host));
+                }
+                obj.entry("sshAlias".to_string())
+                    .or_insert_with(|| serde_json::Value::String(String::new()));
+                obj.entry("port".to_string())
+                    .or_insert_with(|| serde_json::json!(22));
+                obj.entry("remoteInstallRoot".to_string())
+                    .or_insert_with(|| serde_json::Value::String("~/.vibex-server".to_string()));
+                obj.entry("remoteHome".to_string()).or_insert_with(|| {
+                    serde_json::Value::String("~/.vibex-server/home".to_string())
+                });
+                obj.entry("workspaceRoots".to_string())
+                    .or_insert_with(|| serde_json::json!([]));
+                obj.entry("remotePort".to_string())
+                    .or_insert_with(|| serde_json::json!(18888));
+                obj.entry("localTunnelPort".to_string())
+                    .or_insert_with(|| serde_json::json!(0));
+                obj.entry("channel".to_string())
+                    .or_insert_with(|| serde_json::Value::String("stable".to_string()));
+                obj.entry("createdAtMs".to_string())
+                    .or_insert_with(|| serde_json::json!(unix_timestamp_ms()));
+                let mut profiles = load_json_profile_list(&store_path)?;
+                if let Some(existing) = profiles
+                    .iter_mut()
+                    .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                {
+                    *existing = profile.clone();
+                } else {
+                    profiles.push(profile.clone());
+                }
+                write_json_profile_list(&store_path, &profiles)?;
+                Ok(serde_json::json!({
+                    "action": "upsert_profile",
+                    "profile": profile,
+                }))
+            }
+            OperatorSshConnectionAction::DeleteProfile => {
+                let profile_id = request.profile_id.as_deref().unwrap_or("").trim();
+                let mut profiles = load_json_profile_list(&store_path)?;
+                let before = profiles.len();
+                profiles.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(profile_id));
+                if profiles.len() == before {
+                    return Err(VibexError::validation(
+                        "ssh_profile_not_found",
+                        format!("SSH profile `{profile_id}` was not found"),
+                    ));
+                }
+                write_json_profile_list(&store_path, &profiles)?;
+                Ok(serde_json::json!({
+                    "action": "delete_profile",
+                    "deletedProfileId": profile_id,
+                }))
+            }
+            OperatorSshConnectionAction::Status => {
+                let profiles = load_json_profile_list(&store_path)?;
+                let filtered: Vec<serde_json::Value> = match request.profile_id.as_deref() {
+                    Some(id) if !id.trim().is_empty() => profiles
+                        .into_iter()
+                        .filter(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.trim()))
+                        .collect(),
+                    _ => profiles,
+                };
+                Ok(serde_json::json!({
+                    "action": "status",
+                    "desktopSupervisorAttached": false,
+                    "profiles": filtered,
+                }))
+            }
+            OperatorSshConnectionAction::Connect
+            | OperatorSshConnectionAction::Disconnect
+            | OperatorSshConnectionAction::Provision => Err(VibexError::validation(
+                "ssh_desktop_supervisor_unavailable",
+                "Live SSH tunnel connect/disconnect/provision is owned by the Vibex Desktop SSH supervisor process; manage profiles and ~/.ssh/config discovery via this tool and trigger live tunnel supervision from the Desktop shell.",
+            )),
+        }
+    }
+
+    async fn manage_wsl_connection(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: OperatorManageWslConnectionToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let home_dir = self.runtime()?.operator().home_dir().to_path_buf();
+        let store_path = home_dir.join("wsl-connections.json");
+        match request.action {
+            OperatorWslConnectionAction::ListProfiles => {
+                let profiles = load_json_profile_list(&store_path)?;
+                Ok(serde_json::json!({
+                    "action": "list_profiles",
+                    "profiles": profiles,
+                }))
+            }
+            OperatorWslConnectionAction::DiscoverDistros => {
+                #[cfg(target_os = "windows")]
+                {
+                    let output = tokio::process::Command::new("wsl.exe")
+                        .args(["-l", "-q"])
+                        .output()
+                        .await
+                        .map_err(|error| {
+                            VibexError::process(
+                                "wsl_discover_failed",
+                                format!("failed to run wsl.exe -l -q: {error}"),
+                            )
+                        })?;
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let distros: Vec<String> = stdout
+                        .replace('\0', "")
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    Ok(serde_json::json!({
+                        "action": "discover_distros",
+                        "supported": true,
+                        "distros": distros,
+                    }))
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    Ok(serde_json::json!({
+                        "action": "discover_distros",
+                        "supported": false,
+                        "distros": [],
+                    }))
+                }
+            }
+            OperatorWslConnectionAction::UpsertProfile => {
+                let mut profile = request.profile.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "profile object is required for upsert_profile",
+                    )
+                })?;
+                let obj = profile.as_object_mut().ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "profile must be a JSON object",
+                    )
+                })?;
+                let distro = obj
+                    .get("distro")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if distro.is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "WSL profile requires a non-empty `distro`",
+                    ));
+                }
+                let id = obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!("wsl-{}", vibex_core::new_session_clone_transfer_id())
+                    });
+                obj.insert("id".to_string(), serde_json::Value::String(id.clone()));
+                if obj
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    obj.insert("displayName".to_string(), serde_json::Value::String(distro));
+                }
+                obj.entry("remoteHome".to_string())
+                    .or_insert_with(|| serde_json::Value::String("/home/user".to_string()));
+                obj.entry("installRoot".to_string()).or_insert_with(|| {
+                    serde_json::Value::String("/home/user/.vibex-server".to_string())
+                });
+                obj.entry("workspaceRoots".to_string())
+                    .or_insert_with(|| serde_json::json!(["/home/user"]));
+                obj.entry("remotePort".to_string())
+                    .or_insert_with(|| serde_json::json!(18888));
+                obj.entry("createdAtMs".to_string())
+                    .or_insert_with(|| serde_json::json!(unix_timestamp_ms()));
+                let mut profiles = load_json_profile_list(&store_path)?;
+                if let Some(existing) = profiles
+                    .iter_mut()
+                    .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+                {
+                    *existing = profile.clone();
+                } else {
+                    profiles.push(profile.clone());
+                }
+                write_json_profile_list(&store_path, &profiles)?;
+                Ok(serde_json::json!({
+                    "action": "upsert_profile",
+                    "profile": profile,
+                }))
+            }
+            OperatorWslConnectionAction::DeleteProfile => {
+                let profile_id = request.profile_id.as_deref().unwrap_or("").trim();
+                let mut profiles = load_json_profile_list(&store_path)?;
+                let before = profiles.len();
+                profiles.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(profile_id));
+                if profiles.len() == before {
+                    return Err(VibexError::validation(
+                        "wsl_profile_not_found",
+                        format!("WSL profile `{profile_id}` was not found"),
+                    ));
+                }
+                write_json_profile_list(&store_path, &profiles)?;
+                Ok(serde_json::json!({
+                    "action": "delete_profile",
+                    "deletedProfileId": profile_id,
+                }))
+            }
+            OperatorWslConnectionAction::Status => {
+                let profiles = load_json_profile_list(&store_path)?;
+                let filtered: Vec<serde_json::Value> = match request.profile_id.as_deref() {
+                    Some(id) if !id.trim().is_empty() => profiles
+                        .into_iter()
+                        .filter(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.trim()))
+                        .collect(),
+                    _ => profiles,
+                };
+                Ok(serde_json::json!({
+                    "action": "status",
+                    "desktopSupervisorAttached": false,
+                    "profiles": filtered,
+                }))
+            }
+            OperatorWslConnectionAction::Connect
+            | OperatorWslConnectionAction::Disconnect
+            | OperatorWslConnectionAction::Provision => Err(VibexError::validation(
+                "wsl_desktop_supervisor_unavailable",
+                "Live WSL runtime connect/disconnect/provision is owned by the Vibex Desktop WSL supervisor process; manage profiles and distro discovery via this tool and trigger live WSL supervision from the Desktop shell.",
+            )),
+        }
+    }
+
+    async fn clone_sessions(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorCloneSessionsToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        if let Some(target_instance) = request.target_instance_id.as_deref() {
+            let trimmed = target_instance.trim();
+            if !trimmed.is_empty() && trimmed != "local" {
+                return Err(VibexError::validation(
+                    "remote_target_clone_use_bundle_tools",
+                    format!(
+                        "Direct cloning into remote instance `{trimmed}` requires an active Desktop remote-client bridge; for cross-instance Operator cloning, call `vibex_export_session_clone_bundle` on the source runtime, transfer any staged artifacts with `vibex_transfer_session_clone_artifact`, and call `vibex_import_session_clone_bundle` on the target runtime."
+                    ),
+                ));
+            }
+        }
+
+        let session_ids = self.resolve_clone_scope_session_ids(&request).await?;
+        if session_ids.is_empty() {
+            return Err(VibexError::validation(
+                "session_clone_no_matching_sessions",
+                "no active ACP sessions matched the requested clone scope",
+            ));
+        }
+
+        // Enforce workspace & agent allowlists on every resolved source session.
+        let mut first_workspace_root: Option<String> = None;
+        for sid in &session_ids {
+            let session = self.manager.get_session(sid).await?;
+            if !ctx.principal.allows_workspace(&session.workspace_root) {
+                return Err(VibexError::permission(
+                    "operator_workspace_denied",
+                    format!(
+                        "principal is not authorized for source session workspace `{}`",
+                        session.workspace_root
+                    ),
+                ));
+            }
+            if !ctx.principal.allows_agent(session.agent_id.as_str()) {
+                return Err(VibexError::permission(
+                    "operator_agent_denied",
+                    format!(
+                        "principal is not authorized for source session agent `{}`",
+                        session.agent_id
+                    ),
+                ));
+            }
+            if first_workspace_root.is_none() {
+                first_workspace_root = Some(session.workspace_root);
+            }
+        }
+
+        let target_workspace_root = if let Some(root) = request
+            .target_workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            root.to_string()
+        } else if let Some(ws_id) = request.target_workspace_id.as_ref() {
+            let (_, ws) = self.workspace.get(ws_id)?;
+            ws.root_path
+        } else {
+            first_workspace_root.ok_or_else(|| {
+                VibexError::validation(
+                    "session_clone_target_workspace_empty",
+                    "targetWorkspaceRoot or targetWorkspaceId is required",
+                )
+            })?
+        };
+
+        if !ctx.principal.allows_workspace(&target_workspace_root) {
+            return Err(VibexError::permission(
+                "operator_workspace_denied",
+                format!(
+                    "principal is not authorized for target workspace `{target_workspace_root}`"
+                ),
+            ));
+        }
+
+        let workspace_mode = request
+            .target_workspace_mode
+            .unwrap_or(WorkspaceMode::CurrentCheckout);
+        let mut imported_sessions = Vec::new();
+        let mut target_project_id = None;
+        let mut target_workspace_id = None;
+
+        for chunk in session_ids.chunks(MAX_CLONE_SESSIONS_PER_BUNDLE) {
+            let bundle = self
+                .manager
+                .export_session_clone_bundle(SessionCloneExportRequest {
+                    session_ids: chunk.to_vec(),
+                    include_native_artifacts: request.include_native_artifacts,
+                    max_inline_artifact_bytes: None,
+                })
+                .await?;
+            let entries: Vec<ImportCloneSessionEntry> = bundle
+                .sessions
+                .into_iter()
+                .map(|session| {
+                    let mapped_runtime_selection = session.runtime_selection.clone();
+                    ImportCloneSessionEntry {
+                        session,
+                        mapped_runtime_selection,
+                    }
+                })
+                .collect();
+            let result = self
+                .manager
+                .import_session_clone_bundle(SessionCloneImportRequest {
+                    source_workspace_root: bundle.source_workspace_root,
+                    target_workspace_root: target_workspace_root.clone(),
+                    workspace_mode,
+                    sessions: entries,
+                })
+                .await?;
+            target_project_id = Some(result.target_project_id);
+            target_workspace_id = Some(result.target_workspace_id);
+            imported_sessions.extend(result.imported_sessions);
+        }
+
+        Ok(serde_json::json!({
+            "scope": request.scope,
+            "targetInstanceId": "local",
+            "targetProjectId": target_project_id,
+            "targetWorkspaceId": target_workspace_id,
+            "targetWorkspaceRoot": target_workspace_root,
+            "clonedCount": imported_sessions.len(),
+            "importedSessions": imported_sessions,
+        }))
+    }
+
+    async fn export_session_clone_bundle(
+        &self,
+        request: SessionCloneExportRequest,
+    ) -> VibexResult<SessionCloneBundle> {
+        self.manager.export_session_clone_bundle(request).await
+    }
+
+    async fn import_session_clone_bundle(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: SessionCloneImportRequest,
+    ) -> VibexResult<SessionCloneImportResult> {
+        self.manager.import_session_clone_bundle(request).await
+    }
+
+    async fn transfer_session_clone_artifact(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: OperatorTransferSessionCloneArtifactToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        match request.action {
+            OperatorSessionCloneArtifactAction::DownloadChunk => {
+                let response = self
+                    .manager
+                    .download_session_clone_artifact_chunk(
+                        SessionCloneDownloadArtifactChunkRequest {
+                            transfer_id: request.transfer_id,
+                            chunk_index: request.chunk_index,
+                        },
+                    )
+                    .await?;
+                serde_json::to_value(response).map_err(|error| {
+                    VibexError::storage(
+                        "session_clone_artifact_serialize_failed",
+                        format!("failed to serialize downloaded chunk: {error}"),
+                    )
+                })
+            }
+            OperatorSessionCloneArtifactAction::UploadChunk => {
+                let total_chunks = request.total_chunks.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "totalChunks is required for upload_chunk",
+                    )
+                })?;
+                let data_base64 = request.data_base64.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "dataBase64 is required for upload_chunk",
+                    )
+                })?;
+                let response = self
+                    .manager
+                    .upload_session_clone_artifact_chunk(SessionCloneUploadArtifactChunkRequest {
+                        transfer_id: request.transfer_id,
+                        chunk_index: request.chunk_index,
+                        total_chunks,
+                        data_base64,
+                    })
+                    .await?;
+                serde_json::to_value(response).map_err(|error| {
+                    VibexError::storage(
+                        "session_clone_artifact_serialize_failed",
+                        format!("failed to serialize upload chunk response: {error}"),
+                    )
+                })
+            }
+        }
+    }
+}
+
+impl RuntimeOperatorPort {
+    async fn resolve_clone_scope_session_ids(
+        &self,
+        request: &OperatorCloneSessionsToolRequest,
+    ) -> VibexResult<Vec<VibexSessionId>> {
+        match request.scope {
+            OperatorSessionCloneScope::Single | OperatorSessionCloneScope::Batch => {
+                Ok(request.session_ids.clone())
+            }
+            OperatorSessionCloneScope::Group => {
+                let group_id = request.group_id.as_deref().unwrap_or("").trim();
+                let snapshot = self.sidebar_organization.sidebar_organization().await?;
+                let group = snapshot
+                    .groups
+                    .iter()
+                    .find(|g| g.id == group_id)
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            "session_group_not_found",
+                            format!("session group `{group_id}` was not found"),
+                        )
+                    })?;
+                let mut ids = Vec::new();
+                for raw in &group.member_session_ids {
+                    if let Ok(sid) = VibexSessionId::parse(raw) {
+                        ids.push(sid);
+                    }
+                }
+                Ok(ids)
+            }
+            OperatorSessionCloneScope::Folder => {
+                let folder_id = request.folder_id.as_deref().unwrap_or("").trim();
+                let snapshot = self.sidebar_organization.sidebar_organization().await?;
+                if !snapshot.folders.iter().any(|f| f.id == folder_id) {
+                    return Err(VibexError::validation(
+                        "sidebar_folder_not_found",
+                        format!("sidebar folder `{folder_id}` was not found"),
+                    ));
+                }
+                let mut folder_set: HashSet<String> = HashSet::new();
+                folder_set.insert(folder_id.to_string());
+                loop {
+                    let before = folder_set.len();
+                    for placement in &snapshot.placements {
+                        if placement.item.kind == RemoteSidebarItemKind::Folder
+                            && placement
+                                .parent_folder_id
+                                .as_deref()
+                                .is_some_and(|parent| folder_set.contains(parent))
+                        {
+                            folder_set.insert(placement.item.id.clone());
+                        }
+                    }
+                    if folder_set.len() == before {
+                        break;
+                    }
+                }
+                let mut group_ids: HashSet<String> = HashSet::new();
+                let mut seen: HashSet<VibexSessionId> = HashSet::new();
+                let mut result = Vec::new();
+                for placement in &snapshot.placements {
+                    if !placement
+                        .parent_folder_id
+                        .as_deref()
+                        .is_some_and(|parent| folder_set.contains(parent))
+                    {
+                        continue;
+                    }
+                    match placement.item.kind {
+                        RemoteSidebarItemKind::Session => {
+                            if let Ok(sid) = VibexSessionId::parse(&placement.item.id)
+                                && seen.insert(sid.clone())
+                            {
+                                result.push(sid);
+                            }
+                        }
+                        RemoteSidebarItemKind::Group => {
+                            group_ids.insert(placement.item.id.clone());
+                        }
+                        RemoteSidebarItemKind::Folder | RemoteSidebarItemKind::Project => {}
+                    }
+                }
+                for group in &snapshot.groups {
+                    if group_ids.contains(&group.id) {
+                        for raw in &group.member_session_ids {
+                            if let Ok(sid) = VibexSessionId::parse(raw)
+                                && seen.insert(sid.clone())
+                            {
+                                result.push(sid);
+                            }
+                        }
+                    }
+                }
+                Ok(result)
+            }
+            OperatorSessionCloneScope::Project => {
+                let project_id = if let Some(pid) = request.project_id.clone() {
+                    pid
+                } else if let Some(ws_id) = request.source_workspace_id.as_ref() {
+                    self.workspace.get(ws_id)?.0.id
+                } else {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "projectId or sourceWorkspaceId is required for scope=project",
+                    ));
+                };
+                let all_sessions = self.manager.list_sessions(true).await?;
+                Ok(all_sessions
+                    .into_iter()
+                    .filter(|s| {
+                        s.project_id == project_id
+                            && s.deleted_at_ms.is_none()
+                            && s.transport == vibex_core::SessionTransport::Acp
+                    })
+                    .map(|s| s.id)
+                    .collect())
+            }
+        }
+    }
+}
+
+fn load_remote_runtimes_json(home_dir: &Path) -> VibexResult<serde_json::Value> {
+    let path = home_dir.join("remote-runtimes.json");
+    match std::fs::read(&path) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|error| {
+            VibexError::storage(
+                "remote_runtimes_invalid",
+                format!("failed to parse remote-runtimes.json: {error}"),
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({
+            "schemaVersion": "vibex-native-desktop-runtimes.v2",
+            "activeRuntimeId": "local",
+            "runtimes": [],
+        })),
+        Err(error) => Err(VibexError::storage(
+            "remote_runtimes_read_failed",
+            format!("failed to read remote-runtimes.json: {error}"),
+        )),
+    }
+}
+
+fn redact_remote_runtime_entry(entry: &serde_json::Value) -> serde_json::Value {
+    let mut copy = entry.clone();
+    if let Some(cred) = copy
+        .get_mut("credential")
+        .and_then(|value| value.as_object_mut())
+    {
+        cred.remove("identityPrivateKey");
+        if let Some(record) = cred.get_mut("record").and_then(|v| v.as_object_mut())
+            && let Some(auth) = record.get_mut("auth").and_then(|v| v.as_object_mut())
+        {
+            auth.remove("authToken");
+        }
+    }
+    copy
+}
+
+fn load_json_profile_list(path: &Path) -> VibexResult<Vec<serde_json::Value>> {
+    match std::fs::read(path) {
+        Ok(raw) => {
+            let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|error| {
+                VibexError::storage(
+                    "profile_store_invalid",
+                    format!("failed to parse {}: {error}", path.display()),
+                )
+            })?;
+            Ok(value
+                .get("profiles")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(VibexError::storage(
+            "profile_store_read_failed",
+            format!("failed to read {}: {error}", path.display()),
+        )),
+    }
+}
+
+fn write_json_profile_list(path: &Path, profiles: &[serde_json::Value]) -> VibexResult<()> {
+    let payload = serde_json::json!({
+        "schemaVersion": 1,
+        "profiles": profiles,
+    });
+    write_json_atomic_0600(path, &payload)
+}
+
+fn write_json_atomic_0600(path: &Path, value: &serde_json::Value) -> VibexResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            VibexError::storage(
+                "store_mkdir_failed",
+                format!("failed to create directory {}: {error}", parent.display()),
+            )
+        })?;
+    }
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
+        VibexError::storage(
+            "store_serialize_failed",
+            format!("failed to serialize store JSON: {error}"),
+        )
+    })?;
+    let tmp = path.with_extension(format!(
+        "tmp.{}",
+        vibex_core::new_session_clone_transfer_id()
+    ));
+    std::fs::write(&tmp, &bytes).map_err(|error| {
+        VibexError::storage(
+            "store_write_failed",
+            format!("failed to write temporary store {}: {error}", tmp.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        VibexError::storage(
+            "store_rename_failed",
+            format!("failed to replace store {}: {error}", path.display()),
+        )
+    })?;
+    Ok(())
+}
+
+fn default_ssh_config_path() -> VibexResult<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            VibexError::validation(
+                "ssh_config_home_unavailable",
+                "could not resolve HOME directory for ~/.ssh/config; pass sshConfigPath explicitly",
+            )
+        })?;
+    Ok(home.join(".ssh").join("config"))
+}
+
+fn parse_ssh_config_hosts(path: &Path) -> VibexResult<Vec<serde_json::Value>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(VibexError::storage(
+                "ssh_config_read_failed",
+                format!("failed to read SSH config {}: {error}", path.display()),
+            ));
+        }
+    };
+
+    struct HostBuilder {
+        alias: String,
+        host_name: Option<String>,
+        user: Option<String>,
+        port: Option<u16>,
+        identity_file: Option<String>,
+        proxy_jump: Option<String>,
+    }
+
+    let mut builders: Vec<HostBuilder> = Vec::new();
+    let mut active_indices: Vec<usize> = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let rest: Vec<&str> = parts.collect();
+        if rest.is_empty() {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if lower == "host" {
+            active_indices.clear();
+            for pattern in rest {
+                if pattern.contains('*') || pattern.contains('?') || pattern.starts_with('!') {
+                    continue;
+                }
+                let idx = builders.len();
+                builders.push(HostBuilder {
+                    alias: pattern.to_string(),
+                    host_name: None,
+                    user: None,
+                    port: None,
+                    identity_file: None,
+                    proxy_jump: None,
+                });
+                active_indices.push(idx);
+            }
+            continue;
+        }
+        if lower == "match" {
+            active_indices.clear();
+            continue;
+        }
+        let val = rest.join(" ");
+        for &idx in &active_indices {
+            if let Some(entry) = builders.get_mut(idx) {
+                match lower.as_str() {
+                    "hostname" if entry.host_name.is_none() => entry.host_name = Some(val.clone()),
+                    "user" if entry.user.is_none() => entry.user = Some(val.clone()),
+                    "port" if entry.port.is_none() => entry.port = val.parse::<u16>().ok(),
+                    "identityfile" if entry.identity_file.is_none() => {
+                        entry.identity_file = Some(val.clone());
+                    }
+                    "proxyjump" if entry.proxy_jump.is_none() => {
+                        entry.proxy_jump = Some(val.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(builders
+        .into_iter()
+        .map(|entry| {
+            serde_json::json!({
+                "alias": entry.alias,
+                "host": entry.host_name.unwrap_or_else(|| entry.alias.clone()),
+                "user": entry.user,
+                "port": entry.port.unwrap_or(22),
+                "identityFile": entry.identity_file,
+                "proxyJump": entry.proxy_jump,
+            })
+        })
+        .collect())
 }
 
 struct OperatorBackgroundWorkers {

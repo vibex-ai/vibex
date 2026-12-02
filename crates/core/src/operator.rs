@@ -235,6 +235,8 @@ pub enum OperatorScope {
     AgentsManage,
     #[serde(rename = "operator.admin")]
     OperatorAdmin,
+    #[serde(rename = "remote.manage")]
+    RemoteManage,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -264,6 +266,7 @@ impl OperatorScope {
         Self::ProvidersManage,
         Self::AgentsManage,
         Self::OperatorAdmin,
+        Self::RemoteManage,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -289,6 +292,7 @@ impl OperatorScope {
             Self::ProvidersManage => "providers.manage",
             Self::AgentsManage => "agents.manage",
             Self::OperatorAdmin => "operator.admin",
+            Self::RemoteManage => "remote.manage",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -315,6 +319,7 @@ impl OperatorScope {
             "providers.manage" => Self::ProvidersManage,
             "agents.manage" => Self::AgentsManage,
             "operator.admin" => Self::OperatorAdmin,
+            "remote.manage" => Self::RemoteManage,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -811,6 +816,16 @@ pub mod tool_names {
     pub const OPERATOR_REVOKE_PRINCIPAL: &str = "vibex_operator_revoke_principal";
     pub const OPERATOR_DELETE_PRINCIPAL: &str = "vibex_operator_delete_principal";
     pub const OPERATOR_LIST_AUDIT: &str = "vibex_operator_list_audit";
+
+    // Remote instances (paired runtimes, SSH, WSL) & cross-instance session cloning
+    pub const LIST_REMOTE_INSTANCES: &str = "vibex_list_remote_instances";
+    pub const MANAGE_REMOTE_INSTANCE: &str = "vibex_manage_remote_instance";
+    pub const MANAGE_SSH_CONNECTION: &str = "vibex_manage_ssh_connection";
+    pub const MANAGE_WSL_CONNECTION: &str = "vibex_manage_wsl_connection";
+    pub const CLONE_SESSIONS: &str = "vibex_clone_sessions";
+    pub const EXPORT_SESSION_CLONE_BUNDLE: &str = "vibex_export_session_clone_bundle";
+    pub const IMPORT_SESSION_CLONE_BUNDLE: &str = "vibex_import_session_clone_bundle";
+    pub const TRANSFER_SESSION_CLONE_ARTIFACT: &str = "vibex_transfer_session_clone_artifact";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2233,6 +2248,206 @@ impl OperatorIssueTokenToolRequest {
             webhook_url: self.webhook_url,
             webhook_secret: self.webhook_secret,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorRemoteInstanceAction {
+    AddPairingCode,
+    Rename,
+    Switch,
+    Remove,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageRemoteInstanceToolRequest {
+    pub action: OperatorRemoteInstanceAction,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub pairing_input: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_local_dev: bool,
+    #[serde(default)]
+    pub activate: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl std::fmt::Debug for OperatorManageRemoteInstanceToolRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorManageRemoteInstanceToolRequest")
+            .field("action", &self.action)
+            .field("instance_id", &self.instance_id)
+            .field("display_name", &self.display_name)
+            .field("has_pairing_input", &self.pairing_input.is_some())
+            .field("allow_insecure_local_dev", &self.allow_insecure_local_dev)
+            .field("activate", &self.activate)
+            .field("idempotency_key", &self.idempotency_key)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorSshConnectionAction {
+    ListProfiles,
+    DiscoverConfig,
+    UpsertProfile,
+    DeleteProfile,
+    Status,
+    Connect,
+    Disconnect,
+    Provision,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageSshConnectionToolRequest {
+    pub action: OperatorSshConnectionAction,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub ssh_config_path: Option<String>,
+    #[serde(default)]
+    pub profile: Option<serde_json::Value>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorWslConnectionAction {
+    ListProfiles,
+    DiscoverDistros,
+    UpsertProfile,
+    DeleteProfile,
+    Status,
+    Connect,
+    Disconnect,
+    Provision,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageWslConnectionToolRequest {
+    pub action: OperatorWslConnectionAction,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub profile: Option<serde_json::Value>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorSessionCloneScope {
+    Single,
+    Batch,
+    Group,
+    Folder,
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCloneSessionsToolRequest {
+    pub scope: OperatorSessionCloneScope,
+    #[serde(default)]
+    pub session_ids: Vec<VibexSessionId>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<crate::ProjectId>,
+    #[serde(default)]
+    pub source_workspace_id: Option<WorkspaceId>,
+    /// `"local"` (or omitted) clones onto this runtime; otherwise targets a paired remote instance id.
+    #[serde(default)]
+    pub target_instance_id: Option<String>,
+    #[serde(default)]
+    pub target_workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub target_workspace_root: Option<String>,
+    #[serde(default)]
+    pub target_workspace_mode: Option<crate::WorkspaceMode>,
+    #[serde(default = "default_true_bool")]
+    pub include_native_artifacts: bool,
+    #[serde(default)]
+    pub clone_provider_configs: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorExportSessionCloneBundleToolRequest {
+    pub session_ids: Vec<VibexSessionId>,
+    #[serde(default = "default_true_bool")]
+    pub include_native_artifacts: bool,
+    #[serde(default)]
+    pub max_inline_artifact_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorImportSessionCloneBundleToolRequest {
+    /// Either a direct `SessionCloneImportRequest`, OR `bundle` + `targetWorkspaceId`/`targetWorkspaceRoot`.
+    #[serde(default)]
+    pub import: Option<crate::SessionCloneImportRequest>,
+    #[serde(default)]
+    pub bundle: Option<crate::SessionCloneBundle>,
+    #[serde(default)]
+    pub target_workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub target_workspace_root: Option<String>,
+    #[serde(default)]
+    pub workspace_mode: Option<crate::WorkspaceMode>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorSessionCloneArtifactAction {
+    DownloadChunk,
+    UploadChunk,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorTransferSessionCloneArtifactToolRequest {
+    pub action: OperatorSessionCloneArtifactAction,
+    pub transfer_id: String,
+    pub chunk_index: u32,
+    #[serde(default)]
+    pub total_chunks: Option<u32>,
+    #[serde(default)]
+    pub data_base64: Option<String>,
+}
+
+impl std::fmt::Debug for OperatorTransferSessionCloneArtifactToolRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorTransferSessionCloneArtifactToolRequest")
+            .field("action", &self.action)
+            .field("transfer_id", &self.transfer_id)
+            .field("chunk_index", &self.chunk_index)
+            .field("total_chunks", &self.total_chunks)
+            .field(
+                "data_base64_len",
+                &self.data_base64.as_ref().map(String::len),
+            )
+            .finish()
     }
 }
 
@@ -4542,6 +4757,150 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 }
             }),
         },
+        OperatorToolDescriptor {
+            name: LIST_REMOTE_INSTANCES,
+            description: "List paired remote runtime instances (redacted, without credentials/keys), the active runtime ID, and saved SSH and WSL connection profiles.",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_REMOTE_INSTANCE,
+            description: "Add (via pairing code/link), rename, switch active runtime, or remove a saved remote runtime instance.",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["add_pairing_code", "rename", "switch", "remove"] },
+                    "instanceId": { "type": ["string", "null"], "description": "Target instance ID (`local` or a paired remote runtime ID). Required for rename/switch/remove." },
+                    "displayName": { "type": ["string", "null"], "description": "Display name for rename or optional override on add_pairing_code." },
+                    "pairingInput": { "type": ["string", "null"], "description": "Pairing code or vibex:// pairing link. Required for add_pairing_code." },
+                    "allowInsecureLocalDev": { "type": "boolean" },
+                    "activate": { "type": "boolean" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_SSH_CONNECTION,
+            description: "List, discover (~/.ssh/config), upsert, delete, inspect status, connect, disconnect, or provision SSH remote Vibex connections.",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list_profiles", "discover_config", "upsert_profile", "delete_profile", "status", "connect", "disconnect", "provision"] },
+                    "profileId": { "type": ["string", "null"] },
+                    "sshConfigPath": { "type": ["string", "null"], "description": "Optional path to an OpenSSH config file for discover_config (defaults to ~/.ssh/config)." },
+                    "profile": { "type": ["object", "null"], "description": "SSH connection profile payload for upsert_profile." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_WSL_CONNECTION,
+            description: "List, discover distros, upsert, delete, inspect status, connect, disconnect, or provision WSL remote Vibex connections.",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list_profiles", "discover_distros", "upsert_profile", "delete_profile", "status", "connect", "disconnect", "provision"] },
+                    "profileId": { "type": ["string", "null"] },
+                    "profile": { "type": ["object", "null"], "description": "WSL connection profile payload for upsert_profile." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CLONE_SESSIONS,
+            description: "Clone a single session, batch of sessions, session group, sidebar folder subtree, or entire project into a target workspace on this runtime or a paired remote instance (reusing v0.1.10 session clone bundles in batches of up to 32).",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["scope"],
+                "properties": {
+                    "scope": { "type": "string", "enum": ["single", "batch", "group", "folder", "project"] },
+                    "sessionIds": { "type": "array", "items": { "type": "string" }, "description": "Required for scope `single` (1 ID) or `batch` (1+ IDs)." },
+                    "groupId": { "type": ["string", "null"], "description": "Required when scope is `group`." },
+                    "folderId": { "type": ["string", "null"], "description": "Required when scope is `folder`." },
+                    "projectId": { "type": ["string", "null"], "description": "Project ID when scope is `project` (or pass `sourceWorkspaceId`)." },
+                    "sourceWorkspaceId": { "type": ["string", "null"], "description": "Alternative to `projectId` when scope is `project`." },
+                    "targetInstanceId": { "type": ["string", "null"], "description": "`local` (default) or a paired remote runtime instance ID." },
+                    "targetWorkspaceId": { "type": ["string", "null"] },
+                    "targetWorkspaceRoot": { "type": ["string", "null"] },
+                    "targetWorkspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
+                    "includeNativeArtifacts": { "type": "boolean", "default": true },
+                    "cloneProviderConfigs": { "type": "boolean", "default": false },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: EXPORT_SESSION_CLONE_BUNDLE,
+            description: "Export up to 32 sessions from a single project as a portable v0.1.10 SessionCloneBundle (timeline + optional native Agent transcripts, with optional staged artifact refs).",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["sessionIds"],
+                "properties": {
+                    "sessionIds": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "type": "string" } },
+                    "includeNativeArtifacts": { "type": "boolean", "default": true },
+                    "maxInlineArtifactBytes": { "type": ["integer", "null"], "minimum": 1024 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: IMPORT_SESSION_CLONE_BUNDLE,
+            description: "Import a SessionCloneBundle (or raw SessionCloneImportRequest) into a target workspace on this runtime without spawning ACP subprocesses.",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "import": { "type": ["object", "null"], "description": "Direct `SessionCloneImportRequest` payload." },
+                    "bundle": { "type": ["object", "null"], "description": "`SessionCloneBundle` returned by `vibex_export_session_clone_bundle`." },
+                    "targetWorkspaceId": { "type": ["string", "null"] },
+                    "targetWorkspaceRoot": { "type": ["string", "null"] },
+                    "workspaceMode": { "type": ["string", "null"], "enum": ["current_checkout", "managed_worktree", null] },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: TRANSFER_SESSION_CLONE_ARTIFACT,
+            description: "Download or upload a staged native session-clone artifact chunk for cross-instance transfers exceeding inline size limits.",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action", "transferId", "chunkIndex"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["download_chunk", "upload_chunk"] },
+                    "transferId": { "type": "string" },
+                    "chunkIndex": { "type": "integer", "minimum": 0 },
+                    "totalChunks": { "type": ["integer", "null"], "minimum": 1 },
+                    "dataBase64": { "type": ["string", "null"] }
+                }
+            }),
+        },
     ]
 }
 
@@ -4619,6 +4978,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::OperatorAdmin),
                 "preset {preset:?} must not grant operator.admin by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::RemoteManage),
+                "preset {preset:?} must not grant remote.manage by default"
+            );
         }
     }
 
@@ -4654,7 +5017,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 106);
+        assert_eq!(registry.len(), 114);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -5016,6 +5379,76 @@ mod tests {
             "limit": 50
         }))
         .expect("operator_list_audit DTO parses");
+
+        // Verify Remote instance & cross-instance session clone DTOs parse from schema-shaped JSON
+        let remote_inst_desc =
+            operator_tool_descriptor(tool_names::MANAGE_REMOTE_INSTANCE).unwrap();
+        for action in remote_inst_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageRemoteInstanceToolRequest =
+                serde_json::from_value(serde_json::json!({
+                    "action": action,
+                    "instanceId": "local"
+                }))
+                .expect("manage_remote_instance action enum matches DTO");
+        }
+        let ssh_desc = operator_tool_descriptor(tool_names::MANAGE_SSH_CONNECTION).unwrap();
+        for action in ssh_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageSshConnectionToolRequest =
+                serde_json::from_value(serde_json::json!({ "action": action }))
+                    .expect("manage_ssh_connection action enum matches DTO");
+        }
+        let wsl_desc = operator_tool_descriptor(tool_names::MANAGE_WSL_CONNECTION).unwrap();
+        for action in wsl_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageWslConnectionToolRequest =
+                serde_json::from_value(serde_json::json!({ "action": action }))
+                    .expect("manage_wsl_connection action enum matches DTO");
+        }
+        let clone_desc = operator_tool_descriptor(tool_names::CLONE_SESSIONS).unwrap();
+        for scope in clone_desc.input_schema["properties"]["scope"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorCloneSessionsToolRequest = serde_json::from_value(serde_json::json!({
+                "scope": scope,
+                "sessionIds": [session_id],
+                "targetWorkspaceId": workspace_id
+            }))
+            .expect("clone_sessions scope enum matches DTO");
+        }
+        let _: OperatorExportSessionCloneBundleToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "sessionIds": [session_id],
+                "includeNativeArtifacts": true
+            }))
+            .expect("export_session_clone_bundle DTO parses");
+        let _: OperatorImportSessionCloneBundleToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "targetWorkspaceId": workspace_id
+            }))
+            .expect("import_session_clone_bundle DTO parses");
+        let artifact_desc =
+            operator_tool_descriptor(tool_names::TRANSFER_SESSION_CLONE_ARTIFACT).unwrap();
+        for action in artifact_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorTransferSessionCloneArtifactToolRequest =
+                serde_json::from_value(serde_json::json!({
+                    "action": action,
+                    "transferId": uuid::Uuid::new_v4().to_string(),
+                    "chunkIndex": 0
+                }))
+                .expect("transfer_session_clone_artifact action enum matches DTO");
+        }
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

@@ -25,15 +25,19 @@ use vibex_core::{
     OperatorAgentAuthActionToolRequest, OperatorAgentAuthLoginToolRequest,
     OperatorAgentAuthStatusResponse, OperatorAgentAuthStatusToolRequest,
     OperatorAgentInstallAction, OperatorAgentsSnapshot, OperatorAuditId,
-    OperatorCreateSessionResponse, OperatorPendingApprovalsResponse, OperatorPrincipal,
+    OperatorCloneSessionsToolRequest, OperatorCreateSessionResponse,
+    OperatorManageRemoteInstanceToolRequest, OperatorManageSshConnectionToolRequest,
+    OperatorManageWslConnectionToolRequest, OperatorPendingApprovalsResponse, OperatorPrincipal,
     OperatorProvidersSnapshot, OperatorRuntimeOptionsResponse, OperatorSendMessageResponse,
-    OperatorSendMessageToolRequest, PermissionRequest, ProviderCredentialSecretMutationRequest,
-    ProviderProfile, ProviderProfileCreateRequest, ProviderProfileDefaultScope, ProviderProfileId,
+    OperatorSendMessageToolRequest, OperatorTransferSessionCloneArtifactToolRequest,
+    PermissionRequest, ProviderCredentialSecretMutationRequest, ProviderProfile,
+    ProviderProfileCreateRequest, ProviderProfileDefaultScope, ProviderProfileId,
     ProviderProfileUpdateRequest, RemoteSidebarOrganizationMutation,
     RemoteSidebarOrganizationSnapshot, RenameAgentSessionRequest, RequestId,
     ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTask, ScheduledTaskCreateRequest,
     ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
-    ScheduledTaskStatus, ScheduledTaskUpdateRequest, SessionTreePage, SessionTreeRequest,
+    ScheduledTaskStatus, ScheduledTaskUpdateRequest, SessionCloneBundle, SessionCloneExportRequest,
+    SessionCloneImportRequest, SessionCloneImportResult, SessionTreePage, SessionTreeRequest,
     SetDesiredAgentSessionRuntimeRequest, TeamAcknowledgeRequest, TeamSnapshot,
     TeamSnapshotRequest, TeamTaskControlRequest, TimelineItem, TimelinePage, VibexResult,
     VibexSessionId, VibexUseMention, WorkspaceId, WorkspaceRecord,
@@ -623,4 +627,50 @@ pub trait OperatorPort: Send + Sync {
     async fn apply_operator_config(&self, _config: vibex_core::OperatorConfig) -> VibexResult<()> {
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // Remote instances (paired runtimes, SSH, WSL) & session cloning
+    // -----------------------------------------------------------------------
+    async fn list_remote_instances(&self) -> VibexResult<serde_json::Value>;
+
+    async fn manage_remote_instance(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorManageRemoteInstanceToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn manage_ssh_connection(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorManageSshConnectionToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn manage_wsl_connection(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorManageWslConnectionToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn clone_sessions(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorCloneSessionsToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn export_session_clone_bundle(
+        &self,
+        request: SessionCloneExportRequest,
+    ) -> VibexResult<SessionCloneBundle>;
+
+    async fn import_session_clone_bundle(
+        &self,
+        ctx: &OperatorCallContext,
+        request: SessionCloneImportRequest,
+    ) -> VibexResult<SessionCloneImportResult>;
+
+    async fn transfer_session_clone_artifact(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorTransferSessionCloneArtifactToolRequest,
+    ) -> VibexResult<serde_json::Value>;
 }

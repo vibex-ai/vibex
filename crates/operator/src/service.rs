@@ -14,12 +14,13 @@ use tokio::io::AsyncReadExt as _;
 use tokio::sync::broadcast;
 use vibex_core::{
     AgentSession, AutomationGraph, AutomationGraphStatus, ErrorCategory, FetchTimelineItemRequest,
-    GitBlameRequest, GitCommitDetailRequest, OperatorAckTeamEventsToolRequest,
-    OperatorAgentAuthActionKind, OperatorAgentAuthActionToolRequest,
-    OperatorAgentAuthLoginToolRequest, OperatorAgentAuthStatusToolRequest, OperatorAuditId,
-    OperatorAuditListRequest, OperatorAuditOutcome, OperatorAuditRecord,
-    OperatorAutomationRefRequest, OperatorBindModelProviderToolRequest,
-    OperatorBindModelRouteToolRequest, OperatorCancelAutomationRunToolRequest, OperatorConfig,
+    GitBlameRequest, GitCommitDetailRequest, ImportCloneSessionEntry,
+    MAX_CLONE_SESSIONS_PER_BUNDLE, OperatorAckTeamEventsToolRequest, OperatorAgentAuthActionKind,
+    OperatorAgentAuthActionToolRequest, OperatorAgentAuthLoginToolRequest,
+    OperatorAgentAuthStatusToolRequest, OperatorAuditId, OperatorAuditListRequest,
+    OperatorAuditOutcome, OperatorAuditRecord, OperatorAutomationRefRequest,
+    OperatorBindModelProviderToolRequest, OperatorBindModelRouteToolRequest,
+    OperatorCancelAutomationRunToolRequest, OperatorCloneSessionsToolRequest, OperatorConfig,
     OperatorContinueTurnToolRequest, OperatorControlGoalToolRequest,
     OperatorControlTeamTaskToolRequest, OperatorCreateAutomationToolRequest,
     OperatorCreateCustomAgentToolRequest, OperatorCreateDirectoryToolRequest,
@@ -30,40 +31,46 @@ use vibex_core::{
     OperatorDeleteFolderToolRequest, OperatorDeleteModelProviderToolRequest,
     OperatorDeleteModelRouteToolRequest, OperatorDeletePathToolRequest,
     OperatorDeleteProviderProfileToolRequest, OperatorEmptyRequest, OperatorEvent,
-    OperatorEventKind, OperatorFetchTimelineToolRequest, OperatorForkSessionToolRequest,
-    OperatorGetUsageRequest, OperatorGitBranchCheckoutToolRequest,
-    OperatorGitBranchCreateToolRequest, OperatorGitCommitToolRequest, OperatorGitDiffToolRequest,
-    OperatorGitLogToolRequest, OperatorGitMergeToolRequest, OperatorGitRebaseToolRequest,
-    OperatorGitRemoteActionToolRequest, OperatorGitStageToolRequest, OperatorGitStashToolRequest,
-    OperatorIssueTokenRequest, OperatorIssueTokenToolRequest, OperatorIssuedToken,
-    OperatorListAgentsToolRequest, OperatorListAutomationRunsToolRequest,
-    OperatorListAutomationsToolRequest, OperatorListFilesToolRequest,
-    OperatorListPendingApprovalsRequest, OperatorListProvidersToolRequest,
-    OperatorListRuntimeOptionsRequest, OperatorListScheduledTaskRunsToolRequest,
-    OperatorListScheduledTasksToolRequest, OperatorListSessionsRequest,
-    OperatorManageAgentInstallToolRequest, OperatorModelProviderBindingAction,
+    OperatorEventKind, OperatorExportSessionCloneBundleToolRequest,
+    OperatorFetchTimelineToolRequest, OperatorForkSessionToolRequest, OperatorGetUsageRequest,
+    OperatorGitBranchCheckoutToolRequest, OperatorGitBranchCreateToolRequest,
+    OperatorGitCommitToolRequest, OperatorGitDiffToolRequest, OperatorGitLogToolRequest,
+    OperatorGitMergeToolRequest, OperatorGitRebaseToolRequest, OperatorGitRemoteActionToolRequest,
+    OperatorGitStageToolRequest, OperatorGitStashToolRequest,
+    OperatorImportSessionCloneBundleToolRequest, OperatorIssueTokenRequest,
+    OperatorIssueTokenToolRequest, OperatorIssuedToken, OperatorListAgentsToolRequest,
+    OperatorListAutomationRunsToolRequest, OperatorListAutomationsToolRequest,
+    OperatorListFilesToolRequest, OperatorListPendingApprovalsRequest,
+    OperatorListProvidersToolRequest, OperatorListRuntimeOptionsRequest,
+    OperatorListScheduledTaskRunsToolRequest, OperatorListScheduledTasksToolRequest,
+    OperatorListSessionsRequest, OperatorManageAgentInstallToolRequest,
+    OperatorManageRemoteInstanceToolRequest, OperatorManageSshConnectionToolRequest,
+    OperatorManageWslConnectionToolRequest, OperatorModelProviderBindingAction,
     OperatorModelProviderRefRequest, OperatorModelRouteBindAction,
     OperatorMoveSidebarItemsToolRequest, OperatorMutateProviderSecretToolRequest,
     OperatorPendingApprovalsResponse, OperatorPinSessionToolRequest, OperatorPollEventsRequest,
     OperatorPrincipal, OperatorPrincipalId, OperatorPrincipalIdToolRequest,
     OperatorReadFileToolRequest, OperatorReadTimelineAttachmentToolRequest,
-    OperatorRenameFolderToolRequest, OperatorRenamePathToolRequest,
+    OperatorRemoteInstanceAction, OperatorRenameFolderToolRequest, OperatorRenamePathToolRequest,
     OperatorRenameSessionToolRequest, OperatorResolveElicitationToolRequest,
     OperatorResolvePermissionToolRequest, OperatorRotateTokenRequest,
     OperatorRunAutomationToolRequest, OperatorScheduledTaskRefRequest,
-    OperatorSearchFilesToolRequest, OperatorSendMessageToolRequest, OperatorSessionRefRequest,
+    OperatorSearchFilesToolRequest, OperatorSendMessageToolRequest,
+    OperatorSessionCloneArtifactAction, OperatorSessionCloneScope, OperatorSessionRefRequest,
     OperatorSessionTreeToolRequest, OperatorSetAgentModelSourceDefaultToolRequest,
     OperatorSetRuntimeToolRequest, OperatorSetScheduledTaskStatusToolRequest,
-    OperatorStatusSnapshot, OperatorTeamSnapshotToolRequest, OperatorTimelineAttachmentContent,
-    OperatorTokenSecret, OperatorToolDescriptor, OperatorUpdateAgentConfigToolRequest,
+    OperatorSshConnectionAction, OperatorStatusSnapshot, OperatorTeamSnapshotToolRequest,
+    OperatorTimelineAttachmentContent, OperatorTokenSecret, OperatorToolDescriptor,
+    OperatorTransferSessionCloneArtifactToolRequest, OperatorUpdateAgentConfigToolRequest,
     OperatorUpdateAutomationToolRequest, OperatorUpdateConfigToolRequest,
     OperatorUpdateModelProviderToolRequest, OperatorUpdateModelRouteToolRequest,
     OperatorUpdatePrincipalRequest, OperatorUpdateProviderProfileToolRequest,
     OperatorUpdateScheduledTaskToolRequest, OperatorUsageResponse, OperatorWorkspaceRefRequest,
-    OperatorWriteFileToolRequest, ProviderProfileDefaultScope, RemoteSidebarItemKind,
-    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, ScheduledTask,
-    ScheduledTaskStatus, TimelineItem, TimelinePage, TimelinePayload, VibexError, VibexResult,
-    VibexSessionId, WorkspaceId, agent_id_for_provider_kind, operator_tool_descriptor,
+    OperatorWriteFileToolRequest, OperatorWslConnectionAction, ProviderProfileDefaultScope,
+    RemoteSidebarItemKind, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
+    ScheduledTask, ScheduledTaskStatus, SessionCloneExportRequest, SessionCloneImportRequest,
+    TimelineItem, TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId,
+    WorkspaceId, WorkspaceMode, agent_id_for_provider_kind, operator_tool_descriptor,
     operator_tool_registry, tool_names, unix_timestamp_ms,
 };
 use vibex_db::{OperatorDb, OperatorIdempotencyOutcome, fingerprint_operator_payload};
@@ -2101,6 +2108,292 @@ impl OperatorService {
                 }
                 let records = self.list_audit(&req)?;
                 to_json(serde_json::json!({ "records": records }))
+            }
+            LIST_REMOTE_INSTANCES => {
+                let _: OperatorEmptyRequest = parse_args(args)?;
+                self.port.list_remote_instances().await
+            }
+            MANAGE_REMOTE_INSTANCE => {
+                let req: OperatorManageRemoteInstanceToolRequest = parse_args(args)?;
+                match req.action {
+                    OperatorRemoteInstanceAction::AddPairingCode => {
+                        if req
+                            .pairing_input
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`pairingInput` is required when action is `add_pairing_code`",
+                            ));
+                        }
+                    }
+                    OperatorRemoteInstanceAction::Rename => {
+                        if req
+                            .instance_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                            || req
+                                .display_name
+                                .as_deref()
+                                .map(str::trim)
+                                .is_none_or(str::is_empty)
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`instanceId` and `displayName` are required when action is `rename`",
+                            ));
+                        }
+                    }
+                    OperatorRemoteInstanceAction::Switch | OperatorRemoteInstanceAction::Remove => {
+                        if req
+                            .instance_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`instanceId` is required for `switch` or `remove`",
+                            ));
+                        }
+                    }
+                }
+                self.port.manage_remote_instance(ctx, req).await
+            }
+            MANAGE_SSH_CONNECTION => {
+                let req: OperatorManageSshConnectionToolRequest = parse_args(args)?;
+                match req.action {
+                    OperatorSshConnectionAction::UpsertProfile => {
+                        if req.profile.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`profile` object is required when action is `upsert_profile`",
+                            ));
+                        }
+                    }
+                    OperatorSshConnectionAction::DeleteProfile
+                    | OperatorSshConnectionAction::Connect
+                    | OperatorSshConnectionAction::Disconnect
+                    | OperatorSshConnectionAction::Provision => {
+                        if req
+                            .profile_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`profileId` is required for this SSH connection action",
+                            ));
+                        }
+                    }
+                    OperatorSshConnectionAction::ListProfiles
+                    | OperatorSshConnectionAction::DiscoverConfig
+                    | OperatorSshConnectionAction::Status => {}
+                }
+                self.port.manage_ssh_connection(ctx, req).await
+            }
+            MANAGE_WSL_CONNECTION => {
+                let req: OperatorManageWslConnectionToolRequest = parse_args(args)?;
+                match req.action {
+                    OperatorWslConnectionAction::UpsertProfile => {
+                        if req.profile.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`profile` object is required when action is `upsert_profile`",
+                            ));
+                        }
+                    }
+                    OperatorWslConnectionAction::DeleteProfile
+                    | OperatorWslConnectionAction::Connect
+                    | OperatorWslConnectionAction::Disconnect
+                    | OperatorWslConnectionAction::Provision => {
+                        if req
+                            .profile_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`profileId` is required for this WSL connection action",
+                            ));
+                        }
+                    }
+                    OperatorWslConnectionAction::ListProfiles
+                    | OperatorWslConnectionAction::DiscoverDistros
+                    | OperatorWslConnectionAction::Status => {}
+                }
+                self.port.manage_wsl_connection(ctx, req).await
+            }
+            CLONE_SESSIONS => {
+                let req: OperatorCloneSessionsToolRequest = parse_args(args)?;
+                match req.scope {
+                    OperatorSessionCloneScope::Single => {
+                        if req.session_ids.len() != 1 {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`sessionIds` must contain exactly 1 sessionId when scope is `single`",
+                            ));
+                        }
+                    }
+                    OperatorSessionCloneScope::Batch => {
+                        if req.session_ids.is_empty() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`sessionIds` must not be empty when scope is `batch`",
+                            ));
+                        }
+                    }
+                    OperatorSessionCloneScope::Group => {
+                        if req
+                            .group_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`groupId` is required when scope is `group`",
+                            ));
+                        }
+                    }
+                    OperatorSessionCloneScope::Folder => {
+                        if req
+                            .folder_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`folderId` is required when scope is `folder`",
+                            ));
+                        }
+                    }
+                    OperatorSessionCloneScope::Project => {
+                        if req.project_id.is_none() && req.source_workspace_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`projectId` or `sourceWorkspaceId` is required when scope is `project`",
+                            ));
+                        }
+                    }
+                }
+                for sid in &req.session_ids {
+                    self.ensure_session_allowed(p, sid).await?;
+                }
+                if let Some(ref ws_id) = req.source_workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                if let Some(ref ws_id) = req.target_workspace_id {
+                    self.ensure_workspace_id_allowed(p, ws_id).await?;
+                }
+                if let Some(ref root) = req.target_workspace_root {
+                    check_workspace_allowed(p, root)?;
+                }
+                self.port.clone_sessions(ctx, req).await
+            }
+            EXPORT_SESSION_CLONE_BUNDLE => {
+                let req: OperatorExportSessionCloneBundleToolRequest = parse_args(args)?;
+                if req.session_ids.is_empty()
+                    || req.session_ids.len() > MAX_CLONE_SESSIONS_PER_BUNDLE
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        format!(
+                            "`sessionIds` must contain between 1 and {MAX_CLONE_SESSIONS_PER_BUNDLE} sessions"
+                        ),
+                    ));
+                }
+                for sid in &req.session_ids {
+                    self.ensure_session_allowed(p, sid).await?;
+                }
+                let bundle = self
+                    .port
+                    .export_session_clone_bundle(SessionCloneExportRequest {
+                        session_ids: req.session_ids,
+                        include_native_artifacts: req.include_native_artifacts,
+                        max_inline_artifact_bytes: req.max_inline_artifact_bytes,
+                    })
+                    .await?;
+                to_json(bundle)
+            }
+            IMPORT_SESSION_CLONE_BUNDLE => {
+                let req: OperatorImportSessionCloneBundleToolRequest = parse_args(args)?;
+                let import_req = if let Some(direct) = req.import {
+                    direct
+                } else if let Some(bundle) = req.bundle {
+                    let target_root = if let Some(root) = req
+                        .target_workspace_root
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        root.to_string()
+                    } else if let Some(ref ws_id) = req.target_workspace_id {
+                        self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        self.port.get_workspace(ws_id.clone()).await?.root_path
+                    } else {
+                        return Err(VibexError::validation(
+                            "operator_invalid_arguments",
+                            "`targetWorkspaceId` or `targetWorkspaceRoot` is required when importing `bundle`",
+                        ));
+                    };
+                    SessionCloneImportRequest {
+                        source_workspace_root: bundle.source_workspace_root,
+                        target_workspace_root: target_root,
+                        workspace_mode: req
+                            .workspace_mode
+                            .unwrap_or(WorkspaceMode::CurrentCheckout),
+                        sessions: bundle
+                            .sessions
+                            .into_iter()
+                            .map(|session| {
+                                let mapped_runtime_selection = session.runtime_selection.clone();
+                                ImportCloneSessionEntry {
+                                    session,
+                                    mapped_runtime_selection,
+                                }
+                            })
+                            .collect(),
+                    }
+                } else {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "either `import` or `bundle` is required",
+                    ));
+                };
+                check_workspace_allowed(p, &import_req.target_workspace_root)?;
+                for entry in &import_req.sessions {
+                    check_agent_allowed(p, entry.session.agent_id.as_str())?;
+                }
+                import_req.validate()?;
+                to_json(
+                    self.port
+                        .import_session_clone_bundle(ctx, import_req)
+                        .await?,
+                )
+            }
+            TRANSFER_SESSION_CLONE_ARTIFACT => {
+                let req: OperatorTransferSessionCloneArtifactToolRequest = parse_args(args)?;
+                if req.action == OperatorSessionCloneArtifactAction::UploadChunk
+                    && (req.total_chunks.is_none()
+                        || req
+                            .data_base64
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty))
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`totalChunks` and `dataBase64` are required when action is `upload_chunk`",
+                    ));
+                }
+                self.port.transfer_session_clone_artifact(ctx, req).await
             }
             other => Err(VibexError::validation(
                 "operator_tool_unknown",

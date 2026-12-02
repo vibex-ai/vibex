@@ -2842,6 +2842,7 @@ impl OperatorAccessView {
                                     | OperatorScope::ProvidersManage
                                     | OperatorScope::AgentsManage
                                     | OperatorScope::OperatorAdmin
+                                    | OperatorScope::RemoteManage
                                     | OperatorScope::SessionsDelete
                             );
                             let chip_bg = if high_risk {
@@ -3595,6 +3596,20 @@ fn scope_groups() -> Vec<ScopeGroup> {
                     ),
                     high_risk: true,
                 },
+                ScopeInfo {
+                    scope: RemoteManage,
+                    title: locale::text(
+                        "Manage remote instances, SSH/WSL & session cloning",
+                        "管理远程实例、SSH/WSL 与跨实例会话克隆",
+                        "管理遠端執行個體、SSH/WSL 與跨執行個體工作階段複製",
+                    ),
+                    description: locale::text(
+                        "List/rename/switch/remove paired remote runtimes, manage SSH/WSL connection profiles, and export/import/clone sessions across instances. Never granted by presets.",
+                        "列出/重命名/切换/移除已配对远程实例，管理 SSH/WSL 连接配置，以及跨实例导出/导入与克隆会话。绝不随任何预设默认授予。",
+                        "列出/重命名/切換/移除已配對遠端執行個體，管理 SSH/WSL 連線設定，以及跨執行個體匯出/匯入與複製工作階段。絕不隨任何預設自動授予。",
+                    ),
+                    high_risk: true,
+                },
             ],
         },
         ScopeGroup {
@@ -3653,6 +3668,7 @@ fn scope_short_label(scope: OperatorScope) -> &'static str {
         ProvidersManage => locale::text("Providers/routes", "供应商/路由", "供應商/路由"),
         AgentsManage => locale::text("Agents/auth", "Agent/认证", "Agent/認證"),
         OperatorAdmin => locale::text("Operator admin", "控制管理", "控制管理"),
+        RemoteManage => locale::text("Remote/clone", "远程/克隆", "遠端/複製"),
         ScheduledManage => locale::text("Schedules", "定时任务", "排程任務"),
         AutomationManage => locale::text("Automations", "自动化", "自動化"),
         UsageRead => locale::text("Usage", "用量统计", "用量統計"),
