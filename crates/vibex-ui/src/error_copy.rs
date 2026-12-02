@@ -290,6 +290,24 @@ const RUNTIME_ERRORS: &[ErrorCopy] = &[
         zh_cn: "模型网关的上游请求失败",
         zh_tw: "模型網關的上游請求失敗",
     },
+    ErrorCopy {
+        code: "terminal_session_unsupported",
+        en: "this backend cannot start terminal-mode sessions",
+        zh_cn: "当前后端不支持创建原生终端会话",
+        zh_tw: "目前後端不支援建立原生終端工作階段",
+    },
+    ErrorCopy {
+        code: "terminal_session_unsupported",
+        en: "this runtime cannot start terminal-mode sessions",
+        zh_cn: "当前运行时不支持创建原生终端会话",
+        zh_tw: "目前執行階段不支援建立原生終端工作階段",
+    },
+    ErrorCopy {
+        code: "terminal_session_unsupported",
+        en: "this backend cannot restart terminal-mode sessions",
+        zh_cn: "当前后端不支持重启原生终端会话",
+        zh_tw: "目前後端不支援重新啟動原生終端工作階段",
+    },
 ];
 
 /// The message a timeline error row should show.
@@ -673,6 +691,31 @@ mod tests {
                 "ACP native session restore stopped",
             ),
             "ACP 原生工作階段復原已停止"
+        );
+    }
+
+    #[test]
+    fn terminal_session_unsupported_sentences_translate() {
+        assert_eq!(
+            known_message(
+                Locale::ZhCn,
+                "this backend cannot start terminal-mode sessions",
+            ),
+            Some("当前后端不支持创建原生终端会话")
+        );
+        assert_eq!(
+            known_message(
+                Locale::ZhTw,
+                "this runtime cannot start terminal-mode sessions",
+            ),
+            Some("目前執行階段不支援建立原生終端工作階段")
+        );
+        assert_eq!(
+            known_message(
+                Locale::ZhCn,
+                "this backend cannot restart terminal-mode sessions",
+            ),
+            Some("当前后端不支持重启原生终端会话")
         );
     }
 }

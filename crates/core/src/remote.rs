@@ -542,6 +542,7 @@ pub enum RemoteAgentOperationKind {
     ListArchivedSessions,
     GetSession,
     CreateSession,
+    CreateTerminalSession,
     RenameSession,
     ArchiveSession,
     UnarchiveSession,
@@ -656,6 +657,19 @@ pub struct RemoteAgentCreateSessionRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentCreateSessionResponse {
+    pub session: AgentSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentCreateTerminalSessionRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::CreateTerminalSessionRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentCreateTerminalSessionResponse {
     pub session: AgentSession,
 }
 
@@ -1522,6 +1536,7 @@ pub enum RemoteAgentRequest {
     ListArchivedSessions(RemoteAgentArchivedSessionListRequest),
     GetSession(RemoteAgentSessionDetailRequest),
     CreateSession(RemoteAgentCreateSessionRequest),
+    CreateTerminalSession(RemoteAgentCreateTerminalSessionRequest),
     ForkSession(RemoteAgentForkSessionRequest),
     RenameSession(RemoteAgentRenameSessionRequest),
     ArchiveSession(RemoteAgentSessionActionRequest),
@@ -1595,6 +1610,7 @@ impl RemoteAgentRequest {
             Self::ListArchivedSessions(_) => RemoteAgentOperationKind::ListArchivedSessions,
             Self::GetSession(_) => RemoteAgentOperationKind::GetSession,
             Self::CreateSession(_) => RemoteAgentOperationKind::CreateSession,
+            Self::CreateTerminalSession(_) => RemoteAgentOperationKind::CreateTerminalSession,
             Self::ForkSession(_) => RemoteAgentOperationKind::ForkSession,
             Self::RenameSession(_) => RemoteAgentOperationKind::RenameSession,
             Self::ArchiveSession(_) => RemoteAgentOperationKind::ArchiveSession,
@@ -6130,6 +6146,29 @@ mod tests {
                 }),
                 RemoteAgentOperationKind::CreateSession,
                 "create_session",
+            ),
+            (
+                RemoteAgentRequest::CreateTerminalSession(
+                    RemoteAgentCreateTerminalSessionRequest {
+                        auth: auth.clone(),
+                        request: crate::CreateTerminalSessionRequest {
+                            session_id: None,
+                            agent_id: AgentId::parse("codex").unwrap(),
+                            workspace_root: "/published/workspace".to_string(),
+                            workspace_mode: WorkspaceMode::CurrentCheckout,
+                            title: Some("Remote terminal session".to_string()),
+                            safety: None,
+                            args: vec!["--model".to_string(), "gpt-5".to_string()],
+                            first_prompt: Some("Check status".to_string()),
+                            provider_profile_id: None,
+                            tools: Default::default(),
+                            rows: 24,
+                            cols: 100,
+                        },
+                    },
+                ),
+                RemoteAgentOperationKind::CreateTerminalSession,
+                "create_terminal_session",
             ),
             (
                 RemoteAgentRequest::RenameSession(RemoteAgentRenameSessionRequest {

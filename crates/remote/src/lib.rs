@@ -19,13 +19,14 @@ use vibex_core::{
     OpenWorkspaceRequest, ProjectWorkspaceSummary, RemoteActionClass,
     RemoteAgentAttachRuntimeResponse, RemoteAgentCancelRuntimeSwitchResponse,
     RemoteAgentCatchUpRequest, RemoteAgentCatchUpResponse, RemoteAgentContinueTurnResponse,
-    RemoteAgentCreateSessionResponse, RemoteAgentDeepLinkResolveResponse,
-    RemoteAgentDetachRuntimeResponse, RemoteAgentDownloadSessionCloneArtifactChunkResponse,
-    RemoteAgentExecuteCommandResponse, RemoteAgentExportSessionCloneBundleResponse,
-    RemoteAgentForkSessionResponse, RemoteAgentImportSessionCloneBundleResponse,
-    RemoteAgentInterruptResponse, RemoteAgentMessageSubmissionResponse,
-    RemoteAgentProjectionCapabilityResponse, RemoteAgentProjectionPreviewResponse,
-    RemoteAgentRenameSessionResponse, RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
+    RemoteAgentCreateSessionResponse, RemoteAgentCreateTerminalSessionResponse,
+    RemoteAgentDeepLinkResolveResponse, RemoteAgentDetachRuntimeResponse,
+    RemoteAgentDownloadSessionCloneArtifactChunkResponse, RemoteAgentExecuteCommandResponse,
+    RemoteAgentExportSessionCloneBundleResponse, RemoteAgentForkSessionResponse,
+    RemoteAgentImportSessionCloneBundleResponse, RemoteAgentInterruptResponse,
+    RemoteAgentMessageSubmissionResponse, RemoteAgentProjectionCapabilityResponse,
+    RemoteAgentProjectionPreviewResponse, RemoteAgentRenameSessionResponse,
+    RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
     RemoteAgentResolveElicitationResponse, RemoteAgentResolvePermissionResponse,
     RemoteAgentRestartTerminalSessionResponse, RemoteAgentRuntimeEventsResponse,
     RemoteAgentRuntimeOptionsResponse, RemoteAgentRuntimeProbeCancelResponse,
@@ -5618,6 +5619,32 @@ async fn dispatch_agent_request(
             serde_json::to_value(RemoteAgentCreateSessionResponse { session })
                 .map_err(remote_payload_encode_error)
         }
+        RemoteAgentRequest::CreateTerminalSession(request) => {
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentSession,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let result = match published_terminal_session_request(&manager, request.request) {
+                Ok(request) => manager.create_terminal_session(request).await,
+                Err(error) => Err(error),
+            };
+            audit_agent_mutation(
+                &manager,
+                Some(auth.device_id),
+                RemoteAuditTargetKind::AgentSession,
+                "create",
+                "Agent terminal session creation",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let session = result?;
+            serde_json::to_value(RemoteAgentCreateTerminalSessionResponse { session })
+                .map_err(remote_payload_encode_error)
+        }
         RemoteAgentRequest::ForkSession(request) => {
             let target_id = request.request.source_session_id.as_str().to_string();
             let auth = authorize_agent_action(
@@ -6964,31 +6991,46 @@ fn published_agent_session_request(
     manager: &AgentManager,
     mut request: vibex_core::CreateAgentSessionRequest,
 ) -> VibexResult<vibex_core::CreateAgentSessionRequest> {
-    let workspace = match classify_requested_workspace(manager, &request)? {
-        RequestedWorkspace::Published(workspace) => workspace,
-        RequestedWorkspace::ModeMismatch(workspace) => {
-            return Err(VibexError::validation(
-                "remote_agent_workspace_mode_mismatch",
-                "the workspace is published with a different mode than this session requested; select the workspace again",
-            )
-            .with_recovery_hint(
-                "A session uses the mode of the workspace it targets; a new worktree has to be created first",
-            )
-            .with_diagnostic("workspaceId", workspace.id.as_str()));
-        }
-        RequestedWorkspace::RootMissing(workspace) => {
-            return Err(VibexError::validation(
-                "remote_agent_workspace_root_missing",
-                "the workspace is published by the authority host, but its directory no longer exists there; open the workspace again or choose another project",
-            )
-            .with_recovery_hint(
-                "A workspace root on an ephemeral path does not survive a restart of the authority host",
-            )
-            .with_diagnostic("workspaceId", workspace.id.as_str()));
-        }
-    };
+    let workspace =
+        resolve_published_workspace(manager, &request.workspace_root, request.workspace_mode)?;
     request.workspace_root = workspace.root_path;
     Ok(request)
+}
+
+fn published_terminal_session_request(
+    manager: &AgentManager,
+    mut request: vibex_core::CreateTerminalSessionRequest,
+) -> VibexResult<vibex_core::CreateTerminalSessionRequest> {
+    let workspace =
+        resolve_published_workspace(manager, &request.workspace_root, request.workspace_mode)?;
+    request.workspace_root = workspace.root_path;
+    Ok(request)
+}
+
+fn resolve_published_workspace(
+    manager: &AgentManager,
+    workspace_root: &str,
+    workspace_mode: vibex_core::WorkspaceMode,
+) -> VibexResult<vibex_core::WorkspaceRecord> {
+    match classify_requested_workspace(manager, workspace_root, workspace_mode)? {
+        RequestedWorkspace::Published(workspace) => Ok(workspace),
+        RequestedWorkspace::ModeMismatch(workspace) => Err(VibexError::validation(
+            "remote_agent_workspace_mode_mismatch",
+            "the workspace is published with a different mode than this session requested; select the workspace again",
+        )
+        .with_recovery_hint(
+            "A session uses the mode of the workspace it targets; a new worktree has to be created first",
+        )
+        .with_diagnostic("workspaceId", workspace.id.as_str())),
+        RequestedWorkspace::RootMissing(workspace) => Err(VibexError::validation(
+            "remote_agent_workspace_root_missing",
+            "the workspace is published by the authority host, but its directory no longer exists there; open the workspace again or choose another project",
+        )
+        .with_recovery_hint(
+            "A workspace root on an ephemeral path does not survive a restart of the authority host",
+        )
+        .with_diagnostic("workspaceId", workspace.id.as_str())),
+    }
 }
 
 /// Resolves the `(root, mode)` pair a remote client asked for against the
@@ -7005,15 +7047,16 @@ fn published_agent_session_request(
 /// that may reach this point by `ListWorkspaces`.
 fn classify_requested_workspace(
     manager: &AgentManager,
-    request: &vibex_core::CreateAgentSessionRequest,
+    workspace_root: &str,
+    workspace_mode: vibex_core::WorkspaceMode,
 ) -> VibexResult<RequestedWorkspace> {
     let conn = open_migrated_database(manager.database_path())?;
     let workspaces = WorkspaceRepository::list(&conn)?;
-    let requested_root = Path::new(&request.workspace_root);
+    let requested_root = Path::new(workspace_root);
     let requested_canonical = requested_root.canonicalize().ok();
     if let Some(requested_canonical) = requested_canonical.as_deref()
         && let Some((_, workspace)) = workspaces.iter().find(|(_, workspace)| {
-            workspace.mode == request.workspace_mode
+            workspace.mode == workspace_mode
                 && Path::new(&workspace.root_path)
                     .canonicalize()
                     .is_ok_and(|root| root == requested_canonical)
@@ -7031,11 +7074,11 @@ fn classify_requested_workspace(
             continue;
         }
         let root_resolves = Path::new(&workspace.root_path).canonicalize().is_ok();
-        if workspace.mode == request.workspace_mode && !root_resolves {
+        if workspace.mode == workspace_mode && !root_resolves {
             missing = Some(workspace.clone());
             break;
         }
-        if workspace.mode != request.workspace_mode && root_resolves && mismatched.is_none() {
+        if workspace.mode != workspace_mode && root_resolves && mismatched.is_none() {
             mismatched = Some(workspace.clone());
         }
     }
@@ -10517,6 +10560,156 @@ mod tests {
             record.target_id.as_deref() == Some(session.id.as_str())
                 && record.redacted_summary == "Agent terminal session restart"
                 && record.outcome == RemoteAuditOutcome::Failed
+        }));
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn remote_create_terminal_session_enforces_control_workspace_scope_and_launches_pty() {
+        let (db_path, manager) = test_agent_manager("create-terminal");
+        let seed_session = create_mock_session(&manager, "Terminal workspace").await;
+        let reader = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
+        let controller = pair_device(
+            &db_path,
+            RemoteDevicePermissionLevel::FullControl,
+            "Controller",
+        );
+        let router =
+            build_router_with_agent(RemoteServiceConfig::loopback_disabled(), manager.clone());
+
+        let base_request = |workspace_root: String, title: &str, prompt: &str| {
+            vibex_core::CreateTerminalSessionRequest {
+                session_id: None,
+                agent_id: AgentId::parse("codex").unwrap(),
+                workspace_root,
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some(title.to_string()),
+                safety: None,
+                args: vec!["--model".to_string(), "gpt-5".to_string()],
+                first_prompt: Some(prompt.to_string()),
+                provider_profile_id: None,
+                tools: Default::default(),
+                rows: 24,
+                cols: 100,
+            }
+        };
+
+        let denied = post_agent(
+            router.clone(),
+            RemoteAgentRequest::CreateTerminalSession(
+                vibex_core::RemoteAgentCreateTerminalSessionRequest {
+                    auth: reader,
+                    request: base_request(
+                        seed_session.workspace_root.clone(),
+                        "Readonly attempt",
+                        "Inspect",
+                    ),
+                },
+            ),
+        )
+        .await;
+        assert_eq!(denied.error.unwrap().code, "remote_permission_denied");
+
+        let unpublished = post_agent(
+            router.clone(),
+            RemoteAgentRequest::CreateTerminalSession(
+                vibex_core::RemoteAgentCreateTerminalSessionRequest {
+                    auth: controller.clone(),
+                    request: base_request(
+                        "/unpublished-remote-terminal-workspace-sentinel".to_string(),
+                        "private terminal title sentinel",
+                        "secret prompt sentinel",
+                    ),
+                },
+            ),
+        )
+        .await;
+        assert_eq!(
+            unpublished.error.unwrap().code,
+            "remote_agent_workspace_not_published"
+        );
+
+        let unsupported = post_agent(
+            router.clone(),
+            RemoteAgentRequest::CreateTerminalSession(
+                vibex_core::RemoteAgentCreateTerminalSessionRequest {
+                    auth: controller.clone(),
+                    request: base_request(
+                        seed_session.workspace_root.clone(),
+                        "No launcher yet",
+                        "Check status",
+                    ),
+                },
+            ),
+        )
+        .await;
+        assert_eq!(
+            unsupported.error.unwrap().code,
+            "terminal_session_unsupported"
+        );
+
+        let recording = Arc::new(vibex_agent::RecordingTerminalLauncher::new());
+        let installed: Arc<dyn vibex_agent::SessionTerminalLauncher> = recording.clone();
+        manager
+            .install_session_terminal_launcher(&installed)
+            .unwrap();
+
+        let created = post_agent(
+            router,
+            RemoteAgentRequest::CreateTerminalSession(
+                vibex_core::RemoteAgentCreateTerminalSessionRequest {
+                    auth: controller.clone(),
+                    request: base_request(
+                        format!("{}/.", seed_session.workspace_root),
+                        "private terminal created title",
+                        "secret prompt body",
+                    ),
+                },
+            ),
+        )
+        .await;
+        assert_eq!(created.status, RemoteEnvelopeStatus::Ok);
+        let payload: RemoteAgentCreateTerminalSessionResponse =
+            serde_json::from_value(created.payload.unwrap()).unwrap();
+        assert_eq!(
+            payload.session.transport,
+            vibex_core::SessionTransport::Terminal
+        );
+        assert_eq!(payload.session.workspace_root, seed_session.workspace_root);
+        assert!(
+            payload
+                .session
+                .terminal
+                .as_ref()
+                .and_then(|facts| facts.terminal_id.as_ref())
+                .is_some()
+        );
+        let launches = recording.launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].workspace_root, seed_session.workspace_root);
+
+        let audits = RemoteAuditRepository::list(
+            &open_database(&db_path).unwrap(),
+            &RemoteAuditListRequest {
+                device_id: Some(controller.device_id),
+                limit: Some(20),
+            },
+        )
+        .unwrap();
+        assert!(audits.iter().any(|record| {
+            record.target_id.as_deref() == Some("create")
+                && record.redacted_summary == "Agent terminal session creation"
+                && record.outcome == RemoteAuditOutcome::Allowed
+        }));
+        assert!(audits.iter().any(|record| {
+            record.target_id.as_deref() == Some("create")
+                && record.redacted_summary == "Agent terminal session creation"
+                && record.outcome == RemoteAuditOutcome::Failed
+        }));
+        assert!(audits.iter().all(|record| {
+            !record.redacted_summary.contains("private terminal")
+                && !record.redacted_summary.contains("secret prompt")
+                && !record.redacted_summary.contains(&controller.auth_token)
         }));
         cleanup_db(db_path);
     }

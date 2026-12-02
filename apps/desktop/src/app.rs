@@ -47894,6 +47894,7 @@ impl VibexWorkbench {
             cx.notify();
             return;
         };
+        let is_remote = self.remote_client.is_some();
         let selected_workspace = self.new_session_workspace.selected_workspace().cloned();
         let origin_workspace = self
             .new_session_workspace
@@ -47917,20 +47918,8 @@ impl VibexWorkbench {
             cx.notify();
             return;
         }
-        let workspace_root = selected_workspace
-            .as_ref()
-            .map(|workspace| workspace.root_path.clone())
-            .or_else(|| {
-                origin_workspace
-                    .as_ref()
-                    .map(|workspace| workspace.root_path.clone())
-            })
-            .unwrap_or_else(|| self.new_session_workspace.project_root.clone());
-        let workspace_mode = selected_workspace
-            .as_ref()
-            .or(origin_workspace.as_ref())
-            .map(|workspace| workspace.mode)
-            .unwrap_or(WorkspaceMode::CurrentCheckout);
+        let workspace = selected_workspace.or(origin_workspace);
+        let fallback_project_root = self.new_session_workspace.project_root.clone();
         let provider_profile_id = self
             .new_session_runtime_selection
             .as_ref()
@@ -47962,6 +47951,21 @@ impl VibexWorkbench {
         // ACP session: the row is what they will scan for later, and a fixed
         // "<agent> terminal" makes every terminal session look identical.
         let (draft_text, draft_attachments) = self.new_session_draft_payload(cx);
+        // Local attachment paths only exist on this client machine: a CLI
+        // running on a remote authority cannot read them, so refuse early
+        // instead of passing broken paths or silently dropping the user's files.
+        if is_remote && !draft_attachments.is_empty() {
+            self.new_session_error = Some(
+                locale::text(
+                    "Remote native terminal sessions cannot attach local files; remove attachments or switch to Vibex interface.",
+                    "远程实例的原生终端会话暂不支持携带本地附件；请移除附件后重试，或切换为 Vibex 界面。",
+                    "遠端執行個體的原生終端工作階段暫不支援攜帶本機附件；請移除附件後重試，或切換為 Vibex 介面。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         // The draft is also the Agent's first turn. Both CLIs take a prompt as
         // their positional argument, so passing it here is what saves the reader
         // from typing the same sentence twice — once on the page that creates
@@ -47993,36 +47997,63 @@ impl VibexWorkbench {
             // prompt is this launch's turn only.
             first_prompt_arg = Some(first_prompt);
         }
-        let request = vibex_core::CreateTerminalSessionRequest {
-            session_id: None,
-            agent_id: agent_id.clone(),
-            workspace_root,
-            workspace_mode,
-            title: Some(draft_text),
-            safety: None,
-            args,
-            first_prompt: first_prompt_arg,
-            provider_profile_id,
-            // The switches the reader saw: the terminal launch resolves them
-            // the same way an ACP session does, against the Agent's defaults.
-            tools: self.new_session_tools.clone(),
-            rows: 24,
-            cols: 100,
-        };
+        let agent_id = agent_id.clone();
+        // The switches the reader saw: the terminal launch resolves them
+        // the same way an ACP session does, against the Agent's defaults.
+        let tools = self.new_session_tools.clone();
         self.agent_action_pending = true;
         self.new_session_error = None;
         let generation = self.session_generation;
+        let authority_generation = self.authority_generation;
+        let remote_disconnect_guard = self
+            .remote_client
+            .as_ref()
+            .map(|client| client.backend.acquire_disconnect_guard());
         let entity = cx.weak_entity();
         // Starting a terminal session launches a PTY and writes the session
         // row; both are blocking work, so the request runs on the Tokio runtime
         // and only its answer returns here.
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
+            let _remote_disconnect_guard = remote_disconnect_guard;
+            let workspace_was_temporary = workspace.is_none();
+            let (workspace_root, workspace_mode) = match workspace {
+                Some(workspace) => (workspace.root_path, workspace.mode),
+                None if !is_remote && !fallback_project_root.trim().is_empty() => {
+                    (fallback_project_root, WorkspaceMode::CurrentCheckout)
+                }
+                // A temporary session has no published workspace, so the
+                // authority creates the root on the machine that runs the Agent.
+                None => (
+                    backend.workspace().ensure_temporary_session_root().await?,
+                    WorkspaceMode::CurrentCheckout,
+                ),
+            };
+            let request = vibex_core::CreateTerminalSessionRequest {
+                session_id: None,
+                agent_id,
+                workspace_root,
+                workspace_mode,
+                title: Some(draft_text),
+                safety: None,
+                args,
+                first_prompt: first_prompt_arg,
+                provider_profile_id,
+                tools,
+                rows: 24,
+                cols: 100,
+            };
+            let session = backend
                 .agent()
                 .create_terminal_session(MutationRequest::new(request).with_idempotency_key(
                     format!("gpui:new-session:terminal:{}", unix_timestamp_ms()),
                 ))
-                .await
+                .await?;
+            let workspaces = if workspace_was_temporary {
+                list_workspace_records(&backend).await
+            } else {
+                None
+            };
+            Ok((session, workspaces))
         });
         self.agent_action_task = Some(cx.spawn_in(window, async move |_, cx| {
             let created = runner.await.unwrap_or_else(|_| {
@@ -48032,13 +48063,19 @@ impl VibexWorkbench {
                 ))
             });
             let _ = entity.update_in(cx, |this, window, cx| {
+                if this.authority_generation != authority_generation {
+                    return;
+                }
                 this.agent_action_pending = false;
                 this.agent_action_task = None;
                 if this.session_generation != generation {
                     return;
                 }
                 match created {
-                    Ok(session) => {
+                    Ok((session, workspaces)) => {
+                        if let Some(workspaces) = workspaces {
+                            this.workspaces = workspaces;
+                        }
                         let session_id = session.id.clone();
                         this.home_arena.update(cx, |arena, cx| arena.close(cx));
                         this.new_session_open = false;
@@ -127249,6 +127286,39 @@ mod tests {
         assert!(
             terminal.contains("this.sync_session_group_focus(&session_id);"),
             "a terminal session created in a group must focus its pane in that group"
+        );
+    }
+
+    /// Remote native terminal creation resolves temporary roots on the
+    /// authority, guards authority switches/disconnects, and refuses passing
+    /// client-local attachment paths to a remote CLI.
+    #[test]
+    fn terminal_session_creation_supports_remote_authorities_and_temporary_roots() {
+        let source = include_str!("app.rs");
+        let source = source
+            .split("\nmod tests {")
+            .next()
+            .expect("the module has production code");
+        let terminal = source
+            .split_once("    fn submit_new_terminal_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn submit_new_session("))
+            .map(|(body, _)| body)
+            .expect("the terminal submission should remain inspectable");
+        assert!(
+            terminal.contains("backend.workspace().ensure_temporary_session_root().await?"),
+            "a temporary terminal session must ask the authority for its root"
+        );
+        assert!(
+            terminal.contains("acquire_disconnect_guard()"),
+            "in-flight remote terminal creation must keep the remote transport drained"
+        );
+        assert!(
+            terminal.contains("if this.authority_generation != authority_generation {"),
+            "switching authorities must drop stale terminal creation completions"
+        );
+        assert!(
+            terminal.contains("if is_remote && !draft_attachments.is_empty() {"),
+            "remote terminal creation must refuse client-local attachment paths"
         );
     }
 

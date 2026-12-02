@@ -73,6 +73,7 @@ use vibex_core::{
     RemoteAgentAuthenticationOperationResponse, RemoteAgentCancelContextAuthenticationRequest,
     RemoteAgentCancelRuntimeSwitchRequest, RemoteAgentCancelRuntimeSwitchResponse,
     RemoteAgentCreateSessionRequest, RemoteAgentCreateSessionResponse,
+    RemoteAgentCreateTerminalSessionRequest, RemoteAgentCreateTerminalSessionResponse,
     RemoteAgentDeepLinkResolveRequest, RemoteAgentDeepLinkResolveResponse,
     RemoteAgentDownloadSessionCloneArtifactChunkRequest,
     RemoteAgentDownloadSessionCloneArtifactChunkResponse,
@@ -1339,6 +1340,33 @@ impl AgentBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<RemoteAgentCreateSessionResponse>(value)?.session)
+        })
+    }
+
+    fn create_terminal_session(
+        &self,
+        request: MutationRequest<vibex_core::CreateTerminalSessionRequest>,
+    ) -> BackendFuture<'_, AgentSession> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteAgentRequest::CreateTerminalSession(
+                RemoteAgentCreateTerminalSessionRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentCreateTerminalSessionResponse>(value)?.session)
         })
     }
 
@@ -9594,6 +9622,100 @@ mod tests {
         let requests = transport.requests();
         assert_eq!(requests.len(), 1);
         assert_ne!(requests[0].operation, "unsupported");
+    }
+
+    #[tokio::test]
+    async fn create_terminal_session_rides_the_agent_session_rpc() {
+        let now = unix_timestamp_ms();
+        let expected = AgentSession {
+            id: VibexSessionId::new(),
+            title: "Remote terminal".to_string(),
+            project_id: ProjectId::new(),
+            workspace_id: WorkspaceId::new(),
+            workspace_root: "/published/workspace".to_string(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Terminal,
+            terminal: Some(Box::new(vibex_core::TerminalSessionFacts {
+                terminal_id: Some(TerminalId::new()),
+                ..Default::default()
+            })),
+        };
+        let transport = Arc::new(MockTransport::with_responses(vec![
+            vibex_core::RemoteRpcResponseV2 {
+                request_id: vibex_core::RequestId::new(),
+                correlation_id: None,
+                payload: Some(
+                    serde_json::to_value(RemoteAgentCreateTerminalSessionResponse {
+                        session: expected.clone(),
+                    })
+                    .unwrap(),
+                ),
+                error: None,
+                metadata: Default::default(),
+                completed_at_ms: now,
+            },
+        ]));
+        let backend = WebRemoteBackend::new(
+            transport.clone(),
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        let created = backend
+            .create_terminal_session(
+                MutationRequest::new(vibex_core::CreateTerminalSessionRequest {
+                    session_id: None,
+                    agent_id: AgentId::parse("codex").unwrap(),
+                    workspace_root: "/published/workspace".to_string(),
+                    workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+                    title: Some("Remote terminal".to_string()),
+                    safety: None,
+                    args: vec!["--model".to_string(), "gpt-5".to_string()],
+                    first_prompt: Some("Check status".to_string()),
+                    provider_profile_id: None,
+                    tools: Default::default(),
+                    rows: 24,
+                    cols: 100,
+                })
+                .with_idempotency_key("remote-terminal-create-1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created, expected);
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].operation, "agent_session");
+        assert_eq!(
+            requests[0]
+                .mutation
+                .as_ref()
+                .map(|mutation| mutation.idempotency_key.as_str()),
+            Some("remote-terminal-create-1")
+        );
+        assert_eq!(
+            requests[0].timeout_class,
+            vibex_core::RemoteTimeoutClass::LongRunning
+        );
+        let payload = requests[0].payload.as_ref().unwrap();
+        assert_eq!(payload["type"], "create_terminal_session");
+        assert_eq!(payload["data"]["request"]["agentId"], "codex");
+        assert_eq!(
+            payload["data"]["request"]["workspaceRoot"],
+            "/published/workspace"
+        );
+        assert_eq!(payload["data"]["request"]["firstPrompt"], "Check status");
     }
 
     #[tokio::test]
