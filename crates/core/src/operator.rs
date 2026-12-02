@@ -3479,6 +3479,31 @@ fn prompt_create_schema(nullable: bool, description: &str) -> serde_json::Value 
     })
 }
 
+fn agent_command_config_schema(nullable: bool, description: &str) -> serde_json::Value {
+    let type_val = if nullable {
+        serde_json::json!(["object", "null"])
+    } else {
+        serde_json::json!("object")
+    };
+    serde_json::json!({
+        "type": type_val,
+        "description": description,
+        "required": ["command"],
+        "properties": {
+            "command": {
+                "type": "string",
+                "description": "Executable name or absolute path to launch (e.g. `my-acp-agent` or `/usr/local/bin/my-agent`). Field name is `command`, not `program`."
+            },
+            "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "default": [],
+                "description": "CLI arguments passed to the executable."
+            }
+        }
+    })
+}
+
 pub fn operator_tool_descriptor(name: &str) -> Option<OperatorToolDescriptor> {
     operator_tool_registry()
         .into_iter()
@@ -5325,13 +5350,31 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 "properties": {
                     "create": {
                         "type": "object",
-                        "required": ["agentId", "label", "command", "env"],
+                        "description": "CustomAgentCreateRequest payload.",
+                        "required": ["agentId", "label", "command"],
                         "properties": {
-                            "agentId": { "type": "string" },
-                            "label": { "type": "string" },
-                            "description": { "type": ["string", "null"] },
-                            "command": { "type": "object" },
-                            "env": { "type": "object", "additionalProperties": { "type": "string" } }
+                            "agentId": {
+                                "type": "string",
+                                "description": "Unique custom Agent ID (e.g. `my-acp-agent`; must not collide with built-in or existing custom Agent IDs)."
+                            },
+                            "label": {
+                                "type": "string",
+                                "description": "Non-empty display label for the custom Agent."
+                            },
+                            "description": {
+                                "type": ["string", "null"],
+                                "description": "Optional human-readable description."
+                            },
+                            "command": agent_command_config_schema(
+                                false,
+                                "AgentCommandConfig launch command (`{ command, args }`).",
+                            ),
+                            "env": {
+                                "type": "object",
+                                "default": {},
+                                "additionalProperties": { "type": "string" },
+                                "description": "Environment variables map (`{ KEY: VALUE }`; keys must be non-empty and must not contain `=`)."
+                            }
                         }
                     },
                     "idempotencyKey": { "type": ["string", "null"] }
@@ -5365,17 +5408,25 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 "properties": {
                     "update": {
                         "type": "object",
+                        "description": "AgentUpdateConfigRequest payload. Only supplied fields are updated.",
                         "required": ["agentId"],
                         "properties": {
-                            "agentId": { "type": "string" },
+                            "agentId": { "type": "string", "description": "Target Agent ID." },
                             "added": { "type": ["boolean", "null"] },
                             "enabled": { "type": ["boolean", "null"] },
                             "labelOverride": { "type": ["string", "null"] },
                             "descriptionOverride": { "type": ["string", "null"] },
                             "orderIndex": { "type": ["integer", "null"] },
-                            "command": { "type": ["object", "null"] },
-                            "env": { "type": ["object", "null"], "additionalProperties": { "type": "string" } },
-                            "params": {}
+                            "command": agent_command_config_schema(
+                                true,
+                                "Optional AgentCommandConfig launch command override (`{ command, args }`).",
+                            ),
+                            "env": {
+                                "type": ["object", "null"],
+                                "additionalProperties": { "type": "string" },
+                                "description": "Optional replacement environment variables map (`{ KEY: VALUE }`)."
+                            },
+                            "params": { "description": "Optional arbitrary JSON parameters object." }
                         }
                     },
                     "idempotencyKey": { "type": ["string", "null"] }
@@ -8009,6 +8060,83 @@ mod tests {
             }))
             .expect("export_diagnostics DTO parses");
         assert!(parsed_diag.write_to_disk);
+
+        let custom_agent_desc = operator_tool_descriptor(tool_names::CREATE_CUSTOM_AGENT).unwrap();
+        let create_cmd_schema =
+            &custom_agent_desc.input_schema["properties"]["create"]["properties"]["command"];
+        assert!(create_cmd_schema["properties"].get("command").is_some());
+        assert!(create_cmd_schema["properties"].get("args").is_some());
+        let parsed_custom_min: OperatorCreateCustomAgentToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "create": {
+                    "agentId": "my-custom-acp",
+                    "label": "My Custom ACP",
+                    "command": {
+                        "command": "/usr/local/bin/my-acp"
+                    }
+                }
+            }))
+            .expect("create_custom_agent minimal schema matches DTO");
+        assert_eq!(
+            parsed_custom_min.create.command.command,
+            "/usr/local/bin/my-acp"
+        );
+        assert!(parsed_custom_min.create.command.args.is_empty());
+        assert!(parsed_custom_min.create.env.is_empty());
+        let parsed_custom_full: OperatorCreateCustomAgentToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "create": {
+                    "agentId": "my-custom-acp-2",
+                    "label": "My Custom ACP 2",
+                    "description": "Custom agent",
+                    "command": {
+                        "command": "npx",
+                        "args": ["-y", "my-acp-server"]
+                    },
+                    "env": {
+                        "LOG_LEVEL": "debug"
+                    }
+                }
+            }))
+            .expect("create_custom_agent full schema matches DTO");
+        assert_eq!(
+            parsed_custom_full.create.command.args,
+            vec!["-y", "my-acp-server"]
+        );
+        assert_eq!(
+            parsed_custom_full
+                .create
+                .env
+                .get("LOG_LEVEL")
+                .map(String::as_str),
+            Some("debug")
+        );
+
+        let update_agent_desc = operator_tool_descriptor(tool_names::UPDATE_AGENT_CONFIG).unwrap();
+        let update_cmd_schema =
+            &update_agent_desc.input_schema["properties"]["update"]["properties"]["command"];
+        assert!(update_cmd_schema["properties"].get("command").is_some());
+        assert!(update_cmd_schema["properties"].get("args").is_some());
+        let parsed_update_agent: OperatorUpdateAgentConfigToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "update": {
+                    "agentId": "my-custom-acp",
+                    "enabled": true,
+                    "labelOverride": "Renamed ACP",
+                    "command": {
+                        "command": "node",
+                        "args": ["agent.js"]
+                    },
+                    "env": {
+                        "FOO": "bar"
+                    }
+                }
+            }))
+            .expect("update_agent_config schema matches DTO");
+        assert_eq!(
+            parsed_update_agent.update.command.as_ref().unwrap().command,
+            "node"
+        );
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

@@ -222,6 +222,7 @@ pub enum AgentRuntimeStatus {
 #[serde(rename_all = "camelCase")]
 pub struct AgentCommandConfig {
     pub command: String,
+    #[serde(default)]
     pub args: Vec<String>,
 }
 
@@ -404,6 +405,7 @@ pub struct CustomAgentCreateRequest {
     pub label: String,
     pub description: Option<String>,
     pub command: AgentCommandConfig,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
