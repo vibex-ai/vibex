@@ -2846,6 +2846,7 @@ impl OperatorAccessView {
                                     | OperatorScope::TerminalsManage
                                     | OperatorScope::ImManage
                                     | OperatorScope::ProjectsManage
+                                    | OperatorScope::ResourcesManage
                                     | OperatorScope::SessionsDelete
                             );
                             let chip_bg = if high_risk {
@@ -3655,6 +3656,20 @@ fn scope_groups() -> Vec<ScopeGroup> {
                     ),
                     high_risk: true,
                 },
+                ScopeInfo {
+                    scope: ResourcesManage,
+                    title: locale::text(
+                        "Manage MCP servers, Skills & Prompts",
+                        "管理 MCP、Skills 与 Prompts",
+                        "管理 MCP、Skills 與 Prompts",
+                    ),
+                    description: locale::text(
+                        "Create, update, delete, validate, discover, import, and configure Agent matrices for MCP servers, Skills, and reusable Prompts. Never granted by presets.",
+                        "增删改、校验、发现、导入并配置 MCP 服务器、Skills 与 Prompts 的 Agent 启用矩阵。绝不随任何预设默认授予。",
+                        "增刪改、驗證、探索、匯入並設定 MCP 伺服器、Skills 與 Prompts 的 Agent 啟用矩陣。絕不隨任何預設自動授予。",
+                    ),
+                    high_risk: true,
+                },
             ],
         },
         ScopeGroup {
@@ -3677,14 +3692,14 @@ fn scope_groups() -> Vec<ScopeGroup> {
                 ScopeInfo {
                     scope: UsageRead,
                     title: locale::text(
-                        "Read token usage statistics",
-                        "查看用量与统计",
-                        "檢視用量與統計",
+                        "Read token usage & Agent quotas",
+                        "查看用量统计与订阅配额",
+                        "檢視用量統計與訂閱配額",
                     ),
                     description: locale::text(
-                        "Query aggregate and per-session token usage metrics.",
-                        "查询全局与单会话的 Token 消耗统计。",
-                        "查詢全域與單一工作階段的 Token 消耗統計。",
+                        "Query aggregate/per-session token usage metrics and live Agent subscription quota snapshots.",
+                        "查询全局与单会话的 Token 消耗统计，以及各 Agent 的实时订阅配额。",
+                        "查詢全域與單一工作階段的 Token 消耗統計，以及各 Agent 的即時訂閱配額。",
                     ),
                     high_risk: false,
                 },
@@ -3717,6 +3732,7 @@ fn scope_short_label(scope: OperatorScope) -> &'static str {
         TerminalsManage => locale::text("Terminals", "终端控制", "終端控制"),
         ImManage => locale::text("IM channels", "IM 渠道", "IM 管道"),
         ProjectsManage => locale::text("Projects", "项目管理", "專案管理"),
+        ResourcesManage => locale::text("MCP/Skills", "资源管理", "資源管理"),
         ScheduledManage => locale::text("Schedules", "定时任务", "排程任務"),
         AutomationManage => locale::text("Automations", "自动化", "自動化"),
         UsageRead => locale::text("Usage", "用量统计", "用量統計"),

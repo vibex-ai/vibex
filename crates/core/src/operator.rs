@@ -38,9 +38,9 @@ use crate::git::{
 };
 use crate::ids::{
     AgentAuthContextId, AgentAuthenticationOperationId, AutomationGraphId, DeviceId, ImBindingId,
-    ImChannelId, ImPrincipalId, ModelProviderProfileId, ModelRouteId, OperatorAuditId,
-    OperatorPrincipalId, OperatorTokenId, ProviderProfileId, RequestId, ScheduledTaskId,
-    VibexSessionId, WorkspaceId,
+    ImChannelId, ImPrincipalId, McpServerId, ModelProviderProfileId, ModelRouteId, OperatorAuditId,
+    OperatorPrincipalId, OperatorTokenId, PromptId, ProviderProfileId, RequestId, ScheduledTaskId,
+    SkillId, VibexSessionId, WorkspaceId,
 };
 use crate::im::{ImChannelDraft, ImPairingScope, ImSessionDefaults};
 use crate::model_route::{AgentModelRouteBinding, ModelRoute, ModelRouteUpdateRequest};
@@ -49,8 +49,11 @@ use crate::permission::{
     PermissionRiskCategory,
 };
 use crate::provider::{
+    McpServerAgentMatrix, McpServerCreateRequest, McpServerImportRequest, McpServerUpdateRequest,
+    McpServerValidateRequest, PromptCreateRequest, PromptUpdateRequest, PromptValidateRequest,
     ProviderProfile, ProviderProfileCreateRequest, ProviderProfileDefaultScope,
-    ProviderProfileUpdateRequest,
+    ProviderProfileUpdateRequest, SkillAgentMatrix, SkillCreateRequest, SkillImportRequest,
+    SkillUpdateRequest, SkillValidateRequest,
 };
 use crate::provider_projection::{
     AgentModelProviderBinding, AgentModelProviderBindingCreateRequest,
@@ -248,6 +251,8 @@ pub enum OperatorScope {
     ImManage,
     #[serde(rename = "projects.manage")]
     ProjectsManage,
+    #[serde(rename = "resources.manage")]
+    ResourcesManage,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -281,6 +286,7 @@ impl OperatorScope {
         Self::TerminalsManage,
         Self::ImManage,
         Self::ProjectsManage,
+        Self::ResourcesManage,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -310,6 +316,7 @@ impl OperatorScope {
             Self::TerminalsManage => "terminals.manage",
             Self::ImManage => "im.manage",
             Self::ProjectsManage => "projects.manage",
+            Self::ResourcesManage => "resources.manage",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -340,6 +347,7 @@ impl OperatorScope {
             "terminals.manage" => Self::TerminalsManage,
             "im.manage" => Self::ImManage,
             "projects.manage" => Self::ProjectsManage,
+            "resources.manage" => Self::ResourcesManage,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -877,6 +885,13 @@ pub mod tool_names {
     pub const MANAGE_WORKTREE: &str = "vibex_manage_worktree";
     pub const OPEN_PROJECT: &str = "vibex_open_project";
     pub const DELETE_PROJECT: &str = "vibex_delete_project";
+
+    // MCP / Skills / Prompts resources & Agent subscription quotas
+    pub const LIST_RESOURCES: &str = "vibex_list_resources";
+    pub const MANAGE_MCP_SERVER: &str = "vibex_manage_mcp_server";
+    pub const MANAGE_SKILL: &str = "vibex_manage_skill";
+    pub const MANAGE_PROMPT: &str = "vibex_manage_prompt";
+    pub const GET_AGENT_QUOTAS: &str = "vibex_get_agent_quotas";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2912,6 +2927,131 @@ pub struct OperatorDeleteProjectToolRequest {
     pub workspace_id: Option<WorkspaceId>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorResourceKind {
+    #[default]
+    All,
+    Mcp,
+    Skills,
+    Prompts,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListResourcesToolRequest {
+    #[serde(default)]
+    pub kind: OperatorResourceKind,
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorMcpServerAction {
+    Create,
+    Update,
+    Delete,
+    Validate,
+    SetAgentMatrix,
+    Discover,
+    Import,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageMcpServerToolRequest {
+    pub action: OperatorMcpServerAction,
+    #[serde(default)]
+    pub create: Option<McpServerCreateRequest>,
+    #[serde(default)]
+    pub update: Option<McpServerUpdateRequest>,
+    #[serde(default)]
+    pub mcp_server_id: Option<McpServerId>,
+    #[serde(default)]
+    pub agent_matrix: Option<Vec<McpServerAgentMatrix>>,
+    #[serde(default)]
+    pub validate: Option<McpServerValidateRequest>,
+    #[serde(default)]
+    pub source_agent_id: Option<AgentId>,
+    #[serde(default)]
+    pub import: Option<McpServerImportRequest>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorSkillAction {
+    Create,
+    Update,
+    Delete,
+    Validate,
+    SetAgentMatrix,
+    Discover,
+    Import,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageSkillToolRequest {
+    pub action: OperatorSkillAction,
+    #[serde(default)]
+    pub create: Option<SkillCreateRequest>,
+    #[serde(default)]
+    pub update: Option<SkillUpdateRequest>,
+    #[serde(default)]
+    pub skill_id: Option<SkillId>,
+    #[serde(default)]
+    pub agent_matrix: Option<Vec<SkillAgentMatrix>>,
+    #[serde(default)]
+    pub validate: Option<SkillValidateRequest>,
+    #[serde(default)]
+    pub source_agent_id: Option<AgentId>,
+    #[serde(default)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub import: Option<SkillImportRequest>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorPromptAction {
+    Create,
+    Update,
+    Delete,
+    Validate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManagePromptToolRequest {
+    pub action: OperatorPromptAction,
+    #[serde(default)]
+    pub create: Option<PromptCreateRequest>,
+    #[serde(default)]
+    pub update: Option<PromptUpdateRequest>,
+    #[serde(default)]
+    pub prompt_id: Option<PromptId>,
+    #[serde(default)]
+    pub validate: Option<PromptValidateRequest>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorGetAgentQuotasToolRequest {
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -5895,6 +6035,99 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 }
             }),
         },
+        OperatorToolDescriptor {
+            name: LIST_RESOURCES,
+            description: "List configured MCP servers, Skills, and/or Prompts (filtered by workspaceAllowlist and agentAllowlist).",
+            required_scope: OperatorScope::WorkbenchRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["all", "mcp", "skills", "prompts"], "default": "all" },
+                    "workspaceId": { "type": ["string", "null"], "description": "Optional workspace filter (global resources are always included unless filtered)." },
+                    "agentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for MCP/Skill enablement." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_MCP_SERVER,
+            description: "Manage MCP server configurations: create, update, delete, validate, set_agent_matrix, discover local Agent sources, or import discoveries.",
+            required_scope: OperatorScope::ResourcesManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "update", "delete", "validate", "set_agent_matrix", "discover", "import"] },
+                    "create": { "type": ["object", "null"], "description": "McpServerCreateRequest payload (required for `create`)." },
+                    "update": { "type": ["object", "null"], "description": "McpServerUpdateRequest payload (required for `update`)." },
+                    "mcpServerId": { "type": ["string", "null"], "description": "Target MCP server ID (required for `delete`, `set_agent_matrix`; optional for `validate`)." },
+                    "agentMatrix": { "type": ["array", "null"], "items": { "type": "object" }, "description": "Vec<McpServerAgentMatrix> (required for `set_agent_matrix`)." },
+                    "validate": { "type": ["object", "null"], "description": "McpServerValidateRequest payload (optional for `validate`)." },
+                    "sourceAgentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for `discover`." },
+                    "import": { "type": ["object", "null"], "description": "McpServerImportRequest payload (required for `import`)." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_SKILL,
+            description: "Manage Skill resources: create, update, delete, validate, set_agent_matrix, discover local Agent skills, or import discoveries.",
+            required_scope: OperatorScope::ResourcesManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "update", "delete", "validate", "set_agent_matrix", "discover", "import"] },
+                    "create": { "type": ["object", "null"], "description": "SkillCreateRequest payload (required for `create`)." },
+                    "update": { "type": ["object", "null"], "description": "SkillUpdateRequest payload (required for `update`)." },
+                    "skillId": { "type": ["string", "null"], "description": "Target Skill ID (required for `delete`, `set_agent_matrix`; optional for `validate`)." },
+                    "agentMatrix": { "type": ["array", "null"], "items": { "type": "object" }, "description": "Vec<SkillAgentMatrix> (required for `set_agent_matrix`)." },
+                    "validate": { "type": ["object", "null"], "description": "SkillValidateRequest payload (optional for `validate`)." },
+                    "sourceAgentId": { "type": ["string", "null"], "description": "Optional Agent ID filter for `discover`." },
+                    "workspaceId": { "type": ["string", "null"], "description": "Optional workspace ID to scan during `discover`." },
+                    "import": { "type": ["object", "null"], "description": "SkillImportRequest payload (required for `import`)." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_PROMPT,
+            description: "Manage reusable Prompt resources: create, update, delete, or validate.",
+            required_scope: OperatorScope::ResourcesManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "update", "delete", "validate"] },
+                    "create": { "type": ["object", "null"], "description": "PromptCreateRequest payload (required for `create`)." },
+                    "update": { "type": ["object", "null"], "description": "PromptUpdateRequest payload (required for `update`)." },
+                    "promptId": { "type": ["string", "null"], "description": "Target Prompt ID (required for `delete`; optional for `validate`)." },
+                    "validate": { "type": ["object", "null"], "description": "PromptValidateRequest payload (optional for `validate`)." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: GET_AGENT_QUOTAS,
+            description: "Query live subscription usage/quota snapshots for one Agent (`agentId`) or all visible Agents.",
+            required_scope: OperatorScope::UsageRead,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "agentId": { "type": ["string", "null"], "description": "Optional Agent ID; omit to query all allowed Agents." },
+                    "forceRefresh": { "type": "boolean", "default": false, "description": "Bypass the short-lived quota cache and query upstream now." }
+                }
+            }),
+        },
     ]
 }
 
@@ -5988,6 +6221,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::ProjectsManage),
                 "preset {preset:?} must not grant projects.manage by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::ResourcesManage),
+                "preset {preset:?} must not grant resources.manage by default"
+            );
         }
     }
 
@@ -6023,7 +6260,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 137);
+        assert_eq!(registry.len(), 142);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -6660,6 +6897,54 @@ mod tests {
             "projectId": crate::ProjectId::new()
         }))
         .expect("delete_project DTO parses");
+
+        let list_res_desc = operator_tool_descriptor(tool_names::LIST_RESOURCES).unwrap();
+        for kind in list_res_desc.input_schema["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorListResourcesToolRequest = serde_json::from_value(serde_json::json!({
+                "kind": kind,
+                "workspaceId": workspace_id,
+                "agentId": "codex"
+            }))
+            .expect("list_resources kind enum matches DTO");
+        }
+        let mcp_desc = operator_tool_descriptor(tool_names::MANAGE_MCP_SERVER).unwrap();
+        for action in mcp_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageMcpServerToolRequest = serde_json::from_value(serde_json::json!({
+                "action": action
+            }))
+            .expect("manage_mcp_server action enum matches DTO");
+        }
+        let skill_desc = operator_tool_descriptor(tool_names::MANAGE_SKILL).unwrap();
+        for action in skill_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageSkillToolRequest = serde_json::from_value(serde_json::json!({
+                "action": action
+            }))
+            .expect("manage_skill action enum matches DTO");
+        }
+        let prompt_desc = operator_tool_descriptor(tool_names::MANAGE_PROMPT).unwrap();
+        for action in prompt_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManagePromptToolRequest = serde_json::from_value(serde_json::json!({
+                "action": action
+            }))
+            .expect("manage_prompt action enum matches DTO");
+        }
+        let _: OperatorGetAgentQuotasToolRequest = serde_json::from_value(serde_json::json!({
+            "agentId": "codex",
+            "forceRefresh": true
+        }))
+        .expect("get_agent_quotas DTO parses");
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

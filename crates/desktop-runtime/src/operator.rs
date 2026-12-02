@@ -3275,6 +3275,288 @@ impl OperatorPort for RuntimeOperatorPort {
             )),
         }
     }
+
+    async fn list_mcp_servers(&self) -> VibexResult<Vec<vibex_core::McpServer>> {
+        self.runtime()?.providers().management().list_mcp_servers()
+    }
+
+    async fn list_skills(&self) -> VibexResult<Vec<vibex_core::Skill>> {
+        self.runtime()?.providers().management().list_skills()
+    }
+
+    async fn list_prompts(&self) -> VibexResult<Vec<vibex_core::Prompt>> {
+        self.runtime()?.providers().management().list_prompts()
+    }
+
+    async fn manage_mcp_server(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageMcpServerToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let mgmt = self.runtime()?.providers().management();
+        match request.action {
+            vibex_core::OperatorMcpServerAction::Create => {
+                let create = request.create.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`create` payload is required for action `create`",
+                    )
+                })?;
+                let server = mgmt.create_mcp_server(create)?;
+                serialize_operator_value(server)
+            }
+            vibex_core::OperatorMcpServerAction::Update => {
+                let update = request.update.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`update` payload is required for action `update`",
+                    )
+                })?;
+                let server = mgmt.update_mcp_server(update)?;
+                serialize_operator_value(server)
+            }
+            vibex_core::OperatorMcpServerAction::Delete => {
+                let mcp_server_id = request.mcp_server_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`mcpServerId` is required for action `delete`",
+                    )
+                })?;
+                mgmt.delete_mcp_server(vibex_core::McpServerDeleteRequest {
+                    mcp_server_id: mcp_server_id.clone(),
+                })?;
+                Ok(serde_json::json!({
+                    "deleted": true,
+                    "mcpServerId": mcp_server_id,
+                }))
+            }
+            vibex_core::OperatorMcpServerAction::SetAgentMatrix => {
+                let mcp_server_id = request.mcp_server_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`mcpServerId` is required for action `set_agent_matrix`",
+                    )
+                })?;
+                let agent_matrix = request.agent_matrix.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`agentMatrix` is required for action `set_agent_matrix`",
+                    )
+                })?;
+                let server =
+                    mgmt.set_mcp_server_agent_matrix(vibex_core::McpServerSetAgentMatrixRequest {
+                        mcp_server_id,
+                        agent_matrix,
+                    })?;
+                serialize_operator_value(server)
+            }
+            vibex_core::OperatorMcpServerAction::Validate => {
+                let validate = request
+                    .validate
+                    .unwrap_or(vibex_core::McpServerValidateRequest {
+                        mcp_server_id: request.mcp_server_id,
+                        candidate: None,
+                    });
+                let result = mgmt.validate_mcp_server(validate)?;
+                serialize_operator_value(result)
+            }
+            vibex_core::OperatorMcpServerAction::Discover => {
+                let result = mgmt.discover_mcp_sources(vibex_core::McpServerDiscoverRequest {
+                    source_agent_id: request.source_agent_id,
+                })?;
+                serialize_operator_value(result)
+            }
+            vibex_core::OperatorMcpServerAction::Import => {
+                let import = request.import.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`import` payload is required for action `import`",
+                    )
+                })?;
+                let result = mgmt.import_mcp_servers(import)?;
+                serialize_operator_value(result)
+            }
+        }
+    }
+
+    async fn manage_skill(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageSkillToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let mgmt = self.runtime()?.providers().management();
+        match request.action {
+            vibex_core::OperatorSkillAction::Create => {
+                let create = request.create.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`create` payload is required for action `create`",
+                    )
+                })?;
+                let skill = mgmt.create_skill(create)?;
+                serialize_operator_value(skill)
+            }
+            vibex_core::OperatorSkillAction::Update => {
+                let update = request.update.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`update` payload is required for action `update`",
+                    )
+                })?;
+                let skill = mgmt.update_skill(update)?;
+                serialize_operator_value(skill)
+            }
+            vibex_core::OperatorSkillAction::Delete => {
+                let skill_id = request.skill_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`skillId` is required for action `delete`",
+                    )
+                })?;
+                mgmt.delete_skill(vibex_core::SkillDeleteRequest {
+                    skill_id: skill_id.clone(),
+                })?;
+                Ok(serde_json::json!({
+                    "deleted": true,
+                    "skillId": skill_id,
+                }))
+            }
+            vibex_core::OperatorSkillAction::SetAgentMatrix => {
+                let skill_id = request.skill_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`skillId` is required for action `set_agent_matrix`",
+                    )
+                })?;
+                let agent_matrix = request.agent_matrix.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`agentMatrix` is required for action `set_agent_matrix`",
+                    )
+                })?;
+                let skill =
+                    mgmt.set_skill_agent_matrix(vibex_core::SkillSetAgentMatrixRequest {
+                        skill_id,
+                        agent_matrix,
+                    })?;
+                serialize_operator_value(skill)
+            }
+            vibex_core::OperatorSkillAction::Validate => {
+                let validate = request
+                    .validate
+                    .unwrap_or(vibex_core::SkillValidateRequest {
+                        skill_id: request.skill_id,
+                        candidate: None,
+                    });
+                let result = mgmt.validate_skill(validate)?;
+                serialize_operator_value(result)
+            }
+            vibex_core::OperatorSkillAction::Discover => {
+                let result = mgmt.discover_skill_sources(vibex_core::SkillDiscoverRequest {
+                    source_agent_id: request.source_agent_id,
+                    workspace_id: request.workspace_id,
+                })?;
+                serialize_operator_value(result)
+            }
+            vibex_core::OperatorSkillAction::Import => {
+                let import = request.import.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`import` payload is required for action `import`",
+                    )
+                })?;
+                let result = mgmt.import_skills(import)?;
+                serialize_operator_value(result)
+            }
+        }
+    }
+
+    async fn manage_prompt(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManagePromptToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let mgmt = self.runtime()?.providers().management();
+        match request.action {
+            vibex_core::OperatorPromptAction::Create => {
+                let create = request.create.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`create` payload is required for action `create`",
+                    )
+                })?;
+                let prompt = mgmt.create_prompt(create)?;
+                serialize_operator_value(prompt)
+            }
+            vibex_core::OperatorPromptAction::Update => {
+                let update = request.update.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`update` payload is required for action `update`",
+                    )
+                })?;
+                let prompt = mgmt.update_prompt(update)?;
+                serialize_operator_value(prompt)
+            }
+            vibex_core::OperatorPromptAction::Delete => {
+                let prompt_id = request.prompt_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`promptId` is required for action `delete`",
+                    )
+                })?;
+                mgmt.delete_prompt(vibex_core::PromptDeleteRequest {
+                    prompt_id: prompt_id.clone(),
+                })?;
+                Ok(serde_json::json!({
+                    "deleted": true,
+                    "promptId": prompt_id,
+                }))
+            }
+            vibex_core::OperatorPromptAction::Validate => {
+                let validate = request
+                    .validate
+                    .unwrap_or(vibex_core::PromptValidateRequest {
+                        prompt_id: request.prompt_id,
+                        candidate: None,
+                    });
+                let result = mgmt.validate_prompt(validate)?;
+                serialize_operator_value(result)
+            }
+        }
+    }
+
+    async fn get_agent_quota(
+        &self,
+        agent_id: AgentId,
+        force_refresh: bool,
+    ) -> VibexResult<vibex_core::AgentSubscriptionQuota> {
+        Ok(self
+            .runtime()?
+            .agent_quota()
+            .get_agent_quota(&agent_id, force_refresh)
+            .await)
+    }
+
+    async fn list_all_agent_quotas(
+        &self,
+        force_refresh: bool,
+    ) -> VibexResult<vibex_core::AgentSubscriptionQuotaList> {
+        Ok(self
+            .runtime()?
+            .agent_quota()
+            .list_all_quotas(force_refresh)
+            .await)
+    }
+}
+
+fn serialize_operator_value<T: serde::Serialize>(value: T) -> VibexResult<serde_json::Value> {
+    serde_json::to_value(value).map_err(|error| {
+        VibexError::storage(
+            "operator_serialize_failed",
+            format!("failed to serialize operator response: {error}"),
+        )
+    })
 }
 
 impl RuntimeOperatorPort {

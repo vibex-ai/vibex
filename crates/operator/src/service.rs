@@ -2986,6 +2986,375 @@ impl OperatorService {
                 }
                 self.port.delete_project(ctx, req).await
             }
+            LIST_RESOURCES => {
+                let req: vibex_core::OperatorListResourcesToolRequest = parse_args(args)?;
+                if let Some(workspace_id) = &req.workspace_id {
+                    self.ensure_workspace_id_allowed(p, workspace_id).await?;
+                }
+                if let Some(agent_id) = &req.agent_id {
+                    check_agent_allowed(p, agent_id.as_str())?;
+                }
+                let allowed_ws_ids: Option<std::collections::HashSet<WorkspaceId>> =
+                    if p.workspace_allowlist.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            self.port
+                                .list_workspaces()
+                                .await?
+                                .into_iter()
+                                .filter(|w| p.allows_workspace(&w.root_path))
+                                .map(|w| w.id)
+                                .collect(),
+                        )
+                    };
+                let ws_visible = |ws: &Option<WorkspaceId>| -> bool {
+                    if let Some(filter_ws) = &req.workspace_id
+                        && let Some(item_ws) = ws
+                        && item_ws != filter_ws
+                    {
+                        return false;
+                    }
+                    match (ws, &allowed_ws_ids) {
+                        (Some(item_ws), Some(allowed)) => allowed.contains(item_ws),
+                        _ => true,
+                    }
+                };
+
+                let mut result = serde_json::Map::new();
+                if matches!(
+                    req.kind,
+                    vibex_core::OperatorResourceKind::All | vibex_core::OperatorResourceKind::Mcp
+                ) {
+                    let mut servers: Vec<vibex_core::McpServer> = self
+                        .port
+                        .list_mcp_servers()
+                        .await?
+                        .into_iter()
+                        .filter(|s| ws_visible(&s.workspace_id))
+                        .filter(|s| match &req.agent_id {
+                            Some(agent_id) => s
+                                .agent_matrix
+                                .iter()
+                                .any(|m| m.agent_id == *agent_id && m.enabled),
+                            None => true,
+                        })
+                        .collect();
+                    if !p.agent_allowlist.is_empty() {
+                        for s in &mut servers {
+                            s.agent_matrix
+                                .retain(|m| p.allows_agent(m.agent_id.as_str()));
+                        }
+                    }
+                    result.insert("mcpServers".to_string(), to_json(servers)?);
+                }
+                if matches!(
+                    req.kind,
+                    vibex_core::OperatorResourceKind::All
+                        | vibex_core::OperatorResourceKind::Skills
+                ) {
+                    let mut skills: Vec<vibex_core::Skill> = self
+                        .port
+                        .list_skills()
+                        .await?
+                        .into_iter()
+                        .filter(|s| ws_visible(&s.workspace_id))
+                        .filter(|s| match &req.agent_id {
+                            Some(agent_id) => s
+                                .agent_matrix
+                                .iter()
+                                .any(|m| m.agent_id == *agent_id && m.enabled),
+                            None => true,
+                        })
+                        .collect();
+                    if !p.agent_allowlist.is_empty() {
+                        for s in &mut skills {
+                            s.agent_matrix
+                                .retain(|m| p.allows_agent(m.agent_id.as_str()));
+                        }
+                    }
+                    result.insert("skills".to_string(), to_json(skills)?);
+                }
+                if matches!(
+                    req.kind,
+                    vibex_core::OperatorResourceKind::All
+                        | vibex_core::OperatorResourceKind::Prompts
+                ) {
+                    let prompts: Vec<vibex_core::Prompt> = self
+                        .port
+                        .list_prompts()
+                        .await?
+                        .into_iter()
+                        .filter(|item| ws_visible(&item.workspace_id))
+                        .collect();
+                    result.insert("prompts".to_string(), to_json(prompts)?);
+                }
+                Ok(serde_json::Value::Object(result))
+            }
+            MANAGE_MCP_SERVER => {
+                let req: vibex_core::OperatorManageMcpServerToolRequest = parse_args(args)?;
+                match req.action {
+                    vibex_core::OperatorMcpServerAction::Create => {
+                        let create = req.create.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`create` payload is required for action `create`",
+                            )
+                        })?;
+                        if let Some(ws_id) = &create.workspace_id {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                    vibex_core::OperatorMcpServerAction::Update => {
+                        let update = req.update.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`update` payload is required for action `update`",
+                            )
+                        })?;
+                        if let Some(ws_id) = &update.workspace_id {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                    vibex_core::OperatorMcpServerAction::Delete => {
+                        if req.mcp_server_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`mcpServerId` is required for action `delete`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorMcpServerAction::SetAgentMatrix => {
+                        if req.mcp_server_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`mcpServerId` is required for action `set_agent_matrix`",
+                            ));
+                        }
+                        let matrix = req.agent_matrix.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`agentMatrix` is required for action `set_agent_matrix`",
+                            )
+                        })?;
+                        for entry in matrix {
+                            check_agent_allowed(p, entry.agent_id.as_str())?;
+                        }
+                    }
+                    vibex_core::OperatorMcpServerAction::Validate => {
+                        if req.validate.is_none() && req.mcp_server_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "provide `validate` or `mcpServerId` for action `validate`",
+                            ));
+                        }
+                        if let Some(ws_id) = req
+                            .validate
+                            .as_ref()
+                            .and_then(|v| v.candidate.as_ref())
+                            .and_then(|c| c.workspace_id.as_ref())
+                        {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                    vibex_core::OperatorMcpServerAction::Discover => {
+                        if let Some(agent_id) = &req.source_agent_id {
+                            check_agent_allowed(p, agent_id.as_str())?;
+                        }
+                    }
+                    vibex_core::OperatorMcpServerAction::Import => {
+                        let import = req.import.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`import` payload is required for action `import`",
+                            )
+                        })?;
+                        if import.selections.is_empty() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`import.selections` must not be empty",
+                            ));
+                        }
+                        for sel in &import.selections {
+                            check_agent_allowed(p, sel.source_agent_id.as_str())?;
+                            for agent_id in &sel.enable_agent_ids {
+                                check_agent_allowed(p, agent_id.as_str())?;
+                            }
+                            if let Some(ws_id) = &sel.candidate.workspace_id {
+                                self.ensure_workspace_id_allowed(p, ws_id).await?;
+                            }
+                        }
+                    }
+                }
+                self.port.manage_mcp_server(ctx, req).await
+            }
+            MANAGE_SKILL => {
+                let req: vibex_core::OperatorManageSkillToolRequest = parse_args(args)?;
+                match req.action {
+                    vibex_core::OperatorSkillAction::Create => {
+                        let create = req.create.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`create` payload is required for action `create`",
+                            )
+                        })?;
+                        if let Some(ws_id) = &create.workspace_id {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                    vibex_core::OperatorSkillAction::Update => {
+                        let update = req.update.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`update` payload is required for action `update`",
+                            )
+                        })?;
+                        if let Some(ws_id) = &update.workspace_id {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                    vibex_core::OperatorSkillAction::Delete => {
+                        if req.skill_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`skillId` is required for action `delete`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorSkillAction::SetAgentMatrix => {
+                        if req.skill_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`skillId` is required for action `set_agent_matrix`",
+                            ));
+                        }
+                        let matrix = req.agent_matrix.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`agentMatrix` is required for action `set_agent_matrix`",
+                            )
+                        })?;
+                        for entry in matrix {
+                            check_agent_allowed(p, entry.agent_id.as_str())?;
+                        }
+                    }
+                    vibex_core::OperatorSkillAction::Validate => {
+                        if req.validate.is_none() && req.skill_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "provide `validate` or `skillId` for action `validate`",
+                            ));
+                        }
+                        if let Some(ws_id) = req
+                            .validate
+                            .as_ref()
+                            .and_then(|v| v.candidate.as_ref())
+                            .and_then(|c| c.workspace_id.as_ref())
+                        {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                    vibex_core::OperatorSkillAction::Discover => {
+                        if let Some(agent_id) = &req.source_agent_id {
+                            check_agent_allowed(p, agent_id.as_str())?;
+                        }
+                        if let Some(ws_id) = &req.workspace_id {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                    vibex_core::OperatorSkillAction::Import => {
+                        let import = req.import.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`import` payload is required for action `import`",
+                            )
+                        })?;
+                        if import.selections.is_empty() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`import.selections` must not be empty",
+                            ));
+                        }
+                        for sel in &import.selections {
+                            check_agent_allowed(p, sel.source_agent_id.as_str())?;
+                            for agent_id in &sel.enable_agent_ids {
+                                check_agent_allowed(p, agent_id.as_str())?;
+                            }
+                        }
+                    }
+                }
+                self.port.manage_skill(ctx, req).await
+            }
+            MANAGE_PROMPT => {
+                let req: vibex_core::OperatorManagePromptToolRequest = parse_args(args)?;
+                match req.action {
+                    vibex_core::OperatorPromptAction::Create => {
+                        let create = req.create.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`create` payload is required for action `create`",
+                            )
+                        })?;
+                        if let Some(ws_id) = &create.workspace_id {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                    vibex_core::OperatorPromptAction::Update => {
+                        let update = req.update.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`update` payload is required for action `update`",
+                            )
+                        })?;
+                        if let Some(ws_id) = &update.workspace_id {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                    vibex_core::OperatorPromptAction::Delete => {
+                        if req.prompt_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`promptId` is required for action `delete`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorPromptAction::Validate => {
+                        if req.validate.is_none() && req.prompt_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "provide `validate` or `promptId` for action `validate`",
+                            ));
+                        }
+                        if let Some(ws_id) = req
+                            .validate
+                            .as_ref()
+                            .and_then(|v| v.candidate.as_ref())
+                            .and_then(|c| c.workspace_id.as_ref())
+                        {
+                            self.ensure_workspace_id_allowed(p, ws_id).await?;
+                        }
+                    }
+                }
+                self.port.manage_prompt(ctx, req).await
+            }
+            GET_AGENT_QUOTAS => {
+                let req: vibex_core::OperatorGetAgentQuotasToolRequest = parse_args(args)?;
+                if let Some(agent_id) = req.agent_id {
+                    check_agent_allowed(p, agent_id.as_str())?;
+                    let quota = self
+                        .port
+                        .get_agent_quota(agent_id, req.force_refresh)
+                        .await?;
+                    to_json(quota)
+                } else {
+                    let mut list = self.port.list_all_agent_quotas(req.force_refresh).await?;
+                    if !p.agent_allowlist.is_empty() {
+                        list.items
+                            .retain(|item| p.allows_agent(item.agent_id.as_str()));
+                    }
+                    to_json(list)
+                }
+            }
             other => Err(VibexError::validation(
                 "operator_tool_unknown",
                 format!("unknown operator tool `{other}`"),

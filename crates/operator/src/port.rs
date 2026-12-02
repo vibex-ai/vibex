@@ -814,4 +814,42 @@ pub trait OperatorPort: Send + Sync {
         ctx: &OperatorCallContext,
         request: vibex_core::OperatorDeleteProjectToolRequest,
     ) -> VibexResult<serde_json::Value>;
+
+    // -----------------------------------------------------------------------
+    // MCP / Skills / Prompts resources & Agent subscription quotas
+    // -----------------------------------------------------------------------
+    async fn list_mcp_servers(&self) -> VibexResult<Vec<vibex_core::McpServer>>;
+
+    async fn list_skills(&self) -> VibexResult<Vec<vibex_core::Skill>>;
+
+    async fn list_prompts(&self) -> VibexResult<Vec<vibex_core::Prompt>>;
+
+    async fn manage_mcp_server(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageMcpServerToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn manage_skill(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageSkillToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn manage_prompt(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManagePromptToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn get_agent_quota(
+        &self,
+        agent_id: AgentId,
+        force_refresh: bool,
+    ) -> VibexResult<vibex_core::AgentSubscriptionQuota>;
+
+    async fn list_all_agent_quotas(
+        &self,
+        force_refresh: bool,
+    ) -> VibexResult<vibex_core::AgentSubscriptionQuotaList>;
 }

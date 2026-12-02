@@ -1549,6 +1549,128 @@ mod tests {
                 "workspaceId": request.workspace_id,
             }))
         }
+        async fn list_mcp_servers(&self) -> VibexResult<Vec<vibex_core::McpServer>> {
+            Ok(vec![
+                vibex_core::McpServer {
+                    id: vibex_core::McpServerId::new(),
+                    display_name: "Allowed MCP".to_string(),
+                    transport_kind: vibex_core::McpServerTransportKind::Stdio,
+                    status: vibex_core::McpServerStatus::Enabled,
+                    scope_kind: vibex_core::McpServerScopeKind::Workspace,
+                    project_id: Some(self.workspaces[0].project_id.clone()),
+                    workspace_id: Some(self.workspaces[0].id.clone()),
+                    command: Some("npx".to_string()),
+                    args: vec![],
+                    env: vec![],
+                    url: None,
+                    headers: vec![],
+                    description: None,
+                    tags: vec![],
+                    secret_references: vec![],
+                    provider_matrix: vec![],
+                    agent_matrix: vec![
+                        vibex_core::McpServerAgentMatrix {
+                            agent_id: AgentId::parse("codex").unwrap(),
+                            enabled: true,
+                            source_kind: vibex_core::ResourceAgentMatrixSourceKind::Manual,
+                            updated_at_ms: 1,
+                        },
+                        vibex_core::McpServerAgentMatrix {
+                            agent_id: AgentId::parse("claude-code").unwrap(),
+                            enabled: true,
+                            source_kind: vibex_core::ResourceAgentMatrixSourceKind::Manual,
+                            updated_at_ms: 1,
+                        },
+                    ],
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    deleted_at_ms: None,
+                },
+                vibex_core::McpServer {
+                    id: vibex_core::McpServerId::new(),
+                    display_name: "Secret MCP".to_string(),
+                    transport_kind: vibex_core::McpServerTransportKind::Stdio,
+                    status: vibex_core::McpServerStatus::Enabled,
+                    scope_kind: vibex_core::McpServerScopeKind::Workspace,
+                    project_id: Some(self.workspaces[1].project_id.clone()),
+                    workspace_id: Some(self.workspaces[1].id.clone()),
+                    command: Some("npx".to_string()),
+                    args: vec![],
+                    env: vec![],
+                    url: None,
+                    headers: vec![],
+                    description: None,
+                    tags: vec![],
+                    secret_references: vec![],
+                    provider_matrix: vec![],
+                    agent_matrix: vec![],
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    deleted_at_ms: None,
+                },
+            ])
+        }
+        async fn list_skills(&self) -> VibexResult<Vec<vibex_core::Skill>> {
+            Ok(vec![])
+        }
+        async fn list_prompts(&self) -> VibexResult<Vec<vibex_core::Prompt>> {
+            Ok(vec![])
+        }
+        async fn manage_mcp_server(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManageMcpServerToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({ "ok": true, "action": request.action }))
+        }
+        async fn manage_skill(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManageSkillToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({ "ok": true, "action": request.action }))
+        }
+        async fn manage_prompt(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManagePromptToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({ "ok": true, "action": request.action }))
+        }
+        async fn get_agent_quota(
+            &self,
+            agent_id: AgentId,
+            _force_refresh: bool,
+        ) -> VibexResult<vibex_core::AgentSubscriptionQuota> {
+            Ok(vibex_core::AgentSubscriptionQuota {
+                agent_id: agent_id.clone(),
+                agent_label: agent_id.as_str().to_string(),
+                status: vibex_core::AgentQuotaStatus::Available,
+                source: "fake".to_string(),
+                account_label: Some("user@example.com".to_string()),
+                plan_label: Some("Pro".to_string()),
+                auth_mode: None,
+                windows: vec![],
+                balances: vec![],
+                details: vec![],
+                note: None,
+                fetched_at_ms: 100,
+            })
+        }
+        async fn list_all_agent_quotas(
+            &self,
+            force_refresh: bool,
+        ) -> VibexResult<vibex_core::AgentSubscriptionQuotaList> {
+            Ok(vibex_core::AgentSubscriptionQuotaList {
+                items: vec![
+                    self.get_agent_quota(AgentId::parse("codex").unwrap(), force_refresh)
+                        .await?,
+                    self.get_agent_quota(AgentId::parse("claude-code").unwrap(), force_refresh)
+                        .await?,
+                ],
+                fetched_at_ms: 100,
+            })
+        }
     }
 
     fn temp_db(label: &str) -> (PathBuf, OperatorDb) {
@@ -3726,6 +3848,209 @@ mod tests {
             .result
             .expect("delete allowed workspace");
         assert_eq!(deleted["deleted"], true);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn resources_manage_and_agent_quotas_enforcement() {
+        let (dir, db) = temp_db("resources_quotas");
+        let port = Arc::new(FakeOperatorPort::sample());
+        let allowed_ws = port.workspaces[0].id.clone();
+        let denied_ws = port.workspaces[1].id.clone();
+        let service = OperatorService::new(db, port);
+
+        let admin = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Scoped Admin".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        // List resources filters out denied workspace and strips disallowed agents from agentMatrix
+        let listed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::LIST_RESOURCES,
+                serde_json::json!({ "kind": "all" }),
+            )
+            .await
+            .result
+            .expect("list resources");
+        let servers = listed["mcpServers"].as_array().expect("mcpServers array");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["displayName"], "Allowed MCP");
+        let matrix = servers[0]["agentMatrix"]
+            .as_array()
+            .expect("agentMatrix array");
+        assert_eq!(matrix.len(), 1);
+        assert_eq!(matrix[0]["agentId"], "codex");
+
+        // Agent quotas respects agentAllowlist both when listing all and when querying one agent
+        let all_quotas = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::GET_AGENT_QUOTAS,
+                serde_json::json!({}),
+            )
+            .await
+            .result
+            .expect("list all quotas");
+        let items = all_quotas["items"].as_array().expect("quota items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["agentId"], "codex");
+
+        let denied_quota = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::GET_AGENT_QUOTAS,
+                serde_json::json!({ "agentId": "claude-code" }),
+            )
+            .await;
+        assert_eq!(
+            denied_quota.result.unwrap_err().code,
+            "operator_agent_denied"
+        );
+
+        // Plain Admin lacks resources.manage
+        let manage_denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::MANAGE_MCP_SERVER,
+                serde_json::json!({ "action": "discover" }),
+            )
+            .await;
+        assert_eq!(
+            manage_denied.result.unwrap_err().code,
+            "operator_scope_denied"
+        );
+
+        // Principal with resources.manage
+        let mgr = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Resource Manager".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![OperatorScope::ResourcesManage],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec!["codex".to_string()],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        let bad_delete = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_MCP_SERVER,
+                serde_json::json!({ "action": "delete" }),
+            )
+            .await;
+        assert_eq!(
+            bad_delete.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let denied_matrix = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_MCP_SERVER,
+                serde_json::json!({
+                    "action": "set_agent_matrix",
+                    "mcpServerId": vibex_core::McpServerId::new(),
+                    "agentMatrix": [{
+                        "agentId": "claude-code",
+                        "enabled": true,
+                        "sourceKind": "manual",
+                        "updatedAtMs": 1
+                    }]
+                }),
+            )
+            .await;
+        assert_eq!(
+            denied_matrix.result.unwrap_err().code,
+            "operator_agent_denied"
+        );
+
+        let discover_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_MCP_SERVER,
+                serde_json::json!({
+                    "action": "discover",
+                    "sourceAgentId": "codex"
+                }),
+            )
+            .await
+            .result
+            .expect("discover mcp");
+        assert_eq!(discover_ok["ok"], true);
+
+        let skill_ws_denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_SKILL,
+                serde_json::json!({
+                    "action": "discover",
+                    "workspaceId": denied_ws
+                }),
+            )
+            .await;
+        assert_eq!(
+            skill_ws_denied.result.unwrap_err().code,
+            "operator_workspace_denied"
+        );
+
+        let skill_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_SKILL,
+                serde_json::json!({
+                    "action": "discover",
+                    "workspaceId": allowed_ws,
+                    "sourceAgentId": "codex"
+                }),
+            )
+            .await
+            .result
+            .expect("discover skills");
+        assert_eq!(skill_ok["ok"], true);
+
+        let prompt_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_PROMPT,
+                serde_json::json!({
+                    "action": "delete",
+                    "promptId": vibex_core::PromptId::new()
+                }),
+            )
+            .await
+            .result
+            .expect("delete prompt");
+        assert_eq!(prompt_ok["ok"], true);
 
         let _ = std::fs::remove_dir_all(dir);
     }
