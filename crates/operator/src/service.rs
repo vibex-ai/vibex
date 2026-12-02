@@ -1774,7 +1774,27 @@ impl OperatorService {
             }
             UPDATE_MODEL_PROVIDER => {
                 let req: OperatorUpdateModelProviderToolRequest = parse_args(args)?;
-                to_json(self.port.update_model_provider(ctx, req.update).await?)
+                let (patch, expected_revision) = req.resolve_patch()?;
+                let target_id = patch.id.clone();
+                let existing = self
+                    .port
+                    .list_providers(true, None)
+                    .await?
+                    .model_provider_profiles
+                    .into_iter()
+                    .find(|profile| profile.id == target_id)
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            "model_provider_profile_not_found",
+                            format!(
+                                "model provider profile `{}` was not found",
+                                target_id.as_str()
+                            ),
+                        )
+                        .with_diagnostic("modelProviderProfileId", target_id.as_str())
+                    })?;
+                let update_req = patch.apply_to_profile(existing, expected_revision);
+                to_json(self.port.update_model_provider(ctx, update_req).await?)
             }
             DELETE_MODEL_PROVIDER => {
                 let req: OperatorDeleteModelProviderToolRequest = parse_args(args)?;

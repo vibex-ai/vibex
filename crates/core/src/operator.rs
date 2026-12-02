@@ -5,7 +5,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::AgentId;
 use crate::agent::{
     AgentGoalControlRequest, AgentSession, AgentTimelineDisplaySettings, ContinueAgentTurnRequest,
     CreateAgentSessionRequest, FetchTimelineRequest, ForkAgentSessionRequest,
@@ -57,8 +56,10 @@ use crate::provider::{
 };
 use crate::provider_projection::{
     AgentModelProviderBinding, AgentModelProviderBindingCreateRequest,
-    AgentModelProviderBindingUpdateRequest, ModelProviderProfile,
-    ModelProviderProfileCreateRequest, ModelProviderProfileUpdateRequest,
+    AgentModelProviderBindingUpdateRequest, ModelProviderCatalogEntry,
+    ModelProviderCredentialReference, ModelProviderEndpoint, ModelProviderHeaderReference,
+    ModelProviderMetadata, ModelProviderProfile, ModelProviderProfileCreateRequest,
+    ModelProviderProfileStatus, ModelProviderProfileUpdateRequest, ModelProviderProxyPolicy,
     ProviderCredentialSecretMutationRequest,
 };
 use crate::remote::{
@@ -77,6 +78,7 @@ use crate::team::{
     HumanDelegationRequest, SessionTreeRequest, TeamAcknowledgeRequest, TeamSnapshotRequest,
     TeamTaskControlRequest,
 };
+use crate::{AgentId, VibexError, VibexResult};
 use std::collections::BTreeMap;
 
 use crate::timeline::MessageAttachment;
@@ -1720,12 +1722,158 @@ pub struct OperatorCreateModelProviderToolRequest {
     pub idempotency_key: Option<String>,
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorModelProviderProfileUpdatePatch {
+    #[serde(alias = "modelProviderProfileId")]
+    pub id: ModelProviderProfileId,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub vendor_hint: Option<Option<String>>,
+    #[serde(default)]
+    pub endpoints: Option<Vec<ModelProviderEndpoint>>,
+    #[serde(default)]
+    pub proxy_policy: Option<ModelProviderProxyPolicy>,
+    #[serde(default)]
+    pub credentials: Option<Vec<ModelProviderCredentialReference>>,
+    #[serde(default)]
+    pub configured_models: Option<Vec<ModelProviderCatalogEntry>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub default_model_id: Option<Option<String>>,
+    #[serde(default)]
+    pub headers: Option<Vec<ModelProviderHeaderReference>>,
+    #[serde(default)]
+    pub metadata: Option<ModelProviderMetadata>,
+    #[serde(default)]
+    pub status: Option<ModelProviderProfileStatus>,
+}
+
+impl OperatorModelProviderProfileUpdatePatch {
+    pub fn apply_to_profile(
+        self,
+        mut existing: ModelProviderProfile,
+        expected_revision: i64,
+    ) -> ModelProviderProfileUpdateRequest {
+        if let Some(display_name) = self.display_name {
+            existing.display_name = display_name;
+        }
+        if let Some(vendor_hint) = self.vendor_hint {
+            existing.vendor_hint = vendor_hint;
+        }
+        if let Some(endpoints) = self.endpoints {
+            existing.endpoints = endpoints;
+        }
+        if let Some(proxy_policy) = self.proxy_policy {
+            existing.proxy_policy = proxy_policy;
+        }
+        if let Some(credentials) = self.credentials {
+            existing.credentials = credentials;
+        }
+        if let Some(configured_models) = self.configured_models {
+            existing.configured_models = configured_models;
+        }
+        if let Some(default_model_id) = self.default_model_id {
+            existing.default_model_id = default_model_id;
+        }
+        if let Some(headers) = self.headers {
+            existing.headers = headers;
+        }
+        if let Some(metadata) = self.metadata {
+            existing.metadata = metadata;
+        }
+        if let Some(status) = self.status {
+            existing.status = status;
+        }
+        ModelProviderProfileUpdateRequest {
+            profile: existing,
+            expected_revision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorModelProviderLegacyUpdateWrapper {
+    pub profile: OperatorModelProviderProfileUpdatePatch,
+    pub expected_revision: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorUpdateModelProviderToolRequest {
-    pub update: ModelProviderProfileUpdateRequest,
+    #[serde(default, alias = "modelProviderProfileId")]
+    pub id: Option<ModelProviderProfileId>,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub vendor_hint: Option<Option<String>>,
+    #[serde(default)]
+    pub endpoints: Option<Vec<ModelProviderEndpoint>>,
+    #[serde(default)]
+    pub proxy_policy: Option<ModelProviderProxyPolicy>,
+    #[serde(default)]
+    pub credentials: Option<Vec<ModelProviderCredentialReference>>,
+    #[serde(default)]
+    pub configured_models: Option<Vec<ModelProviderCatalogEntry>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub default_model_id: Option<Option<String>>,
+    #[serde(default)]
+    pub headers: Option<Vec<ModelProviderHeaderReference>>,
+    #[serde(default)]
+    pub metadata: Option<ModelProviderMetadata>,
+    #[serde(default)]
+    pub status: Option<ModelProviderProfileStatus>,
+    #[serde(default)]
+    pub update: Option<OperatorModelProviderLegacyUpdateWrapper>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+}
+
+impl OperatorUpdateModelProviderToolRequest {
+    pub fn resolve_patch(self) -> VibexResult<(OperatorModelProviderProfileUpdatePatch, i64)> {
+        if let Some(wrapper) = self.update {
+            return Ok((wrapper.profile, wrapper.expected_revision));
+        }
+        let id = self.id.ok_or_else(|| {
+            VibexError::validation(
+                "invalid_arguments",
+                "vibex_update_model_provider requires `id` and `expectedRevision` (or `update: { profile: { id, ... }, expectedRevision }`)",
+            )
+        })?;
+        let expected_revision = self.expected_revision.ok_or_else(|| {
+            VibexError::validation(
+                "invalid_arguments",
+                "vibex_update_model_provider requires `expectedRevision` matching the profile's current `revision`",
+            )
+        })?;
+        Ok((
+            OperatorModelProviderProfileUpdatePatch {
+                id,
+                display_name: self.display_name,
+                vendor_hint: self.vendor_hint,
+                endpoints: self.endpoints,
+                proxy_policy: self.proxy_policy,
+                credentials: self.credentials,
+                configured_models: self.configured_models,
+                default_model_id: self.default_model_id,
+                headers: self.headers,
+                metadata: self.metadata,
+                status: self.status,
+            },
+            expected_revision,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3504,6 +3652,125 @@ fn agent_command_config_schema(nullable: bool, description: &str) -> serde_json:
     })
 }
 
+fn model_provider_endpoint_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["id", "kind", "url"],
+        "properties": {
+            "id": { "type": "string", "description": "Unique non-empty endpoint ID within this provider." },
+            "kind": { "type": "string", "enum": ["api", "auth", "model_catalog", "proxy"] },
+            "url": { "type": "string", "description": "Endpoint base URL." },
+            "wireProtocolId": {
+                "type": ["string", "null"],
+                "enum": [
+                    "openai_responses",
+                    "openai_chat_completions",
+                    "anthropic_messages",
+                    "mistral_conversations",
+                    "google_generative_ai",
+                    "google_vertex",
+                    "aws_bedrock_converse",
+                    null
+                ],
+                "description": "Optional wire protocol ID; null acts as provider-wide fallback."
+            }
+        }
+    })
+}
+
+fn model_provider_proxy_policy_schema(nullable: bool) -> serde_json::Value {
+    let type_val = if nullable {
+        serde_json::json!(["object", "null"])
+    } else {
+        serde_json::json!("object")
+    };
+    serde_json::json!({
+        "type": type_val,
+        "required": ["kind"],
+        "description": "Proxy policy tagged by `kind`: `{ \"kind\": \"inherit_system\" }`, `{ \"kind\": \"disabled\" }`, or `{ \"kind\": \"endpoint\", \"endpoint\": \"https://...\" }`.",
+        "properties": {
+            "kind": { "type": "string", "enum": ["inherit_system", "disabled", "endpoint"] },
+            "endpoint": { "type": ["string", "null"], "description": "Proxy URL (required when `kind` is `endpoint`)." }
+        }
+    })
+}
+
+fn model_provider_catalog_entry_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["id", "enabled"],
+        "properties": {
+            "id": { "type": "string", "description": "Model ID served by this provider." },
+            "displayName": { "type": ["string", "null"] },
+            "enabled": { "type": "boolean" },
+            "metadata": { "type": "array", "items": { "type": "object" }, "default": [] },
+            "capabilities": { "type": "object", "default": {} }
+        }
+    })
+}
+
+fn model_provider_header_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["name", "value", "redactedHint"],
+        "properties": {
+            "name": { "type": "string" },
+            "value": {
+                "type": "object",
+                "required": ["type", "value"],
+                "description": "Header value tagged by `type`: `non_secret_literal` (string), `secret_reference` (request ID), or `dynamic_variable` (`session_id`).",
+                "properties": {
+                    "type": { "type": "string", "enum": ["non_secret_literal", "secret_reference", "dynamic_variable"] },
+                    "value": { "type": "string" }
+                }
+            },
+            "redactedHint": { "type": "string" }
+        }
+    })
+}
+
+fn model_provider_metadata_schema(nullable: bool) -> serde_json::Value {
+    let type_val = if nullable {
+        serde_json::json!(["object", "null"])
+    } else {
+        serde_json::json!("object")
+    };
+    serde_json::json!({
+        "type": type_val,
+        "description": "Optional advisory ModelProviderMetadata (all fields optional).",
+        "properties": {
+            "note": { "type": ["string", "null"] },
+            "websiteUrl": { "type": ["string", "null"] },
+            "catalogId": { "type": ["string", "null"] },
+            "onlyThroughRouteGroups": { "type": "boolean", "default": false },
+            "icon": { "type": ["string", "null"] },
+            "category": { "type": ["string", "null"] },
+            "tags": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "authHeaderMode": { "type": ["string", "null"] },
+            "extraBodyJson": { "type": ["string", "null"] },
+            "userAgentMode": { "type": ["string", "null"] },
+            "tlsAcceptInvalid": { "type": "boolean", "default": false },
+            "connectTimeoutMs": { "type": ["integer", "null"] },
+            "requestTimeoutMs": { "type": ["integer", "null"] },
+            "streamIdleTimeoutMs": { "type": ["integer", "null"] },
+            "autoRefreshModels": { "type": "boolean", "default": false },
+            "modelAliases": {
+                "type": "array",
+                "default": [],
+                "items": {
+                    "type": "object",
+                    "required": ["alias", "upstream"],
+                    "properties": {
+                        "alias": { "type": "string" },
+                        "upstream": { "type": "string" }
+                    }
+                }
+            },
+            "presetSourceProviderId": { "type": ["string", "null"] }
+        }
+    })
+}
+
 pub fn operator_tool_descriptor(name: &str) -> Option<OperatorToolDescriptor> {
     operator_tool_registry()
         .into_iter()
@@ -5043,14 +5310,14 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                         "properties": {
                             "displayName": { "type": "string" },
                             "vendorHint": { "type": ["string", "null"] },
-                            "endpoints": { "type": "array", "items": { "type": "object" } },
-                            "proxyPolicy": { "type": "object" },
-                            "credentials": { "type": "array", "items": { "type": "object" } },
-                            "configuredModels": { "type": "array", "items": { "type": "object" } },
+                            "endpoints": { "type": "array", "items": model_provider_endpoint_schema() },
+                            "proxyPolicy": model_provider_proxy_policy_schema(false),
+                            "credentials": { "type": "array", "items": { "type": "object" }, "description": "List of ModelProviderCredentialReference entries (may be empty `[]` and added later via `vibex_mutate_provider_secret`)." },
+                            "configuredModels": { "type": "array", "items": model_provider_catalog_entry_schema() },
                             "defaultModelId": { "type": ["string", "null"] },
-                            "headers": { "type": "array", "items": { "type": "object" } },
-                            "metadata": { "type": "object" },
-                            "status": { "type": "string", "enum": ["active", "disabled"] }
+                            "headers": { "type": "array", "items": model_provider_header_schema() },
+                            "metadata": model_provider_metadata_schema(false),
+                            "status": { "type": "string", "enum": ["enabled", "disabled"] }
                         }
                     },
                     "idempotencyKey": { "type": ["string", "null"] }
@@ -5059,19 +5326,48 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
         },
         OperatorToolDescriptor {
             name: UPDATE_MODEL_PROVIDER,
-            description: "Update an existing shared ModelProviderProfile with optimistic concurrency (`expectedRevision`) and refresh the model gateway catalog.",
+            description: "Partially update an existing shared ModelProviderProfile by `id` + `expectedRevision` (only supplied fields are changed; set `vendorHint` or `defaultModelId` to `null` to clear). Also accepts the legacy `update: { profile, expectedRevision }` wrapper (partial or full `profile`). Refreshes the model gateway catalog.",
             required_scope: OperatorScope::ProvidersManage,
             mutating: true,
             exempt_from_rate_limit: false,
             input_schema: json!({
                 "type": "object",
-                "required": ["update"],
+                "description": "Provide top-level `id` and `expectedRevision` plus any mutable fields to patch, or the backwards-compatible `update` wrapper.",
                 "properties": {
+                    "id": { "type": ["string", "null"], "description": "Target ModelProviderProfile ID (alias: `modelProviderProfileId`). Required unless `update` is provided." },
+                    "expectedRevision": { "type": ["integer", "null"], "description": "Optimistic concurrency revision matching the profile's current `revision`. Required unless `update` is provided." },
+                    "displayName": { "type": ["string", "null"], "description": "Optional replacement display name." },
+                    "vendorHint": { "type": ["string", "null"], "description": "Optional vendor hint; omit to keep current value, pass `null` to clear." },
+                    "endpoints": { "type": ["array", "null"], "items": model_provider_endpoint_schema(), "description": "Optional replacement list of ModelProviderEndpoint objects." },
+                    "proxyPolicy": model_provider_proxy_policy_schema(true),
+                    "credentials": { "type": ["array", "null"], "items": { "type": "object" }, "description": "Optional replacement list of ModelProviderCredentialReference entries." },
+                    "configuredModels": { "type": ["array", "null"], "items": model_provider_catalog_entry_schema(), "description": "Optional replacement list of configured models." },
+                    "defaultModelId": { "type": ["string", "null"], "description": "Optional default model ID; omit to keep current value, pass `null` to clear." },
+                    "headers": { "type": ["array", "null"], "items": model_provider_header_schema(), "description": "Optional replacement list of ModelProviderHeaderReference entries." },
+                    "metadata": model_provider_metadata_schema(true),
+                    "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null], "description": "Optional status (`enabled` or `disabled`)." },
                     "update": {
-                        "type": "object",
+                        "type": ["object", "null"],
+                        "description": "Backwards-compatible wrapper `{ profile, expectedRevision }`; `profile` only requires `id` and any fields to patch (a full ModelProviderProfile is also accepted).",
                         "required": ["profile", "expectedRevision"],
                         "properties": {
-                            "profile": { "type": "object", "description": "Updated ModelProviderProfile object." },
+                            "profile": {
+                                "type": "object",
+                                "required": ["id"],
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "displayName": { "type": ["string", "null"] },
+                                    "vendorHint": { "type": ["string", "null"] },
+                                    "endpoints": { "type": ["array", "null"], "items": model_provider_endpoint_schema() },
+                                    "proxyPolicy": model_provider_proxy_policy_schema(true),
+                                    "credentials": { "type": ["array", "null"], "items": { "type": "object" } },
+                                    "configuredModels": { "type": ["array", "null"], "items": model_provider_catalog_entry_schema() },
+                                    "defaultModelId": { "type": ["string", "null"] },
+                                    "headers": { "type": ["array", "null"], "items": model_provider_header_schema() },
+                                    "metadata": model_provider_metadata_schema(true),
+                                    "status": { "type": ["string", "null"], "enum": ["enabled", "disabled", null] }
+                                }
+                            },
                             "expectedRevision": { "type": "integer" }
                         }
                     },
@@ -8137,6 +8433,120 @@ mod tests {
             parsed_update_agent.update.command.as_ref().unwrap().command,
             "node"
         );
+
+        let create_mp_desc = operator_tool_descriptor(tool_names::CREATE_MODEL_PROVIDER).unwrap();
+        let create_mp_props = &create_mp_desc.input_schema["properties"]["create"]["properties"];
+        for status in create_mp_props["status"]["enum"].as_array().unwrap() {
+            for ep_kind in create_mp_props["endpoints"]["items"]["properties"]["kind"]["enum"]
+                .as_array()
+                .unwrap()
+            {
+                let parsed: OperatorCreateModelProviderToolRequest =
+                    serde_json::from_value(serde_json::json!({
+                        "create": {
+                            "displayName": "Test Provider",
+                            "vendorHint": "openai",
+                            "endpoints": [{
+                                "id": "default",
+                                "kind": ep_kind,
+                                "url": "https://api.example.invalid/v1",
+                                "wireProtocolId": "openai_responses"
+                            }],
+                            "proxyPolicy": { "kind": "inherit_system" },
+                            "credentials": [],
+                            "configuredModels": [{
+                                "id": "gpt-5",
+                                "displayName": "GPT-5",
+                                "enabled": true
+                            }],
+                            "defaultModelId": "gpt-5",
+                            "headers": [{
+                                "name": "X-Session",
+                                "value": { "type": "dynamic_variable", "value": "session_id" },
+                                "redactedHint": "session_id"
+                            }],
+                            "metadata": {
+                                "note": "smoke",
+                                "tags": ["prod"]
+                            },
+                            "status": status
+                        }
+                    }))
+                    .expect("create_model_provider schema matches DTO");
+                assert_eq!(parsed.create.display_name, "Test Provider");
+            }
+        }
+
+        let update_mp_desc = operator_tool_descriptor(tool_names::UPDATE_MODEL_PROVIDER).unwrap();
+        let update_mp_props = &update_mp_desc.input_schema["properties"];
+        assert!(update_mp_props.get("id").is_some());
+        assert!(update_mp_props.get("expectedRevision").is_some());
+        let mp_id = ModelProviderProfileId::new();
+        let base_profile = ModelProviderProfile {
+            id: mp_id.clone(),
+            display_name: "Original".to_string(),
+            vendor_hint: Some("openai".to_string()),
+            default_model_id: Some("gpt-4.1".to_string()),
+            status: ModelProviderProfileStatus::Enabled,
+            revision: 4,
+            created_at_ms: 1000,
+            updated_at_ms: 2000,
+            ..ModelProviderProfile::default()
+        };
+
+        let partial_req: OperatorUpdateModelProviderToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "id": mp_id,
+                "expectedRevision": 4,
+                "displayName": "Renamed",
+                "defaultModelId": null,
+                "status": "disabled"
+            }))
+            .expect("update_model_provider top-level partial patch parses");
+        let (patch, rev) = partial_req.resolve_patch().expect("resolves partial patch");
+        let merged = patch.apply_to_profile(base_profile.clone(), rev);
+        assert_eq!(merged.expected_revision, 4);
+        assert_eq!(merged.profile.display_name, "Renamed");
+        assert_eq!(merged.profile.vendor_hint.as_deref(), Some("openai"));
+        assert_eq!(merged.profile.default_model_id, None);
+        assert_eq!(merged.profile.status, ModelProviderProfileStatus::Disabled);
+        assert_eq!(merged.profile.created_at_ms, 1000);
+
+        let legacy_partial_req: OperatorUpdateModelProviderToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "update": {
+                    "profile": {
+                        "id": mp_id,
+                        "displayName": "Legacy Partial"
+                    },
+                    "expectedRevision": 4
+                }
+            }))
+            .expect("update_model_provider legacy partial wrapper parses");
+        let (legacy_patch, legacy_rev) = legacy_partial_req
+            .resolve_patch()
+            .expect("resolves legacy partial patch");
+        let merged_legacy = legacy_patch.apply_to_profile(base_profile.clone(), legacy_rev);
+        assert_eq!(merged_legacy.profile.display_name, "Legacy Partial");
+        assert_eq!(
+            merged_legacy.profile.default_model_id.as_deref(),
+            Some("gpt-4.1")
+        );
+
+        let full_profile_json = serde_json::to_value(&base_profile).unwrap();
+        let legacy_full_req: OperatorUpdateModelProviderToolRequest =
+            serde_json::from_value(serde_json::json!({
+                "update": {
+                    "profile": full_profile_json,
+                    "expectedRevision": 4
+                }
+            }))
+            .expect("update_model_provider legacy full profile wrapper parses");
+        let (full_patch, full_rev) = legacy_full_req
+            .resolve_patch()
+            .expect("resolves legacy full profile");
+        let merged_full = full_patch.apply_to_profile(base_profile.clone(), full_rev);
+        assert_eq!(merged_full.profile, base_profile);
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

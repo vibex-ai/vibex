@@ -104,6 +104,7 @@ mod tests {
         timeline_items: Vec<TimelineItem>,
         sidebar: std::sync::Mutex<RemoteSidebarOrganizationSnapshot>,
         file_mutations: std::sync::Mutex<Vec<(&'static str, FileMutationRequest)>>,
+        model_providers: std::sync::Mutex<Vec<ModelProviderProfile>>,
     }
 
     impl FakeOperatorPort {
@@ -185,6 +186,17 @@ mod tests {
                 requested_at_ms: 100,
                 expires_at_ms: None,
             };
+            let sample_provider = ModelProviderProfile {
+                id: ModelProviderProfileId::new(),
+                display_name: "Sample OpenAI".to_string(),
+                vendor_hint: Some("openai".to_string()),
+                default_model_id: Some("gpt-5".to_string()),
+                status: ModelProviderProfileStatus::Enabled,
+                revision: 3,
+                created_at_ms: 1_000,
+                updated_at_ms: 2_000,
+                ..ModelProviderProfile::default()
+            };
             Self {
                 sessions: vec![allowed_session, blocked_session],
                 workspaces,
@@ -192,6 +204,7 @@ mod tests {
                 timeline_items: Vec::new(),
                 sidebar: std::sync::Mutex::new(RemoteSidebarOrganizationSnapshot::default()),
                 file_mutations: std::sync::Mutex::new(Vec::new()),
+                model_providers: std::sync::Mutex::new(vec![sample_provider]),
             }
         }
     }
@@ -879,7 +892,7 @@ mod tests {
             _agent_id: Option<vibex_core::AgentId>,
         ) -> VibexResult<vibex_core::OperatorProvidersSnapshot> {
             Ok(vibex_core::OperatorProvidersSnapshot {
-                model_provider_profiles: vec![],
+                model_provider_profiles: self.model_providers.lock().unwrap().clone(),
                 provider_profiles: vec![],
                 agent_model_provider_bindings: vec![],
                 model_routes: vec![],
@@ -897,9 +910,28 @@ mod tests {
         async fn update_model_provider(
             &self,
             _ctx: &OperatorCallContext,
-            _request: vibex_core::ModelProviderProfileUpdateRequest,
+            request: vibex_core::ModelProviderProfileUpdateRequest,
         ) -> VibexResult<vibex_core::ModelProviderProfile> {
-            Err(unimplemented_err())
+            let mut providers = self.model_providers.lock().unwrap();
+            let slot = providers
+                .iter_mut()
+                .find(|p| p.id == request.profile.id)
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "model_provider_profile_not_found",
+                        "model provider profile not found",
+                    )
+                })?;
+            if slot.revision != request.expected_revision {
+                return Err(VibexError::validation(
+                    "model_provider_revision_conflict",
+                    "expectedRevision does not match current revision",
+                ));
+            }
+            let mut updated = request.profile;
+            updated.revision += 1;
+            *slot = updated.clone();
+            Ok(updated)
         }
         async fn delete_model_provider(
             &self,
@@ -2727,6 +2759,108 @@ mod tests {
             agent_denied.result.unwrap_err().code,
             "operator_agent_denied"
         );
+
+        // Partial patch update_model_provider via top-level id + expectedRevision
+        let snapshot: OperatorProvidersSnapshot =
+            serde_json::from_value(list_ok.result.unwrap()).unwrap();
+        let initial = snapshot.model_provider_profiles[0].clone();
+        let patch_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&manager.secret),
+                tool_names::UPDATE_MODEL_PROVIDER,
+                serde_json::json!({
+                    "id": initial.id,
+                    "expectedRevision": initial.revision,
+                    "displayName": "Patched OpenAI",
+                    "defaultModelId": null
+                }),
+            )
+            .await;
+        let patched: ModelProviderProfile =
+            serde_json::from_value(patch_ok.result.expect("partial patch succeeds")).unwrap();
+        assert_eq!(patched.display_name, "Patched OpenAI");
+        assert_eq!(patched.vendor_hint.as_deref(), Some("openai"));
+        assert_eq!(patched.default_model_id, None);
+        assert_eq!(patched.status, ModelProviderProfileStatus::Enabled);
+        assert_eq!(patched.created_at_ms, 1_000);
+        assert_eq!(patched.revision, 4);
+
+        // Legacy wrapper with partial profile
+        let legacy_partial_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&manager.secret),
+                tool_names::UPDATE_MODEL_PROVIDER,
+                serde_json::json!({
+                    "update": {
+                        "profile": {
+                            "id": patched.id,
+                            "status": "disabled"
+                        },
+                        "expectedRevision": patched.revision
+                    }
+                }),
+            )
+            .await;
+        let legacy_patched: ModelProviderProfile = serde_json::from_value(
+            legacy_partial_ok
+                .result
+                .expect("legacy partial wrapper succeeds"),
+        )
+        .unwrap();
+        assert_eq!(legacy_patched.display_name, "Patched OpenAI");
+        assert_eq!(legacy_patched.status, ModelProviderProfileStatus::Disabled);
+        assert_eq!(legacy_patched.revision, 5);
+
+        // Legacy wrapper with full ModelProviderProfile object
+        let mut full_next = legacy_patched.clone();
+        full_next.display_name = "Full Legacy OpenAI".to_string();
+        let legacy_full_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&manager.secret),
+                tool_names::UPDATE_MODEL_PROVIDER,
+                serde_json::json!({
+                    "update": {
+                        "profile": full_next,
+                        "expectedRevision": legacy_patched.revision
+                    }
+                }),
+            )
+            .await;
+        let legacy_full: ModelProviderProfile =
+            serde_json::from_value(legacy_full_ok.result.expect("legacy full profile succeeds"))
+                .unwrap();
+        assert_eq!(legacy_full.display_name, "Full Legacy OpenAI");
+        assert_eq!(legacy_full.revision, 6);
+
+        // Unknown id and missing required locator return clear errors
+        let missing_profile = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&manager.secret),
+                tool_names::UPDATE_MODEL_PROVIDER,
+                serde_json::json!({
+                    "id": ModelProviderProfileId::new(),
+                    "expectedRevision": 1,
+                    "displayName": "Nope"
+                }),
+            )
+            .await;
+        assert_eq!(
+            missing_profile.result.unwrap_err().code,
+            "model_provider_profile_not_found"
+        );
+        let missing_id = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&manager.secret),
+                tool_names::UPDATE_MODEL_PROVIDER,
+                serde_json::json!({ "displayName": "Missing Locator" }),
+            )
+            .await;
+        assert_eq!(missing_id.result.unwrap_err().code, "invalid_arguments");
 
         let _ = std::fs::remove_dir_all(dir);
     }
