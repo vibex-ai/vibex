@@ -2564,6 +2564,490 @@ impl OperatorPort for RuntimeOperatorPort {
             shell: target_shell,
         })
     }
+
+    async fn list_im_channels(
+        &self,
+        request: vibex_core::OperatorListImChannelsToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let im = self.runtime()?.im_channels();
+        let channels = im.list_channels().await?;
+        if !request.include_details {
+            return Ok(serde_json::json!({ "channels": channels }));
+        }
+        let mut details = Vec::with_capacity(channels.len());
+        for channel in &channels {
+            let principals = im.list_principals(&channel.channel_id).await?;
+            let bindings = im.list_bindings(&channel.channel_id).await?;
+            details.push(serde_json::json!({
+                "channel": channel,
+                "principals": principals,
+                "bindings": bindings,
+            }));
+        }
+        Ok(serde_json::json!({
+            "channels": channels,
+            "details": details,
+        }))
+    }
+
+    async fn create_im_channel(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorCreateImChannelToolRequest,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        let im = self.runtime()?.im_channels();
+        let mut summary = im.create_channel(request.draft).await?;
+        let mut secrets_updated = false;
+        if let Some(token) = request.bot_token.as_deref()
+            && !token.trim().is_empty()
+        {
+            im.set_bot_token(&summary.channel_id, token).await?;
+            secrets_updated = true;
+        }
+        if let Some(secret) = request.app_secret.as_deref()
+            && !secret.trim().is_empty()
+        {
+            im.set_app_secret(&summary.channel_id, secret).await?;
+            secrets_updated = true;
+        }
+        if let Some(enabled) = request.enabled {
+            summary = im.set_channel_enabled(&summary.channel_id, enabled).await?;
+        } else if secrets_updated
+            && let Some(refreshed) = im
+                .list_channels()
+                .await?
+                .into_iter()
+                .find(|c| c.channel_id == summary.channel_id)
+        {
+            summary = refreshed;
+        }
+        Ok(summary)
+    }
+
+    async fn update_im_channel(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorUpdateImChannelToolRequest,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        let im = self.runtime()?.im_channels();
+        let channel_id = request.channel_id;
+        let mut latest: Option<vibex_core::ImChannelSummary> = None;
+
+        if let Some(token) = request.bot_token.as_deref() {
+            im.set_bot_token(&channel_id, token).await?;
+        }
+        if let Some(secret) = request.app_secret.as_deref() {
+            im.set_app_secret(&channel_id, secret).await?;
+        }
+        if request.clear_default_session {
+            latest = Some(im.set_default_session(&channel_id, None).await?);
+        } else if let Some(defaults) = request.default_session {
+            latest = Some(im.set_default_session(&channel_id, Some(defaults)).await?);
+        }
+        if let Some(event_filter) = request.event_filter {
+            latest = Some(im.set_event_filter(&channel_id, event_filter).await?);
+        }
+        if request.clear_locale {
+            latest = Some(im.set_channel_locale(&channel_id, None).await?);
+        } else if let Some(locale) = request.locale {
+            latest = Some(im.set_channel_locale(&channel_id, Some(locale)).await?);
+        }
+        if let Some(enabled) = request.enabled {
+            latest = Some(im.set_channel_enabled(&channel_id, enabled).await?);
+        }
+
+        if let Some(summary) = latest {
+            Ok(summary)
+        } else {
+            im.list_channels()
+                .await?
+                .into_iter()
+                .find(|c| c.channel_id == channel_id)
+                .ok_or_else(|| {
+                    VibexError::validation("im_channel_not_found", "IM channel was not found")
+                })
+        }
+    }
+
+    async fn delete_im_channel(
+        &self,
+        _ctx: &OperatorCallContext,
+        channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<()> {
+        self.runtime()?
+            .im_channels()
+            .delete_channel(&channel_id)
+            .await
+    }
+
+    async fn test_im_channel(
+        &self,
+        channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<vibex_core::ImChannelTestReport> {
+        self.runtime()?
+            .im_channels()
+            .test_channel(&channel_id)
+            .await
+    }
+
+    async fn manage_im_pairing(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageImPairingToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let im = self.runtime()?.im_channels();
+        match request.action {
+            vibex_core::OperatorImPairingAction::CreatePairingCode => {
+                let channel_id = request.channel_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`channelId` is required for action `create_pairing_code`",
+                    )
+                })?;
+                let code = im
+                    .create_pairing_code(vibex_core::ImPairingRequest {
+                        channel_id,
+                        ttl_ms: request.ttl_ms,
+                        scope: request.scope.unwrap_or_default(),
+                        target_chat_id: request.target_chat_id,
+                    })
+                    .await?;
+                serde_json::to_value(code).map_err(|e| {
+                    VibexError::process(
+                        "im_pairing_serialize_failed",
+                        format!("failed to serialize IM pairing code: {e}"),
+                    )
+                })
+            }
+            vibex_core::OperatorImPairingAction::ListPrincipals => {
+                let channel_id = request.channel_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`channelId` is required for action `list_principals`",
+                    )
+                })?;
+                let principals = im.list_principals(&channel_id).await?;
+                Ok(serde_json::json!({
+                    "channelId": channel_id,
+                    "principals": principals,
+                }))
+            }
+            vibex_core::OperatorImPairingAction::RevokePrincipal => {
+                let principal_id = request.principal_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`principalId` is required for action `revoke_principal`",
+                    )
+                })?;
+                im.revoke_principal(&principal_id).await?;
+                Ok(serde_json::json!({
+                    "revoked": true,
+                    "principalId": principal_id,
+                }))
+            }
+            vibex_core::OperatorImPairingAction::ListBindings => {
+                let channel_id = request.channel_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`channelId` is required for action `list_bindings`",
+                    )
+                })?;
+                let bindings = im.list_bindings(&channel_id).await?;
+                Ok(serde_json::json!({
+                    "channelId": channel_id,
+                    "bindings": bindings,
+                }))
+            }
+            vibex_core::OperatorImPairingAction::RevokeBinding => {
+                let binding_id = request.binding_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`bindingId` is required for action `revoke_binding`",
+                    )
+                })?;
+                im.revoke_binding(&binding_id).await?;
+                Ok(serde_json::json!({
+                    "revoked": true,
+                    "bindingId": binding_id,
+                }))
+            }
+        }
+    }
+
+    async fn remote_pairing_status(
+        &self,
+        request: vibex_core::OperatorRemotePairingStatusToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let runtime = self.runtime()?;
+        let remote = runtime.remote();
+        let connectivity = runtime.remote_connectivity();
+        let snapshot = connectivity.snapshot().await;
+        let publications = connectivity.pairing_publications().await;
+        let active_lan_window = connectivity.active_lan_pairing_window()?;
+        let runtime_display_name = remote.runtime_display_name()?;
+        let connected_device_ids = remote.connected_device_ids();
+        let offer_status = match request.offer_id {
+            Some(ref offer_id) => Some(connectivity.pairing_offer_status(offer_id)?),
+            None => None,
+        };
+        let audit = if request.include_audit {
+            Some(remote.list_audit(vibex_core::RemoteAuditListRequest {
+                device_id: None,
+                limit: Some(request.audit_limit.unwrap_or(50).min(500)),
+            })?)
+        } else {
+            None
+        };
+        Ok(serde_json::json!({
+            "runtimeDisplayName": runtime_display_name,
+            "connectedDeviceIds": connected_device_ids,
+            "connectivity": snapshot,
+            "publications": publications,
+            "activeLanWindow": active_lan_window,
+            "offerStatus": offer_status,
+            "audit": audit,
+        }))
+    }
+
+    async fn manage_remote_pairing(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageRemotePairingToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        const DEFAULT_PAIRING_TTL_MS: u32 = 10 * 60 * 1000;
+        let runtime = self.runtime()?;
+        let remote = runtime.remote();
+        let connectivity = runtime.remote_connectivity();
+        let map_method = |m: vibex_core::OperatorRemoteConnectivityMethod| match m {
+            vibex_core::OperatorRemoteConnectivityMethod::TailscaleServe => {
+                crate::RemoteConnectivityMethod::TailscaleServe
+            }
+            vibex_core::OperatorRemoteConnectivityMethod::Direct => {
+                crate::RemoteConnectivityMethod::Direct
+            }
+            vibex_core::OperatorRemoteConnectivityMethod::SelfHostedRelay => {
+                crate::RemoteConnectivityMethod::SelfHostedRelay
+            }
+        };
+
+        let result = match request.action {
+            vibex_core::OperatorRemotePairingAction::CreatePairingCode => {
+                let response =
+                    remote.create_pairing_code(vibex_core::RemoteCreatePairingCodeRequest {
+                        permission_level: request
+                            .permission_level
+                            .unwrap_or(vibex_core::RemoteDevicePermissionLevel::FullControl),
+                        ttl_ms: request.ttl_ms,
+                    })?;
+                serde_json::to_value(response)
+            }
+            vibex_core::OperatorRemotePairingAction::CreatePairingOffer => {
+                let response = connectivity.create_pairing_offer(
+                    request
+                        .permission_level
+                        .unwrap_or(vibex_core::RemoteDevicePermissionLevel::FullControl),
+                    request.ttl_ms.unwrap_or(DEFAULT_PAIRING_TTL_MS),
+                )?;
+                serde_json::to_value(response)
+            }
+            vibex_core::OperatorRemotePairingAction::CancelPairingOffer => {
+                let offer_id = request.offer_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`offerId` is required for action `cancel_pairing_offer`",
+                    )
+                })?;
+                let summary = connectivity.cancel_pairing_offer(offer_id)?;
+                serde_json::to_value(summary)
+            }
+            vibex_core::OperatorRemotePairingAction::StartLanPairing => {
+                let permission_level = request
+                    .permission_level
+                    .unwrap_or(vibex_core::RemoteDevicePermissionLevel::FullControl);
+                let ttl_ms = request.ttl_ms.unwrap_or(DEFAULT_PAIRING_TTL_MS);
+                let window = if request.zero_config.unwrap_or(true) {
+                    connectivity
+                        .start_zero_config_lan_pairing(permission_level, ttl_ms)
+                        .await?
+                } else {
+                    connectivity
+                        .start_lan_pairing_window(permission_level, ttl_ms)
+                        .await?
+                };
+                serde_json::to_value(window)
+            }
+            vibex_core::OperatorRemotePairingAction::DecideLanPairing => {
+                let request_id = request.request_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`requestId` is required for action `decide_lan_pairing`",
+                    )
+                })?;
+                let approve = request.approve.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`approve` is required for action `decide_lan_pairing`",
+                    )
+                })?;
+                let window = connectivity.decide_active_lan_pairing(&request_id, approve)?;
+                serde_json::to_value(window)
+            }
+            vibex_core::OperatorRemotePairingAction::CancelLanPairing => {
+                connectivity.cancel_active_lan_pairing().await?;
+                Ok(serde_json::json!({ "cancelled": true }))
+            }
+            vibex_core::OperatorRemotePairingAction::EnableDirect => {
+                let origin = request.origin.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`origin` is required for action `enable_direct`",
+                    )
+                })?;
+                let snapshot = connectivity.enable_direct(origin).await?;
+                serde_json::to_value(snapshot)
+            }
+            vibex_core::OperatorRemotePairingAction::EnableRelay => {
+                let origin = request.origin.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`origin` is required for action `enable_relay`",
+                    )
+                })?;
+                let snapshot = connectivity.enable_relay(origin).await?;
+                serde_json::to_value(snapshot)
+            }
+            vibex_core::OperatorRemotePairingAction::EnableTailscale => {
+                let snapshot = connectivity
+                    .enable_tailscale(request.confirmed_port)
+                    .await?;
+                serde_json::to_value(snapshot)
+            }
+            vibex_core::OperatorRemotePairingAction::DisableMethod => {
+                let method = request.method.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`method` is required for action `disable_method`",
+                    )
+                })?;
+                let snapshot = connectivity.disable_method(map_method(method)).await?;
+                serde_json::to_value(snapshot)
+            }
+            vibex_core::OperatorRemotePairingAction::RepairMethod => {
+                let method = request.method.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`method` is required for action `repair_method`",
+                    )
+                })?;
+                let snapshot = connectivity.repair_method(map_method(method)).await?;
+                serde_json::to_value(snapshot)
+            }
+            vibex_core::OperatorRemotePairingAction::DisableAll => {
+                let snapshot = connectivity.disable_all().await?;
+                serde_json::to_value(snapshot)
+            }
+            vibex_core::OperatorRemotePairingAction::SetLocalClientsEnabled => {
+                let enabled = request.enabled.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`enabled` is required for action `set_local_clients_enabled`",
+                    )
+                })?;
+                let snapshot = connectivity.set_local_clients_enabled(enabled).await?;
+                serde_json::to_value(snapshot)
+            }
+            vibex_core::OperatorRemotePairingAction::RenameRuntime => {
+                let display_name = request.display_name.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`displayName` is required for action `rename_runtime`",
+                    )
+                })?;
+                let updated = remote.rename_runtime(&display_name)?;
+                Ok(serde_json::json!({ "runtimeDisplayName": updated }))
+            }
+        };
+
+        result.map_err(|e| {
+            VibexError::process(
+                "remote_pairing_serialize_failed",
+                format!("failed to serialize remote pairing response: {e}"),
+            )
+        })
+    }
+
+    async fn list_paired_devices(
+        &self,
+        request: vibex_core::OperatorListPairedDevicesToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let remote = self.runtime()?.remote();
+        let mut devices = remote.list_devices()?;
+        if let Some(status) = request.status {
+            devices.retain(|d| d.status == status);
+        }
+        let connected_device_ids = remote.connected_device_ids();
+        let runtime_display_name = remote.runtime_display_name()?;
+        let audit = if request.include_audit {
+            Some(remote.list_audit(vibex_core::RemoteAuditListRequest {
+                device_id: None,
+                limit: Some(request.audit_limit.unwrap_or(50).min(500)),
+            })?)
+        } else {
+            None
+        };
+        Ok(serde_json::json!({
+            "runtimeDisplayName": runtime_display_name,
+            "connectedDeviceIds": connected_device_ids,
+            "devices": devices,
+            "audit": audit,
+        }))
+    }
+
+    async fn manage_paired_device(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManagePairedDeviceToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let remote = self.runtime()?.remote();
+        let detail = match request.action {
+            vibex_core::OperatorPairedDeviceAction::Rename => {
+                let display_name = request.display_name.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`displayName` is required for action `rename`",
+                    )
+                })?;
+                remote.rename_device(vibex_core::RemoteRenameDeviceRequest {
+                    device_id: request.device_id,
+                    display_name,
+                })?
+            }
+            vibex_core::OperatorPairedDeviceAction::Revoke => {
+                remote.revoke_device(vibex_core::RemoteRevokeDeviceRequest {
+                    device_id: request.device_id,
+                    reason: request.reason,
+                })?
+            }
+            vibex_core::OperatorPairedDeviceAction::Restore => {
+                remote.restore_device(vibex_core::RemoteRestoreDeviceRequest {
+                    device_id: request.device_id,
+                    reason: request.reason,
+                })?
+            }
+            vibex_core::OperatorPairedDeviceAction::Delete => {
+                remote.delete_device(vibex_core::RemoteDeleteDeviceRequest {
+                    device_id: request.device_id,
+                    reason: request.reason,
+                })?
+            }
+        };
+        serde_json::to_value(detail).map_err(|e| {
+            VibexError::process(
+                "paired_device_serialize_failed",
+                format!("failed to serialize paired device detail: {e}"),
+            )
+        })
+    }
 }
 
 impl RuntimeOperatorPort {

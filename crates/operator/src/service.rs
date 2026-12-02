@@ -2560,6 +2560,220 @@ impl OperatorService {
                     .await?;
                 to_json(session)
             }
+            LIST_IM_CHANNELS => {
+                let req: vibex_core::OperatorListImChannelsToolRequest = parse_args(args)?;
+                self.port.list_im_channels(req).await
+            }
+            CREATE_IM_CHANNEL => {
+                let req: vibex_core::OperatorCreateImChannelToolRequest = parse_args(args)?;
+                if req.draft.display_name.trim().is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`draft.displayName` must not be empty",
+                    ));
+                }
+                if let Some(ref defaults) = req.draft.default_session {
+                    check_workspace_allowed(p, &defaults.workspace_root)?;
+                    check_agent_allowed(p, defaults.agent_id.as_str())?;
+                }
+                to_json(self.port.create_im_channel(ctx, req).await?)
+            }
+            UPDATE_IM_CHANNEL => {
+                let req: vibex_core::OperatorUpdateImChannelToolRequest = parse_args(args)?;
+                if req.default_session.is_some() && req.clear_default_session {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "cannot set both `defaultSession` and `clearDefaultSession`",
+                    ));
+                }
+                if req.locale.is_some() && req.clear_locale {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "cannot set both `locale` and `clearLocale`",
+                    ));
+                }
+                if req.enabled.is_none()
+                    && req.bot_token.is_none()
+                    && req.app_secret.is_none()
+                    && req.default_session.is_none()
+                    && !req.clear_default_session
+                    && req.event_filter.is_none()
+                    && req.locale.is_none()
+                    && !req.clear_locale
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "at least one IM channel update field must be provided",
+                    ));
+                }
+                if let Some(ref defaults) = req.default_session {
+                    check_workspace_allowed(p, &defaults.workspace_root)?;
+                    check_agent_allowed(p, defaults.agent_id.as_str())?;
+                }
+                to_json(self.port.update_im_channel(ctx, req).await?)
+            }
+            DELETE_IM_CHANNEL => {
+                let req: vibex_core::OperatorDeleteImChannelToolRequest = parse_args(args)?;
+                self.port
+                    .delete_im_channel(ctx, req.channel_id.clone())
+                    .await?;
+                Ok(serde_json::json!({ "deleted": true, "channelId": req.channel_id }))
+            }
+            TEST_IM_CHANNEL => {
+                let req: vibex_core::OperatorTestImChannelToolRequest = parse_args(args)?;
+                to_json(self.port.test_im_channel(req.channel_id).await?)
+            }
+            MANAGE_IM_PAIRING => {
+                let req: vibex_core::OperatorManageImPairingToolRequest = parse_args(args)?;
+                match req.action {
+                    vibex_core::OperatorImPairingAction::CreatePairingCode => {
+                        if req.channel_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`channelId` is required for action `create_pairing_code`",
+                            ));
+                        }
+                        if req.scope == Some(vibex_core::ImPairingScope::Group)
+                            && req
+                                .target_chat_id
+                                .as_deref()
+                                .is_none_or(|v| v.trim().is_empty())
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`targetChatId` is required when `scope` is `group`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorImPairingAction::ListPrincipals
+                    | vibex_core::OperatorImPairingAction::ListBindings => {
+                        if req.channel_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`channelId` is required for this action",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorImPairingAction::RevokePrincipal => {
+                        if req.principal_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`principalId` is required for action `revoke_principal`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorImPairingAction::RevokeBinding => {
+                        if req.binding_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`bindingId` is required for action `revoke_binding`",
+                            ));
+                        }
+                    }
+                }
+                self.port.manage_im_pairing(ctx, req).await
+            }
+            REMOTE_PAIRING_STATUS => {
+                let req: vibex_core::OperatorRemotePairingStatusToolRequest = parse_args(args)?;
+                if req.audit_limit == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`auditLimit` must be >= 1",
+                    ));
+                }
+                self.port.remote_pairing_status(req).await
+            }
+            MANAGE_REMOTE_PAIRING => {
+                let req: vibex_core::OperatorManageRemotePairingToolRequest = parse_args(args)?;
+                match req.action {
+                    vibex_core::OperatorRemotePairingAction::CancelPairingOffer => {
+                        if req.offer_id.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`offerId` is required for action `cancel_pairing_offer`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorRemotePairingAction::DecideLanPairing => {
+                        if req.request_id.is_none() || req.approve.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`requestId` and `approve` are required for action `decide_lan_pairing`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorRemotePairingAction::EnableDirect
+                    | vibex_core::OperatorRemotePairingAction::EnableRelay => {
+                        if req.origin.as_deref().is_none_or(|v| v.trim().is_empty()) {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`origin` is required for this action",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorRemotePairingAction::DisableMethod
+                    | vibex_core::OperatorRemotePairingAction::RepairMethod => {
+                        if req.method.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`method` is required for this action",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorRemotePairingAction::SetLocalClientsEnabled => {
+                        if req.enabled.is_none() {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`enabled` is required for action `set_local_clients_enabled`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorRemotePairingAction::RenameRuntime => {
+                        if req
+                            .display_name
+                            .as_deref()
+                            .is_none_or(|v| v.trim().is_empty())
+                        {
+                            return Err(VibexError::validation(
+                                "operator_invalid_arguments",
+                                "`displayName` is required for action `rename_runtime`",
+                            ));
+                        }
+                    }
+                    vibex_core::OperatorRemotePairingAction::CreatePairingCode
+                    | vibex_core::OperatorRemotePairingAction::CreatePairingOffer
+                    | vibex_core::OperatorRemotePairingAction::StartLanPairing
+                    | vibex_core::OperatorRemotePairingAction::CancelLanPairing
+                    | vibex_core::OperatorRemotePairingAction::EnableTailscale
+                    | vibex_core::OperatorRemotePairingAction::DisableAll => {}
+                }
+                self.port.manage_remote_pairing(ctx, req).await
+            }
+            LIST_PAIRED_DEVICES => {
+                let req: vibex_core::OperatorListPairedDevicesToolRequest = parse_args(args)?;
+                if req.audit_limit == Some(0) {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`auditLimit` must be >= 1",
+                    ));
+                }
+                self.port.list_paired_devices(req).await
+            }
+            MANAGE_PAIRED_DEVICE => {
+                let req: vibex_core::OperatorManagePairedDeviceToolRequest = parse_args(args)?;
+                if req.action == vibex_core::OperatorPairedDeviceAction::Rename
+                    && req
+                        .display_name
+                        .as_deref()
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`displayName` is required for action `rename`",
+                    ));
+                }
+                self.port.manage_paired_device(ctx, req).await
+            }
             other => Err(VibexError::validation(
                 "operator_tool_unknown",
                 format!("unknown operator tool `{other}`"),

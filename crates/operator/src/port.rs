@@ -717,4 +717,66 @@ pub trait OperatorPort: Send + Sync {
         terminal_id: vibex_core::TerminalId,
         shell: Option<String>,
     ) -> VibexResult<vibex_core::TerminalSession>;
+
+    // -----------------------------------------------------------------------
+    // IM channels
+    // -----------------------------------------------------------------------
+    async fn list_im_channels(
+        &self,
+        request: vibex_core::OperatorListImChannelsToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn create_im_channel(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorCreateImChannelToolRequest,
+    ) -> VibexResult<vibex_core::ImChannelSummary>;
+
+    async fn update_im_channel(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorUpdateImChannelToolRequest,
+    ) -> VibexResult<vibex_core::ImChannelSummary>;
+
+    async fn delete_im_channel(
+        &self,
+        ctx: &OperatorCallContext,
+        channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<()>;
+
+    async fn test_im_channel(
+        &self,
+        channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<vibex_core::ImChannelTestReport>;
+
+    async fn manage_im_pairing(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageImPairingToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    // -----------------------------------------------------------------------
+    // Mobile pairing & paired devices
+    // -----------------------------------------------------------------------
+    async fn remote_pairing_status(
+        &self,
+        request: vibex_core::OperatorRemotePairingStatusToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn manage_remote_pairing(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManageRemotePairingToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn list_paired_devices(
+        &self,
+        request: vibex_core::OperatorListPairedDevicesToolRequest,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn manage_paired_device(
+        &self,
+        ctx: &OperatorCallContext,
+        request: vibex_core::OperatorManagePairedDeviceToolRequest,
+    ) -> VibexResult<serde_json::Value>;
 }

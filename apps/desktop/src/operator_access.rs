@@ -2844,6 +2844,7 @@ impl OperatorAccessView {
                                     | OperatorScope::OperatorAdmin
                                     | OperatorScope::RemoteManage
                                     | OperatorScope::TerminalsManage
+                                    | OperatorScope::ImManage
                                     | OperatorScope::SessionsDelete
                             );
                             let chip_bg = if high_risk {
@@ -3600,14 +3601,14 @@ fn scope_groups() -> Vec<ScopeGroup> {
                 ScopeInfo {
                     scope: RemoteManage,
                     title: locale::text(
-                        "Manage remote instances, SSH/WSL & session cloning",
-                        "管理远程实例、SSH/WSL 与跨实例会话克隆",
-                        "管理遠端執行個體、SSH/WSL 與跨執行個體工作階段複製",
+                        "Manage remote instances, mobile pairing & session cloning",
+                        "管理远程实例、移动配对与跨实例会话克隆",
+                        "管理遠端執行個體、行動配對與跨執行個體工作階段複製",
                     ),
                     description: locale::text(
-                        "List/rename/switch/remove paired remote runtimes, manage SSH/WSL connection profiles, and export/import/clone sessions across instances. Never granted by presets.",
-                        "列出/重命名/切换/移除已配对远程实例，管理 SSH/WSL 连接配置，以及跨实例导出/导入与克隆会话。绝不随任何预设默认授予。",
-                        "列出/重命名/切換/移除已配對遠端執行個體，管理 SSH/WSL 連線設定，以及跨執行個體匯出/匯入與複製工作階段。絕不隨任何預設自動授予。",
+                        "Manage paired remote runtimes, SSH/WSL profiles, mobile pairing codes/offers/LAN windows, paired devices, and cross-instance session cloning. Never granted by presets.",
+                        "管理已配对远程实例、SSH/WSL 连接配置、移动端配对码/配对邀请/局域网配对、已配对设备以及跨实例会话克隆。绝不随任何预设默认授予。",
+                        "管理已配對遠端執行個體、SSH/WSL 連線設定、行動端配對碼/配對邀請/區域網路配對、已配對裝置以及跨執行個體工作階段複製。絕不隨任何預設自動授予。",
                     ),
                     high_risk: true,
                 },
@@ -3622,6 +3623,20 @@ fn scope_groups() -> Vec<ScopeGroup> {
                         "Create terminals, write input to running shells, resize PTYs, restart/switch shells, and close terminal sessions. Never granted by presets.",
                         "创建终端、向运行中的 Shell 发送输入、调整 PTY 尺寸、重启/切换 Shell 以及关闭终端会话。绝不随任何预设默认授予。",
                         "建立終端、向執行中的 Shell 傳送輸入、調整 PTY 尺寸、重啟/切換 Shell 以及關閉終端工作階段。絕不隨任何預設自動授予。",
+                    ),
+                    high_risk: true,
+                },
+                ScopeInfo {
+                    scope: ImManage,
+                    title: locale::text(
+                        "Manage IM channels & bot pairings",
+                        "管理 IM 渠道与配对绑定",
+                        "管理 IM 管道與配對綁定",
+                    ),
+                    description: locale::text(
+                        "Create, configure, test, and delete Telegram/Lark IM channels, store bot secrets, issue IM pairing codes, and revoke paired users or bindings. Never granted by presets.",
+                        "创建、配置、测试与删除 Telegram/飞书/Lark IM 渠道，写入机器人密钥，签发配对码及吊销已配对用户或会话绑定。绝不随任何预设默认授予。",
+                        "建立、設定、測試與刪除 Telegram/飛書/Lark IM 管道，寫入機器人金鑰，簽發配對碼及撤銷已配對使用者或工作階段綁定。絕不隨任何預設自動授予。",
                     ),
                     high_risk: true,
                 },
@@ -3685,6 +3700,7 @@ fn scope_short_label(scope: OperatorScope) -> &'static str {
         OperatorAdmin => locale::text("Operator admin", "控制管理", "控制管理"),
         RemoteManage => locale::text("Remote/clone", "远程/克隆", "遠端/複製"),
         TerminalsManage => locale::text("Terminals", "终端控制", "終端控制"),
+        ImManage => locale::text("IM channels", "IM 渠道", "IM 管道"),
         ScheduledManage => locale::text("Schedules", "定时任务", "排程任務"),
         AutomationManage => locale::text("Automations", "自动化", "自動化"),
         UsageRead => locale::text("Usage", "用量统计", "用量統計"),

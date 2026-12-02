@@ -1355,6 +1355,125 @@ mod tests {
                 closed_at_ms: None,
             })
         }
+        async fn list_im_channels(
+            &self,
+            request: vibex_core::OperatorListImChannelsToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "channels": [],
+                "includeDetails": request.include_details,
+            }))
+        }
+        async fn create_im_channel(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorCreateImChannelToolRequest,
+        ) -> VibexResult<vibex_core::ImChannelSummary> {
+            Ok(vibex_core::ImChannelSummary {
+                channel_id: vibex_core::ImChannelId::new(),
+                display_name: request.draft.display_name,
+                kind: request.draft.config.kind(),
+                enabled: request.enabled.unwrap_or(false),
+                configured: request.bot_token.is_some() || request.app_secret.is_some(),
+                default_session: request.draft.default_session,
+                event_filter: request.draft.event_filter,
+                locale: request.draft.locale,
+                status: vibex_core::ImChannelStatus::default(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+        }
+        async fn update_im_channel(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorUpdateImChannelToolRequest,
+        ) -> VibexResult<vibex_core::ImChannelSummary> {
+            Ok(vibex_core::ImChannelSummary {
+                channel_id: request.channel_id,
+                display_name: "Updated IM".to_string(),
+                kind: vibex_core::ImChannelKind::Telegram,
+                enabled: request.enabled.unwrap_or(true),
+                configured: true,
+                default_session: request.default_session,
+                event_filter: request.event_filter.unwrap_or_default(),
+                locale: if request.clear_locale {
+                    None
+                } else {
+                    request.locale
+                },
+                status: vibex_core::ImChannelStatus::default(),
+                created_at_ms: 1,
+                updated_at_ms: 2,
+            })
+        }
+        async fn delete_im_channel(
+            &self,
+            _ctx: &OperatorCallContext,
+            _channel_id: vibex_core::ImChannelId,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+        async fn test_im_channel(
+            &self,
+            _channel_id: vibex_core::ImChannelId,
+        ) -> VibexResult<vibex_core::ImChannelTestReport> {
+            Ok(vibex_core::ImChannelTestReport {
+                ok: true,
+                bot_name: Some("vibex_bot".to_string()),
+                chat_title: Some("Ops".to_string()),
+                warnings: vec![],
+            })
+        }
+        async fn manage_im_pairing(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManageImPairingToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "action": request.action,
+                "ok": true,
+            }))
+        }
+        async fn remote_pairing_status(
+            &self,
+            request: vibex_core::OperatorRemotePairingStatusToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "runtimeDisplayName": "Workstation",
+                "connectedDeviceIds": [],
+                "includeAudit": request.include_audit,
+            }))
+        }
+        async fn manage_remote_pairing(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManageRemotePairingToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "action": request.action,
+                "ok": true,
+            }))
+        }
+        async fn list_paired_devices(
+            &self,
+            request: vibex_core::OperatorListPairedDevicesToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "devices": [],
+                "status": request.status,
+            }))
+        }
+        async fn manage_paired_device(
+            &self,
+            _ctx: &OperatorCallContext,
+            request: vibex_core::OperatorManagePairedDeviceToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "action": request.action,
+                "deviceId": request.device_id,
+                "displayName": request.display_name,
+            }))
+        }
     }
 
     fn temp_db(label: &str) -> (PathBuf, OperatorDb) {
@@ -3113,6 +3232,222 @@ mod tests {
             .result
             .expect("close terminal");
         assert_eq!(closed["status"], "killed");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn im_manage_and_mobile_pairing_scope_and_validation() {
+        let (dir, db) = temp_db("im_mobile_pairing");
+        let port = Arc::new(FakeOperatorPort::sample());
+        let service = OperatorService::new(db, port);
+
+        let admin = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Plain Admin".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        // Plain Admin lacks both im.manage and remote.manage
+        let denied_im = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::LIST_IM_CHANNELS,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(denied_im.result.unwrap_err().code, "operator_scope_denied");
+
+        let denied_remote = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::REMOTE_PAIRING_STATUS,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(
+            denied_remote.result.unwrap_err().code,
+            "operator_scope_denied"
+        );
+
+        // Principal with im.manage + remote.manage
+        let mgr = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "IM & Mobile Manager".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![OperatorScope::ImManage, OperatorScope::RemoteManage],
+                custom_scopes: None,
+                workspace_allowlist: vec!["/srv/allowed".to_string()],
+                agent_allowlist: vec![],
+                ttl_days: 7,
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        let created_im = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::CREATE_IM_CHANNEL,
+                serde_json::json!({
+                    "draft": {
+                        "displayName": "Ops Bot",
+                        "config": { "kind": "telegram", "chatId": "-10042" }
+                    },
+                    "botToken": "123:ABC",
+                    "enabled": true
+                }),
+            )
+            .await
+            .result
+            .expect("create IM channel");
+        assert_eq!(created_im["configured"], true);
+        let channel_id = created_im["channelId"].as_str().unwrap().to_string();
+
+        // Update with empty payload fails validation
+        let empty_update = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::UPDATE_IM_CHANNEL,
+                serde_json::json!({ "channelId": channel_id }),
+            )
+            .await;
+        assert_eq!(
+            empty_update.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        // Group IM pairing without targetChatId fails validation
+        let bad_group_pair = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_IM_PAIRING,
+                serde_json::json!({
+                    "action": "create_pairing_code",
+                    "channelId": channel_id,
+                    "scope": "group"
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad_group_pair.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let tested = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::TEST_IM_CHANNEL,
+                serde_json::json!({ "channelId": channel_id }),
+            )
+            .await
+            .result
+            .expect("test IM channel");
+        assert_eq!(tested["ok"], true);
+
+        let deleted = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::DELETE_IM_CHANNEL,
+                serde_json::json!({ "channelId": channel_id }),
+            )
+            .await
+            .result
+            .expect("delete IM channel");
+        assert_eq!(deleted["deleted"], true);
+
+        // Mobile pairing & device management
+        let status = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::REMOTE_PAIRING_STATUS,
+                serde_json::json!({ "includeAudit": true }),
+            )
+            .await
+            .result
+            .expect("remote pairing status");
+        assert_eq!(status["runtimeDisplayName"], "Workstation");
+
+        let bad_direct = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_REMOTE_PAIRING,
+                serde_json::json!({ "action": "enable_direct" }),
+            )
+            .await;
+        assert_eq!(
+            bad_direct.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let lan_started = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_REMOTE_PAIRING,
+                serde_json::json!({
+                    "action": "start_lan_pairing",
+                    "permissionLevel": "full_control"
+                }),
+            )
+            .await
+            .result
+            .expect("start LAN pairing");
+        assert_eq!(lan_started["ok"], true);
+
+        let device_id = vibex_core::DeviceId::new();
+        let bad_rename = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_PAIRED_DEVICE,
+                serde_json::json!({
+                    "action": "rename",
+                    "deviceId": device_id
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad_rename.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let renamed = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_PAIRED_DEVICE,
+                serde_json::json!({
+                    "action": "rename",
+                    "deviceId": device_id,
+                    "displayName": "iPhone 16 Pro"
+                }),
+            )
+            .await
+            .result
+            .expect("rename paired device");
+        assert_eq!(renamed["displayName"], "iPhone 16 Pro");
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -37,10 +37,12 @@ use crate::git::{
     GitStashRequest,
 };
 use crate::ids::{
-    AgentAuthContextId, AgentAuthenticationOperationId, AutomationGraphId, ModelProviderProfileId,
-    ModelRouteId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, ProviderProfileId,
-    RequestId, ScheduledTaskId, VibexSessionId, WorkspaceId,
+    AgentAuthContextId, AgentAuthenticationOperationId, AutomationGraphId, DeviceId, ImBindingId,
+    ImChannelId, ImPrincipalId, ModelProviderProfileId, ModelRouteId, OperatorAuditId,
+    OperatorPrincipalId, OperatorTokenId, ProviderProfileId, RequestId, ScheduledTaskId,
+    VibexSessionId, WorkspaceId,
 };
+use crate::im::{ImChannelDraft, ImPairingScope, ImSessionDefaults};
 use crate::model_route::{AgentModelRouteBinding, ModelRoute, ModelRouteUpdateRequest};
 use crate::permission::{
     ApprovalResponder, PermissionRequest, PermissionResolution, PermissionResponseKind,
@@ -56,7 +58,10 @@ use crate::provider_projection::{
     ModelProviderProfileCreateRequest, ModelProviderProfileUpdateRequest,
     ProviderCredentialSecretMutationRequest,
 };
-use crate::remote::{RemoteSidebarDropPosition, RemoteSidebarItemRef};
+use crate::remote::{
+    RemoteDevicePermissionLevel, RemoteDeviceStatus, RemoteSidebarDropPosition,
+    RemoteSidebarItemRef,
+};
 use crate::runtime::{
     AgentSessionRuntimeSelectionState, AgentTokenUsage, RuntimeSelectionInteraction,
     SessionRuntimeOptionCatalog, SessionRuntimeSelection, SetDesiredAgentSessionRuntimeRequest,
@@ -239,6 +244,8 @@ pub enum OperatorScope {
     RemoteManage,
     #[serde(rename = "terminals.manage")]
     TerminalsManage,
+    #[serde(rename = "im.manage")]
+    ImManage,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -270,6 +277,7 @@ impl OperatorScope {
         Self::OperatorAdmin,
         Self::RemoteManage,
         Self::TerminalsManage,
+        Self::ImManage,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -297,6 +305,7 @@ impl OperatorScope {
             Self::OperatorAdmin => "operator.admin",
             Self::RemoteManage => "remote.manage",
             Self::TerminalsManage => "terminals.manage",
+            Self::ImManage => "im.manage",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -325,6 +334,7 @@ impl OperatorScope {
             "operator.admin" => Self::OperatorAdmin,
             "remote.manage" => Self::RemoteManage,
             "terminals.manage" => Self::TerminalsManage,
+            "im.manage" => Self::ImManage,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -840,6 +850,20 @@ pub mod tool_names {
     pub const RESIZE_TERMINAL: &str = "vibex_resize_terminal";
     pub const CLOSE_TERMINAL: &str = "vibex_close_terminal";
     pub const RESTART_TERMINAL: &str = "vibex_restart_terminal";
+
+    // IM channels
+    pub const LIST_IM_CHANNELS: &str = "vibex_list_im_channels";
+    pub const CREATE_IM_CHANNEL: &str = "vibex_create_im_channel";
+    pub const UPDATE_IM_CHANNEL: &str = "vibex_update_im_channel";
+    pub const DELETE_IM_CHANNEL: &str = "vibex_delete_im_channel";
+    pub const TEST_IM_CHANNEL: &str = "vibex_test_im_channel";
+    pub const MANAGE_IM_PAIRING: &str = "vibex_manage_im_pairing";
+
+    // Mobile pairing & paired devices
+    pub const REMOTE_PAIRING_STATUS: &str = "vibex_remote_pairing_status";
+    pub const MANAGE_REMOTE_PAIRING: &str = "vibex_manage_remote_pairing";
+    pub const LIST_PAIRED_DEVICES: &str = "vibex_list_paired_devices";
+    pub const MANAGE_PAIRED_DEVICE: &str = "vibex_manage_paired_device";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2549,6 +2573,236 @@ pub struct OperatorRestartTerminalToolRequest {
     /// Optional new shell path/name; when omitted, restarts the terminal with its current shell.
     #[serde(default)]
     pub shell: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// IM Channel & Mobile Pairing / Device Management DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListImChannelsToolRequest {
+    /// When true, also include paired principals and active/revoked bindings for each channel.
+    #[serde(default)]
+    pub include_details: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateImChannelToolRequest {
+    pub draft: ImChannelDraft,
+    /// Optional Telegram bot token stored immediately after creation.
+    #[serde(default)]
+    pub bot_token: Option<String>,
+    /// Optional Lark app secret stored immediately after creation.
+    #[serde(default)]
+    pub app_secret: Option<String>,
+    /// Optional enabled toggle applied after secret storage.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl std::fmt::Debug for OperatorCreateImChannelToolRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorCreateImChannelToolRequest")
+            .field("draft", &self.draft)
+            .field("has_bot_token", &self.bot_token.is_some())
+            .field("has_app_secret", &self.app_secret.is_some())
+            .field("enabled", &self.enabled)
+            .field("idempotency_key", &self.idempotency_key)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorUpdateImChannelToolRequest {
+    pub channel_id: ImChannelId,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub bot_token: Option<String>,
+    #[serde(default)]
+    pub app_secret: Option<String>,
+    #[serde(default)]
+    pub default_session: Option<ImSessionDefaults>,
+    #[serde(default)]
+    pub clear_default_session: bool,
+    #[serde(default)]
+    pub event_filter: Option<Vec<String>>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub clear_locale: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+impl std::fmt::Debug for OperatorUpdateImChannelToolRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorUpdateImChannelToolRequest")
+            .field("channel_id", &self.channel_id)
+            .field("enabled", &self.enabled)
+            .field("has_bot_token", &self.bot_token.is_some())
+            .field("has_app_secret", &self.app_secret.is_some())
+            .field("default_session", &self.default_session)
+            .field("clear_default_session", &self.clear_default_session)
+            .field("event_filter", &self.event_filter)
+            .field("locale", &self.locale)
+            .field("clear_locale", &self.clear_locale)
+            .field("idempotency_key", &self.idempotency_key)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorDeleteImChannelToolRequest {
+    pub channel_id: ImChannelId,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorTestImChannelToolRequest {
+    pub channel_id: ImChannelId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorImPairingAction {
+    CreatePairingCode,
+    ListPrincipals,
+    RevokePrincipal,
+    ListBindings,
+    RevokeBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageImPairingToolRequest {
+    pub action: OperatorImPairingAction,
+    #[serde(default)]
+    pub channel_id: Option<ImChannelId>,
+    #[serde(default)]
+    pub ttl_ms: Option<u32>,
+    #[serde(default)]
+    pub scope: Option<ImPairingScope>,
+    #[serde(default)]
+    pub target_chat_id: Option<String>,
+    #[serde(default)]
+    pub principal_id: Option<ImPrincipalId>,
+    #[serde(default)]
+    pub binding_id: Option<ImBindingId>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorRemotePairingStatusToolRequest {
+    /// Optional pairing offer ID to inspect status for.
+    #[serde(default)]
+    pub offer_id: Option<RequestId>,
+    /// When true, include recent remote trust audit entries.
+    #[serde(default)]
+    pub include_audit: bool,
+    #[serde(default)]
+    pub audit_limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorRemoteConnectivityMethod {
+    TailscaleServe,
+    Direct,
+    SelfHostedRelay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorRemotePairingAction {
+    CreatePairingCode,
+    CreatePairingOffer,
+    CancelPairingOffer,
+    StartLanPairing,
+    DecideLanPairing,
+    CancelLanPairing,
+    EnableDirect,
+    EnableRelay,
+    EnableTailscale,
+    DisableMethod,
+    RepairMethod,
+    DisableAll,
+    SetLocalClientsEnabled,
+    RenameRuntime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageRemotePairingToolRequest {
+    pub action: OperatorRemotePairingAction,
+    #[serde(default)]
+    pub permission_level: Option<RemoteDevicePermissionLevel>,
+    #[serde(default)]
+    pub ttl_ms: Option<u32>,
+    #[serde(default)]
+    pub offer_id: Option<RequestId>,
+    /// For `start_lan_pairing`: true (default) uses zero-config local LAN pairing; false uses Direct-origin LAN pairing.
+    #[serde(default)]
+    pub zero_config: Option<bool>,
+    #[serde(default)]
+    pub request_id: Option<RequestId>,
+    #[serde(default)]
+    pub approve: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub confirmed_port: Option<u16>,
+    #[serde(default)]
+    pub method: Option<OperatorRemoteConnectivityMethod>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListPairedDevicesToolRequest {
+    #[serde(default)]
+    pub status: Option<RemoteDeviceStatus>,
+    #[serde(default)]
+    pub include_audit: bool,
+    #[serde(default)]
+    pub audit_limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorPairedDeviceAction {
+    Rename,
+    Revoke,
+    Restore,
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManagePairedDeviceToolRequest {
+    pub action: OperatorPairedDeviceAction,
+    pub device_id: DeviceId,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
 }
@@ -5177,6 +5431,230 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 }
             }),
         },
+        // IM channels
+        OperatorToolDescriptor {
+            name: LIST_IM_CHANNELS,
+            description: "List configured IM chat channels (Telegram, Lark/Feishu) with live connection status, and optionally paired principals and session bindings.",
+            required_scope: OperatorScope::ImManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "includeDetails": { "type": "boolean", "default": false, "description": "When true, include paired principals and session bindings for each channel." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_IM_CHANNEL,
+            description: "Create a new IM channel (Telegram or Lark/Feishu), optionally storing its bot token or app secret and enabling it immediately.",
+            required_scope: OperatorScope::ImManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["draft"],
+                "properties": {
+                    "draft": {
+                        "type": "object",
+                        "required": ["displayName", "config"],
+                        "properties": {
+                            "displayName": { "type": "string" },
+                            "config": {
+                                "type": "object",
+                                "description": "Telegram: {\"kind\":\"telegram\",\"chatId\":\"...\",\"topicMode\"?:bool,\"requireMentionInGroups\"?:bool}. Lark: {\"kind\":\"lark\",\"appId\":\"...\",\"chatId\"?:string,\"transport\"?:\"long_connection\"|\"webhook\",\"region\"?:\"feishu\"|\"lark\"}.",
+                                "required": ["kind"],
+                                "properties": {
+                                    "kind": { "type": "string", "enum": ["telegram", "lark"] },
+                                    "chatId": { "type": ["string", "null"] },
+                                    "topicMode": { "type": "boolean" },
+                                    "requireMentionInGroups": { "type": "boolean" },
+                                    "appId": { "type": "string" },
+                                    "transport": { "type": "string", "enum": ["long_connection", "webhook"] },
+                                    "region": { "type": "string", "enum": ["feishu", "lark"] }
+                                }
+                            },
+                            "defaultSession": { "type": ["object", "null"], "description": "Optional ImSessionDefaults used for /new sessions from this channel." },
+                            "eventFilter": { "type": "array", "items": { "type": "string" } },
+                            "locale": { "type": ["string", "null"] }
+                        }
+                    },
+                    "botToken": { "type": ["string", "null"], "description": "Optional Telegram bot token to store in the secret store." },
+                    "appSecret": { "type": ["string", "null"], "description": "Optional Lark app secret to store in the secret store." },
+                    "enabled": { "type": ["boolean", "null"], "description": "Optional enabled state applied after channel creation and secret storage." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: UPDATE_IM_CHANNEL,
+            description: "Update an existing IM channel: toggle enabled state, update bot token / app secret, default session settings, event filter, or reply locale.",
+            required_scope: OperatorScope::ImManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["channelId"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "enabled": { "type": ["boolean", "null"] },
+                    "botToken": { "type": ["string", "null"] },
+                    "appSecret": { "type": ["string", "null"] },
+                    "defaultSession": { "type": ["object", "null"] },
+                    "clearDefaultSession": { "type": "boolean", "default": false },
+                    "eventFilter": { "type": ["array", "null"], "items": { "type": "string" } },
+                    "locale": { "type": ["string", "null"] },
+                    "clearLocale": { "type": "boolean", "default": false },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: DELETE_IM_CHANNEL,
+            description: "Disconnect and delete an IM channel along with its stored secrets.",
+            required_scope: OperatorScope::ImManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["channelId"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: TEST_IM_CHANNEL,
+            description: "Probe an IM channel's credentials and connectivity against Telegram or Lark/Feishu.",
+            required_scope: OperatorScope::ImManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["channelId"],
+                "properties": {
+                    "channelId": { "type": "string" }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_IM_PAIRING,
+            description: "Manage IM channel pairing codes, paired user principals, and chat-to-session bindings.",
+            required_scope: OperatorScope::ImManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create_pairing_code", "list_principals", "revoke_principal", "list_bindings", "revoke_binding"]
+                    },
+                    "channelId": { "type": ["string", "null"], "description": "Required for create_pairing_code, list_principals, and list_bindings." },
+                    "ttlMs": { "type": ["integer", "null"], "minimum": 1000, "maximum": 86400000 },
+                    "scope": { "type": ["string", "null"], "enum": ["direct", "group", null], "description": "For create_pairing_code: direct (default) or group." },
+                    "targetChatId": { "type": ["string", "null"], "description": "Required when scope is 'group'." },
+                    "principalId": { "type": ["string", "null"], "description": "Required for revoke_principal." },
+                    "bindingId": { "type": ["string", "null"], "description": "Required for revoke_binding." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        // Mobile pairing & paired devices
+        OperatorToolDescriptor {
+            name: REMOTE_PAIRING_STATUS,
+            description: "Inspect mobile/remote connectivity snapshot, active pairing publications, LAN pairing window, runtime display name, connected device IDs, and optional pairing offer status or audit log.",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "offerId": { "type": ["string", "null"], "description": "Optional pairing offer ID to query status for." },
+                    "includeAudit": { "type": "boolean", "default": false },
+                    "auditLimit": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_REMOTE_PAIRING,
+            description: "Control mobile pairing (pairing codes, offers, LAN pairing windows) and remote connectivity methods (Direct, Self-Hosted Relay, Tailscale Serve, local clients, runtime display name).",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "create_pairing_code",
+                            "create_pairing_offer",
+                            "cancel_pairing_offer",
+                            "start_lan_pairing",
+                            "decide_lan_pairing",
+                            "cancel_lan_pairing",
+                            "enable_direct",
+                            "enable_relay",
+                            "enable_tailscale",
+                            "disable_method",
+                            "repair_method",
+                            "disable_all",
+                            "set_local_clients_enabled",
+                            "rename_runtime"
+                        ]
+                    },
+                    "permissionLevel": { "type": ["string", "null"], "enum": ["read_only", "approve_only", "full_control", null] },
+                    "ttlMs": { "type": ["integer", "null"], "minimum": 1000, "maximum": 86400000 },
+                    "offerId": { "type": ["string", "null"], "description": "Required for cancel_pairing_offer." },
+                    "zeroConfig": { "type": ["boolean", "null"], "description": "For start_lan_pairing: true (default) starts zero-config LAN pairing; false starts Direct-origin LAN pairing." },
+                    "requestId": { "type": ["string", "null"], "description": "Required for decide_lan_pairing." },
+                    "approve": { "type": ["boolean", "null"], "description": "Required for decide_lan_pairing." },
+                    "origin": { "type": ["string", "null"], "description": "HTTPS origin URL required for enable_direct and enable_relay." },
+                    "confirmedPort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "description": "Optional confirmed HTTPS port for enable_tailscale." },
+                    "method": { "type": ["string", "null"], "enum": ["tailscale_serve", "direct", "self_hosted_relay", null], "description": "Required for disable_method and repair_method." },
+                    "enabled": { "type": ["boolean", "null"], "description": "Required for set_local_clients_enabled." },
+                    "displayName": { "type": ["string", "null"], "description": "Required for rename_runtime." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: LIST_PAIRED_DEVICES,
+            description: "List paired mobile/remote devices with live connection presence and optional remote trust audit entries.",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "status": { "type": ["string", "null"], "enum": ["pending", "active", "revoked", null] },
+                    "includeAudit": { "type": "boolean", "default": false },
+                    "auditLimit": { "type": ["integer", "null"], "minimum": 1, "maximum": 500 }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_PAIRED_DEVICE,
+            description: "Rename, revoke, restore, or delete a paired mobile/remote device.",
+            required_scope: OperatorScope::RemoteManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action", "deviceId"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["rename", "revoke", "restore", "delete"] },
+                    "deviceId": { "type": "string" },
+                    "displayName": { "type": ["string", "null"], "description": "Required for action='rename'." },
+                    "reason": { "type": ["string", "null"], "description": "Optional audit reason for revoke, restore, or delete." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
     ]
 }
 
@@ -5262,6 +5740,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::TerminalsManage),
                 "preset {preset:?} must not grant terminals.manage by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::ImManage),
+                "preset {preset:?} must not grant im.manage by default"
+            );
         }
     }
 
@@ -5297,7 +5779,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 121);
+        assert_eq!(registry.len(), 131);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -5816,6 +6298,87 @@ mod tests {
             }))
             .expect("nested resolve.resolution ElicitationResolution parses");
         assert!(nested_elicit.resolve.is_some());
+
+        // Verify IM channel & mobile pairing/device DTOs parse from schema-shaped JSON
+        let channel_id = ImChannelId::new();
+        let _: OperatorListImChannelsToolRequest =
+            serde_json::from_value(serde_json::json!({ "includeDetails": true }))
+                .expect("list_im_channels DTO parses");
+        let _: OperatorCreateImChannelToolRequest = serde_json::from_value(serde_json::json!({
+            "draft": {
+                "displayName": "Ops Telegram",
+                "config": { "kind": "telegram", "chatId": "-100123456" },
+                "eventFilter": ["turn_complete"],
+                "locale": "en"
+            },
+            "botToken": "123456:TEST",
+            "enabled": true
+        }))
+        .expect("create_im_channel DTO parses");
+        let _: OperatorUpdateImChannelToolRequest = serde_json::from_value(serde_json::json!({
+            "channelId": channel_id,
+            "enabled": false,
+            "clearLocale": true
+        }))
+        .expect("update_im_channel DTO parses");
+        let _: OperatorDeleteImChannelToolRequest =
+            serde_json::from_value(serde_json::json!({ "channelId": channel_id }))
+                .expect("delete_im_channel DTO parses");
+        let _: OperatorTestImChannelToolRequest =
+            serde_json::from_value(serde_json::json!({ "channelId": channel_id }))
+                .expect("test_im_channel DTO parses");
+        let im_pairing_desc = operator_tool_descriptor(tool_names::MANAGE_IM_PAIRING).unwrap();
+        for action in im_pairing_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageImPairingToolRequest = serde_json::from_value(serde_json::json!({
+                "action": action,
+                "channelId": channel_id
+            }))
+            .expect("manage_im_pairing action enum matches DTO");
+        }
+        let _: OperatorRemotePairingStatusToolRequest = serde_json::from_value(serde_json::json!({
+            "offerId": req_id,
+            "includeAudit": true,
+            "auditLimit": 20
+        }))
+        .expect("remote_pairing_status DTO parses");
+        let remote_pairing_desc =
+            operator_tool_descriptor(tool_names::MANAGE_REMOTE_PAIRING).unwrap();
+        for action in remote_pairing_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageRemotePairingToolRequest =
+                serde_json::from_value(serde_json::json!({
+                    "action": action,
+                    "permissionLevel": "full_control",
+                    "method": "direct"
+                }))
+                .expect("manage_remote_pairing action enum matches DTO");
+        }
+        let _: OperatorListPairedDevicesToolRequest = serde_json::from_value(serde_json::json!({
+            "status": "active",
+            "includeAudit": true,
+            "auditLimit": 25
+        }))
+        .expect("list_paired_devices DTO parses");
+        let device_id = DeviceId::new();
+        let paired_device_desc =
+            operator_tool_descriptor(tool_names::MANAGE_PAIRED_DEVICE).unwrap();
+        for action in paired_device_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManagePairedDeviceToolRequest =
+                serde_json::from_value(serde_json::json!({
+                    "action": action,
+                    "deviceId": device_id,
+                    "displayName": "iPhone"
+                }))
+                .expect("manage_paired_device action enum matches DTO");
+        }
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");
