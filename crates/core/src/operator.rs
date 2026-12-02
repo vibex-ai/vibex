@@ -12,6 +12,14 @@ use crate::agent::{
     RenameAgentSessionRequest, ResolveElicitationRequest, ResolvePermissionRequest,
     SendAgentMessageRequest,
 };
+use crate::agent_auth::{
+    AgentAuthCallbackForwardRequest, AgentAuthCatalog, AgentAuthContext,
+    AgentAuthenticationOperation,
+};
+use crate::agent_config::{
+    AgentCatalogListResponse, AgentSnapshotEntry, AgentUpdateConfigRequest,
+    CustomAgentCreateRequest,
+};
 use crate::agent_model_source::{AgentModelSourceDefault, AgentModelSourceRef};
 use crate::automation_graph::{
     AutomationGraphCreateRequest, AutomationGraphListRequest, AutomationGraphUpdateRequest,
@@ -29,8 +37,9 @@ use crate::git::{
     GitStashRequest,
 };
 use crate::ids::{
-    AutomationGraphId, ModelProviderProfileId, ModelRouteId, OperatorAuditId, OperatorPrincipalId,
-    OperatorTokenId, ProviderProfileId, RequestId, ScheduledTaskId, VibexSessionId, WorkspaceId,
+    AgentAuthContextId, AgentAuthenticationOperationId, AutomationGraphId, ModelProviderProfileId,
+    ModelRouteId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, ProviderProfileId,
+    RequestId, ScheduledTaskId, VibexSessionId, WorkspaceId,
 };
 use crate::model_route::{AgentModelRouteBinding, ModelRoute, ModelRouteUpdateRequest};
 use crate::permission::{
@@ -222,6 +231,8 @@ pub enum OperatorScope {
     GitWrite,
     #[serde(rename = "providers.manage")]
     ProvidersManage,
+    #[serde(rename = "agents.manage")]
+    AgentsManage,
     #[serde(rename = "scheduled.manage")]
     ScheduledManage,
     #[serde(rename = "automation.manage")]
@@ -249,6 +260,7 @@ impl OperatorScope {
         Self::FilesWrite,
         Self::GitWrite,
         Self::ProvidersManage,
+        Self::AgentsManage,
         Self::ScheduledManage,
         Self::AutomationManage,
         Self::UsageRead,
@@ -272,6 +284,7 @@ impl OperatorScope {
             Self::FilesWrite => "files.write",
             Self::GitWrite => "git.write",
             Self::ProvidersManage => "providers.manage",
+            Self::AgentsManage => "agents.manage",
             Self::ScheduledManage => "scheduled.manage",
             Self::AutomationManage => "automation.manage",
             Self::UsageRead => "usage.read",
@@ -296,6 +309,7 @@ impl OperatorScope {
             "files.write" | "workbench.write" => Self::FilesWrite,
             "git.write" => Self::GitWrite,
             "providers.manage" => Self::ProvidersManage,
+            "agents.manage" => Self::AgentsManage,
             "scheduled.manage" => Self::ScheduledManage,
             "automation.manage" => Self::AutomationManage,
             "usage.read" => Self::UsageRead,
@@ -769,6 +783,16 @@ pub mod tool_names {
     pub const DELETE_MODEL_ROUTE: &str = "vibex_delete_model_route";
     pub const BIND_MODEL_ROUTE: &str = "vibex_bind_model_route";
     pub const SET_AGENT_MODEL_SOURCE_DEFAULT: &str = "vibex_set_agent_model_source_default";
+
+    // Agent lifecycle & authentication
+    pub const LIST_AGENTS: &str = "vibex_list_agents";
+    pub const CREATE_CUSTOM_AGENT: &str = "vibex_create_custom_agent";
+    pub const DELETE_CUSTOM_AGENT: &str = "vibex_delete_custom_agent";
+    pub const UPDATE_AGENT_CONFIG: &str = "vibex_update_agent_config";
+    pub const MANAGE_AGENT_INSTALL: &str = "vibex_manage_agent_install";
+    pub const AGENT_AUTH_STATUS: &str = "vibex_agent_auth_status";
+    pub const AGENT_AUTH_LOGIN: &str = "vibex_agent_auth_login";
+    pub const AGENT_AUTH_ACTION: &str = "vibex_agent_auth_action";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1745,6 +1769,140 @@ pub struct OperatorSetAgentModelSourceDefaultToolRequest {
     /// Set a unified default source, or omit / pass `null` to clear it.
     #[serde(default)]
     pub source: Option<AgentModelSourceRef>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorListAgentsToolRequest {
+    #[serde(default = "default_true")]
+    pub include_disabled: bool,
+    #[serde(default)]
+    pub refresh_discovery: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorAgentsSnapshot {
+    pub agents: Vec<AgentSnapshotEntry>,
+    pub catalog: AgentCatalogListResponse,
+    pub auth_contexts: Vec<AgentAuthContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorCreateCustomAgentToolRequest {
+    pub create: CustomAgentCreateRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorDeleteCustomAgentToolRequest {
+    pub agent_id: AgentId,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorUpdateAgentConfigToolRequest {
+    pub update: AgentUpdateConfigRequest,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorAgentInstallAction {
+    Install,
+    CheckUpdate,
+    Rollback,
+    Uninstall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorManageAgentInstallToolRequest {
+    pub agent_id: AgentId,
+    pub action: OperatorAgentInstallAction,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorAgentAuthStatusToolRequest {
+    pub agent_id: AgentId,
+    #[serde(default)]
+    pub provider_profile_id: Option<ProviderProfileId>,
+    #[serde(default)]
+    pub refresh_methods: bool,
+    #[serde(default)]
+    pub ensure_default_context: bool,
+    #[serde(default)]
+    pub operation_id: Option<AgentAuthenticationOperationId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorAgentAuthStatusResponse {
+    pub agent_id: AgentId,
+    pub supports_agent_account: bool,
+    pub auth_context: Option<AgentAuthContext>,
+    pub auth_catalog: AgentAuthCatalog,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<AgentAuthenticationOperation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorAgentAuthLoginToolRequest {
+    pub agent_id: AgentId,
+    pub method_id: String,
+    #[serde(default)]
+    pub auth_context_id: Option<AgentAuthContextId>,
+    #[serde(default)]
+    pub expected_context_revision: Option<i64>,
+    #[serde(default)]
+    pub operation_id: Option<AgentAuthenticationOperationId>,
+    #[serde(default)]
+    pub client_handles_browser: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorAgentAuthActionKind {
+    Verify,
+    Cancel,
+    RefreshModels,
+    LogoutPreview,
+    Logout,
+    ForwardCallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorAgentAuthActionToolRequest {
+    pub action: OperatorAgentAuthActionKind,
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
+    #[serde(default)]
+    pub auth_context_id: Option<AgentAuthContextId>,
+    #[serde(default)]
+    pub expected_context_revision: Option<i64>,
+    #[serde(default)]
+    pub operation_id: Option<AgentAuthenticationOperationId>,
+    #[serde(default)]
+    pub confirmed_affected_session_count: Option<usize>,
+    #[serde(default)]
+    pub force_logout: bool,
+    #[serde(default)]
+    pub callback: Option<AgentAuthCallbackForwardRequest>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
 }
@@ -3865,6 +4023,165 @@ pub fn operator_tool_registry() -> Vec<OperatorToolDescriptor> {
                 }
             }),
         },
+        OperatorToolDescriptor {
+            name: LIST_AGENTS,
+            description: "List installed/configured Agents, built-in catalog entries, managed install state, and Agent account auth contexts.",
+            required_scope: OperatorScope::AgentsManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "includeDisabled": { "type": "boolean" },
+                    "refreshDiscovery": { "type": "boolean", "description": "When true, re-probes installed CLIs instead of returning cached discovery." }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: CREATE_CUSTOM_AGENT,
+            description: "Register a custom ACP Agent definition. Wrap parameters under `create` (`CustomAgentCreateRequest`).",
+            required_scope: OperatorScope::AgentsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["create"],
+                "properties": {
+                    "create": {
+                        "type": "object",
+                        "required": ["agentId", "label", "command", "env"],
+                        "properties": {
+                            "agentId": { "type": "string" },
+                            "label": { "type": "string" },
+                            "description": { "type": ["string", "null"] },
+                            "command": { "type": "object" },
+                            "env": { "type": "object", "additionalProperties": { "type": "string" } }
+                        }
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: DELETE_CUSTOM_AGENT,
+            description: "Delete a previously registered custom ACP Agent.",
+            required_scope: OperatorScope::AgentsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["agentId"],
+                "properties": {
+                    "agentId": { "type": "string" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: UPDATE_AGENT_CONFIG,
+            description: "Update an Agent's enablement, display label/description override, ordering, launch command, env vars, or params. Wrap parameters under `update`.",
+            required_scope: OperatorScope::AgentsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["update"],
+                "properties": {
+                    "update": {
+                        "type": "object",
+                        "required": ["agentId"],
+                        "properties": {
+                            "agentId": { "type": "string" },
+                            "added": { "type": ["boolean", "null"] },
+                            "enabled": { "type": ["boolean", "null"] },
+                            "labelOverride": { "type": ["string", "null"] },
+                            "descriptionOverride": { "type": ["string", "null"] },
+                            "orderIndex": { "type": ["integer", "null"] },
+                            "command": { "type": ["object", "null"] },
+                            "env": { "type": ["object", "null"], "additionalProperties": { "type": "string" } },
+                            "params": {}
+                        }
+                    },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: MANAGE_AGENT_INSTALL,
+            description: "Install/upgrade, check updates for, roll back, or uninstall a Vibex-managed Agent runtime.",
+            required_scope: OperatorScope::AgentsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["agentId", "action"],
+                "properties": {
+                    "agentId": { "type": "string" },
+                    "action": { "type": "string", "enum": ["install", "check_update", "rollback", "uninstall"] },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: AGENT_AUTH_STATUS,
+            description: "Query an Agent's account authentication context, available auth methods, and optional in-flight authentication operation status.",
+            required_scope: OperatorScope::AgentsManage,
+            mutating: false,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["agentId"],
+                "properties": {
+                    "agentId": { "type": "string" },
+                    "providerProfileId": { "type": ["string", "null"] },
+                    "refreshMethods": { "type": "boolean" },
+                    "ensureDefaultContext": { "type": "boolean" },
+                    "operationId": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: AGENT_AUTH_LOGIN,
+            description: "Start an Agent account authentication flow using one of the method IDs reported by `vibex_agent_auth_status`.",
+            required_scope: OperatorScope::AgentsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["agentId", "methodId"],
+                "properties": {
+                    "agentId": { "type": "string" },
+                    "methodId": { "type": "string", "minLength": 1 },
+                    "authContextId": { "type": ["string", "null"] },
+                    "expectedContextRevision": { "type": ["integer", "null"] },
+                    "operationId": { "type": ["string", "null"] },
+                    "clientHandlesBrowser": { "type": "boolean" },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
+        OperatorToolDescriptor {
+            name: AGENT_AUTH_ACTION,
+            description: "Verify, cancel, refresh models, preview/execute logout, or forward OAuth callback for an Agent account authentication context.",
+            required_scope: OperatorScope::AgentsManage,
+            mutating: true,
+            exempt_from_rate_limit: false,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["verify", "cancel", "refresh_models", "logout_preview", "logout", "forward_callback"] },
+                    "agentId": { "type": ["string", "null"], "description": "Optional Agent ID used to resolve its default authContextId when `authContextId` is omitted." },
+                    "authContextId": { "type": ["string", "null"] },
+                    "expectedContextRevision": { "type": ["integer", "null"] },
+                    "operationId": { "type": ["string", "null"] },
+                    "confirmedAffectedSessionCount": { "type": ["integer", "null"], "minimum": 0 },
+                    "forceLogout": { "type": "boolean", "description": "When action is `logout` and `confirmedAffectedSessionCount` is omitted, confirm using current preview count." },
+                    "callback": { "type": ["object", "null"], "description": "Required `AgentAuthCallbackForwardRequest` when action is `forward_callback`." },
+                    "idempotencyKey": { "type": ["string", "null"] }
+                }
+            }),
+        },
     ]
 }
 
@@ -3934,6 +4251,10 @@ mod tests {
                 !preset.scopes().contains(&OperatorScope::ProvidersManage),
                 "preset {preset:?} must not grant providers.manage by default"
             );
+            assert!(
+                !preset.scopes().contains(&OperatorScope::AgentsManage),
+                "preset {preset:?} must not grant agents.manage by default"
+            );
         }
     }
 
@@ -3969,7 +4290,7 @@ mod tests {
     #[test]
     fn tool_registry_schemas_match_request_dtos() {
         let registry = operator_tool_registry();
-        assert_eq!(registry.len(), 87);
+        assert_eq!(registry.len(), 95);
 
         let session_id = VibexSessionId::new();
         let workspace_id = WorkspaceId::new();
@@ -4247,6 +4568,50 @@ mod tests {
                 "source": null
             }))
             .expect("set_agent_model_source_default DTO parses");
+
+        // Verify Agent lifecycle & auth DTOs parse from schema-shaped JSON
+        let _: OperatorListAgentsToolRequest = serde_json::from_value(serde_json::json!({
+            "includeDisabled": true,
+            "refreshDiscovery": false
+        }))
+        .expect("list_agents DTO parses");
+        let _: OperatorDeleteCustomAgentToolRequest = serde_json::from_value(serde_json::json!({
+            "agentId": "custom-acp"
+        }))
+        .expect("delete_custom_agent DTO parses");
+        let install_desc = operator_tool_descriptor(tool_names::MANAGE_AGENT_INSTALL).unwrap();
+        for action in install_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorManageAgentInstallToolRequest =
+                serde_json::from_value(serde_json::json!({
+                    "agentId": "codex",
+                    "action": action
+                }))
+                .expect("manage_agent_install action enum matches DTO");
+        }
+        let _: OperatorAgentAuthStatusToolRequest = serde_json::from_value(serde_json::json!({
+            "agentId": "codex",
+            "refreshMethods": false
+        }))
+        .expect("agent_auth_status DTO parses");
+        let _: OperatorAgentAuthLoginToolRequest = serde_json::from_value(serde_json::json!({
+            "agentId": "codex",
+            "methodId": "oauth"
+        }))
+        .expect("agent_auth_login DTO parses");
+        let auth_action_desc = operator_tool_descriptor(tool_names::AGENT_AUTH_ACTION).unwrap();
+        for action in auth_action_desc.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+        {
+            let _: OperatorAgentAuthActionToolRequest = serde_json::from_value(serde_json::json!({
+                "action": action,
+                "agentId": "codex"
+            }))
+            .expect("agent_auth_action action enum matches DTO");
+        }
 
         for descriptor in &registry {
             assert_eq!(descriptor.input_schema["type"], "object");

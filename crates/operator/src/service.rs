@@ -14,28 +14,33 @@ use tokio::io::AsyncReadExt as _;
 use tokio::sync::broadcast;
 use vibex_core::{
     AgentSession, AutomationGraph, AutomationGraphStatus, ErrorCategory, FetchTimelineItemRequest,
-    GitBlameRequest, GitCommitDetailRequest, OperatorAckTeamEventsToolRequest, OperatorAuditId,
+    GitBlameRequest, GitCommitDetailRequest, OperatorAckTeamEventsToolRequest,
+    OperatorAgentAuthActionKind, OperatorAgentAuthActionToolRequest,
+    OperatorAgentAuthLoginToolRequest, OperatorAgentAuthStatusToolRequest, OperatorAuditId,
     OperatorAuditListRequest, OperatorAuditOutcome, OperatorAuditRecord,
     OperatorAutomationRefRequest, OperatorBindModelProviderToolRequest,
     OperatorBindModelRouteToolRequest, OperatorCancelAutomationRunToolRequest, OperatorConfig,
     OperatorContinueTurnToolRequest, OperatorControlGoalToolRequest,
     OperatorControlTeamTaskToolRequest, OperatorCreateAutomationToolRequest,
-    OperatorCreateDirectoryToolRequest, OperatorCreateFolderToolRequest,
-    OperatorCreateModelProviderToolRequest, OperatorCreateModelRouteToolRequest,
-    OperatorCreateProviderProfileToolRequest, OperatorCreateScheduledTaskToolRequest,
-    OperatorCreateSessionToolRequest, OperatorDelegateToolRequest, OperatorDeleteFolderToolRequest,
-    OperatorDeleteModelProviderToolRequest, OperatorDeleteModelRouteToolRequest,
-    OperatorDeletePathToolRequest, OperatorDeleteProviderProfileToolRequest, OperatorEmptyRequest,
-    OperatorEvent, OperatorEventKind, OperatorFetchTimelineToolRequest,
-    OperatorForkSessionToolRequest, OperatorGetUsageRequest, OperatorGitBranchCheckoutToolRequest,
+    OperatorCreateCustomAgentToolRequest, OperatorCreateDirectoryToolRequest,
+    OperatorCreateFolderToolRequest, OperatorCreateModelProviderToolRequest,
+    OperatorCreateModelRouteToolRequest, OperatorCreateProviderProfileToolRequest,
+    OperatorCreateScheduledTaskToolRequest, OperatorCreateSessionToolRequest,
+    OperatorDelegateToolRequest, OperatorDeleteCustomAgentToolRequest,
+    OperatorDeleteFolderToolRequest, OperatorDeleteModelProviderToolRequest,
+    OperatorDeleteModelRouteToolRequest, OperatorDeletePathToolRequest,
+    OperatorDeleteProviderProfileToolRequest, OperatorEmptyRequest, OperatorEvent,
+    OperatorEventKind, OperatorFetchTimelineToolRequest, OperatorForkSessionToolRequest,
+    OperatorGetUsageRequest, OperatorGitBranchCheckoutToolRequest,
     OperatorGitBranchCreateToolRequest, OperatorGitCommitToolRequest, OperatorGitDiffToolRequest,
     OperatorGitLogToolRequest, OperatorGitMergeToolRequest, OperatorGitRebaseToolRequest,
     OperatorGitRemoteActionToolRequest, OperatorGitStageToolRequest, OperatorGitStashToolRequest,
-    OperatorIssueTokenRequest, OperatorIssuedToken, OperatorListAutomationRunsToolRequest,
-    OperatorListAutomationsToolRequest, OperatorListFilesToolRequest,
-    OperatorListPendingApprovalsRequest, OperatorListProvidersToolRequest,
-    OperatorListRuntimeOptionsRequest, OperatorListScheduledTaskRunsToolRequest,
-    OperatorListScheduledTasksToolRequest, OperatorListSessionsRequest,
+    OperatorIssueTokenRequest, OperatorIssuedToken, OperatorListAgentsToolRequest,
+    OperatorListAutomationRunsToolRequest, OperatorListAutomationsToolRequest,
+    OperatorListFilesToolRequest, OperatorListPendingApprovalsRequest,
+    OperatorListProvidersToolRequest, OperatorListRuntimeOptionsRequest,
+    OperatorListScheduledTaskRunsToolRequest, OperatorListScheduledTasksToolRequest,
+    OperatorListSessionsRequest, OperatorManageAgentInstallToolRequest,
     OperatorModelProviderBindingAction, OperatorModelProviderRefRequest,
     OperatorModelRouteBindAction, OperatorMoveSidebarItemsToolRequest,
     OperatorMutateProviderSecretToolRequest, OperatorPendingApprovalsResponse,
@@ -49,15 +54,16 @@ use vibex_core::{
     OperatorSessionTreeToolRequest, OperatorSetAgentModelSourceDefaultToolRequest,
     OperatorSetRuntimeToolRequest, OperatorSetScheduledTaskStatusToolRequest,
     OperatorStatusSnapshot, OperatorTeamSnapshotToolRequest, OperatorTimelineAttachmentContent,
-    OperatorTokenSecret, OperatorToolDescriptor, OperatorUpdateAutomationToolRequest,
-    OperatorUpdateModelProviderToolRequest, OperatorUpdateModelRouteToolRequest,
-    OperatorUpdatePrincipalRequest, OperatorUpdateProviderProfileToolRequest,
-    OperatorUpdateScheduledTaskToolRequest, OperatorUsageResponse, OperatorWorkspaceRefRequest,
-    OperatorWriteFileToolRequest, ProviderProfileDefaultScope, RemoteSidebarItemKind,
-    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, ScheduledTask,
-    ScheduledTaskStatus, TimelineItem, TimelinePage, TimelinePayload, VibexError, VibexResult,
-    VibexSessionId, WorkspaceId, agent_id_for_provider_kind, operator_tool_descriptor,
-    operator_tool_registry, tool_names, unix_timestamp_ms,
+    OperatorTokenSecret, OperatorToolDescriptor, OperatorUpdateAgentConfigToolRequest,
+    OperatorUpdateAutomationToolRequest, OperatorUpdateModelProviderToolRequest,
+    OperatorUpdateModelRouteToolRequest, OperatorUpdatePrincipalRequest,
+    OperatorUpdateProviderProfileToolRequest, OperatorUpdateScheduledTaskToolRequest,
+    OperatorUsageResponse, OperatorWorkspaceRefRequest, OperatorWriteFileToolRequest,
+    ProviderProfileDefaultScope, RemoteSidebarItemKind, RemoteSidebarOrganizationMutation,
+    RemoteSidebarOrganizationSnapshot, ScheduledTask, ScheduledTaskStatus, TimelineItem,
+    TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId,
+    agent_id_for_provider_kind, operator_tool_descriptor, operator_tool_registry, tool_names,
+    unix_timestamp_ms,
 };
 use vibex_db::{OperatorDb, OperatorIdempotencyOutcome, fingerprint_operator_payload};
 
@@ -1920,6 +1926,102 @@ impl OperatorService {
                     "agentId": req.agent_id,
                     "default": result
                 }))
+            }
+            LIST_AGENTS => {
+                let req: OperatorListAgentsToolRequest = parse_args(args)?;
+                let mut snapshot = self
+                    .port
+                    .list_agents(req.include_disabled, req.refresh_discovery)
+                    .await?;
+                if !p.agent_allowlist.is_empty() {
+                    snapshot
+                        .agents
+                        .retain(|entry| p.allows_agent(entry.id.as_str()));
+                    snapshot
+                        .catalog
+                        .agents
+                        .retain(|entry| p.allows_agent(entry.id.as_str()));
+                    snapshot
+                        .auth_contexts
+                        .retain(|ctx_item| p.allows_agent(ctx_item.agent_id.as_str()));
+                }
+                to_json(snapshot)
+            }
+            CREATE_CUSTOM_AGENT => {
+                let req: OperatorCreateCustomAgentToolRequest = parse_args(args)?;
+                check_agent_allowed(p, req.create.agent_id.as_str())?;
+                to_json(self.port.create_custom_agent(ctx, req.create).await?)
+            }
+            DELETE_CUSTOM_AGENT => {
+                let req: OperatorDeleteCustomAgentToolRequest = parse_args(args)?;
+                check_agent_allowed(p, req.agent_id.as_str())?;
+                self.port
+                    .delete_custom_agent(ctx, req.agent_id.clone())
+                    .await?;
+                to_json(serde_json::json!({
+                    "deleted": true,
+                    "agentId": req.agent_id
+                }))
+            }
+            UPDATE_AGENT_CONFIG => {
+                let req: OperatorUpdateAgentConfigToolRequest = parse_args(args)?;
+                check_agent_allowed(p, req.update.agent_id.as_str())?;
+                to_json(self.port.update_agent_config(ctx, req.update).await?)
+            }
+            MANAGE_AGENT_INSTALL => {
+                let req: OperatorManageAgentInstallToolRequest = parse_args(args)?;
+                check_agent_allowed(p, req.agent_id.as_str())?;
+                to_json(
+                    self.port
+                        .manage_agent_install(ctx, req.agent_id, req.action)
+                        .await?,
+                )
+            }
+            AGENT_AUTH_STATUS => {
+                let req: OperatorAgentAuthStatusToolRequest = parse_args(args)?;
+                check_agent_allowed(p, req.agent_id.as_str())?;
+                to_json(self.port.agent_auth_status(req).await?)
+            }
+            AGENT_AUTH_LOGIN => {
+                let req: OperatorAgentAuthLoginToolRequest = parse_args(args)?;
+                if req.method_id.trim().is_empty() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "methodId must not be empty",
+                    ));
+                }
+                check_agent_allowed(p, req.agent_id.as_str())?;
+                to_json(self.port.agent_auth_login(ctx, req).await?)
+            }
+            AGENT_AUTH_ACTION => {
+                let req: OperatorAgentAuthActionToolRequest = parse_args(args)?;
+                if let Some(ref agent_id) = req.agent_id {
+                    check_agent_allowed(p, agent_id.as_str())?;
+                }
+                if req.action == OperatorAgentAuthActionKind::ForwardCallback
+                    && req.callback.is_none()
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`callback` is required when action is `forward_callback`",
+                    ));
+                }
+                if req.action == OperatorAgentAuthActionKind::Cancel && req.operation_id.is_none() {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`operationId` is required when action is `cancel`",
+                    ));
+                }
+                if req.action != OperatorAgentAuthActionKind::ForwardCallback
+                    && req.auth_context_id.is_none()
+                    && req.agent_id.is_none()
+                {
+                    return Err(VibexError::validation(
+                        "operator_invalid_arguments",
+                        "either `authContextId` or `agentId` is required",
+                    ));
+                }
+                self.port.agent_auth_action(ctx, req).await
             }
             other => Err(VibexError::validation(
                 "operator_tool_unknown",

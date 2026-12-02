@@ -14,29 +14,36 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use vibex_agent::{AgentManager, MessageSubmissionCoordinator, RuntimeSelectionService};
 use vibex_core::{
-    AgentGoalControlRequest, AgentGoalControlResult, AgentId, AgentModelProviderBinding,
-    AgentModelProviderBindingCreateRequest, AgentModelProviderBindingUpdateRequest,
-    AgentModelRouteBinding, AgentModelSourceDefault, AgentModelSourceRef, AgentNotificationIntent,
-    AgentNotificationKind, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState,
-    AgentTokenUsage, AgentUsageStatistics, AgentUsageStatisticsRequest, AutomationGraph,
+    AgentAuthContextAuthenticateRequest, AgentAuthContextAuthenticateResult,
+    AgentAuthContextCancelAuthenticationRequest, AgentAuthContextLogoutRequest,
+    AgentAuthContextRefreshModelsRequest, AgentAuthContextVerifyRequest, AgentGoalControlRequest,
+    AgentGoalControlResult, AgentId, AgentListRequest, AgentManagedInstallState,
+    AgentModelProviderBinding, AgentModelProviderBindingCreateRequest,
+    AgentModelProviderBindingUpdateRequest, AgentModelRouteBinding, AgentModelSourceDefault,
+    AgentModelSourceRef, AgentNotificationIntent, AgentNotificationKind, AgentSession,
+    AgentSessionRuntimeSelectionState, AgentSessionState, AgentSnapshotEntry, AgentTokenUsage,
+    AgentUpdateConfigRequest, AgentUsageStatistics, AgentUsageStatisticsRequest, AutomationGraph,
     AutomationGraphCreateRequest, AutomationGraphId, AutomationGraphListRequest,
     AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun, AutomationRunCancelRequest,
     AutomationRunId, AutomationRunListRequest, AutomationRunStartRequest,
     ClearAgentModelSourceDefaultRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
-    DelegationTaskEventKind, DelegationTaskView, ElicitationRequest, FetchTimelineItemRequest,
-    FetchTimelineRequest, FileMutationRequest, FileReadRequest, FileReadResponse,
-    FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteRequest,
-    ForkAgentSessionRequest, GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest,
-    GitBranchCreateRequest, GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest,
-    GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
-    GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest, GitRebaseResult,
-    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStashRequest,
-    GitStashResult, GitStatusSummary, GoalChangeKind, GoalPhase, HumanAgentMessageRequest,
-    HumanDelegationRequest, HumanDelegationResult, MessageProvenance, MessageSubmissionId,
-    MessageSubmissionState, MessageSubmissionStatus, ModelProviderFetchModelsRequest,
-    ModelProviderFetchModelsResponse, ModelProviderProfile, ModelProviderProfileCreateRequest,
-    ModelProviderProfileId, ModelProviderProfileUpdateRequest, ModelProviderTestRequest,
-    ModelProviderTestResult, ModelRoute, ModelRouteId, ModelRouteUpdateRequest,
+    CustomAgentCreateRequest, CustomAgentDeleteRequest, DelegationTaskEventKind,
+    DelegationTaskView, ElicitationRequest, FetchTimelineItemRequest, FetchTimelineRequest,
+    FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
+    FileTreeEntry, FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GitBlameRequest,
+    GitBlameResponse, GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse,
+    GitCommitDetail, GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest,
+    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult,
+    GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
+    GitStageRequest, GitStashRequest, GitStashResult, GitStatusSummary, GoalChangeKind, GoalPhase,
+    HumanAgentMessageRequest, HumanDelegationRequest, HumanDelegationResult, MessageProvenance,
+    MessageSubmissionId, MessageSubmissionState, MessageSubmissionStatus,
+    ModelProviderFetchModelsRequest, ModelProviderFetchModelsResponse, ModelProviderProfile,
+    ModelProviderProfileCreateRequest, ModelProviderProfileId, ModelProviderProfileUpdateRequest,
+    ModelProviderTestRequest, ModelProviderTestResult, ModelRoute, ModelRouteId,
+    ModelRouteUpdateRequest, OperatorAgentAuthActionKind, OperatorAgentAuthActionToolRequest,
+    OperatorAgentAuthLoginToolRequest, OperatorAgentAuthStatusResponse,
+    OperatorAgentAuthStatusToolRequest, OperatorAgentInstallAction, OperatorAgentsSnapshot,
     OperatorAuditListRequest, OperatorAuditRecord, OperatorConfig, OperatorCreateSessionResponse,
     OperatorEventKind, OperatorIssueTokenRequest, OperatorIssuedToken,
     OperatorPendingApprovalsResponse, OperatorPrincipal, OperatorPrincipalId,
@@ -1521,6 +1528,279 @@ impl OperatorPort for RuntimeOperatorPort {
                 Ok(None)
             }
         }
+    }
+
+    async fn list_agents(
+        &self,
+        include_disabled: bool,
+        refresh_discovery: bool,
+    ) -> VibexResult<OperatorAgentsSnapshot> {
+        let runtime = self.runtime()?;
+        let mgmt = runtime.providers().management();
+        let req = AgentListRequest { include_disabled };
+        let agents = if refresh_discovery {
+            let mgmt_bg = mgmt.clone();
+            tokio::task::spawn_blocking(move || mgmt_bg.list_agents(req))
+                .await
+                .map_err(|error| {
+                    VibexError::process(
+                        "operator_list_agents_join_failed",
+                        format!("list_agents task failed: {error}"),
+                    )
+                })??
+        } else {
+            mgmt.list_agents_cached(req)?
+        };
+        let catalog = mgmt.list_agent_catalog()?;
+        let auth_contexts = runtime.agent().list_auth_contexts()?;
+        Ok(OperatorAgentsSnapshot {
+            agents: agents.agents,
+            catalog,
+            auth_contexts,
+        })
+    }
+
+    async fn create_custom_agent(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: CustomAgentCreateRequest,
+    ) -> VibexResult<AgentSnapshotEntry> {
+        let runtime = self.runtime()?;
+        runtime
+            .providers()
+            .management()
+            .create_custom_agent(request)
+    }
+
+    async fn delete_custom_agent(
+        &self,
+        _ctx: &OperatorCallContext,
+        agent_id: AgentId,
+    ) -> VibexResult<()> {
+        let runtime = self.runtime()?;
+        runtime
+            .providers()
+            .management()
+            .delete_custom_agent(CustomAgentDeleteRequest { agent_id })
+    }
+
+    async fn update_agent_config(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: AgentUpdateConfigRequest,
+    ) -> VibexResult<AgentSnapshotEntry> {
+        let runtime = self.runtime()?;
+        runtime
+            .providers()
+            .management()
+            .update_agent_config(request)
+    }
+
+    async fn manage_agent_install(
+        &self,
+        _ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        action: OperatorAgentInstallAction,
+    ) -> VibexResult<AgentManagedInstallState> {
+        let runtime = self.runtime()?;
+        let agent = runtime.agent();
+        match action {
+            OperatorAgentInstallAction::Install => agent.install_managed_agent(agent_id).await,
+            OperatorAgentInstallAction::CheckUpdate => {
+                agent.check_managed_agent_update(agent_id).await
+            }
+            OperatorAgentInstallAction::Rollback => agent.rollback_managed_agent(agent_id).await,
+            OperatorAgentInstallAction::Uninstall => agent.uninstall_managed_agent(agent_id).await,
+        }
+    }
+
+    async fn agent_auth_status(
+        &self,
+        request: OperatorAgentAuthStatusToolRequest,
+    ) -> VibexResult<OperatorAgentAuthStatusResponse> {
+        let runtime = self.runtime()?;
+        let agent = runtime.agent();
+        let supports_agent_account = agent
+            .auth_contexts()
+            .supports_agent_account(&request.agent_id);
+        let auth_context = if supports_agent_account {
+            if request.ensure_default_context {
+                Some(agent.ensure_default_auth_context(&request.agent_id)?)
+            } else {
+                agent
+                    .list_auth_contexts()?
+                    .into_iter()
+                    .find(|ctx_item| ctx_item.agent_id == request.agent_id)
+            }
+        } else {
+            None
+        };
+        let auth_catalog = if request.refresh_methods {
+            agent
+                .refresh_auth_methods(request.agent_id.clone(), request.provider_profile_id)
+                .await?
+        } else {
+            agent
+                .list_auth_methods(request.agent_id.clone(), request.provider_profile_id)
+                .await?
+        };
+        let operation = match request.operation_id {
+            Some(ref op_id) => Some(agent.authentication_operation(op_id)?),
+            None => None,
+        };
+        Ok(OperatorAgentAuthStatusResponse {
+            agent_id: request.agent_id,
+            supports_agent_account,
+            auth_context,
+            auth_catalog,
+            operation,
+        })
+    }
+
+    async fn agent_auth_login(
+        &self,
+        _ctx: &OperatorCallContext,
+        request: OperatorAgentAuthLoginToolRequest,
+    ) -> VibexResult<AgentAuthContextAuthenticateResult> {
+        let runtime = self.runtime()?;
+        let agent = runtime.agent();
+        let auth_context = match request.auth_context_id {
+            Some(id) => agent.auth_contexts().get(&id)?,
+            None => agent.ensure_default_auth_context(&request.agent_id)?,
+        };
+        let expected_context_revision = request
+            .expected_context_revision
+            .unwrap_or(auth_context.revision);
+        let operation_id = request.operation_id.unwrap_or_default();
+        agent
+            .authenticate_context(AgentAuthContextAuthenticateRequest {
+                operation_id,
+                auth_context_id: auth_context.id,
+                expected_context_revision,
+                method_id: request.method_id,
+                client_handles_browser: request.client_handles_browser,
+            })
+            .await
+    }
+
+    async fn agent_auth_action(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorAgentAuthActionToolRequest,
+    ) -> VibexResult<serde_json::Value> {
+        let runtime = self.runtime()?;
+        let agent = runtime.agent();
+
+        if request.action == OperatorAgentAuthActionKind::ForwardCallback {
+            let callback = request.callback.ok_or_else(|| {
+                VibexError::validation(
+                    "operator_invalid_arguments",
+                    "`callback` is required when action is `forward_callback`",
+                )
+            })?;
+            let response = agent.forward_agent_auth_callback(callback).await?;
+            return serde_json::to_value(response).map_err(|error| {
+                VibexError::process(
+                    "operator_serialize_failed",
+                    format!("failed to serialize auth callback response: {error}"),
+                )
+            });
+        }
+
+        let auth_context = match (request.auth_context_id, request.agent_id) {
+            (Some(id), _) => agent.auth_contexts().get(&id)?,
+            (None, Some(agent_id)) => agent.ensure_default_auth_context(&agent_id)?,
+            (None, None) => {
+                return Err(VibexError::validation(
+                    "operator_invalid_arguments",
+                    "either `authContextId` or `agentId` is required",
+                ));
+            }
+        };
+        if !ctx.principal.allows_agent(auth_context.agent_id.as_str()) {
+            return Err(VibexError::permission(
+                "operator_agent_denied",
+                format!(
+                    "agent `{}` is outside principal's agentAllowlist",
+                    auth_context.agent_id
+                ),
+            ));
+        }
+
+        let expected_context_revision = request
+            .expected_context_revision
+            .unwrap_or(auth_context.revision);
+        let value = match request.action {
+            OperatorAgentAuthActionKind::Verify => {
+                let res = agent
+                    .verify_auth_context(AgentAuthContextVerifyRequest {
+                        auth_context_id: auth_context.id,
+                        expected_context_revision,
+                        operation_id: request.operation_id,
+                    })
+                    .await?;
+                serde_json::to_value(res)
+            }
+            OperatorAgentAuthActionKind::Cancel => {
+                let operation_id = request.operation_id.ok_or_else(|| {
+                    VibexError::validation(
+                        "operator_invalid_arguments",
+                        "`operationId` is required when action is `cancel`",
+                    )
+                })?;
+                let res = agent
+                    .cancel_context_authentication(AgentAuthContextCancelAuthenticationRequest {
+                        operation_id,
+                        auth_context_id: auth_context.id,
+                        expected_context_revision,
+                    })
+                    .await?;
+                serde_json::to_value(res)
+            }
+            OperatorAgentAuthActionKind::RefreshModels => {
+                let res = agent
+                    .refresh_auth_context_models(AgentAuthContextRefreshModelsRequest {
+                        auth_context_id: auth_context.id,
+                        expected_context_revision,
+                    })
+                    .await?;
+                serde_json::to_value(res)
+            }
+            OperatorAgentAuthActionKind::LogoutPreview => {
+                let res = agent.preview_auth_context_logout(&auth_context.id)?;
+                serde_json::to_value(res)
+            }
+            OperatorAgentAuthActionKind::Logout => {
+                let confirmed_count = match request.confirmed_affected_session_count {
+                    Some(count) => count,
+                    None if request.force_logout => agent
+                        .preview_auth_context_logout(&auth_context.id)?
+                        .affected_session_ids
+                        .len(),
+                    None => {
+                        return Err(VibexError::validation(
+                            "operator_logout_confirmation_required",
+                            "pass `confirmedAffectedSessionCount` from `logout_preview`, or set `forceLogout: true`",
+                        ));
+                    }
+                };
+                let res = agent
+                    .logout_auth_context(AgentAuthContextLogoutRequest {
+                        auth_context_id: auth_context.id,
+                        expected_context_revision,
+                        confirmed_affected_session_count: confirmed_count,
+                    })
+                    .await?;
+                serde_json::to_value(res)
+            }
+            OperatorAgentAuthActionKind::ForwardCallback => unreachable!(),
+        };
+        value.map_err(|error| {
+            VibexError::process(
+                "operator_serialize_failed",
+                format!("failed to serialize agent auth action response: {error}"),
+            )
+        })
     }
 }
 

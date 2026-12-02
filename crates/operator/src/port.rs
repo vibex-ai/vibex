@@ -2,25 +2,29 @@
 
 use async_trait::async_trait;
 use vibex_core::{
-    AgentGoalControlRequest, AgentGoalControlResult, AgentId, AgentModelProviderBinding,
-    AgentModelProviderBindingCreateRequest, AgentModelProviderBindingUpdateRequest,
-    AgentModelRouteBinding, AgentModelSourceDefault, AgentModelSourceRef, AgentSession,
-    AgentSessionRuntimeSelectionState, AgentTokenUsage, AgentUsageStatistics,
-    AgentUsageStatisticsRequest, AutomationGraph, AutomationGraphCreateRequest, AutomationGraphId,
-    AutomationGraphListRequest, AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun,
-    AutomationRunCancelRequest, AutomationRunId, AutomationRunListRequest,
-    AutomationRunStartRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
-    DelegationTaskView, ElicitationRequest, FetchTimelineItemRequest, FetchTimelineRequest,
-    FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
-    FileTreeEntry, FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GitBlameRequest,
-    GitBlameResponse, GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse,
-    GitCommitDetail, GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest,
-    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult,
-    GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
-    GitStageRequest, GitStashRequest, GitStashResult, GitStatusSummary, HumanDelegationRequest,
+    AgentAuthContextAuthenticateResult, AgentGoalControlRequest, AgentGoalControlResult, AgentId,
+    AgentManagedInstallState, AgentModelProviderBinding, AgentModelProviderBindingCreateRequest,
+    AgentModelProviderBindingUpdateRequest, AgentModelRouteBinding, AgentModelSourceDefault,
+    AgentModelSourceRef, AgentSession, AgentSessionRuntimeSelectionState, AgentSnapshotEntry,
+    AgentTokenUsage, AgentUpdateConfigRequest, AgentUsageStatistics, AgentUsageStatisticsRequest,
+    AutomationGraph, AutomationGraphCreateRequest, AutomationGraphId, AutomationGraphListRequest,
+    AutomationGraphStatus, AutomationGraphUpdateRequest, AutomationRun, AutomationRunCancelRequest,
+    AutomationRunId, AutomationRunListRequest, AutomationRunStartRequest, ContinueAgentTurnRequest,
+    CreateAgentSessionRequest, CustomAgentCreateRequest, DelegationTaskView, ElicitationRequest,
+    FetchTimelineItemRequest, FetchTimelineRequest, FileMutationRequest, FileReadRequest,
+    FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
+    FileWriteRequest, ForkAgentSessionRequest, GitBlameRequest, GitBlameResponse,
+    GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse, GitCommitDetail,
+    GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
+    GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest,
+    GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
+    GitStashRequest, GitStashResult, GitStatusSummary, HumanDelegationRequest,
     HumanDelegationResult, ModelProviderFetchModelsResponse, ModelProviderProfile,
     ModelProviderProfileCreateRequest, ModelProviderProfileId, ModelProviderProfileUpdateRequest,
-    ModelProviderTestResult, ModelRoute, ModelRouteId, ModelRouteUpdateRequest, OperatorAuditId,
+    ModelProviderTestResult, ModelRoute, ModelRouteId, ModelRouteUpdateRequest,
+    OperatorAgentAuthActionToolRequest, OperatorAgentAuthLoginToolRequest,
+    OperatorAgentAuthStatusResponse, OperatorAgentAuthStatusToolRequest,
+    OperatorAgentInstallAction, OperatorAgentsSnapshot, OperatorAuditId,
     OperatorCreateSessionResponse, OperatorPendingApprovalsResponse, OperatorPrincipal,
     OperatorProvidersSnapshot, OperatorRuntimeOptionsResponse, OperatorSendMessageResponse,
     OperatorSendMessageToolRequest, PermissionRequest, ProviderCredentialSecretMutationRequest,
@@ -561,4 +565,55 @@ pub trait OperatorPort: Send + Sync {
         scope: ProviderProfileDefaultScope,
         source: Option<AgentModelSourceRef>,
     ) -> VibexResult<Option<AgentModelSourceDefault>>;
+
+    // -----------------------------------------------------------------------
+    // Agent lifecycle, custom ACP registration & authentication
+    // -----------------------------------------------------------------------
+    async fn list_agents(
+        &self,
+        include_disabled: bool,
+        refresh_discovery: bool,
+    ) -> VibexResult<OperatorAgentsSnapshot>;
+
+    async fn create_custom_agent(
+        &self,
+        ctx: &OperatorCallContext,
+        request: CustomAgentCreateRequest,
+    ) -> VibexResult<AgentSnapshotEntry>;
+
+    async fn delete_custom_agent(
+        &self,
+        ctx: &OperatorCallContext,
+        agent_id: AgentId,
+    ) -> VibexResult<()>;
+
+    async fn update_agent_config(
+        &self,
+        ctx: &OperatorCallContext,
+        request: AgentUpdateConfigRequest,
+    ) -> VibexResult<AgentSnapshotEntry>;
+
+    async fn manage_agent_install(
+        &self,
+        ctx: &OperatorCallContext,
+        agent_id: AgentId,
+        action: OperatorAgentInstallAction,
+    ) -> VibexResult<AgentManagedInstallState>;
+
+    async fn agent_auth_status(
+        &self,
+        request: OperatorAgentAuthStatusToolRequest,
+    ) -> VibexResult<OperatorAgentAuthStatusResponse>;
+
+    async fn agent_auth_login(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorAgentAuthLoginToolRequest,
+    ) -> VibexResult<AgentAuthContextAuthenticateResult>;
+
+    async fn agent_auth_action(
+        &self,
+        ctx: &OperatorCallContext,
+        request: OperatorAgentAuthActionToolRequest,
+    ) -> VibexResult<serde_json::Value>;
 }

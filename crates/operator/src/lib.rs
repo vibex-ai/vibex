@@ -1026,6 +1026,87 @@ mod tests {
         ) -> VibexResult<Option<vibex_core::AgentModelSourceDefault>> {
             Ok(None)
         }
+        async fn list_agents(
+            &self,
+            _include_disabled: bool,
+            _refresh_discovery: bool,
+        ) -> VibexResult<vibex_core::OperatorAgentsSnapshot> {
+            Ok(vibex_core::OperatorAgentsSnapshot {
+                agents: vec![],
+                catalog: vibex_core::AgentCatalogListResponse { agents: vec![] },
+                auth_contexts: vec![],
+            })
+        }
+        async fn create_custom_agent(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::CustomAgentCreateRequest,
+        ) -> VibexResult<vibex_core::AgentSnapshotEntry> {
+            Err(unimplemented_err())
+        }
+        async fn delete_custom_agent(
+            &self,
+            _ctx: &OperatorCallContext,
+            _agent_id: vibex_core::AgentId,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+        async fn update_agent_config(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::AgentUpdateConfigRequest,
+        ) -> VibexResult<vibex_core::AgentSnapshotEntry> {
+            Err(unimplemented_err())
+        }
+        async fn manage_agent_install(
+            &self,
+            _ctx: &OperatorCallContext,
+            _agent_id: vibex_core::AgentId,
+            _action: vibex_core::OperatorAgentInstallAction,
+        ) -> VibexResult<vibex_core::AgentManagedInstallState> {
+            Ok(vibex_core::AgentManagedInstallState {
+                managed: true,
+                status: vibex_core::AgentManagedInstallStatus::Installed,
+                distribution_kind: Some(vibex_core::AgentManagedDistributionKind::Npm),
+                installed_version: Some("1.0.0".to_string()),
+                available_version: Some("1.0.0".to_string()),
+                last_error_code: None,
+                last_error_message: None,
+                updated_at_ms: Some(1),
+            })
+        }
+        async fn agent_auth_status(
+            &self,
+            request: vibex_core::OperatorAgentAuthStatusToolRequest,
+        ) -> VibexResult<vibex_core::OperatorAgentAuthStatusResponse> {
+            Ok(vibex_core::OperatorAgentAuthStatusResponse {
+                agent_id: request.agent_id.clone(),
+                supports_agent_account: true,
+                auth_context: None,
+                auth_catalog: vibex_core::AgentAuthCatalog {
+                    agent_id: request.agent_id,
+                    methods: vec![],
+                    supports_logout: true,
+                    status: vibex_core::AgentAuthStatus::Authenticated,
+                    refreshed_at_ms: 1,
+                },
+                operation: None,
+            })
+        }
+        async fn agent_auth_login(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::OperatorAgentAuthLoginToolRequest,
+        ) -> VibexResult<vibex_core::AgentAuthContextAuthenticateResult> {
+            Err(unimplemented_err())
+        }
+        async fn agent_auth_action(
+            &self,
+            _ctx: &OperatorCallContext,
+            _request: vibex_core::OperatorAgentAuthActionToolRequest,
+        ) -> VibexResult<serde_json::Value> {
+            Ok(serde_json::json!({ "ok": true }))
+        }
     }
 
     fn temp_db(label: &str) -> (PathBuf, OperatorDb) {
@@ -2041,6 +2122,123 @@ mod tests {
             agent_denied.result.unwrap_err().code,
             "operator_agent_denied"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn agents_manage_scope_allowlist_and_validation() {
+        let (dir, db) = temp_db("agents_manage");
+        let port = Arc::new(FakeOperatorPort::sample());
+        let service = OperatorService::new(db, port);
+
+        let admin = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Admin Without AgentsManage".to_string(),
+                preset: OperatorPreset::Admin,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+                ttl_days: 30,
+            })
+            .unwrap();
+
+        let denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&admin.secret),
+                tool_names::LIST_AGENTS,
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(denied.result.unwrap_err().code, "operator_scope_denied");
+
+        let mgr = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Agent Manager".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: vec![],
+                custom_scopes: Some(vec![OperatorScope::AgentsManage]),
+                workspace_allowlist: vec![],
+                agent_allowlist: vec!["codex".to_string()],
+                approval_policy: None,
+                rate_limit_per_minute: Some(60),
+                webhook_url: None,
+                webhook_secret: None,
+                ttl_days: 30,
+            })
+            .unwrap();
+
+        let list_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::LIST_AGENTS,
+                serde_json::json!({}),
+            )
+            .await;
+        assert!(list_ok.result.is_ok(), "{:?}", list_ok.result);
+
+        let install_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_AGENT_INSTALL,
+                serde_json::json!({ "agentId": "codex", "action": "check_update" }),
+            )
+            .await;
+        assert!(install_ok.result.is_ok(), "{:?}", install_ok.result);
+
+        let install_denied = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::MANAGE_AGENT_INSTALL,
+                serde_json::json!({ "agentId": "claude-code", "action": "install" }),
+            )
+            .await;
+        assert_eq!(
+            install_denied.result.unwrap_err().code,
+            "operator_agent_denied"
+        );
+
+        let status_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::AGENT_AUTH_STATUS,
+                serde_json::json!({ "agentId": "codex" }),
+            )
+            .await;
+        assert!(status_ok.result.is_ok(), "{:?}", status_ok.result);
+
+        let cancel_missing_op = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::AGENT_AUTH_ACTION,
+                serde_json::json!({ "action": "cancel", "agentId": "codex" }),
+            )
+            .await;
+        assert_eq!(
+            cancel_missing_op.result.unwrap_err().code,
+            "operator_invalid_arguments"
+        );
+
+        let action_ok = service
+            .call_with_bearer(
+                OperatorCallSurface::Http,
+                Some(&mgr.secret),
+                tool_names::AGENT_AUTH_ACTION,
+                serde_json::json!({ "action": "logout_preview", "agentId": "codex" }),
+            )
+            .await;
+        assert!(action_ok.result.is_ok(), "{:?}", action_ok.result);
 
         let _ = std::fs::remove_dir_all(dir);
     }
