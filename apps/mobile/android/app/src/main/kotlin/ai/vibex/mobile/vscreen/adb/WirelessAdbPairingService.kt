@@ -10,15 +10,19 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import com.longbridge.nsh.MainActivity
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Short-lived foreground service that listens for local `_adb-tls-pairing._tcp.`
- * and `_adb-tls-connect._tcp.` mDNS advertisements and presents a `RemoteInput`
- * notification so the user can enter the 6-digit pairing code without leaving
- * Android's Wireless Debugging dialog.
+ * and `_adb-tls-connect._tcp.` mDNS advertisements and presents an always-ready
+ * `RemoteInput` notification so the user can enter the 6-digit pairing code without
+ * leaving Android's Wireless Debugging dialog (even on OEMs that freeze background
+ * processes while the user navigates Settings).
  */
 class WirelessAdbPairingService : Service() {
 
@@ -41,7 +45,7 @@ class WirelessAdbPairingService : Service() {
 
             ACTION_UPDATE -> {
                 val msg = intent.getStringExtra(EXTRA_MESSAGE) ?: DEFAULT_WAIT_TEXT
-                val allowInput = intent.getBooleanExtra(EXTRA_ALLOW_INPUT, false)
+                val allowInput = intent.getBooleanExtra(EXTRA_ALLOW_INPUT, true)
                 val nm = getSystemService(NotificationManager::class.java)
                 nm?.notify(NOTIFICATION_ID, buildNotification(this, msg, allowInput))
                 return START_NOT_STICKY
@@ -57,7 +61,9 @@ class WirelessAdbPairingService : Service() {
             }
         }
 
-        val initial = buildNotification(this, DEFAULT_WAIT_TEXT, allowCodeInput = false)
+        // Always expose the RemoteInput action immediately so aggressive OEM background
+        // freezers never block the user from entering the 6-digit pairing code.
+        val initial = buildNotification(this, DEFAULT_WAIT_TEXT, allowCodeInput = true)
         startForeground(NOTIFICATION_ID, initial)
         startDiscovery()
         return START_NOT_STICKY
@@ -75,7 +81,7 @@ class WirelessAdbPairingService : Service() {
                     NOTIFICATION_ID,
                     buildNotification(
                         this,
-                        "Pairing service detected on :${endpoint.port}. Tap below to enter the 6-digit code.",
+                        "已发现配对端口 :${endpoint.port}，请点下方「输入配对码」发送 6 位配对码",
                         allowCodeInput = true,
                     ),
                 )
@@ -112,7 +118,9 @@ class WirelessAdbPairingService : Service() {
 
     companion object {
         private const val TAG = "VibexAdbPairSvc"
-        private const val CHANNEL_ID = "vibex_adb_pairing"
+        private const val LEGACY_CHANNEL_ID = "vibex_adb_pairing"
+        private const val CHANNEL_ID = "vibex_adb_pairing_v2"
+        private const val GROUP_KEY = "ai.vibex.mobile.group.ADB_PAIRING"
         private const val NOTIFICATION_ID = 0x564260
         private const val READY_NOTIFICATION_ID = 0x564261
 
@@ -126,7 +134,7 @@ class WirelessAdbPairingService : Service() {
         private const val EXTRA_ALLOW_INPUT = "allow_input"
 
         private const val DEFAULT_WAIT_TEXT =
-            "Open Developer Options → Wireless debugging → Pair device with pairing code."
+            "在无线调试打开「使用配对码配对设备」后，点下方「输入配对码」发送 6 位配对码"
 
         fun start(context: Context) {
             val app = context.applicationContext
@@ -172,13 +180,18 @@ class WirelessAdbPairingService : Service() {
 
         private fun ensureChannel(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            try {
+                nm.deleteNotificationChannel(LEGACY_CHANNEL_ID)
+            } catch (_: Throwable) {
+            }
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Wireless Debugging Pairing",
+                "无线调试配对",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
-                description = "Enter the 6-digit Wireless Debugging pairing code for Vibex virtual screen"
+                description = "输入 6 位无线调试配对码以激活 Vibex 虚拟副屏"
                 setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             nm.createNotificationChannel(channel)
         }
@@ -208,16 +221,24 @@ class WirelessAdbPairingService : Service() {
 
             val builder = Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                .setContentTitle("Vibex Wireless Debugging")
+                .setContentTitle("Vibex 无线调试配对")
                 .setContentText(text)
                 .setStyle(Notification.BigTextStyle().bigText(text))
                 .setContentIntent(openPending)
+                .setCategory(Notification.CATEGORY_MESSAGE)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setGroup(GROUP_KEY)
+                .setGroupAlertBehavior(Notification.GROUP_ALERT_ALL)
                 .setOngoing(true)
-                .setOnlyAlertOnce(!allowCodeInput)
+                .setOnlyAlertOnce(true)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            }
 
             if (allowCodeInput) {
                 val remoteInput = RemoteInput.Builder(KEY_PAIRING_CODE)
-                    .setLabel("6-digit pairing code")
+                    .setLabel("输入 6 位配对码（或 端口:配对码）")
                     .build()
                 val replyIntent = Intent(context, WirelessAdbReplyReceiver::class.java)
                     .setAction(ACTION_SUBMIT_CODE)
@@ -233,15 +254,20 @@ class WirelessAdbPairingService : Service() {
                     replyIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag,
                 )
-                val replyAction = Notification.Action.Builder(
+                val replyActionBuilder = Notification.Action.Builder(
                     null,
-                    "Enter pairing code",
+                    "输入配对码",
                     replyPending,
-                ).addRemoteInput(remoteInput).build()
-                builder.addAction(replyAction)
+                )
+                    .addRemoteInput(remoteInput)
+                    .setAllowGeneratedReplies(false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    replyActionBuilder.setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
+                }
+                builder.addAction(replyActionBuilder.build())
             }
 
-            builder.addAction(Notification.Action.Builder(null, "Cancel", cancelPending).build())
+            builder.addAction(Notification.Action.Builder(null, "取消", cancelPending).build())
             return builder.build()
         }
 
@@ -256,9 +282,11 @@ class WirelessAdbPairingService : Service() {
             )
             return Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentTitle("Vibex virtual screen ready")
-                .setContentText("Built-in wireless debugging service is active. Tap to return to Vibex.")
+                .setContentTitle("Vibex 虚拟副屏已就绪")
+                .setContentText("内置无线调试服务已激活，点击返回 Vibex。")
                 .setContentIntent(openPending)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setGroup(GROUP_KEY)
                 .setAutoCancel(true)
                 .setOngoing(false)
                 .build()
@@ -268,7 +296,8 @@ class WirelessAdbPairingService : Service() {
 
 /**
  * Receives inline `RemoteInput` pairing code submissions and cancel taps from
- * [WirelessAdbPairingService]'s notification.
+ * [WirelessAdbPairingService]'s notification. Uses `goAsync()` so OEM background
+ * freezers keep the process awake while mDNS discovery and pairing complete.
  */
 class WirelessAdbReplyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -278,7 +307,23 @@ class WirelessAdbReplyReceiver : BroadcastReceiver() {
                 val code = results?.getCharSequence(WirelessAdbPairingService.KEY_PAIRING_CODE)
                     ?.toString()
                     .orEmpty()
-                WirelessAdbCoordinator.submitPairingCode(context.applicationContext, code)
+                val pendingResult = goAsync()
+                val finished = AtomicBoolean(false)
+                val finishOnce = {
+                    if (finished.compareAndSet(false, true)) {
+                        try {
+                            pendingResult.finish()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                // Release goAsync() well before the 10s BroadcastReceiver ANR window.
+                Handler(Looper.getMainLooper()).postDelayed({ finishOnce() }, 8_500L)
+                WirelessAdbCoordinator.submitPairingCode(
+                    context = context.applicationContext,
+                    rawCode = code,
+                    onComplete = finishOnce,
+                )
             }
 
             WirelessAdbPairingService.ACTION_CANCEL_PAIRING -> {

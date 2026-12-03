@@ -145,70 +145,150 @@ object WirelessAdbCoordinator {
     }
 
     /**
-     * Called when the user submits the 6-digit pairing code from the notification's
-     * inline `RemoteInput` action.
+     * Called when the user submits the 6-digit pairing code (or optional `port:code`
+     * / `port code`) from the notification's inline `RemoteInput` action.
      */
-    fun submitPairingCode(context: Context, rawCode: String) {
+    fun submitPairingCode(
+        context: Context,
+        rawCode: String,
+        onComplete: (() -> Unit)? = null,
+    ) {
         val app = context.applicationContext
-        val code = rawCode.filter { it.isDigit() }
-        if (code.length != 6) {
-            val msg = "Please enter the 6-digit pairing code"
+        val parsed = parsePairingInput(rawCode)
+        if (parsed == null) {
+            val msg = "请输入 6 位配对码（或 端口:配对码，例如 33553:123456）"
             setStatusMessage(msg)
             WirelessAdbPairingService.updateNotification(app, msg, allowCodeInput = true)
+            onComplete?.invoke()
             return
         }
+        val (explicitPort, code) = parsed
 
         scope.launch {
-            val endpoint = latestPairingEndpoint.get()
-                ?: AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_PAIRING, 3_000L)
-            if (endpoint == null) {
-                val msg = "Pairing dialog closed or not detected. Re-open \"Pair device with pairing code\"."
-                setStatusMessage(msg)
-                WirelessAdbPairingService.updateNotification(app, msg, allowCodeInput = false)
-                return@launch
-            }
+            try {
+                setStatusMessage("正在发现配对端口并配对...")
+                WirelessAdbPairingService.updateNotification(
+                    app,
+                    "正在连接本机无线调试并配对...",
+                    allowCodeInput = false,
+                )
 
-            setStatusMessage("Pairing with :${endpoint.port}...")
-            WirelessAdbPairingService.updateNotification(app, "Pairing with local wireless debugging...", allowCodeInput = false)
+                var usedCachedEndpoint = false
+                var endpoint: AdbMdnsDiscovery.Endpoint? = if (explicitPort != null) {
+                    AdbMdnsDiscovery.Endpoint(
+                        host = "127.0.0.1",
+                        port = explicitPort,
+                        serviceName = "manual",
+                        serviceType = AdbMdnsDiscovery.SERVICE_PAIRING,
+                    )
+                } else {
+                    val cached = latestPairingEndpoint.get()
+                    if (cached != null) {
+                        usedCachedEndpoint = true
+                        cached
+                    } else {
+                        AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_PAIRING, 6_000L)
+                    }
+                }
 
-            val pairResult = AdbPairingClient.pair(app, endpoint.host, endpoint.port, code)
-            if (!pairResult.ok) {
-                val msg = "Pairing failed: ${pairResult.message}"
-                Log.w(TAG, msg)
-                setStatusMessage(msg)
-                WirelessAdbPairingService.updateNotification(app, msg, allowCodeInput = true)
-                return@launch
-            }
+                if (endpoint == null) {
+                    val msg = "未发现配对端口，请保持「使用配对码配对设备」弹窗开启后重试（也可直接输入 端口:配对码）"
+                    setStatusMessage(msg)
+                    WirelessAdbPairingService.updateNotification(app, msg, allowCodeInput = true)
+                    return@launch
+                }
 
-            setStatusMessage("Paired! Starting virtual-screen service...")
-            WirelessAdbPairingService.updateNotification(app, "Paired! Starting virtual-screen service...", allowCodeInput = false)
+                setStatusMessage("正在配对 :${endpoint.port}...")
+                var pairResult = AdbPairingClient.pair(app, endpoint.host, endpoint.port, code)
 
-            val connectEp = latestConnectEndpoint.get()
-                ?: AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 5_000L)
-            if (connectEp == null) {
-                val msg = "Paired successfully, but wireless debugging connect port was not found. Keep Wireless debugging on and tap Start service."
-                setStatusMessage(msg)
-                pairingActive.set(false)
-                WirelessAdbPairingService.updateNotification(app, msg, allowCodeInput = false)
+                // If a cached mDNS port belonged to a previously closed dialog, refresh via mDNS once.
+                if (!pairResult.ok && usedCachedEndpoint) {
+                    Log.i(TAG, "Cached pairing endpoint :${endpoint.port} failed (${pairResult.message}); refreshing via mDNS")
+                    latestPairingEndpoint.set(null)
+                    val refreshed = AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_PAIRING, 6_000L)
+                    if (refreshed != null && refreshed.port != endpoint.port) {
+                        endpoint = refreshed
+                        latestPairingEndpoint.set(refreshed)
+                        setStatusMessage("正在配对新端口 :${refreshed.port}...")
+                        pairResult = AdbPairingClient.pair(app, refreshed.host, refreshed.port, code)
+                    }
+                }
+
+                if (!pairResult.ok) {
+                    val msg = "配对失败：${pairResult.message}（请核对 6 位配对码后重试）"
+                    Log.w(TAG, msg)
+                    setStatusMessage(msg)
+                    WirelessAdbPairingService.updateNotification(app, msg, allowCodeInput = true)
+                    return@launch
+                }
+
+                setStatusMessage("配对成功，正在启动内置虚拟副屏服务...")
+                WirelessAdbPairingService.updateNotification(
+                    app,
+                    "配对成功，正在启动内置虚拟副屏服务...",
+                    allowCodeInput = false,
+                )
+
+                var usedCachedConnect = false
+                var connectEp = latestConnectEndpoint.get()?.also { usedCachedConnect = true }
+                    ?: AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 6_000L)
+                if (connectEp == null) {
+                    val msg = "配对成功，但未发现无线调试连接端口。请保持无线调试开启，返回 Vibex 点击「启动」。"
+                    setStatusMessage(msg)
+                    pairingActive.set(false)
+                    WirelessAdbPairingService.updateNotification(app, msg, allowCodeInput = false)
+                    PhoneRpcDispatcher.emitReadinessChanged()
+                    return@launch
+                }
+                latestConnectEndpoint.set(connectEp)
+
+                var (svc, err) = PrivilegeBridge.bootstrapViaWirelessAdb(app, connectEp)
+                if (svc == null && usedCachedConnect) {
+                    Log.i(TAG, "Cached connect endpoint :${connectEp.port} failed ($err); refreshing via mDNS")
+                    latestConnectEndpoint.set(null)
+                    val refreshedConnect = AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 6_000L)
+                    if (refreshedConnect != null && refreshedConnect.port != connectEp.port) {
+                        connectEp = refreshedConnect
+                        latestConnectEndpoint.set(refreshedConnect)
+                        val retry = PrivilegeBridge.bootstrapViaWirelessAdb(app, refreshedConnect)
+                        svc = retry.first
+                        err = retry.second
+                    }
+                }
+
+                if (svc != null) {
+                    pairingActive.set(false)
+                    setStatusMessage(null)
+                    WirelessAdbPairingService.notifyReadyAndStop(app)
+                } else {
+                    val msg = "配对成功，但服务启动失败：${err ?: "unknown error"}"
+                    Log.w(TAG, msg)
+                    pairingActive.set(false)
+                    setStatusMessage(msg)
+                    WirelessAdbPairingService.updateNotification(app, msg, allowCodeInput = false)
+                }
                 PhoneRpcDispatcher.emitReadinessChanged()
-                return@launch
+            } finally {
+                onComplete?.invoke()
             }
-            latestConnectEndpoint.set(connectEp)
-
-            val (svc, err) = PrivilegeBridge.bootstrapViaWirelessAdb(app, connectEp)
-            if (svc != null) {
-                pairingActive.set(false)
-                setStatusMessage(null)
-                WirelessAdbPairingService.notifyReadyAndStop(app)
-            } else {
-                val msg = "Paired, but service startup failed: ${err ?: "unknown error"}"
-                Log.w(TAG, msg)
-                pairingActive.set(false)
-                setStatusMessage(msg)
-                WirelessAdbPairingService.updateNotification(app, msg, allowCodeInput = false)
-            }
-            PhoneRpcDispatcher.emitReadinessChanged()
         }
+    }
+
+    internal fun parsePairingInput(raw: String): Pair<Int?, String>? {
+        val trimmed = raw.trim()
+        val parts = trimmed.split(Regex("[:\\s]+")).filter { it.isNotEmpty() }
+        if (parts.size == 2) {
+            val port = parts[0].toIntOrNull()
+            val code = parts[1].filter { it.isDigit() }
+            if (port != null && port in 1..65535 && code.length == 6) {
+                return port to code
+            }
+        }
+        val digits = trimmed.filter { it.isDigit() }
+        if (digits.length == 6) {
+            return null to digits
+        }
+        return null
     }
 
     fun openDeveloperOptions(context: Context) {

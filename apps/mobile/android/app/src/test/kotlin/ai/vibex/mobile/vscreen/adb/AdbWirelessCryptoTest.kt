@@ -120,4 +120,14 @@ class AdbWirelessCryptoTest {
         val b64 = adbPubStr.substringBefore(' ')
         assertArrayEquals(raw, Base64.getDecoder().decode(b64))
     }
+
+    @Test
+    fun parsePairingInputAcceptsCodeAndOptionalPort() {
+        assertEquals(null to "482910", WirelessAdbCoordinator.parsePairingInput("482910"))
+        assertEquals(null to "482910", WirelessAdbCoordinator.parsePairingInput(" 482 910 "))
+        assertEquals(33553 to "482910", WirelessAdbCoordinator.parsePairingInput("33553:482910"))
+        assertEquals(33553 to "482910", WirelessAdbCoordinator.parsePairingInput("33553 482910"))
+        assertEquals(null, WirelessAdbCoordinator.parsePairingInput("12345"))
+        assertEquals(null, WirelessAdbCoordinator.parsePairingInput("99999:482910"))
+    }
 }

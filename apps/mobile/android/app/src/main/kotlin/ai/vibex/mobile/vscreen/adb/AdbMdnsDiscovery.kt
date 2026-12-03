@@ -3,6 +3,7 @@ package ai.vibex.mobile.vscreen.adb
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
@@ -24,6 +25,13 @@ object AdbMdnsDiscovery {
     const val SERVICE_PAIRING = "_adb-tls-pairing._tcp."
     const val SERVICE_CONNECT = "_adb-tls-connect._tcp."
 
+    // Shared daemon executor that is never shut down, preventing NsdManager's
+    // ServiceHandler from throwing RejectedExecutionException on trailing callbacks
+    // after unregisterServiceInfoCallback / stopServiceDiscovery.
+    private val callbackExecutor = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "vibex-nsd-cb").apply { isDaemon = true }
+    }
+
     data class Endpoint(
         val host: String,
         val port: Int,
@@ -38,7 +46,7 @@ object AdbMdnsDiscovery {
     suspend fun discoverOnce(
         context: Context,
         serviceType: String,
-        timeoutMs: Long = 5_000L,
+        timeoutMs: Long = 6_000L,
     ): Endpoint? {
         val result = CompletableDeferred<Endpoint?>()
         val handle = startContinuous(
@@ -64,13 +72,24 @@ object AdbMdnsDiscovery {
         onFound: (Endpoint) -> Unit,
         onLost: (String) -> Unit,
     ): DiscoveryHandle {
-        val nsd = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        val app = context.applicationContext
+        val nsd = app.getSystemService(Context.NSD_SERVICE) as? NsdManager
             ?: return object : DiscoveryHandle {
                 override fun stop() {}
             }
 
+        val multicastLock = try {
+            val wifi = app.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wifi?.createMulticastLock("vibex-adb-mdns")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (t: Throwable) {
+            Log.d(TAG, "MulticastLock unavailable: ${t.message}")
+            null
+        }
+
         val stopped = AtomicBoolean(false)
-        val executor = Executors.newSingleThreadExecutor()
         val activeApi34Callbacks = ConcurrentHashMap<String, NsdManager.ServiceInfoCallback>()
 
         val discoveryListener = object : NsdManager.DiscoveryListener {
@@ -94,10 +113,19 @@ object AdbMdnsDiscovery {
                 if (stopped.get()) return
                 val name = serviceInfo.serviceName ?: return
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    if (activeApi34Callbacks.containsKey(name)) return
-                    val cb = object : NsdManager.ServiceInfoCallback {
+                    // Android reuses the same service name when the pairing dialog is reopened
+                    // on a new port; replace any existing callback cleanly.
+                    activeApi34Callbacks.remove(name)?.let { oldCb ->
+                        try {
+                            nsd.unregisterServiceInfoCallback(oldCb)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    lateinit var cb: NsdManager.ServiceInfoCallback
+                    cb = object : NsdManager.ServiceInfoCallback {
                         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-                            activeApi34Callbacks.remove(name)
+                            activeApi34Callbacks.remove(name, cb)
+                            Log.w(TAG, "ServiceInfoCallback registration failed for $name code=$errorCode")
                         }
 
                         override fun onServiceUpdated(info: NsdServiceInfo) {
@@ -110,18 +138,25 @@ object AdbMdnsDiscovery {
                         }
 
                         override fun onServiceLost() {
-                            onLost(name)
+                            activeApi34Callbacks.remove(name, cb)
+                            try {
+                                nsd.unregisterServiceInfoCallback(cb)
+                            } catch (_: Throwable) {
+                            }
+                            if (!stopped.get()) {
+                                onLost(name)
+                            }
                         }
 
                         override fun onServiceInfoCallbackUnregistered() {
-                            activeApi34Callbacks.remove(name)
+                            activeApi34Callbacks.remove(name, cb)
                         }
                     }
                     activeApi34Callbacks[name] = cb
                     try {
-                        nsd.registerServiceInfoCallback(serviceInfo, executor, cb)
+                        nsd.registerServiceInfoCallback(serviceInfo, callbackExecutor, cb)
                     } catch (t: Throwable) {
-                        activeApi34Callbacks.remove(name)
+                        activeApi34Callbacks.remove(name, cb)
                         Log.w(TAG, "registerServiceInfoCallback failed for $name", t)
                     }
                 } else {
@@ -160,7 +195,9 @@ object AdbMdnsDiscovery {
                         }
                     }
                 }
-                onLost(name)
+                if (!stopped.get()) {
+                    onLost(name)
+                }
             }
         }
 
@@ -174,19 +211,25 @@ object AdbMdnsDiscovery {
             override fun stop() {
                 if (!stopped.compareAndSet(false, true)) return
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    for ((_, cb) in activeApi34Callbacks) {
+                    val snapshot = activeApi34Callbacks.values.toList()
+                    activeApi34Callbacks.clear()
+                    for (cb in snapshot) {
                         try {
                             nsd.unregisterServiceInfoCallback(cb)
                         } catch (_: Throwable) {
                         }
                     }
-                    activeApi34Callbacks.clear()
                 }
                 try {
                     nsd.stopServiceDiscovery(discoveryListener)
                 } catch (_: Throwable) {
                 }
-                executor.shutdownNow()
+                try {
+                    if (multicastLock?.isHeld == true) {
+                        multicastLock.release()
+                    }
+                } catch (_: Throwable) {
+                }
             }
         }
     }
