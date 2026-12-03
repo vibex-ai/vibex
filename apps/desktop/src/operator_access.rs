@@ -1,26 +1,35 @@
 //! External Control (Operator Access) settings page.
 //!
-//! Manages the runtime's local/headless External Control surface (quick-start
-//! snippets, listener & security configuration, role presets with transparent
-//! 17-scope permission matrices, viewable/copyable access tokens, inline
-//! principal editing, revocation & deletion of revoked principals, and audit
-//! log) over [`vibex_backend::ManagementBackend`] so it works identically
-//! against both local and remote runtimes.
+//! Manages the runtime's local/headless External Control surface. The page is
+//! organised around the one task it exists for — letting another app drive
+//! Vibex — so it reads as four short sections instead of a wall of fields:
+//!
+//! 1. **Get connected**: three steps that light up as they are done, with the
+//!    client snippet beside them.
+//! 2. **Access tokens**: create a token from a role, then scan the tokens that
+//!    exist; permissions and allowlists live behind the editor.
+//! 3. **Listener**: the on/off switch and address; security posture and
+//!    retention sit behind "Advanced".
+//! 4. **Recent activity**: what external clients called, collapsed to a list.
+//!
+//! Everything goes through [`vibex_backend::ManagementBackend`] so the page
+//! works identically against a local and a remote runtime.
 
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{Local, TimeZone};
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, Hsla, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, WeakEntity, Window, div, prelude::*, px,
+    Anchor, AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, Hsla, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    Theme,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, Theme,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     notification::NotificationType,
     switch::Switch,
     v_flex,
@@ -39,6 +48,13 @@ use crate::app::{SETTINGS_PAGE_PADDING_X, VibexWorkbench};
 use crate::hint_layer::{self, hint_notification};
 use crate::locale;
 use crate::theme;
+
+/// The page column width below which "Get connected" stacks its steps above
+/// the snippet instead of placing them side by side.
+///
+/// Each half needs room for a readable step label and a snippet line; below
+/// this the two columns would each be too narrow to scan.
+const CONNECT_TWO_COLUMN_MIN_WIDTH: f32 = 640.0;
 
 /// One hint family for this page so newer feedback replaces older cards.
 struct OperatorAccessHint;
@@ -89,6 +105,8 @@ pub struct OperatorAccessView {
     allowed_hosts_input: Entity<InputState>,
     allowed_origins_input: Entity<InputState>,
     default_rate_limit_input: Entity<InputState>,
+    /// Whether the listener's security and retention fields are shown.
+    listener_advanced: bool,
     // Issue token form state
     token_name_input: Entity<InputState>,
     token_scopes: BTreeSet<OperatorScope>,
@@ -108,9 +126,9 @@ pub struct OperatorAccessView {
     edit_approval_default: OperatorApprovalDecision,
     pending_edit_sync: Option<PrincipalEditDraft>,
     // Quick start / UX state
-    guide_expanded: bool,
-    guide_user_toggled: bool,
     snippet_tab: ConnectSnippetTab,
+    /// Whether the user has copied a snippet this session.
+    snippet_copied: bool,
     // Viewable secrets (fetched on demand via reveal_operator_token_secret)
     revealed_secrets: HashMap<OperatorPrincipalId, String>,
     revealing_principal: Option<OperatorPrincipalId>,
@@ -162,9 +180,9 @@ impl OperatorAccessView {
 
         let token_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text(
-                "e.g. Claude Desktop, OpenClaw CI Bot",
-                "例如 Claude Desktop、OpenClaw 编排脚本",
-                "例如 Claude Desktop、OpenClaw 編排腳本",
+                "e.g. Claude Desktop, CI bot",
+                "例如 Claude Desktop、CI 机器人",
+                "例如 Claude Desktop、CI 機器人",
             ))
         });
         let token_ttl_days_input = cx.new(|cx| {
@@ -174,16 +192,16 @@ impl OperatorAccessView {
         });
         let token_workspaces_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text(
-                "/path/to/repo1, /path/to/repo2 (empty = all)",
-                "/path/to/repo1, /path/to/repo2（留空表示全部）",
-                "/path/to/repo1, /path/to/repo2（留空表示全部）",
+                "/path/to/repo1, /path/to/repo2",
+                "/path/to/repo1, /path/to/repo2",
+                "/path/to/repo1, /path/to/repo2",
             ))
         });
         let token_agents_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text(
-                "codex, claude-code (empty = all)",
-                "codex, claude-code（留空表示全部）",
-                "codex, claude-code（留空表示全部）",
+                "codex, claude-code",
+                "codex, claude-code",
+                "codex, claude-code",
             ))
         });
         let token_rate_limit_input = cx.new(|cx| {
@@ -229,9 +247,10 @@ impl OperatorAccessView {
             allowed_hosts_input,
             allowed_origins_input,
             default_rate_limit_input,
+            listener_advanced: false,
             token_name_input,
             token_scopes: default_scopes,
-            token_scopes_expanded: true,
+            token_scopes_expanded: false,
             token_ttl_days_input,
             token_workspaces_input,
             token_agents_input,
@@ -245,9 +264,8 @@ impl OperatorAccessView {
             edit_rate_limit_input,
             edit_approval_default: OperatorApprovalDecision::Escalate,
             pending_edit_sync: None,
-            guide_expanded: true,
-            guide_user_toggled: false,
             snippet_tab: ConnectSnippetTab::McpHttp,
+            snippet_copied: false,
             revealed_secrets: HashMap::new(),
             revealing_principal: None,
             status: None,
@@ -450,11 +468,6 @@ impl OperatorAccessView {
                     this.loaded = true;
                     match result {
                         Ok(snapshot) => {
-                            if !this.guide_user_toggled {
-                                let ready = snapshot.status.running
-                                    && snapshot.status.active_principals > 0;
-                                this.guide_expanded = !ready;
-                            }
                             this.pending_config_sync = Some(snapshot.status.config.clone());
                             // Drop cached secrets for principals that are no longer active.
                             let active_ids: BTreeSet<OperatorPrincipalId> = snapshot
@@ -1184,855 +1197,6 @@ impl OperatorAccessView {
         }
     }
 
-    fn status_badge(&self, cx: &App) -> AnyElement {
-        let (color, label) = match &self.status {
-            Some(status) if status.running => (
-                cx.theme().success,
-                locale::text("Running", "运行中", "執行中"),
-            ),
-            Some(status) if status.config.enabled => (
-                cx.theme().warning,
-                locale::text("Stopped", "已停止", "已停止"),
-            ),
-            _ => (
-                cx.theme().muted_foreground,
-                locale::text("Disabled", "未启用", "未啟用"),
-            ),
-        };
-        h_flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded(px(6.0))
-            .bg(color.opacity(0.14))
-            .child(div().flex_none().size(px(7.0)).rounded_full().bg(color))
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(color)
-                    .child(label),
-            )
-            .into_any_element()
-    }
-
-    fn render_quick_start_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_dark = cx.theme().is_dark();
-        let border = cx.theme().border;
-        let foreground = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let success = cx.theme().success;
-        let accent = cx.theme().primary;
-
-        let is_running = self.status.as_ref().is_some_and(|s| s.running);
-        let has_active_token = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.active_principals > 0);
-
-        let toggle_icon = if self.guide_expanded {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        };
-
-        let header_row = h_flex()
-            .w_full()
-            .min_w_0()
-            .py_3()
-            .gap_3()
-            .items_center()
-            .justify_between()
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("operator-guide-toggle")
-                            .xsmall()
-                            .ghost()
-                            .icon(toggle_icon)
-                            .label(locale::text(
-                                "Quick start & connection snippets",
-                                "快速上手与接入示例",
-                                "快速上手與接入範例",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.guide_user_toggled = true;
-                                this.guide_expanded = !this.guide_expanded;
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().text_xs().text_color(muted).child(
-                        if is_running && has_active_token {
-                            locale::text(
-                                "Ready to connect",
-                                "已就绪，可直接复制配置接入",
-                                "已就緒，可直接複製設定接入",
-                            )
-                        } else {
-                            locale::text(
-                                "3 steps to connect MCP clients or scripts",
-                                "3 步完成 MCP 客户端或脚本接入",
-                                "3 步完成 MCP 用戶端或腳本接入",
-                            )
-                        },
-                    )),
-            )
-            .into_any_element();
-
-        let mut rows = vec![header_row];
-
-        if self.guide_expanded {
-            let step_badge =
-                |done: bool, num: &'static str, title: &'static str, desc: &'static str| {
-                    let badge_bg = if done {
-                        success.opacity(0.16)
-                    } else {
-                        accent.opacity(0.14)
-                    };
-                    let badge_fg = if done { success } else { accent };
-                    h_flex()
-                        .w_full()
-                        .h_full()
-                        .min_w_0()
-                        .items_start()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(border.opacity(0.55))
-                        .bg(cx.theme().background.opacity(0.6))
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .size(px(20.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(badge_bg)
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(badge_fg)
-                                .child(if done { "✓" } else { num }),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(foreground)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .whitespace_normal()
-                                        .text_color(muted)
-                                        .child(desc),
-                                ),
-                        )
-                };
-
-            let steps = div()
-                .grid()
-                .grid_cols(3)
-                .w_full()
-                .min_w_0()
-                .items_stretch()
-                .gap_3()
-                .child(step_badge(
-                    is_running,
-                    "1",
-                    locale::text("Enable & save listener", "1. 启用并保存监听", "1. 啟用並儲存監聽"),
-                    locale::text(
-                        "Turn on External control below and click Save configuration. For Tailscale/LAN, set host to 0.0.0.0, enable public mode, and add your IP/hostname to Allowed Hosts.",
-                        "在下方打开「启用外部控制」并点击「保存配置」。若需通过 Tailscale/局域网访问，将主机设为 0.0.0.0、开启公网模式并填写允许的 Host。",
-                        "在下方開啟「啟用外部控制」並點擊「儲存設定」。若需透過 Tailscale/區域網路存取，將主機設為 0.0.0.0、開啟公網模式並填寫允許的 Host。",
-                    ),
-                ))
-                .child(step_badge(
-                    has_active_token,
-                    "2",
-                    locale::text("Issue a scoped token", "2. 签发访问令牌", "2. 簽發存取權杖"),
-                    locale::text(
-                        "Pick a role preset or customize exact permissions below. Tokens stay viewable and editable in the principals list.",
-                        "在下方选择角色预设或自定义权限并签发令牌。令牌支持随时查看、复制和在线调整权限。",
-                        "在下方選擇角色預設或自訂權限並簽發權杖。權杖支援隨時檢視、複製與線上調整權限。",
-                    ),
-                ))
-                .child(step_badge(
-                    false,
-                    "3",
-                    locale::text("Connect your client", "3. 复制配置接入", "3. 複製設定接入"),
-                    locale::text(
-                        "Paste the MCP config into Claude Desktop / Cursor / OpenClaw, or run the curl command. Supports reading images & attachments via vibex_read_timeline_attachment.",
-                        "将下方 MCP 配置粘贴到 Claude Desktop / Cursor / 编排器，或直接用 curl 调用。支持通过 vibex_read_timeline_attachment 读取图片和附件。",
-                        "將下方 MCP 設定貼上到 Claude Desktop / Cursor / 編排器，或直接用 curl 呼叫。支援透過 vibex_read_timeline_attachment 讀取圖片與附件。",
-                    ),
-                ));
-
-            let tabs = [
-                (
-                    ConnectSnippetTab::McpHttp,
-                    "mcp-http",
-                    locale::text(
-                        "MCP (Streamable HTTP)",
-                        "MCP（Streamable HTTP）",
-                        "MCP（Streamable HTTP）",
-                    ),
-                ),
-                (
-                    ConnectSnippetTab::HttpCurl,
-                    "http-curl",
-                    locale::text("HTTP API (curl)", "HTTP API（curl）", "HTTP API（curl）"),
-                ),
-                (
-                    ConnectSnippetTab::McpStdio,
-                    "mcp-stdio",
-                    locale::text(
-                        "MCP (stdio CLI)",
-                        "MCP（stdio 命令行）",
-                        "MCP（stdio 命令列）",
-                    ),
-                ),
-            ];
-
-            let snippet = self.build_connect_snippet(self.snippet_tab);
-            let snippet_copy = snippet.clone();
-
-            let snippet_box = v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(h_flex().flex_wrap().gap_2().children(tabs.into_iter().map(
-                            |(tab, id, label)| {
-                                Button::new(SharedString::from(format!("operator-snippet-{id}")))
-                                    .xsmall()
-                                    .outline()
-                                    .selected(self.snippet_tab == tab)
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.snippet_tab = tab;
-                                        cx.notify();
-                                    }))
-                            },
-                        )))
-                        .child(
-                            Button::new("operator-snippet-copy")
-                                .xsmall()
-                                .outline()
-                                .icon(IconName::Copy)
-                                .label(locale::text("Copy snippet", "复制示例", "複製範例"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_with_feedback(
-                                        snippet_copy.clone(),
-                                        locale::text(
-                                            "Connection snippet copied.",
-                                            "已复制接入示例。",
-                                            "已複製接入範例。",
-                                        ),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(border.opacity(0.6))
-                        .bg(cx.theme().background)
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(foreground)
-                        .whitespace_normal()
-                        .child(snippet),
-                )
-                .child(div().text_xs().text_color(muted).child(
-                    if self.last_issued.is_some() || !self.revealed_secrets.is_empty() {
-                        locale::text(
-                            "The snippet above is pre-filled with your active endpoint and revealed token.",
-                            "上方示例已自动填入当前监听地址与已展开的访问令牌。",
-                            "上方範例已自動填入目前監聽位址與已展開的存取權杖。",
-                        )
-                    } else {
-                        locale::text(
-                            "Tip: click View on any active principal below to auto-fill its real token into these snippets.",
-                            "提示：在下方任意有效主体上点击「查看」后，上方示例会自动填入真实令牌。",
-                            "提示：在下方任意有效主體上點擊「檢視」後，上方範例會自動填入真實權杖。",
-                        )
-                    },
-                ));
-
-            rows.push(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .py_3()
-                    .gap_3()
-                    .child(steps)
-                    .child(snippet_box)
-                    .into_any_element(),
-            );
-        }
-
-        panel(rows, is_dark, border)
-    }
-
-    fn render_secret_banner(
-        &self,
-        banner: &IssuedSecretBanner,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let accent = cx.theme().success;
-        let foreground = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let secret_copy = banner.secret.clone();
-        let mcp_json = self.build_connect_snippet(ConnectSnippetTab::McpHttp);
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .p_4()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(accent.opacity(0.45))
-            .bg(accent.opacity(0.08))
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .justify_between()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(foreground)
-                            .child(if banner.rotated {
-                                locale::text(
-                                    "New rotated access token",
-                                    "已生成新的轮换令牌",
-                                    "已產生新的輪換權杖",
-                                )
-                            } else {
-                                locale::text(
-                                    "New access token ready",
-                                    "新访问令牌已就绪",
-                                    "新存取權杖已就緒",
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .gap_2()
-                            .child(
-                                Button::new("operator-secret-copy")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::Copy)
-                                    .label(locale::text("Copy token", "复制令牌", "複製權杖"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_with_feedback(
-                                            secret_copy.clone(),
-                                            locale::text(
-                                                "Token copied.",
-                                                "已复制访问令牌。",
-                                                "已複製存取權杖。",
-                                            ),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("operator-secret-copy-mcp")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::Copy)
-                                    .label(locale::text(
-                                        "Copy MCP JSON",
-                                        "复制 MCP 配置",
-                                        "複製 MCP 設定",
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_with_feedback(
-                                            mcp_json.clone(),
-                                            locale::text(
-                                                "MCP configuration copied.",
-                                                "已复制 MCP 配置。",
-                                                "已複製 MCP 設定。",
-                                            ),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("operator-secret-dismiss")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(locale::text("Dismiss", "收起", "收合"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.last_issued = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(div().text_xs().text_color(muted).child(format!(
-                "{} · {}",
-                banner.display_name,
-                locale::text(
-                    "Saved locally — you can view or copy it anytime from the Service Principals list below.",
-                    "已保存在本地数据库，之后随时可在下方「服务主体」列表中查看、复制或调整权限。",
-                    "已儲存在本機資料庫，之後隨時可在下方「服務主體」清單中檢視、複製或調整權限。",
-                )
-            )))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.0))
-                    .bg(cx.theme().background)
-                    .text_xs()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .font_semibold()
-                    .text_color(foreground)
-                    .whitespace_normal()
-                    .child(banner.secret.clone()),
-            )
-            .into_any_element()
-    }
-
-    fn render_listener_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_dark = cx.theme().is_dark();
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let foreground = cx.theme().foreground;
-        let warning = cx.theme().warning;
-
-        let dirty = self.is_config_dirty(cx);
-        let active_count = self
-            .status
-            .as_ref()
-            .map(|status| status.active_principals)
-            .unwrap_or(0);
-        let endpoint = self
-            .status
-            .as_ref()
-            .and_then(|status| status.endpoint.clone());
-
-        let host_input_val = self.listen_host_input.read(cx).value().trim().to_string();
-        let is_non_loopback_input = !host_input_val.is_empty()
-            && !matches!(
-                host_input_val.to_ascii_lowercase().as_str(),
-                "127.0.0.1" | "::1" | "localhost"
-            );
-        let allowed_hosts_empty =
-            parse_csv(self.allowed_hosts_input.read(cx).value().as_ref()).is_empty();
-
-        let mut rows = vec![
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .justify_between()
-                .child(row_text(
-                    locale::text("Live listener status", "当前运行状态", "目前執行狀態"),
-                    Some(format!(
-                        "{}: {active_count}",
-                        locale::text("Active principals", "有效主体数", "有效主體數")
-                    )),
-                    cx,
-                ))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_2()
-                        .when(dirty, |this| {
-                            this.child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .bg(warning.opacity(0.14))
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(warning)
-                                    .child(locale::text(
-                                        "Unsaved changes",
-                                        "有未保存修改",
-                                        "有未儲存變更",
-                                    )),
-                            )
-                        })
-                        .child(self.status_badge(cx)),
-                )
-                .into_any_element(),
-        ];
-
-        if let Some(endpoint) = endpoint {
-            let mcp_url = format!("{endpoint}/operator/mcp");
-            let endpoint_copy = endpoint.clone();
-            let mcp_copy = mcp_url.clone();
-            let saved_is_wildcard = self
-                .status
-                .as_ref()
-                .is_some_and(|s| s.config.listen_host == "0.0.0.0" || s.config.listen_host == "::");
-            rows.push(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .py_3()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child(locale::text(
-                                "Active endpoint & Streamable HTTP MCP",
-                                "当前生效的监听地址与 Streamable HTTP MCP",
-                                "目前生效的監聽位址與 Streamable HTTP MCP",
-                            )))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .font_semibold()
-                                    .text_color(foreground)
-                                    .whitespace_normal()
-                                    .child(endpoint),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(muted)
-                                    .whitespace_normal()
-                                    .child(mcp_url),
-                            )
-                            .when(saved_is_wildcard, |this| {
-                                this.child(div().text_xs().text_color(muted).child(locale::text(
-                                    "Listening on all interfaces — reachable from any IP/hostname listed in Allowed Hosts.",
-                                    "已监听所有网卡，可通过「允许的 Host」中列出的本机/Tailscale/局域网地址访问。",
-                                    "已監聽所有網卡，可透過「允許的 Host」中列出的本機/Tailscale/區域網路位址存取。",
-                                )))
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .gap_2()
-                            .child(
-                                Button::new("operator-copy-endpoint")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::Copy)
-                                    .label(locale::text("Endpoint", "复制地址", "複製位址"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_with_feedback(
-                                            endpoint_copy.clone(),
-                                            locale::text(
-                                                "Endpoint URL copied.",
-                                                "已复制监听地址。",
-                                                "已複製監聽位址。",
-                                            ),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("operator-copy-mcp")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::Copy)
-                                    .label(locale::text("MCP URL", "复制 MCP", "複製 MCP"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_with_feedback(
-                                            mcp_copy.clone(),
-                                            locale::text(
-                                                "MCP URL copied.",
-                                                "已复制 MCP 地址。",
-                                                "已複製 MCP 位址。",
-                                            ),
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        rows.push(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .justify_between()
-                .child(row_text(
-                    locale::text("Enable external control", "启用外部控制", "啟用外部控制"),
-                    Some(
-                        locale::text(
-                            "Disabled by default. Exposes authenticated HTTP API and MCP endpoints after saving.",
-                            "默认关闭。开启并保存后即提供带认证的 HTTP API 与 MCP 端点。",
-                            "預設關閉。開啟並儲存後即提供帶驗證的 HTTP API 與 MCP 端點。",
-                        )
-                        .to_string(),
-                    ),
-                    cx,
-                ))
-                .child(
-                    Switch::new("operator-enabled-switch")
-                        .small()
-                        .checked(self.enabled)
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, checked, _, cx| {
-                            this.enabled = *checked;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        );
-
-        rows.push(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .py_3()
-                .gap_3()
-                .items_start()
-                .child(field(
-                    locale::text("Listen host", "监听主机", "監聽主機"),
-                    Input::new(&self.listen_host_input)
-                        .small()
-                        .w_full()
-                        .into_any_element(),
-                    cx,
-                ))
-                .child(
-                    div().w(px(120.0)).flex_none().child(field(
-                        locale::text("Port", "端口", "連接埠"),
-                        Input::new(&self.listen_port_input)
-                            .small()
-                            .w_full()
-                            .into_any_element(),
-                        cx,
-                    )),
-                )
-                .child(
-                    div().w(px(140.0)).flex_none().child(field(
-                        locale::text("Rate limit / min", "默认限流/分", "預設限流/分"),
-                        Input::new(&self.default_rate_limit_input)
-                            .small()
-                            .w_full()
-                            .into_any_element(),
-                        cx,
-                    )),
-                )
-                .into_any_element(),
-        );
-
-        rows.push(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .py_3()
-                .gap_3()
-                .items_center()
-                .justify_between()
-                .child(row_text(
-                    locale::text(
-                        "Allow non-loopback bind (public / tailnet mode)",
-                        "允许非回环地址绑定（局域网 / Tailscale / 公网模式）",
-                        "允許非回環位址綁定（區域網路 / Tailscale / 公網模式）",
-                    ),
-                    Some(
-                        locale::text(
-                            "Required when Listen host is not 127.0.0.1 / ::1 / localhost. Also fill in Allowed Hosts below.",
-                            "当监听主机不是 127.0.0.1 / ::1 / localhost 时必须开启，并同时填写下方「允许的 Host」。",
-                            "當監聽主機不是 127.0.0.1 / ::1 / localhost 時必須開啟，並同時填寫下方「允許的 Host」。",
-                        )
-                        .to_string(),
-                    ),
-                    cx,
-                ))
-                .child(
-                    Switch::new("operator-public-mode-switch")
-                        .small()
-                        .checked(self.public_mode)
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, checked, _, cx| {
-                            this.public_mode = *checked;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        );
-
-        let needs_public_warning =
-            is_non_loopback_input && (!self.public_mode || allowed_hosts_empty);
-
-        rows.push(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .py_3()
-                .gap_3()
-                .when(needs_public_warning, |this| {
-                    this.child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_start()
-                            .gap_2()
-                            .p_3()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(warning.opacity(0.45))
-                            .bg(warning.opacity(0.08))
-                            .child(div().text_xs().font_semibold().text_color(warning).child("!"))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .whitespace_normal()
-                                    .text_color(foreground)
-                                    .child(locale::text(
-                                        "Non-loopback host detected: turn on \"Allow non-loopback bind\" above and list allowed Host headers (e.g. your Tailscale IP, 127.0.0.1, localhost), then click Save configuration.",
-                                        "检测到非回环监听主机：请先开启上方「允许非回环地址绑定」并填写允许的 Host 头（例如 Tailscale IP、127.0.0.1、localhost），再点击「保存配置」。",
-                                        "偵測到非回環監聽主機：請先開啟上方「允許非回環位址綁定」並填寫允許的 Host 標頭（例如 Tailscale IP、127.0.0.1、localhost），再點擊「儲存設定」。",
-                                    )),
-                            ),
-                    )
-                })
-                .child(field(
-                    locale::text(
-                        "Allowed Host headers (comma-separated)",
-                        "允许的 Host 头（逗号分隔）",
-                        "允許的 Host 標頭（逗號分隔）",
-                    ),
-                    Input::new(&self.allowed_hosts_input)
-                        .small()
-                        .w_full()
-                        .into_any_element(),
-                    cx,
-                ))
-                .child(field(
-                    locale::text(
-                        "Allowed browser Origins (comma-separated)",
-                        "允许的浏览器 Origin（逗号分隔）",
-                        "允許的瀏覽器 Origin（逗號分隔）",
-                    ),
-                    Input::new(&self.allowed_origins_input)
-                        .small()
-                        .w_full()
-                        .into_any_element(),
-                    cx,
-                ))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().text_xs().text_color(muted).child(if dirty {
-                            locale::text(
-                                "Edits take effect only after clicking Save configuration.",
-                                "表单修改需点击右侧「保存配置」后才会生效。",
-                                "表單變更需點擊右側「儲存設定」後才會生效。",
-                            )
-                        } else {
-                            locale::text(
-                                "Configuration is in sync with the running listener.",
-                                "当前表单与运行中的监听配置一致。",
-                                "目前表單與執行中的監聽設定一致。",
-                            )
-                        }))
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .gap_2()
-                                .when(dirty, |this| {
-                                    this.child(
-                                        Button::new("operator-config-reset")
-                                            .small()
-                                            .ghost()
-                                            .disabled(self.busy)
-                                            .label(locale::text("Reset", "还原", "還原"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.reset_config_form(cx);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("operator-config-save")
-                                        .small()
-                                        .primary()
-                                        .loading(self.busy)
-                                        .disabled(self.busy)
-                                        .label(locale::text(
-                                            "Save configuration",
-                                            "保存配置",
-                                            "儲存設定",
-                                        ))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.save_config(cx)),
-                                        ),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        );
-
-        section(
-            locale::text("Listener & security", "监听与安全", "監聽與安全"),
-            Some(
-                locale::text(
-                    "Changes apply immediately to the running listener upon saving, without restarting Vibex.",
-                    "保存后会立即应用到当前运行中的监听器，无需重启 Vibex。",
-                    "儲存後會立即套用到目前執行中的監聽器，無需重啟 Vibex。",
-                )
-                .to_string(),
-            ),
-            panel(rows, is_dark, border),
-            cx,
-        )
-    }
-
     fn render_scope_matrix(
         &self,
         id_prefix: &'static str,
@@ -2171,85 +1335,117 @@ impl OperatorAccessView {
             .into_any_element()
     }
 
-    fn render_role_preset_selector(
+    fn render_secret_banner(
         &self,
-        id_prefix: &'static str,
-        selected_scopes: &BTreeSet<OperatorScope>,
-        is_edit: bool,
+        banner: &IssuedSecretBanner,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
+        let accent = cx.theme().success;
         let foreground = cx.theme().foreground;
-        let border = cx.theme().border;
-        let current_preset = matched_preset(selected_scopes);
-
-        let presets = [
-            OperatorPreset::Observer,
-            OperatorPreset::Operator,
-            OperatorPreset::Approver,
-            OperatorPreset::Admin,
-        ];
-
-        let summary_text = match current_preset {
-            Some(preset) => format!(
-                "{}（{} / {}）：{}",
-                preset_label(preset),
-                selected_scopes.len(),
-                OperatorScope::ALL.len(),
-                preset_description(preset),
-            ),
-            None => format!(
-                "{}（{} / {}）：{}",
-                locale::text("Custom permissions", "自定义权限", "自訂權限"),
-                selected_scopes.len(),
-                OperatorScope::ALL.len(),
-                locale::text(
-                    "Tailored scope selection — click any role preset above to reset, or toggle individual permissions below.",
-                    "已按需自定义勾选权限——点击上方任意角色预设可快速套用，或在下方继续精细勾选。",
-                    "已依需求自訂勾選權限——點擊上方任意角色預設可快速套用，或在下方繼續精細勾選。",
-                ),
-            ),
-        };
-
+        let muted = cx.theme().muted_foreground;
+        let secret_copy = banner.secret.clone();
+        let mcp_json = self.build_connect_snippet(ConnectSnippetTab::McpHttp);
         v_flex()
             .w_full()
             .min_w_0()
             .gap_2()
-            .child(div().text_xs().text_color(muted).child(locale::text(
-                "Role presets (click to apply preset permissions)",
-                "角色预设（点击快速套用，下方可查看并微调每项权限）",
-                "角色預設（點擊快速套用，下方可檢視並微調每項權限）",
-            )))
+            .p_4()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(accent.opacity(0.45))
+            .bg(accent.opacity(0.08))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
                     .flex_wrap()
+                    .items_center()
                     .gap_2()
-                    .children(presets.into_iter().map(|preset| {
-                        let selected = current_preset == Some(preset);
-                        let count = preset.scopes().len();
-                        Button::new(SharedString::from(format!(
-                            "{id_prefix}-preset-{}",
-                            preset_key(preset)
-                        )))
-                        .xsmall()
-                        .outline()
-                        .selected(selected)
-                        .label(format!("{} ({count})", preset_label(preset)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let next_set: BTreeSet<OperatorScope> =
-                                preset.scopes().into_iter().collect();
-                            let next_decision = default_approval_decision_for_preset(preset);
-                            if is_edit {
-                                this.edit_scopes = next_set;
-                                this.edit_approval_default = next_decision;
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(foreground)
+                            .child(if banner.rotated {
+                                locale::text(
+                                    "New rotated access token",
+                                    "已生成新的轮换令牌",
+                                    "已產生新的輪換權杖",
+                                )
                             } else {
-                                this.token_scopes = next_set;
-                                this.token_approval_default = next_decision;
-                            }
-                            cx.notify();
-                        }))
-                    })),
+                                locale::text(
+                                    "New access token ready",
+                                    "新访问令牌已就绪",
+                                    "新存取權杖已就緒",
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_2()
+                            .child(
+                                Button::new("operator-secret-copy")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Copy)
+                                    .label(locale::text("Copy token", "复制令牌", "複製權杖"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_with_feedback(
+                                            secret_copy.clone(),
+                                            locale::text(
+                                                "Token copied.",
+                                                "已复制访问令牌。",
+                                                "已複製存取權杖。",
+                                            ),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("operator-secret-copy-mcp")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Copy)
+                                    .label(locale::text(
+                                        "Copy MCP JSON",
+                                        "复制 MCP 配置",
+                                        "複製 MCP 設定",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_with_feedback(
+                                            mcp_json.clone(),
+                                            locale::text(
+                                                "MCP configuration copied.",
+                                                "已复制 MCP 配置。",
+                                                "已複製 MCP 設定。",
+                                            ),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("operator-secret-dismiss")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(locale::text("Dismiss", "收起", "收合"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.last_issued = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
+            .child(div().text_xs().text_color(muted).child(format!(
+                "{} · {}",
+                banner.display_name,
+                locale::text(
+                    "Saved locally. You can show or copy it again from Access tokens.",
+                    "已保存在本地，之后可在「访问令牌」中再次查看或复制。",
+                    "已儲存在本機，之後可在「存取權杖」中再次檢視或複製。",
+                )
+            )))
             .child(
                 div()
                     .w_full()
@@ -2257,986 +1453,37 @@ impl OperatorAccessView {
                     .px_3()
                     .py_2()
                     .rounded(px(6.0))
-                    .border_1()
-                    .border_color(border.opacity(0.5))
-                    .bg(cx.theme().background.opacity(0.6))
+                    .bg(cx.theme().background)
                     .text_xs()
-                    .whitespace_normal()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_semibold()
                     .text_color(foreground)
-                    .child(summary_text),
-            )
-            .into_any_element()
-    }
-
-    fn render_approval_decision_selector(
-        &self,
-        id_prefix: &'static str,
-        current: OperatorApprovalDecision,
-        is_edit: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let decisions = [
-            OperatorApprovalDecision::Allow,
-            OperatorApprovalDecision::Escalate,
-            OperatorApprovalDecision::Deny,
-        ];
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_1()
-            .child(div().text_xs().text_color(muted).child(locale::text(
-                "External approval authority (when this principal calls resolve_permission / resolve_elicitation)",
-                "外部审批裁决策略（此主体调用审批/提问接口时的默认权限）",
-                "外部審批裁決策略（此主體呼叫審批/提問介面時的預設權限）",
-            )))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(decisions.into_iter().map(|decision| {
-                        Button::new(SharedString::from(format!(
-                            "{id_prefix}-decision-{}",
-                            decision_key(decision)
-                        )))
-                        .xsmall()
-                        .outline()
-                        .selected(current == decision)
-                        .label(decision_label(decision))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if is_edit {
-                                this.edit_approval_default = decision;
-                            } else {
-                                this.token_approval_default = decision;
-                            }
-                            cx.notify();
-                        }))
-                    })),
-            )
-            .child(
-                div()
-                    .text_xs()
                     .whitespace_normal()
-                    .text_color(muted)
-                    .child(decision_description(current)),
+                    .child(banner.secret.clone()),
             )
             .into_any_element()
     }
 
-    fn render_issue_token_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_dark = cx.theme().is_dark();
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
+    // -----------------------------------------------------------------
+    // Page header: what this page is for, and the one state that matters.
+    // -----------------------------------------------------------------
 
-        let toggle_icon = if self.token_scopes_expanded {
-            IconName::ChevronDown
-        } else {
-            IconName::ChevronRight
-        };
-
-        let form = v_flex()
-            .w_full()
-            .min_w_0()
-            .py_3()
-            .gap_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_3()
-                    .items_start()
-                    .child(field(
-                        locale::text("Display name", "显示名称", "顯示名稱"),
-                        Input::new(&self.token_name_input)
-                            .small()
-                            .w_full()
-                            .into_any_element(),
-                        cx,
-                    ))
-                    .child(
-                        div().w(px(110.0)).flex_none().child(field(
-                            locale::text("TTL (days)", "有效期（天）", "有效期（天）"),
-                            Input::new(&self.token_ttl_days_input)
-                                .small()
-                                .w_full()
-                                .into_any_element(),
-                            cx,
-                        )),
-                    )
-                    .child(
-                        div().w(px(130.0)).flex_none().child(field(
-                            locale::text("Rate limit / min", "限流/分钟", "限流/分鐘"),
-                            Input::new(&self.token_rate_limit_input)
-                                .small()
-                                .w_full()
-                                .into_any_element(),
-                            cx,
-                        )),
-                    ),
-            )
-            .child(self.render_role_preset_selector("issue", &self.token_scopes, false, cx))
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                Button::new("operator-issue-scopes-toggle")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(toggle_icon)
-                                    .label(format!(
-                                        "{} ({}/{})",
-                                        locale::text(
-                                            "Detailed permission matrix",
-                                            "权限明细与自定义勾选",
-                                            "權限明細與自訂勾選",
-                                        ),
-                                        self.token_scopes.len(),
-                                        OperatorScope::ALL.len(),
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.token_scopes_expanded = !this.token_scopes_expanded;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().text_xs().text_color(muted).child(locale::text(
-                                "You can also modify these permissions after issuance",
-                                "签发后也可随时修改权限",
-                                "簽發後也可隨時修改權限",
-                            ))),
-                    )
-                    .when(self.token_scopes_expanded, |this| {
-                        this.child(self.render_scope_matrix("issue", &self.token_scopes, false, cx))
-                    }),
-            )
-            .child(self.render_approval_decision_selector(
-                "issue",
-                self.token_approval_default,
-                false,
-                cx,
-            ))
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_3()
-                    .items_start()
-                    .child(field(
-                        locale::text(
-                            "Workspace allowlist (comma-separated)",
-                            "工作区白名单（逗号分隔）",
-                            "工作區白名單（逗號分隔）",
-                        ),
-                        Input::new(&self.token_workspaces_input)
-                            .small()
-                            .w_full()
-                            .into_any_element(),
-                        cx,
-                    ))
-                    .child(field(
-                        locale::text(
-                            "Agent allowlist (comma-separated)",
-                            "Agent 白名单（逗号分隔）",
-                            "Agent 白名單（逗號分隔）",
-                        ),
-                        Input::new(&self.token_agents_input)
-                            .small()
-                            .w_full()
-                            .into_any_element(),
-                        cx,
-                    )),
-            )
-            .child(
-                h_flex().w_full().justify_end().child(
-                    Button::new("operator-issue-token")
-                        .small()
-                        .primary()
-                        .loading(self.busy)
-                        .disabled(self.busy)
-                        .label(locale::text("Issue token", "签发访问令牌", "簽發存取權杖"))
-                        .on_click(cx.listener(|this, _, _, cx| this.issue_token(cx))),
-                ),
-            )
-            .into_any_element();
-
-        section(
-            locale::text("Issue access token", "签发访问令牌", "簽發存取權杖"),
-            Some(
-                locale::text(
-                    "Each token belongs to a service principal with explicit permissions, workspace/agent allowlists, and rate limits. Issued tokens can be viewed, copied, and edited later.",
-                    "每个令牌对应一个服务主体，可精确配置权限、工作区/Agent 白名单与限流；签发后仍支持查看、复制和修改权限。",
-                    "每個權杖對應一個服務主體，可精確設定權限、工作區/Agent 白名單與限流；簽發後仍支援檢視、複製與修改權限。",
-                )
-                .to_string(),
-            ),
-            panel(vec![form], is_dark, border),
-            cx,
-        )
-    }
-
-    fn render_principals_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_dark = cx.theme().is_dark();
-        let border = cx.theme().border;
-        let foreground = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let success = cx.theme().success;
-        let warning = cx.theme().warning;
-        let danger = cx.theme().danger;
-        let primary = cx.theme().primary;
-
-        let mut rows = Vec::new();
-        if self.principals.is_empty() {
-            rows.push(
-                h_flex()
-                    .w_full()
-                    .py_3()
-                    .child(div().text_xs().text_color(muted).child(locale::text(
-                        "No access tokens issued yet. Create one in the section above.",
-                        "尚未签发任何访问令牌。可在上方表单中创建一个。",
-                        "尚未簽發任何存取權杖。可在上方表單中建立一個。",
-                    )))
-                    .into_any_element(),
-            );
-        } else {
-            for principal in &self.principals {
-                let principal_id = principal.principal_id.clone();
-                let id_key = principal.principal_id.to_string();
-                let is_active = principal.status == OperatorPrincipalStatus::Active;
-                let confirming_revoke = self.pending_revoke.as_ref() == Some(&principal_id);
-                let confirming_delete = self.pending_delete.as_ref() == Some(&principal_id);
-                let is_editing = self.editing_principal_id.as_ref() == Some(&principal_id);
-                let revealed_secret = self.revealed_secrets.get(&principal_id).cloned();
-                let is_revealing = self.revealing_principal.as_ref() == Some(&principal_id);
-
-                let status_color = if is_active { success } else { muted };
-                let status_label = if is_active {
-                    locale::text("Active", "有效", "有效")
-                } else {
-                    locale::text("Revoked", "已撤销", "已撤銷")
-                };
-
-                let scope_set: BTreeSet<OperatorScope> = principal.scopes.iter().copied().collect();
-                let role_badge = match matched_preset(&scope_set) {
-                    Some(preset) => format!(
-                        "{} · {} {}",
-                        preset_label(preset),
-                        principal.scopes.len(),
-                        locale::text("scopes", "项权限", "項權限")
-                    ),
-                    None => format!(
-                        "{} · {} {}",
-                        locale::text("Custom", "自定义", "自訂"),
-                        principal.scopes.len(),
-                        locale::text("scopes", "项权限", "項權限")
-                    ),
-                };
-
-                let ws_summary = if principal.workspace_allowlist.is_empty() {
-                    locale::text("All workspaces", "全部工作区", "全部工作區").to_string()
-                } else {
-                    principal.workspace_allowlist.join(", ")
-                };
-                let agent_summary = if principal.agent_allowlist.is_empty() {
-                    locale::text("All agents", "全部 Agent", "全部 Agent").to_string()
-                } else {
-                    principal.agent_allowlist.join(", ")
-                };
-                let approval_summary = decision_label(
-                    principal
-                        .approval_policy
-                        .as_ref()
-                        .map(|p| p.default_decision)
-                        .unwrap_or(OperatorApprovalDecision::Escalate),
-                );
-                let rate_summary = principal
-                    .rate_limit_per_minute
-                    .map(|v| format!("{v}/min"))
-                    .unwrap_or_else(|| {
-                        locale::text("default rate", "默认限流", "預設限流").to_string()
-                    });
-
-                let meta = format!(
-                    "{ws_summary} · {agent_summary} · {approval_summary} · {rate_summary} · {} {}",
-                    locale::text("expires", "有效期至", "有效期至"),
-                    format_timestamp(principal.expires_at_ms),
-                );
-
-                // Action buttons row (top-right of principal card)
-                let actions = if !is_active {
-                    if confirming_delete {
-                        let confirm_id = principal_id.clone();
-                        h_flex()
-                            .flex_none()
-                            .gap_2()
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "operator-delete-cancel-{id_key}"
-                                )))
-                                .xsmall()
-                                .ghost()
-                                .label(locale::text("Cancel", "取消", "取消"))
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.pending_delete = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "operator-delete-confirm-{id_key}"
-                                )))
-                                .xsmall()
-                                .danger()
-                                .disabled(self.busy)
-                                .label(locale::text("Confirm delete", "确认删除", "確認刪除"))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.delete_principal(confirm_id.clone(), cx);
-                                    },
-                                )),
-                            )
-                            .into_any_element()
-                    } else {
-                        let delete_id = principal_id.clone();
-                        h_flex()
-                            .flex_none()
-                            .gap_2()
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "operator-delete-{id_key}"
-                                )))
-                                .xsmall()
-                                .ghost()
-                                .text_color(danger)
-                                .disabled(self.busy)
-                                .label(locale::text("Delete", "删除", "刪除"))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.pending_revoke = None;
-                                        this.pending_delete = Some(delete_id.clone());
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .into_any_element()
-                    }
-                } else if confirming_revoke {
-                    let confirm_id = principal_id.clone();
-                    h_flex()
-                        .flex_none()
-                        .gap_2()
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "operator-revoke-cancel-{id_key}"
-                            )))
-                            .xsmall()
-                            .ghost()
-                            .label(locale::text("Cancel", "取消", "取消"))
-                            .on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.pending_revoke = None;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "operator-revoke-confirm-{id_key}"
-                            )))
-                            .xsmall()
-                            .danger()
-                            .disabled(self.busy)
-                            .label(locale::text("Confirm revoke", "确认撤销", "確認撤銷"))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.revoke_principal(confirm_id.clone(), cx);
-                                },
-                            )),
-                        )
-                        .into_any_element()
-                } else {
-                    let edit_snapshot = principal.clone();
-                    let rotate_id = principal_id.clone();
-                    let revoke_id = principal_id.clone();
-                    h_flex()
-                        .flex_none()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            Button::new(SharedString::from(format!("operator-edit-{id_key}")))
-                                .xsmall()
-                                .outline()
-                                .selected(is_editing)
-                                .icon(IconName::Settings2)
-                                .disabled(self.busy)
-                                .label(if is_editing {
-                                    locale::text("Close editor", "收起编辑", "收合編輯")
-                                } else {
-                                    locale::text("Edit permissions", "编辑权限", "編輯權限")
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.editing_principal_id.as_ref()
-                                        == Some(&edit_snapshot.principal_id)
-                                    {
-                                        this.editing_principal_id = None;
-                                        cx.notify();
-                                    } else {
-                                        this.begin_edit_principal(&edit_snapshot, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("operator-rotate-{id_key}")))
-                                .xsmall()
-                                .outline()
-                                .disabled(self.busy)
-                                .label(locale::text("Rotate", "轮换", "輪換"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.rotate_token(rotate_id.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("operator-revoke-{id_key}")))
-                                .xsmall()
-                                .ghost()
-                                .text_color(danger)
-                                .disabled(self.busy)
-                                .label(locale::text("Revoke", "撤销", "撤銷"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pending_delete = None;
-                                    this.pending_revoke = Some(revoke_id.clone());
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element()
-                };
-
-                // Token viewer strip for active principals
-                let token_strip = if is_active {
-                    let pid_view = principal_id.clone();
-                    let pid_copy = principal_id.clone();
-                    let has_stored_secret =
-                        principal.can_reveal_secret || revealed_secret.is_some();
-
-                    if has_stored_secret {
-                        let displayed_value = revealed_secret
-                            .clone()
-                            .or_else(|| principal.token_preview.clone())
-                            .unwrap_or_else(|| "vbx_op_••••••".to_string());
-                        let is_shown = revealed_secret.is_some();
-                        Some(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(border.opacity(0.5))
-                                .bg(cx.theme().background.opacity(0.75))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(if is_shown { foreground } else { muted })
-                                        .whitespace_normal()
-                                        .child(displayed_value),
-                                )
-                                .child(
-                                    h_flex()
-                                        .flex_none()
-                                        .gap_2()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "operator-reveal-{id_key}"
-                                            )))
-                                            .xsmall()
-                                            .ghost()
-                                            .loading(is_revealing)
-                                            .icon(if is_shown {
-                                                IconName::EyeOff
-                                            } else {
-                                                IconName::Eye
-                                            })
-                                            .label(if is_shown {
-                                                locale::text("Hide", "隐藏", "隱藏")
-                                            } else {
-                                                locale::text("View", "查看", "檢視")
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.reveal_or_copy_secret(
-                                                    pid_view.clone(),
-                                                    false,
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "operator-copy-token-{id_key}"
-                                            )))
-                                            .xsmall()
-                                            .outline()
-                                            .loading(is_revealing)
-                                            .icon(IconName::Copy)
-                                            .label(locale::text("Copy", "复制", "複製"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.reveal_or_copy_secret(
-                                                    pid_copy.clone(),
-                                                    true,
-                                                    cx,
-                                                );
-                                            })),
-                                        ),
-                                )
-                                .into_any_element(),
-                        )
-                    } else {
-                        Some(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(border.opacity(0.4))
-                                .bg(cx.theme().background.opacity(0.45))
-                                .child(div().text_xs().text_color(muted).whitespace_normal().child(
-                                    locale::text(
-                                        "Legacy hash-only token — click Rotate once to generate a viewable token.",
-                                        "此为旧版仅存哈希的令牌，无法回看；点击「轮换」一次即可生成支持随时查看的新令牌。",
-                                        "此為舊版僅存雜湊的權杖，無法回看；點擊「輪換」一次即可產生支援隨時檢視的新權杖。",
-                                    ),
-                                ))
-                                .into_any_element(),
-                        )
-                    }
-                } else {
-                    None
-                };
-
-                // Compact readable scope chips
-                let scope_chips =
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(principal.scopes.iter().map(|scope| {
-                            let high_risk = matches!(
-                                scope,
-                                OperatorScope::FilesWrite
-                                    | OperatorScope::GitWrite
-                                    | OperatorScope::ProvidersManage
-                                    | OperatorScope::AgentsManage
-                                    | OperatorScope::OperatorAdmin
-                                    | OperatorScope::RemoteManage
-                                    | OperatorScope::TerminalsManage
-                                    | OperatorScope::ImManage
-                                    | OperatorScope::ProjectsManage
-                                    | OperatorScope::ResourcesManage
-                                    | OperatorScope::SystemManage
-                                    | OperatorScope::SessionsDelete
-                            );
-                            let chip_bg = if high_risk {
-                                warning.opacity(0.14)
-                            } else {
-                                border.opacity(0.28)
-                            };
-                            let chip_fg = if high_risk { warning } else { muted };
-                            div()
-                                .px_2()
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(chip_bg)
-                                .text_xs()
-                                .text_color(chip_fg)
-                                .child(scope_short_label(*scope))
-                        }));
-
-                // Inline permission & configuration editor
-                let inline_editor = if is_active && is_editing {
-                    Some(
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .mt_2()
-                            .p_3()
-                            .gap_3()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(primary.opacity(0.4))
-                            .bg(cx.theme().background.opacity(0.65))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(foreground)
-                                    .child(locale::text(
-                                        "Edit principal permissions & limits",
-                                        "编辑服务主体权限与限流配置",
-                                        "編輯服務主體權限與限流設定",
-                                    )),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_3()
-                                    .items_start()
-                                    .child(field(
-                                        locale::text("Display name", "显示名称", "顯示名稱"),
-                                        Input::new(&self.edit_name_input)
-                                            .small()
-                                            .w_full()
-                                            .into_any_element(),
-                                        cx,
-                                    ))
-                                    .child(
-                                        div().w(px(140.0)).flex_none().child(field(
-                                            locale::text(
-                                                "Rate limit / min",
-                                                "限流/分钟",
-                                                "限流/分鐘",
-                                            ),
-                                            Input::new(&self.edit_rate_limit_input)
-                                                .small()
-                                                .w_full()
-                                                .into_any_element(),
-                                            cx,
-                                        )),
-                                    ),
-                            )
-                            .child(self.render_role_preset_selector(
-                                "edit",
-                                &self.edit_scopes,
-                                true,
-                                cx,
-                            ))
-                            .child(self.render_scope_matrix("edit", &self.edit_scopes, true, cx))
-                            .child(self.render_approval_decision_selector(
-                                "edit",
-                                self.edit_approval_default,
-                                true,
-                                cx,
-                            ))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_3()
-                                    .items_start()
-                                    .child(field(
-                                        locale::text(
-                                            "Workspace allowlist",
-                                            "工作区白名单",
-                                            "工作區白名單",
-                                        ),
-                                        Input::new(&self.edit_workspaces_input)
-                                            .small()
-                                            .w_full()
-                                            .into_any_element(),
-                                        cx,
-                                    ))
-                                    .child(field(
-                                        locale::text(
-                                            "Agent allowlist",
-                                            "Agent 白名单",
-                                            "Agent 白名單",
-                                        ),
-                                        Input::new(&self.edit_agents_input)
-                                            .small()
-                                            .w_full()
-                                            .into_any_element(),
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_end()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "operator-edit-cancel-{id_key}"
-                                        )))
-                                        .small()
-                                        .ghost()
-                                        .label(locale::text("Cancel", "取消", "取消"))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.editing_principal_id = None;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "operator-edit-save-{id_key}"
-                                        )))
-                                        .small()
-                                        .primary()
-                                        .loading(self.busy)
-                                        .disabled(self.busy)
-                                        .label(locale::text("Save changes", "保存更改", "儲存變更"))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.save_principal_edit(cx);
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .into_any_element(),
-                    )
-                } else {
-                    None
-                };
-
-                let approval_blocked_warning = if is_active
-                    && principal_approvals_blocked_by_policy(principal)
-                {
-                    Some(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(warning.opacity(0.45))
-                                .bg(warning.opacity(0.10))
-                                .text_xs()
-                                .whitespace_normal()
-                                .text_color(warning)
-                                .child(locale::text(
-                                    "This principal has `approvals.resolve`, but its approval policy blocks external approvals (Escalate/Deny). Click Edit and set External approval authority to Allow approving.",
-                                    "此主体已授予 `approvals.resolve`，但当前审批策略会拦截外部批复（转交人工/禁止批复）。请点击「编辑权限」将外部审批裁决策略改为「允许批复」。",
-                                    "此主體已授予 `approvals.resolve`，但目前審批策略會攔截外部批覆（轉交人工/禁止批覆）。請點擊「編輯權限」將外部審批裁決策略改為「允許批覆」。",
-                                ))
-                                .into_any_element(),
-                        )
-                } else {
-                    None
-                };
-
-                rows.push(
-                    v_flex()
-                        .id(SharedString::from(format!("operator-principal-{id_key}")))
-                        .w_full()
-                        .min_w_0()
-                        .py_3()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .gap_3()
-                                .items_start()
-                                .justify_between()
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(
-                                            h_flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_semibold()
-                                                        .text_color(foreground)
-                                                        .child(principal.display_name.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(status_color.opacity(0.14))
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .text_color(status_color)
-                                                        .child(status_label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(primary.opacity(0.12))
-                                                        .text_xs()
-                                                        .text_color(primary)
-                                                        .child(role_badge),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .whitespace_normal()
-                                                .child(meta),
-                                        ),
-                                )
-                                .child(actions),
-                        )
-                        .when_some(approval_blocked_warning, |this, banner| this.child(banner))
-                        .when_some(token_strip, |this, strip| this.child(strip))
-                        .when(!is_editing, |this| this.child(scope_chips))
-                        .when_some(inline_editor, |this, editor| this.child(editor))
-                        .into_any_element(),
-                );
-            }
-        }
-
-        section(
-            locale::text("Service principals", "服务主体", "服務主體"),
-            Some(format!(
-                "{} ({})",
-                locale::text(
-                    "View or copy active tokens, edit permissions in place, rotate with a 5-minute grace window, revoke, or permanently delete revoked principals (audit logs are preserved).",
-                    "可随时查看或复制有效令牌、在线修改权限、轮换（旧令牌保留 5 分钟宽限期）、撤销，或删除已撤销的主体（历史审计日志会保留）。",
-                    "可隨時檢視或複製有效權杖、線上修改權限、輪換（舊權杖保留 5 分鐘寬限期）、撤銷，或刪除已撤銷的主體（歷史稽核日誌會保留）。",
-                ),
-                self.principals.len()
-            )),
-            panel(rows, is_dark, border),
-            cx,
-        )
-    }
-
-    fn render_audit_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_dark = cx.theme().is_dark();
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let success = cx.theme().success;
-        let warning = cx.theme().warning;
-        let danger = cx.theme().danger;
-
-        let principal_names: HashMap<&OperatorPrincipalId, &str> = self
-            .principals
-            .iter()
-            .map(|p| (&p.principal_id, p.display_name.as_str()))
-            .collect();
-
-        let mut rows = Vec::new();
-        if self.audit.is_empty() {
-            rows.push(
-                h_flex()
-                    .w_full()
-                    .py_3()
-                    .child(div().text_xs().text_color(muted).child(locale::text(
-                        "No external tool calls recorded yet.",
-                        "尚未记录任何外部工具调用。",
-                        "尚未記錄任何外部工具呼叫。",
-                    )))
-                    .into_any_element(),
-            );
-        } else {
-            for record in &self.audit {
-                let (color, label) = match record.outcome {
-                    OperatorAuditOutcome::Ok => (success, "ok"),
-                    OperatorAuditOutcome::Denied => (warning, "denied"),
-                    OperatorAuditOutcome::Error => (danger, "error"),
-                };
-                let principal_label = match record.principal_id.as_ref() {
-                    Some(pid) => match principal_names.get(pid) {
-                        Some(name) => format!("{name} ({})", short_principal_id(pid)),
-                        None => short_principal_id(pid),
-                    },
-                    None => locale::text("unauthenticated", "未认证", "未驗證").to_string(),
-                };
-                let error_suffix = record
-                    .error_code
-                    .as_deref()
-                    .map(|code| format!(" · {code}"))
-                    .unwrap_or_default();
-                let detail = format!(
-                    "{principal_label} · {} ms{error_suffix} · {}",
-                    record.duration_ms,
-                    format_timestamp(record.created_at_ms),
-                );
-                rows.push(
-                    h_flex()
-                        .id(SharedString::from(format!(
-                            "operator-audit-{}",
-                            record.audit_id
-                        )))
-                        .w_full()
-                        .min_w_0()
-                        .py_2()
-                        .gap_3()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_none()
-                                .px_2()
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(color.opacity(0.14))
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(color)
-                                .child(label),
-                        )
-                        .child(row_text(record.tool_name.clone(), Some(detail), cx))
-                        .into_any_element(),
-                );
-            }
-        }
-
-        section(
-            locale::text("Recent audit log", "最近审计日志", "最近稽核日誌"),
-            Some(format!(
-                "{} ({})",
-                locale::text(
-                    "Latest external tool calls persisted in vibex.db.",
-                    "保存在 vibex.db 中的最新外部工具调用记录。",
-                    "儲存在 vibex.db 中的最新外部工具呼叫記錄。",
-                ),
-                self.audit.len()
-            )),
-            panel(rows, is_dark, border),
-            cx,
-        )
-    }
-}
-
-impl Render for OperatorAccessView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.loaded && !self.loading {
-            self.reload(cx);
-        }
-        self.apply_pending_config_sync(window, cx);
-        self.apply_pending_edit_sync(window, cx);
-        self.present_hint(window, cx);
-
+    /// The page's opening statement: a title, one sentence of purpose, and the
+    /// listener state as the page's single status line.
+    ///
+    /// The old page repeated "external control" in a title, a badge, a section
+    /// heading, and a step list. Here the title names the page, the sentence
+    /// names the outcome, and everything else is a section below.
+    fn render_page_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let foreground = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
 
-        let header = h_flex()
+        h_flex()
             .w_full()
             .min_w_0()
-            .justify_between()
             .flex_wrap()
             .items_start()
+            .justify_between()
             .gap_4()
             .child(
                 v_flex()
@@ -3256,21 +1503,1773 @@ impl Render for OperatorAccessView {
                     )
                     .child(div().text_xs().whitespace_normal().text_color(muted).child(
                         locale::text(
-                            "Allow external AI, scripts, orchestrators, and MCP clients to drive Vibex with scoped tokens, approval policies, attachment reads, and audit logs.",
-                            "允许外部 AI、外部脚本、编排器和 MCP 客户端使用可控权限令牌、审批策略、附件读取与审计日志控制 Vibex。",
-                            "允許外部 AI、外部腳本、編排器與 MCP 用戶端使用可控權限權杖、審批策略、附件讀取與稽核日誌控制 Vibex。",
+                            "Let other apps drive Vibex: create a token, turn on the listener, paste the snippet.",
+                            "让其他应用操作 Vibex：创建令牌、开启监听，粘贴配置即可。",
+                            "讓其他應用程式操作 Vibex：建立權杖、開啟監聽，貼上設定即可。",
                         ),
                     )),
             )
             .child(
-                Button::new("operator-access-refresh")
-                    .small()
-                    .ghost()
-                    .icon(IconName::RefreshCw)
-                    .label(locale::text("Refresh", "刷新", "重新整理"))
-                    .disabled(self.loading)
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(self.render_listener_state(cx))
+                    .child(
+                        Button::new("operator-access-refresh")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .tooltip(locale::text("Refresh", "刷新", "重新整理"))
+                            .disabled(self.loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The listener state as one line: colour + dot + word, never colour alone.
+    fn render_listener_state(&self, cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let (color, label, detail) = match &self.status {
+            Some(status) if status.running => (
+                cx.theme().success,
+                locale::text("Listening", "监听中", "監聽中"),
+                status
+                    .endpoint
+                    .clone()
+                    .unwrap_or_else(|| self.active_endpoint_base()),
+            ),
+            Some(status) if status.config.enabled => (
+                cx.theme().warning,
+                locale::text("Saved, not running", "已保存，未运行", "已儲存，未執行"),
+                locale::text(
+                    "Save again to restart the listener.",
+                    "请再次保存以重启监听。",
+                    "請再次儲存以重新啟動監聽。",
+                )
+                .to_string(),
+            ),
+            _ => (
+                cx.theme().muted_foreground,
+                locale::text("Off", "未启用", "未啟用"),
+                locale::text(
+                    "Turn it on in Listener.",
+                    "在「监听」中开启。",
+                    "在「監聽」中開啟。",
+                )
+                .to_string(),
+            ),
+        };
+
+        h_flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .bg(color.opacity(0.12))
+            .child(div().flex_none().size(px(6.0)).rounded_full().bg(color))
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(color)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .max_w(px(240.0))
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(detail),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------
+    // Get connected: one primary path, with the client snippet beside it.
+    // -----------------------------------------------------------------
+
+    /// "Get connected": the three steps that actually have to happen, each
+    /// showing whether it is already true, next to the snippet the user copies.
+    ///
+    /// The steps are the page's navigation. A step that is not done yet is a
+    /// button that takes the user to the section that finishes it, instead of a
+    /// paragraph telling them to scroll somewhere and find a control.
+    fn render_connect_section(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+
+        let is_running = self.status.as_ref().is_some_and(|s| s.running);
+        let has_token = self
+            .principals
+            .iter()
+            .any(|p| p.status == OperatorPrincipalStatus::Active);
+
+        let steps = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(self.render_connect_step(
+                "listener",
+                1,
+                is_running,
+                locale::text("Listener on", "启用监听", "啟用監聽"),
+                if is_running {
+                    locale::text("Reachable", "已可访问", "已可存取").to_string()
+                } else {
+                    locale::text("Not listening", "未监听", "未監聽").to_string()
+                },
+                cx,
+            ))
+            .child(self.render_connect_step(
+                "token",
+                2,
+                has_token,
+                locale::text("Access token", "访问令牌", "存取權杖"),
+                if has_token {
+                    locale::text("Issued", "已签发", "已簽發").to_string()
+                } else {
+                    locale::text("None yet", "尚未签发", "尚未簽發").to_string()
+                },
+                cx,
+            ))
+            .child(self.render_connect_step(
+                "client",
+                3,
+                self.snippet_copied,
+                locale::text("Paste into your client", "粘贴到客户端", "貼到用戶端"),
+                if self.snippet_copied {
+                    locale::text("Copied", "已复制", "已複製").to_string()
+                } else {
+                    locale::text("Copy the snippet", "复制连接配置", "複製連線設定").to_string()
+                },
+                cx,
+            ));
+
+        let snippet = self.render_snippet_card(cx);
+
+        // Steps and snippet share a row only when the page has room for both;
+        // below that they stack, steps first, because the steps are the task
+        // and the snippet is what finishing it produces.
+        let body = if stacked {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_4()
+                .child(steps)
+                .child(snippet)
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_stretch()
+                .gap_4()
+                .child(div().flex_1().min_w_0().child(steps))
+                .child(div().flex_1().min_w_0().child(snippet))
+                .into_any_element()
+        };
+
+        card(
+            locale::text("Get connected", "接入步骤", "接入步驟"),
+            None,
+            body,
+            is_dark,
+            cx,
+        )
+    }
+
+    /// One numbered step: a badge, the step, and whether it is done.
+    ///
+    /// The steps are a checklist, not navigation. The controls that finish them
+    /// are the sections directly below, so a step never promises a jump the
+    /// page cannot make.
+    fn render_connect_step(
+        &self,
+        id: &'static str,
+        number: u8,
+        done: bool,
+        title: &'static str,
+        state: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let foreground = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let accent = cx.theme().primary;
+        let success = cx.theme().success;
+
+        let badge_color = if done { success } else { muted };
+        let badge = div()
+            .flex_none()
+            .size(px(20.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(badge_color.opacity(0.16))
+            .text_xs()
+            .font_semibold()
+            .text_color(badge_color)
+            .child(if done {
+                "✓".to_string()
+            } else {
+                number.to_string()
+            });
+
+        let text = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(1.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(if done { muted } else { foreground })
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if done { muted } else { accent })
+                    .whitespace_normal()
+                    .child(state),
             );
+
+        h_flex()
+            .id(SharedString::from(format!("operator-step-{id}")))
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .rounded(px(8.0))
+            .child(badge)
+            .child(text)
+            .into_any_element()
+    }
+
+    /// The connection snippet, with its target chosen as three short tabs.
+    fn render_snippet_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+
+        let tabs = [
+            (
+                ConnectSnippetTab::McpHttp,
+                "mcp-http",
+                locale::text("Claude / Cursor", "Claude / Cursor", "Claude / Cursor"),
+            ),
+            (
+                ConnectSnippetTab::HttpCurl,
+                "http-curl",
+                locale::text("REST / curl", "REST / curl", "REST / curl"),
+            ),
+            (
+                ConnectSnippetTab::McpStdio,
+                "mcp-stdio",
+                locale::text("CLI (stdio)", "命令行（stdio）", "命令列（stdio）"),
+            ),
+        ];
+
+        let snippet = self.build_connect_snippet(self.snippet_tab);
+        let snippet_copy = snippet.clone();
+        let has_real_token = self.has_revealable_token();
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(foreground)
+                    .child(locale::text("Connection snippet", "连接配置", "連線設定")),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(h_flex().flex_wrap().gap_1().children(tabs.into_iter().map(
+                        |(tab, id, label)| {
+                            Button::new(SharedString::from(format!("operator-snippet-{id}")))
+                                .xsmall()
+                                .outline()
+                                .selected(self.snippet_tab == tab)
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.snippet_tab = tab;
+                                    cx.notify();
+                                }))
+                        },
+                    )))
+                    .child(
+                        Button::new("operator-snippet-copy")
+                            .xsmall()
+                            .outline()
+                            .icon(IconName::Copy)
+                            .label(locale::text("Copy", "复制", "複製"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.snippet_copied = true;
+                                this.copy_with_feedback(
+                                    snippet_copy.clone(),
+                                    locale::text(
+                                        "Connection snippet copied.",
+                                        "已复制接入示例。",
+                                        "已複製接入範例。",
+                                    ),
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(border.opacity(0.6))
+                    .bg(cx.theme().background)
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(foreground)
+                    .whitespace_normal()
+                    .child(snippet),
+            )
+            .when(!has_real_token, |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(locale::text(
+                            "This is a placeholder until a token exists.",
+                            "尚未创建令牌时，这里只是占位符。",
+                            "尚未建立權杖時，這裡只是佔位符。",
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn has_revealable_token(&self) -> bool {
+        self.last_issued.is_some() || !self.revealed_secrets.is_empty()
+    }
+
+    // -----------------------------------------------------------------
+    // Access tokens: issue at the top, then the list of what exists.
+    // -----------------------------------------------------------------
+
+    /// "Access tokens": one primary action, then the existing tokens.
+    ///
+    /// Issuing is a compact form with a role picker — the five presets cover
+    /// what almost everyone wants, and the 27 individual scopes live behind
+    /// "Customise permissions" instead of being the first thing on screen.
+    fn render_tokens_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        card(
+            locale::text("Access tokens", "访问令牌", "存取權杖"),
+            Some(locale::text(
+                "One token per client. Pick a role; revoke it when the client is gone.",
+                "每个客户端一个令牌：选择角色，不用时撤销。",
+                "每個用戶端一個權杖：選擇角色，不用時撤銷。",
+            )),
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_4()
+                .child(self.render_token_issue_form(cx))
+                .child(self.render_token_list(cx))
+                .into_any_element(),
+            is_dark,
+            cx,
+        )
+    }
+
+    fn render_token_issue_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let accent = cx.theme().primary;
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            // Row 1: what it is called.
+            .child(field(
+                locale::text("Name", "名称", "名稱"),
+                Input::new(&self.token_name_input)
+                    .small()
+                    .w_full()
+                    .into_any_element(),
+                cx,
+            ))
+            // Row 2: what it may do, as four human roles.
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(locale::text("What can it do?", "它能做什么？", "它能做什麼？")),
+                    )
+                    .child(self.render_role_picker("issue", &self.token_scopes, false, cx))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(foreground)
+                            .child(role_summary(&self.token_scopes, cx)),
+                    ),
+            )
+            // Row 3: how long it lasts, and the escape hatches.
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_3()
+                    .child(
+                        div().w(px(140.0)).flex_none().child(field(
+                            locale::text("Expires in (days)", "有效期（天）", "有效期（天）"),
+                            Input::new(&self.token_ttl_days_input)
+                                .small()
+                                .w_full()
+                                .into_any_element(),
+                            cx,
+                        )),
+                    )
+                    .child(
+                        Button::new("operator-issue-advanced-toggle")
+                            .xsmall()
+                            .ghost()
+                            .icon(if self.token_scopes_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(locale::text(
+                                "Customise permissions",
+                                "自定义权限",
+                                "自訂權限",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.token_scopes_expanded = !this.token_scopes_expanded;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("operator-issue-token")
+                            .small()
+                            .primary()
+                            .loading(self.busy)
+                            .disabled(self.busy)
+                            .label(locale::text("Create token", "创建令牌", "建立權杖"))
+                            .on_click(cx.listener(|this, _, _, cx| this.issue_token(cx))),
+                    ),
+            )
+            // Advanced: scopes, the approval authority, and the allowlists.
+            .when(self.token_scopes_expanded, |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(border.opacity(0.5))
+                        .child(self.render_scope_matrix("issue", &self.token_scopes, false, cx))
+                        .child(self.render_approval_choice(cx))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .gap_3()
+                                .items_start()
+                                .child(field(
+                                    locale::text(
+                                        "Only these workspaces",
+                                        "只允许这些工作区",
+                                        "只允許這些工作區",
+                                    ),
+                                    Input::new(&self.token_workspaces_input)
+                                        .small()
+                                        .w_full()
+                                        .into_any_element(),
+                                    cx,
+                                ))
+                                .child(field(
+                                    locale::text("Only these Agents", "只允许这些 Agent", "只允許這些 Agent"),
+                                    Input::new(&self.token_agents_input)
+                                        .small()
+                                        .w_full()
+                                        .into_any_element(),
+                                    cx,
+                                ))
+                                .child(
+                                    div().w(px(140.0)).flex_none().child(field(
+                                        locale::text(
+                                            "Rate limit / min",
+                                            "限流/分钟",
+                                            "限流/分鐘",
+                                        ),
+                                        Input::new(&self.token_rate_limit_input)
+                                            .small()
+                                            .w_full()
+                                            .into_any_element(),
+                                        cx,
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(locale::text(
+                                    "Leave the allowlists empty to permit every workspace and Agent.",
+                                    "白名单留空表示允许全部工作区与 Agent。",
+                                    "白名單留空表示允許全部工作區與 Agent。",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(accent)
+                                .child(locale::text(
+                                    "Permissions can be changed after the token is created.",
+                                    "令牌创建后仍可随时调整权限。",
+                                    "權杖建立後仍可隨時調整權限。",
+                                )),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The four human roles as a compact, single-choice row.
+    ///
+    /// Selecting a role replaces the scope set; the detailed matrix below stays
+    /// the authority and switches to "Custom" as soon as a scope is toggled.
+    fn render_role_picker(
+        &self,
+        id_prefix: &'static str,
+        selected_scopes: &BTreeSet<OperatorScope>,
+        is_edit: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let presets = [
+            OperatorPreset::Observer,
+            OperatorPreset::Operator,
+            OperatorPreset::Approver,
+            OperatorPreset::Admin,
+        ];
+        let current = matched_preset(selected_scopes);
+
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap_2()
+            .children(presets.into_iter().map(|preset| {
+                let selected = current == Some(preset);
+                Button::new(SharedString::from(format!(
+                    "{id_prefix}-role-{}",
+                    preset_key(preset)
+                )))
+                .small()
+                .outline()
+                .selected(selected)
+                .tooltip(preset_description(preset))
+                .label(preset_label(preset))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next: BTreeSet<OperatorScope> = preset.scopes().into_iter().collect();
+                    let decision = default_approval_decision_for_preset(preset);
+                    if is_edit {
+                        this.edit_scopes = next;
+                        this.edit_approval_default = decision;
+                    } else {
+                        this.token_scopes = next;
+                        this.token_approval_default = decision;
+                    }
+                    cx.notify();
+                }))
+            }))
+            .into_any_element()
+    }
+
+    fn render_approval_choice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let decisions = [
+            OperatorApprovalDecision::Escalate,
+            OperatorApprovalDecision::Allow,
+            OperatorApprovalDecision::Deny,
+        ];
+        let current = self.token_approval_default;
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(div().text_xs().text_color(muted).child(locale::text(
+                "When this client asks to approve a tool call",
+                "当此客户端请求批准工具调用时",
+                "當此用戶端請求核准工具呼叫時",
+            )))
+            .child(h_flex().w_full().min_w_0().flex_wrap().gap_2().children(
+                decisions.into_iter().map(|decision| {
+                    Button::new(SharedString::from(format!(
+                        "issue-approval-{}",
+                        decision_key(decision)
+                    )))
+                    .xsmall()
+                    .outline()
+                    .selected(current == decision)
+                    .label(decision_label(decision))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.token_approval_default = decision;
+                        cx.notify();
+                    }))
+                }),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(decision_description(current)),
+            )
+            .into_any_element()
+    }
+
+    /// The token list: one row per client, scannable, with secondary commands
+    /// behind an overflow menu.
+    fn render_token_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+
+        if self.principals.is_empty() {
+            return empty_block(
+                locale::text("No tokens yet", "还没有令牌", "還沒有權杖"),
+                locale::text(
+                    "Name one above and choose Create token.",
+                    "在上方填写名称并点击「创建令牌」。",
+                    "在上方填寫名稱並點擊「建立權杖」。",
+                ),
+                cx,
+            );
+        }
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(border.opacity(0.5)),
+            )
+            .children(
+                self.principals
+                    .iter()
+                    .map(|principal| self.render_token_row(principal, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// Opens or closes the inline editor for one token.
+    ///
+    /// The editor is one at a time: opening another token's editor replaces the
+    /// draft rather than showing two permission matrices that could be saved
+    /// against the wrong token.
+    fn toggle_token_editor(&mut self, principal: &OperatorPrincipal, cx: &mut Context<Self>) {
+        if self.editing_principal_id.as_ref() == Some(&principal.principal_id) {
+            self.editing_principal_id = None;
+            cx.notify();
+            return;
+        }
+        self.begin_edit_principal(principal, cx);
+    }
+
+    fn render_token_row(
+        &self,
+        principal: &OperatorPrincipal,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let border = cx.theme().border;
+        let foreground = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+        let danger = cx.theme().danger;
+        let accent = cx.theme().primary;
+
+        let principal_id = principal.principal_id.clone();
+        let id_key = principal.principal_id.to_string();
+        let is_active = principal.status == OperatorPrincipalStatus::Active;
+        let is_editing = self.editing_principal_id.as_ref() == Some(&principal_id);
+        let revealed = self.revealed_secrets.get(&principal_id).cloned();
+        let is_revealing = self.revealing_principal.as_ref() == Some(&principal_id);
+        let scope_set: BTreeSet<OperatorScope> = principal.scopes.iter().copied().collect();
+        let role = matched_preset(&scope_set)
+            .map(preset_label)
+            .unwrap_or_else(|| locale::text("Custom", "自定义", "自訂"));
+
+        let status_color = if is_active { success } else { muted };
+        let status_label = if is_active {
+            locale::text("Active", "有效", "有效")
+        } else {
+            locale::text("Revoked", "已撤销", "已撤銷")
+        };
+
+        // Short metadata: role, scope count, expiry. No allowlist/rate/approval
+        // dump — those belong to the editor, not the scan.
+        let meta = format!(
+            "{} · {} {} · {} {}",
+            role,
+            principal.scopes.len(),
+            locale::text("permissions", "项权限", "項權限"),
+            locale::text("expires", "有效期至", "有效期至"),
+            short_expiry(principal.expires_at_ms),
+        );
+
+        let status_badge = div()
+            .flex_none()
+            .px_2()
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(status_color.opacity(0.14))
+            .text_xs()
+            .font_semibold()
+            .text_color(status_color)
+            .child(status_label);
+
+        let identity = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(1.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(foreground)
+                            .child(principal.display_name.clone()),
+                    )
+                    .child(status_badge),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(meta),
+            );
+
+        // The token value: masked until revealed, and only for live tokens.
+        let token_line = is_active.then(|| {
+            let value = revealed
+                .clone()
+                .or_else(|| principal.token_preview.clone())
+                .unwrap_or_else(|| {
+                    locale::text(
+                        "Issued before tokens were viewable — rotate to see it",
+                        "旧令牌不可回看，轮换一次即可查看",
+                        "舊權杖不可回看，輪換一次即可檢視",
+                    )
+                    .to_string()
+                });
+            let shown = revealed.is_some();
+            let pid_view = principal_id.clone();
+            let pid_copy = principal_id.clone();
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(if shown { foreground } else { muted })
+                        .child(value),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("operator-reveal-{id_key}")))
+                        .xsmall()
+                        .ghost()
+                        .loading(is_revealing)
+                        .icon(if shown {
+                            IconName::EyeOff
+                        } else {
+                            IconName::Eye
+                        })
+                        .label(if shown {
+                            locale::text("Hide", "隐藏", "隱藏")
+                        } else {
+                            locale::text("Show", "查看", "檢視")
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reveal_or_copy_secret(pid_view.clone(), false, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("operator-copy-token-{id_key}")))
+                        .xsmall()
+                        .ghost()
+                        .loading(is_revealing)
+                        .icon(IconName::Copy)
+                        .tooltip(locale::text("Copy token", "复制令牌", "複製權杖"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reveal_or_copy_secret(pid_copy.clone(), true, cx);
+                        })),
+                )
+        });
+
+        let blocked_warning = (is_active && principal_approvals_blocked_by_policy(principal)).then(|| {
+            warning_block(
+                locale::text(
+                    "Approvals are blocked by this token's policy. Set it to Allow approving in Edit permissions.",
+                    "该令牌的策略拦截了批复。请在「编辑权限」中改为「允许批复」。",
+                    "該權杖的策略攔截了批覆。請在「編輯權限」中改為「允許批覆」。",
+                ),
+                warning,
+                foreground,
+            )
+        });
+
+        let more_menu = {
+            let center = cx.weak_entity();
+            let edit = principal.clone();
+            let rotate_id = principal_id.clone();
+            let revoke_id = principal_id.clone();
+            let delete_id = principal_id.clone();
+            let active = is_active;
+            let busy = self.busy;
+            Button::new(SharedString::from(format!("operator-more-{id_key}")))
+                .xsmall()
+                .ghost()
+                .icon(IconName::Ellipsis)
+                .tooltip(locale::text("More actions", "更多操作", "更多操作"))
+                .disabled(busy)
+                .dropdown_menu(move |menu, _, _| {
+                    let edit = edit.clone();
+                    let show_edit = {
+                        let center = center.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            center
+                                .update(cx, |this, cx| this.toggle_token_editor(&edit, cx))
+                                .ok();
+                        }
+                    };
+                    let rotate = {
+                        let center = center.clone();
+                        let id = rotate_id.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            center
+                                .update(cx, |this, cx| this.rotate_token(id.clone(), cx))
+                                .ok();
+                        }
+                    };
+                    let revoke = {
+                        let center = center.clone();
+                        let id = revoke_id.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            center
+                                .update(cx, |this, cx| {
+                                    this.pending_revoke = Some(id.clone());
+                                    cx.notify();
+                                })
+                                .ok();
+                        }
+                    };
+                    let delete = {
+                        let center = center.clone();
+                        let id = delete_id.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            center
+                                .update(cx, |this, cx| {
+                                    this.pending_delete = Some(id.clone());
+                                    cx.notify();
+                                })
+                                .ok();
+                        }
+                    };
+                    menu.item(
+                        PopupMenuItem::new(locale::text(
+                            if is_editing {
+                                "Close editor"
+                            } else {
+                                "Edit permissions"
+                            },
+                            if is_editing {
+                                "收起编辑"
+                            } else {
+                                "编辑权限"
+                            },
+                            if is_editing {
+                                "收合編輯"
+                            } else {
+                                "編輯權限"
+                            },
+                        ))
+                        .icon(IconName::Settings2)
+                        .disabled(!active)
+                        .on_click(show_edit),
+                    )
+                    .item(
+                        PopupMenuItem::new(locale::text("Rotate token", "轮换令牌", "輪換權杖"))
+                            .icon(IconName::RotateCw)
+                            .disabled(!active)
+                            .on_click(rotate),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(locale::text("Revoke", "撤销", "撤銷"))
+                            .icon(IconName::CircleX)
+                            .disabled(!active)
+                            .on_click(revoke),
+                    )
+                    .item(
+                        PopupMenuItem::new(locale::text(
+                            "Delete permanently",
+                            "永久删除",
+                            "永久刪除",
+                        ))
+                        .icon(Icon::default().path("icons/vibex/trash-2.svg"))
+                        .disabled(active)
+                        .on_click(delete),
+                    )
+                })
+        };
+
+        let confirming_revoke = self.pending_revoke.as_ref() == Some(&principal_id);
+        let confirming_delete = self.pending_delete.as_ref() == Some(&principal_id);
+
+        let mut row = v_flex()
+            .id(SharedString::from(format!("operator-principal-{id_key}")))
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .py_3()
+            .border_b_1()
+            .border_color(border.opacity(0.35))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .gap_3()
+                    .child(identity)
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            // Ink stays visible: a destructive command must not
+                            // hide behind hover, and the menu is always there.
+                            .child(more_menu),
+                    ),
+            )
+            .when_some(token_line, |this, line| this.child(line))
+            .when_some(blocked_warning, |this, warning| this.child(warning));
+
+        if confirming_revoke {
+            row = row.child(confirm_strip(
+                &id_key,
+                locale::text(
+                    "Revoke this token? Clients using it stop working immediately.",
+                    "撤销此令牌？正在使用它的客户端会立即失效。",
+                    "撤銷此權杖？正在使用它的用戶端會立即失效。",
+                ),
+                locale::text("Revoke", "撤销", "撤銷"),
+                danger,
+                {
+                    let center = cx.weak_entity();
+                    let id = principal_id.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        center
+                            .update(cx, |this, cx| this.revoke_principal(id.clone(), cx))
+                            .ok();
+                    }
+                },
+                {
+                    let center = cx.weak_entity();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        center
+                            .update(cx, |this, cx| {
+                                this.pending_revoke = None;
+                                cx.notify();
+                            })
+                            .ok();
+                    }
+                },
+                cx,
+            ));
+        }
+
+        if confirming_delete {
+            row = row.child(confirm_strip(
+                &id_key,
+                locale::text(
+                    "Delete this revoked token permanently? Its audit history is kept.",
+                    "永久删除这个已撤销的令牌？审计历史会保留。",
+                    "永久刪除這個已撤銷的權杖？稽核歷史會保留。",
+                ),
+                locale::text("Delete", "删除", "刪除"),
+                danger,
+                {
+                    let center = cx.weak_entity();
+                    let id = principal_id.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        center
+                            .update(cx, |this, cx| this.delete_principal(id.clone(), cx))
+                            .ok();
+                    }
+                },
+                {
+                    let center = cx.weak_entity();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        center
+                            .update(cx, |this, cx| {
+                                this.pending_delete = None;
+                                cx.notify();
+                            })
+                            .ok();
+                    }
+                },
+                cx,
+            ));
+        }
+
+        if is_active && is_editing {
+            row = row.child(self.render_token_editor(&id_key, accent, cx));
+        }
+
+        row.into_any_element()
+    }
+
+    /// Inline editor for one token: the same role picker and matrix as issuing,
+    /// plus the allowlists. Reachable from the row's overflow menu.
+    fn render_token_editor(
+        &self,
+        id_key: &str,
+        accent: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let foreground = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let id_key = id_key.to_string();
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .mt_2()
+            .p_3()
+            .gap_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(accent.opacity(0.35))
+            .bg(cx.theme().background.opacity(0.65))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(foreground)
+                            .child(locale::text(
+                                "Permissions and limits",
+                                "权限与限制",
+                                "權限與限制",
+                            )),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("operator-edit-close-{id_key}")))
+                            .xsmall()
+                            .ghost()
+                            .label(locale::text("Close", "收起", "收合"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editing_principal_id = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_3()
+                    .items_start()
+                    .child(field(
+                        locale::text("Name", "名称", "名稱"),
+                        Input::new(&self.edit_name_input)
+                            .small()
+                            .w_full()
+                            .into_any_element(),
+                        cx,
+                    ))
+                    .child(
+                        div().w(px(140.0)).flex_none().child(field(
+                            locale::text("Rate limit / min", "限流/分钟", "限流/分鐘"),
+                            Input::new(&self.edit_rate_limit_input)
+                                .small()
+                                .w_full()
+                                .into_any_element(),
+                            cx,
+                        )),
+                    ),
+            )
+            .child(self.render_role_picker("edit", &self.edit_scopes, true, cx))
+            .child(self.render_scope_matrix("edit", &self.edit_scopes, true, cx))
+            .child(self.render_edit_approval(cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_3()
+                    .items_start()
+                    .child(field(
+                        locale::text(
+                            "Only these workspaces",
+                            "只允许这些工作区",
+                            "只允許這些工作區",
+                        ),
+                        Input::new(&self.edit_workspaces_input)
+                            .small()
+                            .w_full()
+                            .into_any_element(),
+                        cx,
+                    ))
+                    .child(field(
+                        locale::text("Only these Agents", "只允许这些 Agent", "只允許這些 Agent"),
+                        Input::new(&self.edit_agents_input)
+                            .small()
+                            .w_full()
+                            .into_any_element(),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(locale::text(
+                        "Changes apply to the next request this client makes.",
+                        "修改会在该客户端的下一次请求时生效。",
+                        "修改會在該用戶端下一次請求時生效。",
+                    )),
+            )
+            .child(
+                h_flex().w_full().justify_end().gap_2().child(
+                    Button::new(SharedString::from(format!("operator-edit-save-{id_key}")))
+                        .small()
+                        .primary()
+                        .loading(self.busy)
+                        .disabled(self.busy)
+                        .label(locale::text("Save changes", "保存更改", "儲存變更"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_principal_edit(cx);
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_edit_approval(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let decisions = [
+            OperatorApprovalDecision::Escalate,
+            OperatorApprovalDecision::Allow,
+            OperatorApprovalDecision::Deny,
+        ];
+        let current = self.edit_approval_default;
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(div().text_xs().text_color(muted).child(locale::text(
+                "When this client asks to approve a tool call",
+                "当此客户端请求批准工具调用时",
+                "當此用戶端請求核准工具呼叫時",
+            )))
+            .child(h_flex().w_full().min_w_0().flex_wrap().gap_2().children(
+                decisions.into_iter().map(|decision| {
+                    Button::new(SharedString::from(format!(
+                        "edit-approval-{}",
+                        decision_key(decision)
+                    )))
+                    .xsmall()
+                    .outline()
+                    .selected(current == decision)
+                    .label(decision_label(decision))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_approval_default = decision;
+                        cx.notify();
+                    }))
+                }),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(decision_description(current)),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------
+    // Listener: the on/off and address, with security behind a disclosure.
+    // -----------------------------------------------------------------
+
+    /// "Listener": the switch and address first, the security posture next,
+    /// and the low-level fields behind "Advanced".
+    fn render_listener_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+
+        let dirty = self.is_config_dirty(cx);
+        // An enabled-but-stopped listener has no unsaved edits, yet saving is
+        // the only way back to running. Offer it in that state too, or the page
+        // tells the reader to do something it disables.
+        let needs_restart = self
+            .status
+            .as_ref()
+            .is_some_and(|status| status.config.enabled && !status.running);
+        let can_save = dirty || needs_restart;
+        let endpoint = self.status.as_ref().and_then(|s| s.endpoint.clone());
+        let host_value = self.listen_host_input.read(cx).value().trim().to_string();
+        let is_loopback = matches!(
+            host_value.to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "::1" | "localhost"
+        );
+        let allowed_hosts_empty =
+            parse_csv(self.allowed_hosts_input.read(cx).value().as_ref()).is_empty();
+
+        let body = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            // The enable switch is the one decision on this section.
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(foreground)
+                                    .child(locale::text(
+                                        "Allow external clients",
+                                        "允许外部客户端连接",
+                                        "允許外部用戶端連線",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(muted)
+                                    .child(locale::text(
+                                        "Off by default. Turning it on opens an authenticated HTTP and MCP endpoint.",
+                                        "默认关闭。开启后提供需要认证的 HTTP 与 MCP 端点。",
+                                        "預設關閉。開啟後提供需要驗證的 HTTP 與 MCP 端點。",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Switch::new("operator-enabled-switch")
+                            .small()
+                            .checked(self.enabled)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.enabled = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_3()
+                    .child(
+                        div().flex_1().min_w(px(180.0)).child(field(
+                            locale::text("Address", "监听地址", "監聽位址"),
+                            Input::new(&self.listen_host_input)
+                                .small()
+                                .w_full()
+                                .into_any_element(),
+                            cx,
+                        )),
+                    )
+                    .child(
+                        div().w(px(110.0)).flex_none().child(field(
+                            locale::text("Port", "端口", "連接埠"),
+                            Input::new(&self.listen_port_input)
+                                .small()
+                                .w_full()
+                                .into_any_element(),
+                            cx,
+                        )),
+                    )
+                    .child(
+                        Button::new("operator-advanced-toggle")
+                            .xsmall()
+                            .ghost()
+                            .icon(if self.listener_advanced {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(locale::text("Advanced", "高级选项", "進階選項"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.listener_advanced = !this.listener_advanced;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // One sentence of consequence, not a paragraph.
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(if is_loopback {
+                        locale::text(
+                            "Only this computer can reach it.",
+                            "仅本机可以访问。",
+                            "僅本機可以存取。",
+                        )
+                    } else if !self.public_mode {
+                        locale::text(
+                            "Other devices can reach this address. Allow network access and list the hosts below.",
+                            "其他设备可以访问该地址。请在下方允许网络访问并填写 Host。",
+                            "其他裝置可以存取該位址。請在下方允許網路存取並填寫 Host。",
+                        )
+                    } else if allowed_hosts_empty {
+                        locale::text(
+                            "List at least one allowed host, or requests will be rejected.",
+                            "至少填写一个允许的 Host，否则请求会被拒绝。",
+                            "至少填寫一個允許的 Host，否則請求會被拒絕。",
+                        )
+                    } else {
+                        locale::text(
+                            "Reachable from the hosts you listed.",
+                            "仅填写的主机可以访问。",
+                            "僅填寫的主機可以存取。",
+                        )
+                    }),
+            )
+            .when_some(endpoint, |this, endpoint| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(cx.theme().background.opacity(0.6))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(foreground)
+                                .child(endpoint.clone()),
+                        )
+                        .child(
+                            Button::new("operator-copy-endpoint")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Copy)
+                                .tooltip(locale::text("Copy address", "复制地址", "複製位址"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_with_feedback(
+                                        endpoint.clone(),
+                                        locale::text(
+                                            "Endpoint URL copied.",
+                                            "已复制监听地址。",
+                                            "已複製監聽位址。",
+                                        ),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+            })
+            // Advanced: the security posture and retention settings.
+            .when(self.listener_advanced, |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(border.opacity(0.5))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.0))
+                                        .child(div().text_xs().text_color(foreground).child(
+                                            locale::text(
+                                                "Reachable from other devices",
+                                                "允许其他设备访问",
+                                                "允許其他裝置存取",
+                                            ),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .whitespace_normal()
+                                                .text_color(muted)
+                                                .child(locale::text(
+                                                    "Required for Tailscale, LAN, or a reverse proxy.",
+                                                    "使用 Tailscale、局域网或反向代理时需要开启。",
+                                                    "使用 Tailscale、區域網路或反向代理時需要開啟。",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    Switch::new("operator-public-mode-switch")
+                                        .small()
+                                        .checked(self.public_mode)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|this, checked, _, cx| {
+                                            this.public_mode = *checked;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(field(
+                            locale::text("Allowed hosts", "允许的 Host", "允許的 Host"),
+                            Input::new(&self.allowed_hosts_input)
+                                .small()
+                                .w_full()
+                                .into_any_element(),
+                            cx,
+                        ))
+                        .child(field(
+                            locale::text(
+                                "Allowed browser origins",
+                                "允许的浏览器 Origin",
+                                "允許的瀏覽器 Origin",
+                            ),
+                            Input::new(&self.allowed_origins_input)
+                                .small()
+                                .w_full()
+                                .into_any_element(),
+                            cx,
+                        ))
+                        .child(field(
+                            locale::text(
+                                "Default rate limit / min",
+                                "默认限流/分钟",
+                                "預設限流/分鐘",
+                            ),
+                            Input::new(&self.default_rate_limit_input)
+                                .small()
+                                .w_full()
+                                .into_any_element(),
+                            cx,
+                        )),
+                )
+            })
+            // Save is the section's commitment; it appears only when needed.
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if dirty || needs_restart {
+                                cx.theme().warning
+                            } else {
+                                muted
+                            })
+                            .child(if dirty {
+                                locale::text(
+                                    "Unsaved changes",
+                                    "有未保存的修改",
+                                    "有未儲存的變更",
+                                )
+                            } else if needs_restart {
+                                locale::text(
+                                    "Enabled but not running",
+                                    "已启用但未运行",
+                                    "已啟用但未執行",
+                                )
+                            } else {
+                                locale::text("Saved", "已保存", "已儲存")
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_2()
+                            .when(dirty, |this| {
+                                this.child(
+                                    Button::new("operator-config-reset")
+                                        .small()
+                                        .ghost()
+                                        .disabled(self.busy)
+                                        .label(locale::text("Discard", "放弃修改", "放棄修改"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_config_form(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("operator-config-save")
+                                    .small()
+                                    .primary()
+                                    .loading(self.busy)
+                                    .disabled(self.busy || !can_save)
+                                    .label(if needs_restart && !dirty {
+                                        locale::text("Start listener", "启动监听", "啟動監聽")
+                                    } else {
+                                        locale::text("Save", "保存", "儲存")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_config(cx))),
+                            ),
+                    ),
+            );
+
+        let body = body.into_any_element();
+        card(
+            locale::text("Listener", "监听", "監聽"),
+            None,
+            body,
+            is_dark,
+            cx,
+        )
+    }
+
+    // -----------------------------------------------------------------
+    // Audit: the record of what external clients did.
+    // -----------------------------------------------------------------
+
+    fn render_audit_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let foreground = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+        let danger = cx.theme().danger;
+
+        let names: HashMap<&OperatorPrincipalId, &str> = self
+            .principals
+            .iter()
+            .map(|p| (&p.principal_id, p.display_name.as_str()))
+            .collect();
+
+        let rows: Vec<AnyElement> = self
+            .audit
+            .iter()
+            .map(|record| {
+                let (color, label) = match record.outcome {
+                    OperatorAuditOutcome::Ok => (success, "ok"),
+                    OperatorAuditOutcome::Denied => (warning, "denied"),
+                    OperatorAuditOutcome::Error => (danger, "error"),
+                };
+                let who = match record.principal_id.as_ref() {
+                    Some(pid) => names
+                        .get(pid)
+                        .map(|name| format!("{name} ({})", short_principal_id(pid)))
+                        .unwrap_or_else(|| short_principal_id(pid)),
+                    None => locale::text("unauthenticated", "未认证", "未驗證").to_string(),
+                };
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(color.opacity(0.14))
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(color)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(foreground)
+                            .child(record.tool_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{who} · {} ms", record.duration_ms)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let body = if rows.is_empty() {
+            empty_block(
+                locale::text("No calls yet", "还没有调用记录", "還沒有呼叫記錄"),
+                locale::text(
+                    "Calls from external clients appear here.",
+                    "外部客户端的调用会记录在这里。",
+                    "外部用戶端的呼叫會記錄在這裡。",
+                ),
+                cx,
+            )
+        } else {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.5))
+                .children(rows)
+                .into_any_element()
+        };
+
+        card(
+            locale::text("Recent activity", "最近活动", "最近活動"),
+            None,
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .child(body)
+                .when(!self.audit.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(locale::text(
+                                "Kept locally in vibex.db.",
+                                "保存在本地 vibex.db 中。",
+                                "儲存在本機 vibex.db 中。",
+                            )),
+                    )
+                })
+                .into_any_element(),
+            is_dark,
+            cx,
+        )
+    }
+}
+
+impl Render for OperatorAccessView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.loaded && !self.loading {
+            self.reload(cx);
+        }
+        self.apply_pending_config_sync(window, cx);
+        self.apply_pending_edit_sync(window, cx);
+        self.present_hint(window, cx);
+
+        let foreground = cx.theme().foreground;
+        // The page decides its own two-column threshold from the column it is
+        // actually drawn into, not from the window around the settings dialog.
+        let page_width = crate::app::settings_page_width(f32::from(window.viewport_size().width));
+        let stacked = page_width < CONNECT_TWO_COLUMN_MIN_WIDTH;
 
         v_flex()
             .id("operator-access-page")
@@ -3280,18 +3279,203 @@ impl Render for OperatorAccessView {
             .px(px(SETTINGS_PAGE_PADDING_X))
             .py_8()
             .text_color(foreground)
-            .child(header)
+            .child(self.render_page_header(cx))
             .when_some(self.last_issued.as_ref(), |this, banner| {
                 this.child(self.render_secret_banner(banner, cx))
             })
-            .child(self.render_quick_start_section(cx))
+            .child(self.render_connect_section(stacked, cx))
+            .child(self.render_tokens_section(cx))
             .child(self.render_listener_section(cx))
-            .child(self.render_principals_section(cx))
-            .child(self.render_issue_token_section(cx))
             .child(self.render_audit_section(cx))
     }
 }
 
+/// One section of the page: a small heading, an optional one-line lead, and a
+/// panel of content.
+///
+/// Sections carry the page's hierarchy, so their heading is the only place a
+/// section is named; rows inside do not repeat it.
+fn card(
+    title: &'static str,
+    description: Option<&'static str>,
+    body: AnyElement,
+    is_dark: bool,
+    cx: &App,
+) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(1.0))
+                .child(div().text_sm().font_semibold().child(title))
+                .when_some(description, |this, description| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(description),
+                    )
+                }),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .rounded(px(10.0))
+                .bg(theme::module_surface(is_dark))
+                .p_4()
+                .child(body),
+        )
+        .into_any_element()
+}
+
+/// An empty state that says what is missing and what produces it.
+fn empty_block(title: &'static str, description: &'static str, cx: &App) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .py_4()
+        .child(div().text_xs().font_medium().child(title))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(muted)
+                .child(description),
+        )
+        .into_any_element()
+}
+
+/// A warning line with its own border, used where a token's policy contradicts
+/// the permission it holds.
+fn warning_block(message: &'static str, warning: Hsla, foreground: Hsla) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(warning.opacity(0.4))
+        .bg(warning.opacity(0.08))
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .font_semibold()
+                .text_color(warning)
+                .child("!"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(foreground)
+                .child(message),
+        )
+        .into_any_element()
+}
+
+/// A destructive confirmation that stays inline with the object it affects,
+/// instead of a modal that hides which token is being changed.
+fn confirm_strip(
+    id: &str,
+    message: &'static str,
+    confirm_label: &'static str,
+    danger: Hsla,
+    on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let foreground = cx.theme().foreground;
+    let cancel_id = format!("operator-confirm-cancel-{id}");
+    let confirm_id = format!("operator-confirm-destructive-{id}");
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(6.0))
+        .bg(danger.opacity(0.08))
+        .border_1()
+        .border_color(danger.opacity(0.35))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(200.0))
+                .whitespace_normal()
+                .text_xs()
+                .text_color(foreground)
+                .child(message),
+        )
+        .child(
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .child(
+                    Button::new(SharedString::from(cancel_id))
+                        .xsmall()
+                        .ghost()
+                        .label(locale::text("Cancel", "取消", "取消"))
+                        .on_click(on_cancel),
+                )
+                .child(
+                    Button::new(SharedString::from(confirm_id))
+                        .xsmall()
+                        .danger()
+                        .label(confirm_label)
+                        .on_click(on_confirm),
+                ),
+        )
+        .into_any_element()
+}
+
+/// One sentence describing what the currently selected role can do.
+///
+/// The scope matrix lists every permission by name; this is the summary a
+/// reader needs before choosing a role, so the form does not ask them to
+/// reconstruct a role's meaning from 27 checkboxes.
+fn role_summary(scopes: &BTreeSet<OperatorScope>, _cx: &App) -> String {
+    match matched_preset(scopes) {
+        Some(preset) => preset_description(preset).to_string(),
+        None => locale::text(
+            "Custom permissions — check the list below; high-risk ones are marked.",
+            "自定义权限——请检查下方列表，高风险项已标注。",
+            "自訂權限——請檢查下方清單，高風險項已標註。",
+        )
+        .to_string(),
+    }
+}
+
+/// A token's expiry, shortened to a date: the exact minute is not what a reader
+/// scanning the list needs.
+fn short_expiry(ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| ms.to_string())
+}
 struct ScopeInfo {
     scope: OperatorScope,
     title: &'static str,
@@ -3726,39 +3910,6 @@ fn scope_groups() -> Vec<ScopeGroup> {
     ]
 }
 
-fn scope_short_label(scope: OperatorScope) -> &'static str {
-    use OperatorScope::*;
-    match scope {
-        SessionsRead => locale::text("Read sessions", "读会话/附件", "讀工作階段/附件"),
-        SessionsWrite => locale::text("Create/fork", "创建/派生", "建立/派生"),
-        SessionsManage => locale::text("Rename/archive", "重命名/归档", "重命名/封存"),
-        SessionsDelete => locale::text("Delete sessions", "删除会话", "刪除工作階段"),
-        SessionsPrompt => locale::text("Send messages", "发消息", "傳訊息"),
-        SessionsInterrupt => locale::text("Interrupt", "中断轮次", "中斷輪次"),
-        RuntimeSelect => locale::text("Switch runtime", "切换模型", "切換模型"),
-        DelegationManage => locale::text("Delegation", "团队委派", "團隊委派"),
-        TeamRead => locale::text("Read team", "读团队", "讀團隊"),
-        ApprovalsRead => locale::text("Read approvals", "看审批", "看審批"),
-        ApprovalsResolve => locale::text("Resolve approvals", "批审批", "批審批"),
-        WorkbenchRead => locale::text("Read files/Git", "读文件/Git", "讀檔案/Git"),
-        FilesWrite => locale::text("Write files", "写文件", "寫檔案"),
-        GitWrite => locale::text("Git write", "写 Git", "寫 Git"),
-        ProvidersManage => locale::text("Providers/routes", "供应商/路由", "供應商/路由"),
-        AgentsManage => locale::text("Agents/auth", "Agent/认证", "Agent/認證"),
-        OperatorAdmin => locale::text("Operator admin", "控制管理", "控制管理"),
-        RemoteManage => locale::text("Remote/clone", "远程/克隆", "遠端/複製"),
-        TerminalsManage => locale::text("Terminals", "终端控制", "終端控制"),
-        ImManage => locale::text("IM channels", "IM 渠道", "IM 管道"),
-        ProjectsManage => locale::text("Projects", "项目管理", "專案管理"),
-        ResourcesManage => locale::text("MCP/Skills", "资源管理", "資源管理"),
-        SystemManage => locale::text("System/prefs", "系统与偏好", "系統與偏好"),
-        ScheduledManage => locale::text("Schedules", "定时任务", "排程任務"),
-        AutomationManage => locale::text("Automations", "自动化", "自動化"),
-        UsageRead => locale::text("Usage", "用量统计", "用量統計"),
-        EventsRead => locale::text("Events/SSE", "实时事件", "即時事件"),
-    }
-}
-
 fn matched_preset(scopes: &BTreeSet<OperatorScope>) -> Option<OperatorPreset> {
     for preset in [
         OperatorPreset::Observer,
@@ -3885,92 +4036,12 @@ fn short_principal_id(id: &OperatorPrincipalId) -> String {
     }
 }
 
-fn panel(rows: Vec<AnyElement>, is_dark: bool, border: Hsla) -> AnyElement {
-    let mut separated = Vec::with_capacity(rows.len().saturating_mul(2));
-    for (index, row) in rows.into_iter().enumerate() {
-        if index > 0 {
-            separated.push(
-                div()
-                    .flex_none()
-                    .h(px(1.0))
-                    .bg(border.opacity(0.5))
-                    .into_any_element(),
-            );
-        }
-        separated.push(row);
-    }
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .rounded(px(10.0))
-        .bg(theme::module_surface(is_dark))
-        .px_4()
-        .py_1()
-        .children(separated)
-        .into_any_element()
-}
-
-fn section(
-    title: &'static str,
-    description: Option<String>,
-    body: AnyElement,
-    cx: &App,
-) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_3()
-        .child(
-            v_flex()
-                .gap_1()
-                .child(div().text_sm().font_semibold().child(title))
-                .when_some(description, |this, description| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .whitespace_normal()
-                            .text_color(muted)
-                            .child(description),
-                    )
-                }),
-        )
-        .child(body)
-        .into_any_element()
-}
-
-fn row_text(title: impl IntoElement, description: Option<String>, cx: &App) -> AnyElement {
-    let foreground = cx.theme().foreground;
-    let muted = cx.theme().muted_foreground;
-    v_flex()
-        .flex_1()
-        .min_w_0()
-        .gap_1()
-        .child(
-            div()
-                .text_sm()
-                .text_color(foreground)
-                .whitespace_normal()
-                .child(title),
-        )
-        .when_some(description, |this, description| {
-            this.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .whitespace_normal()
-                    .child(description),
-            )
-        })
-        .into_any_element()
-}
-
 fn field(label: &'static str, input: AnyElement, cx: &App) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     v_flex()
         .flex_1()
         .min_w_0()
-        .gap_1()
+        .gap(px(3.0))
         .child(div().text_xs().text_color(muted).child(label))
         .child(input)
         .into_any_element()
@@ -3982,14 +4053,6 @@ fn parse_csv(raw: &str) -> Vec<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect()
-}
-
-fn format_timestamp(ms: i64) -> String {
-    Local
-        .timestamp_millis_opt(ms)
-        .single()
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| ms.to_string())
 }
 
 fn backend_error(error: BackendError) -> String {
