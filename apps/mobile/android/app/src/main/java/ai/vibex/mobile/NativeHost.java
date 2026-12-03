@@ -69,4 +69,38 @@ public final class NativeHost {
 
     /** Tells the app that Find can use the host's NSD discovery. */
     public static native void nativeSetDiscoveryAvailable(boolean available);
+
+    // -------------------------------------------------------------------------
+    // Android virtual-screen phone control (event-driven JNI bridge)
+    // -------------------------------------------------------------------------
+
+    /** Registers the JVM and NativeHost class reference with the Rust phone bridge. */
+    public static native void nativeAttachPhoneBridge();
+
+    /** Advertises whether android.vscreen.v1 capability is currently enabled and ready. */
+    public static native void nativeSetPhoneVScreenCapable(boolean capable);
+
+    /** Completes an incoming PC Agent phone RPC with JSON envelope and optional JPEG frame. */
+    public static native void nativeOnPhoneRpcResponse(
+            String requestId, String envelopeJson, byte[] jpegBytes);
+
+    /** Emits an asynchronous phone device event (readiness, control state, display closed). */
+    public static native void nativeOnPhoneDeviceEvent(String kind, String payloadJson);
+
+    /** Invoked by Rust via JNI when a Remote v2 reverse device RPC arrives. */
+    public static void dispatchPhoneRpc(
+            String requestId, String method, String paramsJson, int timeoutMs) {
+        ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.onIncomingRpc(
+                requestId, method, paramsJson, timeoutMs);
+    }
+
+    /** Invoked by Rust via JNI to read the current Android virtual-screen readiness JSON. */
+    public static String getPhoneStatusJson() {
+        return ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.getStatusJson();
+    }
+
+    /** Invoked by Rust via JNI for immediate Mobile UI settings and emergency-stop actions. */
+    public static String handlePhoneLocalAction(String action, String arg) {
+        return ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.handleLocalAction(action, arg);
+    }
 }

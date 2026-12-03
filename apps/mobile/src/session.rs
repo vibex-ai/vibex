@@ -651,6 +651,7 @@ impl SessionService {
             on_device_renamed,
             on_server_kind,
         )?;
+        crate::phone_control::attach_transport(Arc::clone(service.web.transport()));
         service.start_connection();
         service.start_draft_saver();
         service.start_screen_policy();
@@ -1898,6 +1899,7 @@ impl SessionService {
                 let service = self.clone();
                 Rc::new(move || service.force_refresh_git())
             },
+            phone_control: None,
         }
     }
 

@@ -1,0 +1,431 @@
+package ai.vibex.mobile.vscreen.core
+
+import ai.vibex.mobile.NativeHost
+import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
+import ai.vibex.mobile.vscreen.ui.VScreenOverlay
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import rikka.shizuku.Shizuku
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Event-driven JNI bridge between Rust (`vibex-mobile` Remote v2 transport &
+ * `nsh` UI) and the Android Kotlin virtual-screen stack.
+ *
+ * Lives at application scope (initialized from both `MainActivity` and
+ * `ConnectionService`) so incoming PC Agent RPCs are handled immediately even
+ * while the app is backgrounded — without any Activity 200ms polling loop.
+ */
+object PhoneRpcDispatcher {
+    private const val TAG = "VibexPhoneRpc"
+
+    private val initialized = AtomicBoolean(false)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var appContext: Context? = null
+
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
+        emitReadinessChanged()
+    }
+
+    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
+        emitReadinessChanged()
+    }
+
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        emitReadinessChanged()
+    }
+
+    private val engineListener = object : VScreenEngine.Listener {
+        override fun onStateChanged(
+            state: VScreenEngine.ControlState,
+            foregroundApp: String?,
+            displayId: Int,
+        ) {
+            val payload = JSONObject().apply {
+                put("control_state", state.wireValue)
+                if (!foregroundApp.isNullOrBlank()) put("foreground_app", foregroundApp)
+                VScreenEngine.getForegroundPackage()?.let { put("foreground_package", it) }
+                if (displayId > 0) put("display_id", displayId)
+            }
+            safeEmitEvent("phone.control_state_changed", payload)
+            syncCapabilityToRust()
+        }
+
+        override fun onDisplayClosed(reason: String) {
+            val payload = JSONObject().apply {
+                put("reason", reason)
+                put("control_state", VScreenEngine.ControlState.IDLE.wireValue)
+            }
+            safeEmitEvent("phone.display_closed", payload)
+            syncCapabilityToRust()
+        }
+    }
+
+    @JvmStatic
+    fun init(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        if (initialized.compareAndSet(false, true)) {
+            VScreenOverlay.attach(app)
+            VScreenEngine.addListener(engineListener)
+            try {
+                Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+                Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
+                Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Shizuku listener registration skipped", t)
+            }
+        }
+        try {
+            NativeHost.nativeAttachPhoneBridge()
+        } catch (t: Throwable) {
+            Log.w(TAG, "nativeAttachPhoneBridge failed", t)
+        }
+        syncCapabilityToRust()
+    }
+
+    @JvmStatic
+    fun onServiceDestroyed() {
+        // Keep bridge initialized if activity is still alive, only clean up
+        // active display if app is being torn down without self-test.
+        if (!VScreenEngine.isSelfTestActive() && VScreenEngine.getDisplayId() > 0) {
+            VScreenEngine.parkSession()
+        }
+    }
+
+    @JvmStatic
+    fun onIncomingRpc(
+        requestId: String,
+        method: String,
+        paramsJson: String?,
+        timeoutMs: Int,
+    ) {
+        val ctx = appContext
+        if (ctx == null) {
+            sendError(requestId, "HOST_NOT_READY", "Android PhoneRpcDispatcher not initialized", true)
+            return
+        }
+
+        scope.launch {
+            val budget = timeoutMs.toLong().coerceIn(2_000L, 60_000L)
+            val result = withTimeoutOrNull(budget) {
+                dispatchMethod(ctx, method, paramsJson)
+            }
+            if (result == null) {
+                sendError(requestId, "RPC_TIMEOUT", "Phone RPC '$method' timed out after ${budget}ms", true)
+            } else if (result.ok) {
+                val envelope = JSONObject().apply {
+                    put("ok", true)
+                    put("payload", result.payloadJson ?: JSONObject())
+                }
+                safeSendRpcResponse(requestId, envelope.toString(), result.jpegBytes)
+            } else {
+                sendError(
+                    requestId,
+                    result.errorCode ?: "PHONE_ERROR",
+                    result.errorMessage ?: "Phone RPC '$method' failed",
+                    result.retryable,
+                )
+            }
+        }
+    }
+
+    @JvmStatic
+    fun getStatusJson(): String {
+        val ctx = appContext ?: return JSONObject()
+            .put("api_level", Build.VERSION.SDK_INT)
+            .put("api_supported", PrivilegeBridge.isApiSupported())
+            .put("ready", false)
+            .toString()
+        return VScreenEngine.buildStatusJson(ctx).toString()
+    }
+
+    @JvmStatic
+    fun handleLocalAction(action: String, arg: String?): String {
+        val ctx = appContext ?: return getStatusJson()
+        when (action) {
+            "set_enabled" -> {
+                val enabled = arg == "true" || arg == "1"
+                VScreenEngine.setEnabledByUser(ctx, enabled)
+                emitReadinessChanged()
+            }
+
+            "set_auto_mute" -> {
+                val enabled = arg == "true" || arg == "1"
+                VScreenEngine.setAutoMuteEnabled(ctx, enabled)
+            }
+
+            "request_shizuku" -> {
+                if (!PrivilegeBridge.requestShizukuPermission()) {
+                    // Open Shizuku app or download page if binder is not alive
+                    val launch = ctx.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                    val intent = launch ?: Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://shizuku.rikka.app/"),
+                    )
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        ctx.startActivity(intent)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Failed to open Shizuku", t)
+                    }
+                }
+                emitReadinessChanged()
+            }
+
+            "open_overlay_settings" -> {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${ctx.packageName}"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try {
+                    ctx.startActivity(intent)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed to open overlay settings", t)
+                }
+            }
+
+            "open_a11y_settings" -> {
+                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try {
+                    ctx.startActivity(intent)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed to open accessibility settings", t)
+                }
+            }
+
+            "open_battery_settings" -> {
+                val intent = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:${ctx.packageName}"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try {
+                    ctx.startActivity(intent)
+                } catch (_: Throwable) {
+                    val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        ctx.startActivity(fallback)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Failed to open battery settings", t)
+                    }
+                }
+            }
+
+            "start_self_test" -> {
+                scope.launch {
+                    val res = VScreenEngine.startLocalSelfTest(ctx)
+                    if (res.ok) {
+                        VScreenOverlay.show(ctx)
+                    } else {
+                        Log.w(TAG, "Self test failed: ${res.errorMessage}")
+                    }
+                    emitReadinessChanged()
+                }
+            }
+
+            "stop_self_test" -> {
+                VScreenEngine.stopLocalSelfTest()
+                emitReadinessChanged()
+            }
+
+            "stop_ai" -> {
+                VScreenEngine.userStop("mobile_ui_emergency_stop")
+            }
+
+            "return_to_ai" -> {
+                VScreenEngine.returnToAi()
+            }
+
+            "open_overlay" -> {
+                if (VScreenEngine.getDisplayId() > 0) {
+                    VScreenOverlay.show(ctx)
+                }
+            }
+
+            "open_fullscreen" -> {
+                if (VScreenEngine.getDisplayId() > 0) {
+                    VScreenOverlay.openFullscreen(ctx)
+                }
+            }
+
+            "refresh_status" -> {
+                PrivilegeBridge.isRootAvailable(forceRefresh = true)
+                emitReadinessChanged()
+            }
+        }
+        return getStatusJson()
+    }
+
+    @JvmStatic
+    fun stopAiFromNotification() {
+        VScreenEngine.userStop("notification_stop_action")
+    }
+
+    private suspend fun dispatchMethod(
+        ctx: Context,
+        method: String,
+        paramsJson: String?,
+    ): VScreenEngine.RpcResult {
+        val params = try {
+            if (paramsJson.isNullOrBlank()) JSONObject() else JSONObject(paramsJson)
+        } catch (_: Throwable) {
+            JSONObject()
+        }
+
+        return when (method) {
+            "device.phone.status" -> {
+                VScreenEngine.RpcResult(ok = true, payloadJson = VScreenEngine.buildStatusJson(ctx))
+            }
+
+            "device.phone.list_apps" -> {
+                val filter = params.optString("query", params.optString("filter", "")).ifBlank { null }
+                val includeSystem = params.optBoolean("include_system", false)
+                val limit = params.optInt("limit", 120)
+                VScreenEngine.RpcResult(
+                    ok = true,
+                    payloadJson = VScreenEngine.listInstalledApps(ctx, filter, includeSystem, limit),
+                )
+            }
+
+            "device.phone.launch_app" -> {
+                val pkg = params.optString("package_name", "").trim()
+                if (pkg.isEmpty()) {
+                    return VScreenEngine.RpcResult(
+                        ok = false,
+                        errorCode = "INVALID_PARAMS",
+                        errorMessage = "launch_app requires package_name",
+                    )
+                }
+                val userId = params.optInt("user_id", 0)
+                val muteOverride = if (params.has("mute_audio")) params.optBoolean("mute_audio") else null
+                val res = VScreenEngine.launchApp(ctx, pkg, userId, muteOverride)
+                if (res.ok) {
+                    VScreenOverlay.show(ctx)
+                }
+                res
+            }
+
+            "device.phone.observe" -> {
+                val includeScreenshot = params.optBoolean("include_screenshot", true)
+                val includeUiTree = params.optBoolean(
+                    "include_a11y_tree",
+                    params.optBoolean("include_ui_tree", true),
+                )
+                val maxWidth = params.optInt("max_width", 720)
+                val jpegQuality = params.optInt("jpeg_quality", 70)
+                val waitStableMs = params.optLong("wait_stable_ms", 350L)
+                VScreenEngine.observe(
+                    context = ctx,
+                    includeScreenshot = includeScreenshot,
+                    includeUiTree = includeUiTree,
+                    maxWidth = maxWidth,
+                    jpegQuality = jpegQuality,
+                    waitStableMs = waitStableMs,
+                )
+            }
+
+            "device.phone.act" -> {
+                VScreenEngine.act(ctx, params)
+            }
+
+            "device.phone.session_end" -> {
+                val closeDisplay = params.optBoolean(
+                    "close_display",
+                    params.optString("mode", "park").equals("destroy", ignoreCase = true),
+                )
+                val restoreAudio = params.optBoolean("restore_audio", true)
+                val reason = params.optString("reason", "agent_session_end")
+                val restoredPackages = org.json.JSONArray()
+                if (restoreAudio) {
+                    try {
+                        val raw = PrivilegeBridge.currentService()?.restoreAllMutedAudioJson()
+                        if (!raw.isNullOrBlank()) {
+                            val parsed = JSONObject(raw)
+                            val arr = parsed.optJSONArray("restored")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    restoredPackages.put(arr.optString(i))
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (closeDisplay) {
+                    VScreenEngine.destroySession(reason)
+                } else {
+                    VScreenEngine.parkSession()
+                }
+                VScreenEngine.RpcResult(
+                    ok = true,
+                    payloadJson = JSONObject()
+                        .put("parked", !closeDisplay)
+                        .put("restored_audio_packages", restoredPackages)
+                        .put("control_state", VScreenEngine.getControlState().wireValue),
+                )
+            }
+
+            else -> VScreenEngine.RpcResult(
+                ok = false,
+                errorCode = "UNKNOWN_METHOD",
+                errorMessage = "Unsupported phone RPC method: $method",
+            )
+        }
+    }
+
+    @JvmStatic
+    fun emitReadinessChanged() {
+        val ctx = appContext ?: return
+        val status = VScreenEngine.buildStatusJson(ctx)
+        safeEmitEvent("phone.readiness_changed", status)
+        syncCapabilityToRust()
+    }
+
+    private fun syncCapabilityToRust() {
+        val ctx = appContext ?: return
+        val capable = VScreenEngine.isCapableAndReady(ctx)
+        try {
+            NativeHost.nativeSetPhoneVScreenCapable(capable)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun sendError(requestId: String, code: String, message: String, retryable: Boolean) {
+        val envelope = JSONObject().apply {
+            put("ok", false)
+            put("error_code", code)
+            put("error_message", message)
+            put("retryable", retryable)
+        }
+        safeSendRpcResponse(requestId, envelope.toString(), null)
+    }
+
+    private fun safeSendRpcResponse(requestId: String, json: String, jpegBytes: ByteArray?) {
+        try {
+            NativeHost.nativeOnPhoneRpcResponse(requestId, json, jpegBytes)
+        } catch (t: Throwable) {
+            Log.e(TAG, "nativeOnPhoneRpcResponse failed for $requestId", t)
+        }
+    }
+
+    private fun safeEmitEvent(kind: String, payload: JSONObject) {
+        try {
+            NativeHost.nativeOnPhoneDeviceEvent(kind, payload.toString())
+        } catch (t: Throwable) {
+            Log.w(TAG, "nativeOnPhoneDeviceEvent($kind) failed", t)
+        }
+    }
+}

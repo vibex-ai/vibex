@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="shortcut_new_session">New session</string>
+    <string name="vscreen_a11y_description">Allows Vibex to read UI structure and overlay previews strictly on its isolated virtual display (never touches your main screen).</string>
 </resources>

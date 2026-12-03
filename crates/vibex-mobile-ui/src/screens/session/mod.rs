@@ -961,6 +961,16 @@ pub struct SessionHost {
     pub on_revert_git: OpenPath,
     pub on_git_back: Action,
     pub on_refresh_git: Action,
+    /// Optional Android virtual-screen active control banner state & actions.
+    pub phone_control: Option<PhoneControlBannerHost>,
+}
+
+/// Active Android virtual-screen banner controls rendered below the session top bar.
+#[derive(Clone)]
+pub struct PhoneControlBannerHost {
+    pub state: Signal<crate::screens::settings::PhoneControlUiState>,
+    pub on_open_overlay: Action,
+    pub on_stop_ai: Action,
 }
 
 /// The session shell, or the terminal or files surface over it.
@@ -1385,6 +1395,10 @@ fn shell(
                             ))
                     }
                 }))
+                .child(phone_control_banner(
+                    host.phone_control.clone(),
+                    sibling_strip_above,
+                ))
                 .child(
                     view()
                         .relative()
@@ -2018,6 +2032,99 @@ fn connection_banner(
                         .disabled(move || connection.get() == ConnectionState::Connecting),
                 ),
         )
+}
+
+fn phone_control_banner(
+    host: Option<PhoneControlBannerHost>,
+    strip_above: Memo<bool>,
+) -> AnyElement {
+    let Some(pc) = host else {
+        return view().into_element();
+    };
+    let state = pc.state;
+    let on_open_overlay = pc.on_open_overlay;
+    let on_stop_ai = pc.on_stop_ai;
+    when(move || state.with(|s| s.display_active), move || {
+        let on_open = on_open_overlay.clone();
+        let on_stop = on_stop_ai.clone();
+        view()
+            .z_index(2)
+            .w_full()
+            .flex_shrink_0()
+            .pt(move || {
+                if strip_above.get() {
+                    px(0.0)
+                } else {
+                    px(top_bar_inset())
+                }
+            })
+            .px(px(theme::SPACING_MD))
+            .pb(px(theme::SPACING_XS))
+            .child(
+                view()
+                    .w_full()
+                    .min_h(px(theme::ROUND_CONTROL))
+                    .pl(px(surface::ROW_INSET))
+                    .pr(px(theme::SPACING_XS))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(theme::RADIUS_BUTTON))
+                    .bg(theme::fill)
+                    .child(surface::status_dot(move || {
+                        state.with(|s| match s.control_state.as_str() {
+                            "user_takeover" => theme::accent_success(),
+                            "user_stopped" => theme::accent_red(),
+                            "ai_thinking" => theme::accent_yellow(),
+                            _ => theme::color_token("chart-1"),
+                        })
+                    }))
+                    .child(
+                        text(move || {
+                            state.with(|s| {
+                                let status = match s.control_state.as_str() {
+                                    "user_takeover" => {
+                                        copy::text("Virtual screen · Takeover", "副屏已接管", "副屏已接管")
+                                    }
+                                    "user_stopped" => {
+                                        copy::text("Virtual screen · Stopped", "副屏已急停", "副屏已急停")
+                                    }
+                                    _ => copy::text("Virtual screen active", "副屏运行中", "副屏執行中"),
+                                };
+                                match s.foreground_app.as_deref() {
+                                    Some(app) if !app.is_empty() => format!("{status} · {app}"),
+                                    _ => status.to_owned(),
+                                }
+                            })
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(theme::font_caption()))
+                        .text_color(theme::text_secondary),
+                    )
+                    .child(action::link(
+                        copy::text("View", "看副屏", "看副屏"),
+                        move || on_open(),
+                    ))
+                    .child(
+                        button()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(10.0))
+                            .bg(theme::accent_red().opacity(0.16))
+                            .active(|style| style.opacity(0.75))
+                            .on_press(move || on_stop())
+                            .child(
+                                text(copy::text("Stop", "急停", "急停"))
+                                    .text_size(px(theme::font_caption()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::accent_red),
+                            ),
+                    ),
+            )
+    })
+    .into_element()
 }
 
 /// The transcript: a row per entry, or what to do when there is none.

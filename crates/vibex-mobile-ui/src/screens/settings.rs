@@ -25,6 +25,7 @@ pub enum SettingsPage {
     Conversation,
     Notifications,
     Device,
+    PhoneControl,
     About,
 }
 
@@ -38,9 +39,48 @@ impl SettingsPage {
             SettingsPage::Conversation => copy::text("Conversation", "会话", "工作階段"),
             SettingsPage::Notifications => copy::text("Notifications", "通知", "通知"),
             SettingsPage::Device => copy::text("This device", "本机", "本機"),
+            SettingsPage::PhoneControl => copy::text("Phone control", "手机控制", "手機控制"),
             SettingsPage::About => copy::text("About", "关于", "關於"),
         }
     }
+}
+
+/// Live readiness and control state of Android virtual-screen phone control.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhoneControlUiState {
+    pub api_level: u32,
+    pub api_supported: bool,
+    pub enabled_by_user: bool,
+    pub auto_mute: bool,
+    pub privilege_mode: String,
+    pub privilege_ready: bool,
+    pub shizuku_alive: bool,
+    pub shizuku_granted: bool,
+    pub root_available: bool,
+    pub overlay_ready: bool,
+    pub accessibility_ready: bool,
+    pub battery_unrestricted: bool,
+    pub ready: bool,
+    pub control_state: String,
+    pub display_active: bool,
+    pub foreground_app: Option<String>,
+    pub self_test_active: bool,
+}
+
+/// Callbacks and reactive state for the Android virtual-screen settings page.
+#[derive(Clone)]
+pub struct PhoneControlSettingsHost {
+    pub state: Signal<PhoneControlUiState>,
+    pub on_set_enabled: Rc<dyn Fn(bool)>,
+    pub on_set_auto_mute: Rc<dyn Fn(bool)>,
+    pub on_request_shizuku: Rc<dyn Fn()>,
+    pub on_open_overlay_settings: Rc<dyn Fn()>,
+    pub on_open_a11y_settings: Rc<dyn Fn()>,
+    pub on_open_battery_settings: Rc<dyn Fn()>,
+    pub on_toggle_self_test: Rc<dyn Fn()>,
+    pub on_stop_ai: Rc<dyn Fn()>,
+    pub on_open_overlay: Rc<dyn Fn()>,
+    pub on_refresh: Rc<dyn Fn()>,
 }
 
 /// The page's outer gutter.
@@ -90,6 +130,8 @@ pub struct SettingsHost {
     pub runtime: Signal<Option<SharedString>>,
     /// The runtimes this phone saved.
     pub saved: Signal<Vec<crate::screens::pairing::SavedRuntime>>,
+    /// Android virtual-screen phone control host (present on Android API >= 30).
+    pub phone_control: Option<PhoneControlSettingsHost>,
     pub on_appearance: Rc<dyn Fn(Appearance)>,
     pub on_language: Rc<dyn Fn(copy::LanguagePreference)>,
     pub on_haptics: Rc<dyn Fn(bool)>,
@@ -162,6 +204,7 @@ fn body(host: SettingsHost, page: SettingsPage, confirm_clear: Signal<bool>) -> 
         SettingsPage::Conversation => conversation_page(host).into_element(),
         SettingsPage::Notifications => notifications_page(host).into_element(),
         SettingsPage::Device => device_page(host).into_element(),
+        SettingsPage::PhoneControl => phone_control_page(host).into_element(),
         SettingsPage::About => about_page(host).into_element(),
     }
 }
@@ -269,6 +312,36 @@ fn root_page(host: SettingsHost, confirm_clear: Signal<bool>) -> impl IntoElemen
         String::new,
         navigate(host.page, SettingsPage::Device),
     );
+    let mut device_rows: Vec<AnyElement> = vec![device_row.into_element()];
+    if let Some(phone_control) = host.phone_control.clone() {
+        let pc_state = phone_control.state;
+        device_rows.push(divider_from(60.0).into_element());
+        device_rows.push(
+            index_row(
+                icon(include_str!("../../assets/icons/monitor.svg")),
+                copy::text("Phone control", "手机控制", "手機控制"),
+                move || {
+                    pc_state.with(|s| {
+                        if !s.enabled_by_user {
+                            copy::text("Off", "关", "關").to_owned()
+                        } else if s.control_state == "ai_active"
+                            || s.control_state == "ai_thinking"
+                        {
+                            copy::text("AI active", "AI 控制中", "AI 控制中").to_owned()
+                        } else if s.control_state == "user_takeover" {
+                            copy::text("Takeover", "已接管", "已接管").to_owned()
+                        } else if s.ready {
+                            copy::text("Ready", "就绪", "就緒").to_owned()
+                        } else {
+                            copy::text("Setup required", "待配置", "待設定").to_owned()
+                        }
+                    })
+                },
+                navigate(host.page, SettingsPage::PhoneControl),
+            )
+            .into_element(),
+        );
+    }
     let about_row = index_row(
         icon(include_str!("../../assets/icons/vibex-mark.svg")),
         copy::text("About Vibex", "关于 Vibex", "關於 Vibex"),
@@ -287,7 +360,7 @@ fn root_page(host: SettingsHost, confirm_clear: Signal<bool>) -> impl IntoElemen
         .child(section_label(copy::text("App", "应用", "應用")))
         .child(plain_card(app_rows))
         .child(section_label(copy::text("Device", "设备", "裝置")))
-        .child(plain_card(vec![device_row.into_element()]))
+        .child(plain_card(device_rows))
         .child(section_label(copy::text("More", "更多", "更多")))
         .child(plain_card(vec![about_row.into_element()]))
         .child(danger)
@@ -861,6 +934,353 @@ fn device_page(host: SettingsHost) -> impl IntoElement {
         .gap(px(CARD_GAP))
         .child(section_label(copy::text("Feedback", "反馈", "回饋")))
         .child(plain_card(rows))
+}
+
+fn phone_control_page(host: SettingsHost) -> impl IntoElement {
+    let Some(pc) = host.phone_control else {
+        return view()
+            .w_full()
+            .flex_col()
+            .child(footer_note(copy::text(
+                "Virtual-screen phone control requires Android 11 (API 30) or newer.",
+                "虚拟副屏手机控制需要 Android 11（API 30）及以上系统。",
+                "虛擬副屏手機控制需要 Android 11（API 30）及以上系統。",
+            )))
+            .into_element();
+    };
+    let state = pc.state;
+    let enabled_sig = signal(state.with_untracked(|s| s.enabled_by_user));
+    let auto_mute_sig = signal(state.with_untracked(|s| s.auto_mute));
+    effect(move || {
+        let snap = state.get();
+        if enabled_sig.get_untracked() != snap.enabled_by_user {
+            enabled_sig.set(snap.enabled_by_user);
+        }
+        if auto_mute_sig.get_untracked() != snap.auto_mute {
+            auto_mute_sig.set(snap.auto_mute);
+        }
+    });
+
+    let master_card = plain_card(vec![
+        toggle_row(
+            copy::text(
+                "Allow PC Agent to control this phone",
+                "允许 PC Agent 控制此手机",
+                "允許 PC Agent 控制此手機",
+            ),
+            copy::text(
+                "Runs apps inside an isolated virtual display; never touches your main screen",
+                "在独立虚拟副屏中运行应用，不会抢占你的主屏幕",
+                "在獨立虛擬副屏中執行應用，不會搶佔你的主螢幕",
+            ),
+            enabled_sig,
+            pc.on_set_enabled.clone(),
+            None,
+        )
+        .into_element(),
+    ]);
+
+    let checklist_rows: Vec<AnyElement> = vec![
+        phone_checklist_row(
+            copy::text("Shizuku / Root privilege", "Shizuku / Root 权限", "Shizuku / Root 權限"),
+            move || {
+                state.with(|s| {
+                    if s.privilege_ready {
+                        if s.privilege_mode == "root" {
+                            copy::text("Root ready", "Root 已就绪", "Root 已就緒").to_owned()
+                        } else {
+                            copy::text("Shizuku granted", "Shizuku 已授权", "Shizuku 已授權")
+                                .to_owned()
+                        }
+                    } else if s.shizuku_alive {
+                        copy::text("Tap to authorize Shizuku", "点击授予 Shizuku 权限", "點擊授予 Shizuku 權限")
+                            .to_owned()
+                    } else {
+                        copy::text("Install or start Shizuku", "未检测到 Shizuku 服务", "未偵測到 Shizuku 服務")
+                            .to_owned()
+                    }
+                })
+            },
+            move || state.with(|s| s.privilege_ready),
+            copy::text("Setup", "去授权", "去授權"),
+            pc.on_request_shizuku.clone(),
+        )
+        .into_element(),
+        divider().into_element(),
+        phone_checklist_row(
+            copy::text("Floating preview overlay", "悬浮副屏预览", "懸浮副屏預覽"),
+            move || {
+                state.with(|s| {
+                    if s.overlay_ready {
+                        copy::text("Ready", "已就绪", "已就緒").to_owned()
+                    } else {
+                        copy::text("Required to watch AI and take over", "用于实时观看 AI 动作并随时接管", "用於即時觀看 AI 動作並隨時接管")
+                            .to_owned()
+                    }
+                })
+            },
+            move || state.with(|s| s.overlay_ready),
+            copy::text("Grant", "去开启", "去開啟"),
+            pc.on_open_overlay_settings.clone(),
+        )
+        .into_element(),
+        divider().into_element(),
+        phone_checklist_row(
+            copy::text("Read-only Accessibility", "无障碍 UI 树（只读）", "無障礙 UI 樹（唯讀）"),
+            move || {
+                state.with(|s| {
+                    if s.accessibility_ready {
+                        copy::text("Enabled (virtual display only)", "已开启（仅读取虚拟副屏）", "已開啟（僅讀取虛擬副屏）")
+                            .to_owned()
+                    } else {
+                        copy::text("Improves element accuracy & Unicode input", "提升控件定位精度与中文输入", "提升控制項定位精度與中文輸入")
+                            .to_owned()
+                    }
+                })
+            },
+            move || state.with(|s| s.accessibility_ready),
+            copy::text("Enable", "去开启", "去開啟"),
+            pc.on_open_a11y_settings.clone(),
+        )
+        .into_element(),
+        divider().into_element(),
+        phone_checklist_row(
+            copy::text("Background keep-alive", "后台保活（电池无限制）", "背景保活（電池無限制）"),
+            move || {
+                state.with(|s| {
+                    if s.battery_unrestricted {
+                        copy::text("Unrestricted", "已设为无限制", "已設為無限制").to_owned()
+                    } else {
+                        copy::text("Recommended so screen-off tasks stay alive", "建议开启，防止锁屏后断连", "建議開啟，防止鎖屏後斷線")
+                            .to_owned()
+                    }
+                })
+            },
+            move || state.with(|s| s.battery_unrestricted),
+            copy::text("Allow", "去设置", "去設定"),
+            pc.on_open_battery_settings.clone(),
+        )
+        .into_element(),
+        divider().into_element(),
+        action_row(
+            icon(include_str!("../../assets/icons/refresh.svg")),
+            copy::text("Refresh status", "刷新检测状态", "重新整理狀態"),
+            copy::text(
+                "Re-check Shizuku, overlay, and accessibility permissions",
+                "重新检测 Shizuku、悬浮窗与无障碍权限",
+                "重新偵測 Shizuku、懸浮窗與無障礙權限",
+            ),
+            false,
+            false,
+            {
+                let refresh = pc.on_refresh.clone();
+                move || refresh()
+            },
+        )
+        .into_element(),
+    ];
+
+    let behavior_rows: Vec<AnyElement> = vec![
+        toggle_row(
+            copy::text("Auto-mute virtual display", "副屏应用自动静音", "副屏應用自動靜音"),
+            copy::text(
+                "Mutes apps launched by AI and restores audio when finished",
+                "AI 启动应用时自动静音，结束后自动恢复音量",
+                "AI 啟動應用時自動靜音，結束後自動恢復音量",
+            ),
+            auto_mute_sig,
+            pc.on_set_auto_mute.clone(),
+            None,
+        )
+        .into_element(),
+        divider().into_element(),
+        button()
+            .w_full()
+            .min_h(px(ROW_MIN))
+            .px(px(16.0))
+            .py(px(10.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .active(|style| style.opacity(0.8))
+            .on_press({
+                let toggle = pc.on_toggle_self_test.clone();
+                move || toggle()
+            })
+            .child(
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        text(move || {
+                            if state.with(|s| s.self_test_active) {
+                                copy::text("Stop virtual screen test", "停止副屏测试", "停止副屏測試")
+                            } else {
+                                copy::text("Test virtual screen", "测试虚拟副屏", "測試虛擬副屏")
+                            }
+                        })
+                        .text_size(px(theme::font_body()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground),
+                    )
+                    .child(
+                        text(copy::text(
+                            "Opens Android Settings inside a local floating virtual display",
+                            "在本地悬浮副屏中打开系统设置以验证环境",
+                            "在本地懸浮副屏中開啟系統設定以驗證環境",
+                        ))
+                        .text_size(px(theme::font_micro()))
+                        .text_color(subtitle_text),
+                    ),
+            )
+            .into_element(),
+    ];
+
+    let active_controls = when(
+        move || state.with(|s| s.display_active),
+        {
+            let open_overlay = pc.on_open_overlay.clone();
+            let stop_ai = pc.on_stop_ai.clone();
+            move || {
+                plain_card(vec![
+                    action_row(
+                        icon(include_str!("../../assets/icons/monitor.svg")),
+                        copy::text("Show floating preview", "显示副屏悬浮窗", "顯示副屏懸浮窗"),
+                        copy::text(
+                            "Bring back the live virtual-screen preview window",
+                            "重新唤起实时虚拟副屏预览浮窗",
+                            "重新喚起即時虛擬副屏預覽浮窗",
+                        ),
+                        false,
+                        true,
+                        {
+                            let open_overlay = open_overlay.clone();
+                            move || open_overlay()
+                        },
+                    )
+                    .into_element(),
+                    divider().into_element(),
+                    action_row(
+                        icon(include_str!("../../assets/icons/square.svg")),
+                        copy::text("Emergency stop AI", "紧急停止 AI 控制", "緊急停止 AI 控制"),
+                        copy::text(
+                            "Immediately cancels in-flight touches and locks AI out",
+                            "立即中断正在执行的触控并锁定 AI 控制权",
+                            "立即中斷正在執行的觸控並鎖定 AI 控制權",
+                        ),
+                        true,
+                        false,
+                        {
+                            let stop_ai = stop_ai.clone();
+                            move || stop_ai()
+                        },
+                    )
+                    .into_element(),
+                ])
+                .into_element()
+            }
+        },
+    );
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(CARD_GAP))
+        .child(section_label(copy::text("Control switch", "控制开关", "控制開關")))
+        .child(master_card)
+        .child(section_label(copy::text("Readiness checklist", "环境就绪检查", "環境就緒檢查")))
+        .child(plain_card(checklist_rows))
+        .child(section_label(copy::text("Virtual display", "副屏行为", "副屏行為")))
+        .child(plain_card(behavior_rows))
+        .child(active_controls)
+        .child(footer_note(copy::text(
+            "Both this switch and the Desktop paired-device toggle must be enabled before an Agent can control this phone.",
+            "手机端与电脑端配对设备开关均需开启后，PC Agent 才可控制此手机。",
+            "手機端與電腦端配對裝置開關均需開啟後，PC Agent 才可控制此手機。",
+        )))
+        .into_element()
+}
+
+fn phone_checklist_row(
+    title: &'static str,
+    detail: impl Fn() -> String + 'static,
+    ready: impl Fn() -> bool + Copy + 'static,
+    action_label: &'static str,
+    on_press: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .min_h(px(ROW_MIN))
+        .px(px(16.0))
+        .py(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            view()
+                .size(px(10.0))
+                .flex_shrink_0()
+                .rounded(px(5.0))
+                .bg(move || {
+                    if ready() {
+                        theme::color_token("chart-2")
+                    } else {
+                        theme::color_token("chart-4")
+                    }
+                }),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    text(title)
+                        .text_size(px(theme::font_body()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground),
+                )
+                .child(
+                    text(detail)
+                        .text_size(px(theme::font_micro()))
+                        .text_color(subtitle_text),
+                ),
+        )
+        .child(
+            button()
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(12.0))
+                .bg(move || {
+                    if ready() {
+                        theme::block_inset()
+                    } else {
+                        theme::color_token("chart-1").opacity(0.16)
+                    }
+                })
+                .active(|style| style.opacity(0.75))
+                .on_press(move || on_press())
+                .child(
+                    text(move || {
+                        if ready() {
+                            copy::text("OK", "已就绪", "已就緒")
+                        } else {
+                            action_label
+                        }
+                    })
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if ready() {
+                            subtitle_text()
+                        } else {
+                            theme::color_token("chart-1")
+                        }
+                    }),
+                ),
+        )
 }
 
 fn about_page(host: SettingsHost) -> impl IntoElement {

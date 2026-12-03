@@ -21,6 +21,7 @@ mod discovery;
 mod host;
 mod migration;
 mod pairing;
+mod phone_control;
 mod platform;
 mod runtime;
 mod runtime_prefs;
@@ -39,10 +40,13 @@ use nsh_core::{
 use pairing::PairingService;
 use session::SessionService;
 use settings::SettingsState;
-use vibex_mobile_ui::screens::settings::SettingsPage;
+use vibex_mobile_ui::screens::settings::{
+    PhoneControlSettingsHost, PhoneControlUiState, SettingsPage,
+};
 use vibex_mobile_ui::screens::{
     connecting::{self as connecting_screen, ConnectingHost, ConnectionState},
-    pairing as pairing_screen, session as session_screen,
+    pairing as pairing_screen,
+    session::{self as session_screen, PhoneControlBannerHost},
     settings::{self as settings_screen, SettingsHost},
 };
 
@@ -145,6 +149,7 @@ pub fn App() -> impl IntoElement {
     let service_error = signal(None::<SharedString>);
     let boot_connection = signal(ConnectionState::Connecting);
     let attempt = signal(0u64);
+    let phone_control_state = signal(phone_control::snapshot());
 
     install_service_effect(
         pairing.clone(),
@@ -155,7 +160,7 @@ pub fn App() -> impl IntoElement {
         boot_connection,
         attempt,
     );
-    start_host_poller(services);
+    start_host_poller(services, phone_control_state);
     on_back_press({
         let pairing = pairing.clone();
         move || {
@@ -184,7 +189,14 @@ pub fn App() -> impl IntoElement {
             open.set(true);
         })
     };
-    let settings_host = settings_host(&pairing, &settings, settings_open, settings_page, services);
+    let settings_host = settings_host(
+        &pairing,
+        &settings,
+        settings_open,
+        settings_page,
+        services,
+        phone_control_state,
+    );
 
     // A screen is what carries a status-bar setting, and a screen lives in a
     // stack. The bar's glyphs follow the appearance the app is drawn in rather
@@ -226,6 +238,7 @@ pub fn App() -> impl IntoElement {
                         boot_connection,
                         attempt,
                         settings_host.clone(),
+                        phone_control_state,
                     )
                 }
             })),
@@ -242,6 +255,7 @@ fn root_view(
     boot_connection: Signal<ConnectionState>,
     attempt: Signal<u64>,
     settings_host: SettingsHost,
+    phone_control_state: Signal<PhoneControlUiState>,
 ) -> AnyElement {
     let connected = pairing.connected();
     let switcher = pairing.switcher();
@@ -282,7 +296,20 @@ fn root_view(
                 let service = services.get();
                 match service {
                     Some(service) if service.host_id() == runtime.bundle.host_id() => {
-                        session_screen::session(service.host()).into_element()
+                        let mut host = service.host();
+                        if phone_control::is_supported() {
+                            let state = phone_control_state;
+                            host.phone_control = Some(PhoneControlBannerHost {
+                                state,
+                                on_open_overlay: Rc::new(move || {
+                                    state.set(phone_control::perform_action("open_overlay", ""));
+                                }),
+                                on_stop_ai: Rc::new(move || {
+                                    state.set(phone_control::perform_action("stop_ai", ""));
+                                }),
+                            });
+                        }
+                        session_screen::session(host).into_element()
                     }
                     _ => connecting_screen::connecting(ConnectingHost {
                         state: boot_connection,
@@ -320,6 +347,7 @@ fn settings_host(
     open: Signal<bool>,
     page: Signal<SettingsPage>,
     services: Signal<Option<Rc<SessionService>>>,
+    phone_control_state: Signal<PhoneControlUiState>,
 ) -> SettingsHost {
     let appearance = settings.appearance;
     let language = settings.language;
@@ -358,6 +386,52 @@ fn settings_host(
     let services_for_auto_continue = services;
     let pairing_for_disconnect = pairing.clone();
     let pairing_for_clear = pairing.clone();
+    let phone_control = if phone_control::is_supported() {
+        let state = phone_control_state;
+        Some(PhoneControlSettingsHost {
+            state,
+            on_set_enabled: Rc::new(move |enabled| {
+                let arg = if enabled { "true" } else { "false" };
+                state.set(phone_control::perform_action("set_enabled", arg));
+            }),
+            on_set_auto_mute: Rc::new(move |enabled| {
+                let arg = if enabled { "true" } else { "false" };
+                state.set(phone_control::perform_action("set_auto_mute", arg));
+            }),
+            on_request_shizuku: Rc::new(move || {
+                state.set(phone_control::perform_action("request_shizuku", ""));
+            }),
+            on_open_overlay_settings: Rc::new(move || {
+                state.set(phone_control::perform_action("open_overlay_settings", ""));
+            }),
+            on_open_a11y_settings: Rc::new(move || {
+                state.set(phone_control::perform_action("open_a11y_settings", ""));
+            }),
+            on_open_battery_settings: Rc::new(move || {
+                state.set(phone_control::perform_action("open_battery_settings", ""));
+            }),
+            on_toggle_self_test: Rc::new(move || {
+                let active = state.with_untracked(|s| s.self_test_active);
+                let action = if active {
+                    "stop_self_test"
+                } else {
+                    "start_self_test"
+                };
+                state.set(phone_control::perform_action(action, ""));
+            }),
+            on_stop_ai: Rc::new(move || {
+                state.set(phone_control::perform_action("stop_ai", ""));
+            }),
+            on_open_overlay: Rc::new(move || {
+                state.set(phone_control::perform_action("open_overlay", ""));
+            }),
+            on_refresh: Rc::new(move || {
+                state.set(phone_control::perform_action("refresh_status", ""));
+            }),
+        })
+    } else {
+        None
+    };
     SettingsHost {
         open,
         page,
@@ -378,6 +452,7 @@ fn settings_host(
         auto_continue,
         runtime: pairing.connected_label(),
         saved: pairing.saved(),
+        phone_control,
         on_appearance: Rc::new(move |appearance| {
             settings_for_appearance.set_appearance(appearance);
         }),
@@ -439,7 +514,10 @@ fn settings_host(
                 service.set_auto_continue(enabled);
             }
         }),
-        on_disconnect: Rc::new(move || pairing_for_disconnect.disconnect()),
+        on_disconnect: Rc::new(move || {
+            phone_control::detach_transport();
+            pairing_for_disconnect.disconnect();
+        }),
         on_reconnect: Rc::new(move || {
             if let Some(service) = services.get_untracked() {
                 service.retry();
@@ -457,10 +535,19 @@ fn settings_host(
     }
 }
 
-fn start_host_poller(services: Signal<Option<Rc<SessionService>>>) {
+fn start_host_poller(
+    services: Signal<Option<Rc<SessionService>>>,
+    phone_control_state: Signal<PhoneControlUiState>,
+) {
     spawn(async move {
+        let mut last_phone_rev = 0u64;
         loop {
             timer(Duration::from_millis(100)).await;
+            let rev = phone_control::revision();
+            if rev != last_phone_rev {
+                last_phone_rev = rev;
+                phone_control_state.set(phone_control::snapshot());
+            }
             if let Some(text) = host::take_shared_text()
                 && let Some(service) = services.get_untracked()
             {

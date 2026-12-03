@@ -256,3 +256,66 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeConnectionServiceCh
         crate::host::connection_service_copy().channel_description,
     )
 }
+
+/// Captures the JVM and `NativeHost` class reference for event-driven phone RPCs.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeAttachPhoneBridge(
+    mut env: EnvUnowned<'_>,
+    class: JClass<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let vm = env.get_java_vm()?;
+        let global_class = env.new_global_ref(class)?;
+        crate::phone_control::android_jni::attach(vm, global_class);
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Advertises or withdraws `android_vscreen.v1` capability in Remote v2 Hello.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeSetPhoneVScreenCapable(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    capable: jni::sys::jboolean,
+) {
+    crate::phone_control::set_vscreen_capable(capable);
+}
+
+/// Delivers an Android Kotlin RPC response (JSON envelope + optional JPEG frame) back to Rust.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeOnPhoneRpcResponse(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    request_id: JString<'_>,
+    envelope_json: JString<'_>,
+    jpeg_bytes: jni::objects::JByteArray<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let req_id = request_id.to_string();
+        let envelope = envelope_json.to_string();
+        let bytes = if jpeg_bytes.is_null() {
+            None
+        } else {
+            Some(env.convert_byte_array(jpeg_bytes)?)
+        };
+        crate::phone_control::on_rpc_response(req_id, envelope, bytes);
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Delivers an asynchronous Android virtual-screen device event to Rust.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeOnPhoneDeviceEvent(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    kind: JString<'_>,
+    payload_json: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        crate::phone_control::on_device_event(kind.to_string(), payload_json.to_string());
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}

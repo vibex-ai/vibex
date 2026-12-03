@@ -17,17 +17,27 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <!--
       Android 11 hides other packages unless they are declared. The photo
-      attachment opens whichever camera app the phone has, and without this
-      the intent resolves to nothing and the button does nothing at all.
+      attachment opens whichever camera app the phone has, and virtual-screen
+      app discovery needs to resolve launchable apps and Shizuku managers.
     -->
     <queries>
         <intent>
             <action android:name="android.media.action.IMAGE_CAPTURE" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="rikka.shizuku.intent.action.REQUEST_PERMISSION" />
+        </intent>
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
 
@@ -63,6 +73,12 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/ScannerTheme" />
+        <activity
+            android:name="ai.vibex.mobile.vscreen.ui.VScreenFullscreenActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"
@@ -72,10 +88,29 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <service
             android:name="com.longbridge.nsh.ConnectionService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
             android:stopWithTask="true" />
+        <service
+            android:name="ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService"
+            android:exported="false"
+            android:label="Vibex Virtual Screen Observer"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/vscreen_accessibility_config" />
+        </service>
     </application>
 </manifest>

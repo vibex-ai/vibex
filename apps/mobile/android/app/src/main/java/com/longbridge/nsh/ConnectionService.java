@@ -31,6 +31,8 @@ public final class ConnectionService extends Service {
     private static final String DEFAULT_CHANNEL_DESCRIPTION =
             "Keeps the desktop connection alive in the background";
 
+    private static final String ACTION_STOP_AI = "ai.vibex.mobile.action.STOP_AI";
+
     public static void start(
             Context context,
             String contentText,
@@ -60,10 +62,15 @@ public final class ConnectionService extends Service {
     public void onCreate() {
         super.onCreate();
         ensureChannel(DEFAULT_CHANNEL_NAME, DEFAULT_CHANNEL_DESCRIPTION);
+        ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(this);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP_AI.equals(intent.getAction())) {
+            ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.stopAiFromNotification();
+            return START_NOT_STICKY;
+        }
         String contentText = intent == null
                 ? DEFAULT_CONTENT_TEXT
                 : nonBlankOrDefault(
@@ -82,12 +89,18 @@ public final class ConnectionService extends Service {
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content = PendingIntent.getActivity(
                 this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Intent stopAiIntent = new Intent(this, ConnectionService.class).setAction(ACTION_STOP_AI);
+        PendingIntent stopAiPending = PendingIntent.getService(
+                this, 1, stopAiIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Action stopAiAction = new Notification.Action.Builder(
+                null, "Stop AI", stopAiPending).build();
         Notification notification = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("Vibex")
                 .setContentText(contentText)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setContentIntent(content)
+                .addAction(stopAiAction)
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
                 .setShowWhen(false)
@@ -105,6 +118,7 @@ public final class ConnectionService extends Service {
 
     @Override
     public void onDestroy() {
+        ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.onServiceDestroyed();
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
