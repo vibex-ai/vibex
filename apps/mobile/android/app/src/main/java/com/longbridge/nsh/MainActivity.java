@@ -100,6 +100,7 @@ public final class MainActivity extends Activity {
         NativeHost.nativeSetScannerAvailable(true);
         NativeHost.nativeSetCameraAvailable(true);
         NativeHost.nativeSetDiscoveryAvailable(true);
+        ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(getApplicationContext());
         lanDiscovery = new LanDiscovery(this, NativeHost::nativeDiscoveryEvent);
         // Made again for a configuration change it does not take as it runs —
@@ -454,6 +455,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.emitReadinessChanged();
     }
 

@@ -2,6 +2,8 @@ package ai.vibex.mobile.vscreen.core
 
 import ai.vibex.mobile.vscreen.IVScreenPrivileged
 import ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService
+import ai.vibex.mobile.vscreen.adb.AdbKeyStore
+import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
 import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
 import android.content.Context
 import android.content.Intent
@@ -200,6 +202,9 @@ object VScreenEngine {
             put("shizuku_alive", PrivilegeBridge.isShizukuBinderAlive())
             put("shizuku_granted", PrivilegeBridge.isShizukuGranted())
             put("root_available", PrivilegeBridge.isRootAvailable())
+            put("adb_paired", AdbKeyStore.isPaired(app))
+            put("adb_pairing_active", WirelessAdbCoordinator.isPairingActive())
+            WirelessAdbCoordinator.currentStatusMessage()?.let { put("adb_status_message", it) }
             put("a11y_enabled", a11yReady)
             put("accessibility_ready", a11yReady)
             put("overlay_granted", overlayReady)
@@ -303,11 +308,7 @@ object VScreenEngine {
         val svc = PrivilegeBridge.ensureBound(app)
             ?: return Pair(
                 null,
-                if (PrivilegeBridge.isRootAvailable()) {
-                    "Shizuku service is not bound; install/start Shizuku for full virtual-display control"
-                } else {
-                    "Shizuku privilege is not granted"
-                },
+                "Privileged virtual-screen service is not active; pair via Wireless Debugging or authorize Shizuku",
             )
 
         val metrics = app.resources.displayMetrics

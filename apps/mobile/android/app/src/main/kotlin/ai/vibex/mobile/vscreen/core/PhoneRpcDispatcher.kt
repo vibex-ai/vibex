@@ -1,10 +1,15 @@
 package ai.vibex.mobile.vscreen.core
 
 import ai.vibex.mobile.NativeHost
+import ai.vibex.mobile.vscreen.adb.AdbKeyStore
+import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
 import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
 import ai.vibex.mobile.vscreen.ui.VScreenOverlay
+import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -16,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -28,11 +34,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object PhoneRpcDispatcher {
     private const val TAG = "VibexPhoneRpc"
+    private const val NOTIF_PERMISSION_REQ_CODE = 0x5643
 
     private val initialized = AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
     private var appContext: Context? = null
+    @Volatile
+    private var activityRef: WeakReference<Activity>? = null
 
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
         emitReadinessChanged()
@@ -73,6 +82,11 @@ object PhoneRpcDispatcher {
     }
 
     @JvmStatic
+    fun attachActivity(activity: Activity?) {
+        activityRef = activity?.let { WeakReference(it) }
+    }
+
+    @JvmStatic
     fun init(context: Context) {
         val app = context.applicationContext
         appContext = app
@@ -85,6 +99,12 @@ object PhoneRpcDispatcher {
                 Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
             } catch (t: Throwable) {
                 Log.w(TAG, "Shizuku listener registration skipped", t)
+            }
+            // Quietly re-attach if the shell daemon is already running from before an app restart.
+            scope.launch {
+                if (PrivilegeBridge.tryRebindRunningDaemon(app) != null) {
+                    emitReadinessChanged()
+                }
             }
         }
         try {
@@ -164,6 +184,53 @@ object PhoneRpcDispatcher {
             "set_auto_mute" -> {
                 val enabled = arg == "true" || arg == "1"
                 VScreenEngine.setAutoMuteEnabled(ctx, enabled)
+            }
+
+            "start_wireless_adb_pairing" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    val act = activityRef?.get()
+                    if (act != null && !act.isFinishing) {
+                        act.requestPermissions(
+                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                            NOTIF_PERMISSION_REQ_CODE,
+                        )
+                        WirelessAdbCoordinator.setStatusMessage(
+                            "Allow notifications so you can enter the 6-digit pairing code, then tap Pair again.",
+                        )
+                        return getStatusJson()
+                    }
+                }
+                WirelessAdbCoordinator.startPairing(ctx, openSettings = true)
+            }
+
+            "cancel_wireless_adb_pairing" -> {
+                WirelessAdbCoordinator.cancelPairing(ctx)
+            }
+
+            "connect_wireless_adb" -> {
+                WirelessAdbCoordinator.connectOrBootstrapAsync(ctx, openSettingsIfMissing = true)
+            }
+
+            "reset_wireless_adb_pairing" -> {
+                AdbKeyStore.setPaired(ctx, false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    val act = activityRef?.get()
+                    if (act != null && !act.isFinishing) {
+                        act.requestPermissions(
+                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                            NOTIF_PERMISSION_REQ_CODE,
+                        )
+                        WirelessAdbCoordinator.setStatusMessage(
+                            "Allow notifications so you can enter the 6-digit pairing code, then tap Pair again.",
+                        )
+                        return getStatusJson()
+                    }
+                }
+                WirelessAdbCoordinator.startPairing(ctx, openSettings = true)
             }
 
             "request_shizuku" -> {
@@ -263,6 +330,10 @@ object PhoneRpcDispatcher {
 
             "refresh_status" -> {
                 PrivilegeBridge.isRootAvailable(forceRefresh = true)
+                scope.launch {
+                    PrivilegeBridge.tryRebindRunningDaemon(ctx)
+                    emitReadinessChanged()
+                }
                 emitReadinessChanged()
             }
         }

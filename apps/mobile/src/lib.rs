@@ -398,6 +398,21 @@ fn settings_host(
                 let arg = if enabled { "true" } else { "false" };
                 state.set(phone_control::perform_action("set_auto_mute", arg));
             }),
+            on_wireless_adb_action: Rc::new(move || {
+                let (pairing_active, paired) =
+                    state.with_untracked(|s| (s.adb_pairing_active, s.adb_paired));
+                let action = if pairing_active {
+                    "cancel_wireless_adb_pairing"
+                } else if paired {
+                    "connect_wireless_adb"
+                } else {
+                    "start_wireless_adb_pairing"
+                };
+                state.set(phone_control::perform_action(action, ""));
+            }),
+            on_wireless_adb_repair: Rc::new(move || {
+                state.set(phone_control::perform_action("reset_wireless_adb_pairing", ""));
+            }),
             on_request_shizuku: Rc::new(move || {
                 state.set(phone_control::perform_action("request_shizuku", ""));
             }),

@@ -335,6 +335,18 @@ fn update_cached_from_value(v: &Value) {
                 .get("root_available")
                 .and_then(Value::as_bool)
                 .unwrap_or(guard.root_available),
+            adb_paired: v
+                .get("adb_paired")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.adb_paired),
+            adb_pairing_active: v
+                .get("adb_pairing_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.adb_pairing_active),
+            adb_status_message: v
+                .get("adb_status_message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
             overlay_ready: v
                 .get("overlay_ready")
                 .or_else(|| v.get("overlay_granted"))

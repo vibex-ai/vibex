@@ -57,6 +57,9 @@ pub struct PhoneControlUiState {
     pub shizuku_alive: bool,
     pub shizuku_granted: bool,
     pub root_available: bool,
+    pub adb_paired: bool,
+    pub adb_pairing_active: bool,
+    pub adb_status_message: Option<String>,
     pub overlay_ready: bool,
     pub accessibility_ready: bool,
     pub battery_unrestricted: bool,
@@ -73,6 +76,8 @@ pub struct PhoneControlSettingsHost {
     pub state: Signal<PhoneControlUiState>,
     pub on_set_enabled: Rc<dyn Fn(bool)>,
     pub on_set_auto_mute: Rc<dyn Fn(bool)>,
+    pub on_wireless_adb_action: Rc<dyn Fn()>,
+    pub on_wireless_adb_repair: Rc<dyn Fn()>,
     pub on_request_shizuku: Rc<dyn Fn()>,
     pub on_open_overlay_settings: Rc<dyn Fn()>,
     pub on_open_a11y_settings: Rc<dyn Fn()>,
@@ -982,27 +987,124 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
 
     let checklist_rows: Vec<AnyElement> = vec![
         phone_checklist_row(
-            copy::text("Shizuku / Root privilege", "Shizuku / Root 权限", "Shizuku / Root 權限"),
+            copy::text(
+                "Wireless Debugging (built-in)",
+                "无线调试自配对（免装 Shizuku）",
+                "無線除錯自配對（免裝 Shizuku）",
+            ),
             move || {
                 state.with(|s| {
-                    if s.privilege_ready {
-                        if s.privilege_mode == "root" {
-                            copy::text("Root ready", "Root 已就绪", "Root 已就緒").to_owned()
-                        } else {
-                            copy::text("Shizuku granted", "Shizuku 已授权", "Shizuku 已授權")
-                                .to_owned()
-                        }
+                    if s.privilege_ready && s.privilege_mode == "wireless_adb" {
+                        copy::text(
+                            "Built-in shell service is active",
+                            "内置虚拟副屏服务运行中",
+                            "內建虛擬副屏服務執行中",
+                        )
+                        .to_owned()
+                    } else if let Some(msg) = s.adb_status_message.as_deref()
+                        && !msg.is_empty()
+                    {
+                        msg.to_owned()
+                    } else if s.adb_pairing_active {
+                        copy::text(
+                            "Tap \"Pair device with pairing code\" in Wireless debugging, then enter the 6-digit code in the notification",
+                            "请在「无线调试」中点击「使用配对码配对设备」，并在通知栏输入 6 位配对码",
+                            "請在「無線除錯」中點擊「使用配對碼配對裝置」，並在通知列輸入 6 位配對碼",
+                        )
+                        .to_owned()
+                    } else if s.adb_paired {
+                        copy::text(
+                            "Paired — enable Wireless debugging and tap Start",
+                            "已配对，开启无线调试后点击「启动」即可",
+                            "已配對，開啟無線除錯後點擊「啟動」即可",
+                        )
+                        .to_owned()
+                    } else {
+                        copy::text(
+                            "No external app needed — pair once via Android Wireless debugging",
+                            "无需安装 Shizuku，通过系统无线调试一键激活",
+                            "無需安裝 Shizuku，透過系統無線除錯一鍵啟用",
+                        )
+                        .to_owned()
+                    }
+                })
+            },
+            move || state.with(|s| s.privilege_ready && s.privilege_mode == "wireless_adb"),
+            move || {
+                state.with(|s| {
+                    if s.adb_pairing_active {
+                        copy::text("Cancel", "取消", "取消")
+                    } else if s.adb_paired {
+                        copy::text("Start", "启动", "啟動")
+                    } else {
+                        copy::text("Pair", "去配对", "去配對")
+                    }
+                })
+            },
+            pc.on_wireless_adb_action.clone(),
+        )
+        .into_element(),
+        when(
+            move || state.with(|s| s.adb_paired && !s.privilege_ready),
+            {
+                let repair = pc.on_wireless_adb_repair.clone();
+                move || {
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .child(divider())
+                        .child(action_row(
+                            icon(include_str!("../../assets/icons/refresh.svg")),
+                            copy::text("Re-pair Wireless debugging", "重新配对无线调试", "重新配對無線除錯"),
+                            copy::text(
+                                "Use this if you revoked wireless debugging authorizations in Developer Options",
+                                "若在开发者选项中撤销了授权，可点此重新输码配对",
+                                "若在開發人員選項中撤銷了授權，可點此重新輸碼配對",
+                            ),
+                            false,
+                            false,
+                            {
+                                let repair = repair.clone();
+                                move || repair()
+                            },
+                        ))
+                }
+            },
+        )
+        .into_element(),
+        divider().into_element(),
+        phone_checklist_row(
+            copy::text(
+                "Shizuku / Root (optional)",
+                "Shizuku / Root（可选替代）",
+                "Shizuku / Root（可選替代）",
+            ),
+            move || {
+                state.with(|s| {
+                    if s.privilege_ready && s.privilege_mode == "root" {
+                        copy::text("Root ready", "Root 已就绪", "Root 已就緒").to_owned()
+                    } else if s.privilege_ready && s.privilege_mode == "shizuku" {
+                        copy::text("Shizuku granted", "Shizuku 已授权", "Shizuku 已授權")
+                            .to_owned()
                     } else if s.shizuku_alive {
                         copy::text("Tap to authorize Shizuku", "点击授予 Shizuku 权限", "點擊授予 Shizuku 權限")
                             .to_owned()
+                    } else if s.privilege_ready {
+                        copy::text("Not needed while built-in mode is active", "已启用内置无线调试，无需额外配置", "已啟用內建無線除錯，無需額外設定")
+                            .to_owned()
                     } else {
-                        copy::text("Install or start Shizuku", "未检测到 Shizuku 服务", "未偵測到 Shizuku 服務")
+                        copy::text("Alternative if you already use Shizuku or Root", "如已装 Shizuku 或已 Root 也可直接授权", "如已裝 Shizuku 或已 Root 也可直接授權")
                             .to_owned()
                     }
                 })
             },
-            move || state.with(|s| s.privilege_ready),
-            copy::text("Setup", "去授权", "去授權"),
+            move || {
+                state.with(|s| {
+                    s.privilege_ready
+                        && (s.privilege_mode == "shizuku" || s.privilege_mode == "root")
+                })
+            },
+            move || copy::text("Setup", "去授权", "去授權"),
             pc.on_request_shizuku.clone(),
         )
         .into_element(),
@@ -1020,7 +1122,7 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                 })
             },
             move || state.with(|s| s.overlay_ready),
-            copy::text("Grant", "去开启", "去開啟"),
+            move || copy::text("Grant", "去开启", "去開啟"),
             pc.on_open_overlay_settings.clone(),
         )
         .into_element(),
@@ -1039,7 +1141,7 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                 })
             },
             move || state.with(|s| s.accessibility_ready),
-            copy::text("Enable", "去开启", "去開啟"),
+            move || copy::text("Enable", "去开启", "去開啟"),
             pc.on_open_a11y_settings.clone(),
         )
         .into_element(),
@@ -1057,7 +1159,7 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                 })
             },
             move || state.with(|s| s.battery_unrestricted),
-            copy::text("Allow", "去设置", "去設定"),
+            move || copy::text("Allow", "去设置", "去設定"),
             pc.on_open_battery_settings.clone(),
         )
         .into_element(),
@@ -1066,9 +1168,9 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
             icon(include_str!("../../assets/icons/refresh.svg")),
             copy::text("Refresh status", "刷新检测状态", "重新整理狀態"),
             copy::text(
-                "Re-check Shizuku, overlay, and accessibility permissions",
-                "重新检测 Shizuku、悬浮窗与无障碍权限",
-                "重新偵測 Shizuku、懸浮窗與無障礙權限",
+                "Re-check Wireless debugging, overlay, and accessibility permissions",
+                "重新检测无线调试、悬浮窗与无障碍权限",
+                "重新偵測無線除錯、懸浮窗與無障礙權限",
             ),
             false,
             false,
@@ -1206,7 +1308,7 @@ fn phone_checklist_row(
     title: &'static str,
     detail: impl Fn() -> String + 'static,
     ready: impl Fn() -> bool + Copy + 'static,
-    action_label: &'static str,
+    action_label: impl Fn() -> &'static str + 'static,
     on_press: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     view()
@@ -1267,7 +1369,7 @@ fn phone_checklist_row(
                         if ready() {
                             copy::text("OK", "已就绪", "已就緒")
                         } else {
-                            action_label
+                            action_label()
                         }
                     })
                     .text_size(px(theme::font_micro()))

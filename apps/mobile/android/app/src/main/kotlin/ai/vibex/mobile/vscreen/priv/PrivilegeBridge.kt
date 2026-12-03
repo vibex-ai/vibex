@@ -1,6 +1,11 @@
 package ai.vibex.mobile.vscreen.priv
 
 import ai.vibex.mobile.vscreen.IVScreenPrivileged
+import ai.vibex.mobile.vscreen.adb.AdbKeyStore
+import ai.vibex.mobile.vscreen.adb.AdbMdnsDiscovery
+import ai.vibex.mobile.vscreen.adb.AdbTlsClient
+import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
+import ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher
 import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
@@ -14,17 +19,24 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Privilege channel manager for Android virtual-screen control.
  *
- * MVP priority order:
- * 1. Shizuku (including API_V23 compatible forks such as Sui / AXManager / Shevery)
- *    via [Shizuku.bindUserService] running [VScreenPrivilegedService] at uid=2000.
- * 2. Root fallback (`su 2000` preferred, `su 0` fallback) for command-level privilege
- *    when Shizuku is not installed or stopped.
+ * Priority order:
+ * 1. Built-in Wireless Debugging self-paired shell daemon (`wireless_adb`)
+ *    running [VScreenPrivilegedService] at `uid=2000` via `app_process` with
+ *    loopback rebind across app restarts (no external manager app required).
+ * 2. Shizuku (`shizuku`) via [Shizuku.bindUserService].
+ * 3. Root fallback (`root`, `su 2000` preferred, `su 0` fallback) bootstrapping
+ *    [VScreenShellMain] or executing shell commands.
  */
 object PrivilegeBridge {
     private const val TAG = "VibexVScreenPriv"
@@ -32,10 +44,29 @@ object PrivilegeBridge {
     private const val USER_SERVICE_SUFFIX = "vscreen_priv"
 
     private val boundService = AtomicReference<IVScreenPrivileged?>(null)
-    private var pendingBind: CompletableDeferred<IVScreenPrivileged?>? = null
+    private val boundSource = AtomicReference("none")
+    private var pendingShizukuBind: CompletableDeferred<IVScreenPrivileged?>? = null
     private var userServiceArgs: Shizuku.UserServiceArgs? = null
+
+    private val shellBindLock = Any()
+    @Volatile
+    private var expectedShellToken: String? = null
+    @Volatile
+    private var pendingShellSource: String = "wireless_adb"
+    @Volatile
+    private var pendingShellDeferred: CompletableDeferred<IVScreenPrivileged?>? = null
+
     @Volatile
     private var rootAvailableCache: Boolean? = null
+
+    private val shellDeathRecipient = IBinder.DeathRecipient {
+        Log.w(TAG, "Shell privileged Binder died")
+        boundService.set(null)
+        if (boundSource.get() != "shizuku") {
+            boundSource.set("none")
+        }
+        PhoneRpcDispatcher.emitReadinessChanged()
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -44,19 +75,32 @@ object PrivilegeBridge {
             } else {
                 null
             }
-            boundService.set(iface)
-            pendingBind?.complete(iface)
-            pendingBind = null
-            Log.i(TAG, "Privileged UserService connected: ${iface != null}")
+            if (iface != null) {
+                boundService.set(iface)
+                boundSource.set("shizuku")
+            }
+            pendingShizukuBind?.complete(iface)
+            pendingShizukuBind = null
+            Log.i(TAG, "Shizuku privileged UserService connected: ${iface != null}")
+            PhoneRpcDispatcher.emitReadinessChanged()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            boundService.set(null)
-            Log.w(TAG, "Privileged UserService disconnected")
+            if (boundSource.get() == "shizuku") {
+                boundService.set(null)
+                boundSource.set("none")
+            }
+            Log.w(TAG, "Shizuku privileged UserService disconnected")
+            PhoneRpcDispatcher.emitReadinessChanged()
         }
     }
 
     fun isApiSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+    fun isWirelessAdbActive(): Boolean {
+        val svc = currentService() ?: return false
+        return boundSource.get() == "wireless_adb" && svc.asBinder().pingBinder()
+    }
 
     fun isShizukuBinderAlive(): Boolean = try {
         Shizuku.pingBinder()
@@ -100,36 +144,200 @@ object PrivilegeBridge {
     }
 
     /**
-     * Returns `"shizuku"`, `"root"`, or `"none"`.
+     * Returns `"wireless_adb"`, `"shizuku"`, `"root"`, or `"none"`.
      */
-    fun activeMode(): String = when {
-        isShizukuGranted() -> "shizuku"
-        isRootAvailable() -> "root"
-        else -> "none"
+    fun activeMode(): String {
+        val svc = currentService()
+        if (svc != null) {
+            val src = boundSource.get()
+            if (src == "wireless_adb" || src == "shizuku" || src == "root") {
+                return src
+            }
+        }
+        return when {
+            isShizukuGranted() -> "shizuku"
+            isRootAvailable() -> "root"
+            else -> "none"
+        }
     }
 
     fun isReady(): Boolean = isApiSupported() && activeMode() != "none"
 
     /**
-     * Returns the bound Shizuku [IVScreenPrivileged] service, binding on demand.
+     * Called by [VScreenBinderProvider] when [VScreenShellMain] delivers its
+     * [IVScreenPrivileged] Binder after launch or loopback rebind.
+     */
+    internal fun onShellBinderRegistered(
+        context: Context,
+        token: String,
+        binder: IBinder,
+        daemonPort: Int,
+    ): Boolean {
+        synchronized(shellBindLock) {
+            val expected = expectedShellToken
+            if (expected.isNullOrBlank() || expected != token) {
+                Log.w(TAG, "Rejected shell Binder registration with mismatched token")
+                return false
+            }
+            if (!binder.pingBinder()) {
+                Log.w(TAG, "Rejected dead shell Binder")
+                return false
+            }
+            val iface = IVScreenPrivileged.Stub.asInterface(binder) ?: return false
+            try {
+                binder.linkToDeath(shellDeathRecipient, 0)
+            } catch (_: Throwable) {
+            }
+            boundService.set(iface)
+            boundSource.set(pendingShellSource)
+            expectedShellToken = null
+            if (daemonPort in 1..65535) {
+                AdbKeyStore.setLastDaemonPort(context, daemonPort)
+            }
+            pendingShellDeferred?.complete(iface)
+            pendingShellDeferred = null
+            Log.i(TAG, "Registered shell Binder via ${boundSource.get()} (port=$daemonPort)")
+        }
+        PhoneRpcDispatcher.emitReadinessChanged()
+        return true
+    }
+
+    /**
+     * Attempts to re-attach to an already-running [VScreenShellMain] daemon over local
+     * loopback using the persisted 256-bit daemon secret. Succeeds even when Wireless
+     * Debugging has been turned off after initial activation.
+     */
+    suspend fun tryRebindRunningDaemon(context: Context): IVScreenPrivileged? = withContext(Dispatchers.IO) {
+        currentService()?.let { return@withContext it }
+        val app = context.applicationContext
+        val ports = linkedSetOf<Int>()
+        val savedPort = AdbKeyStore.getLastDaemonPort(app)
+        if (savedPort in 1..65535) ports.add(savedPort)
+        try {
+            val filePort = File(VScreenShellMain.PORT_FILE_PATH).readText().trim().toIntOrNull()
+            if (filePort != null && filePort in 1..65535) ports.add(filePort)
+        } catch (_: Throwable) {
+        }
+        if (ports.isEmpty()) return@withContext null
+
+        val secret = AdbKeyStore.getOrCreateDaemonSecret(app)
+        for (port in ports) {
+            val (token, deferred) = prepareShellWait("wireless_adb")
+            val requested = try {
+                Socket().use { sock ->
+                    sock.connect(InetSocketAddress("127.0.0.1", port), 800)
+                    sock.soTimeout = 2_000
+                    val writer = OutputStreamWriter(sock.getOutputStream())
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                    writer.write("REBIND $secret $token\n")
+                    writer.flush()
+                    val reply = reader.readLine()?.trim()
+                    reply == "OK"
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            if (requested) {
+                val svc = withTimeoutOrNull(3_000L) { deferred.await() }
+                if (svc != null) {
+                    return@withContext svc
+                }
+            } else {
+                clearShellWait(token)
+            }
+        }
+        null
+    }
+
+    /**
+     * Connects to the device's local `_adb-tls-connect._tcp.` endpoint and launches
+     * [VScreenShellMain] at `uid=2000` via `app_process`.
+     */
+    suspend fun bootstrapViaWirelessAdb(
+        context: Context,
+        endpoint: AdbMdnsDiscovery.Endpoint,
+    ): Pair<IVScreenPrivileged?, String?> = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        currentService()?.let { return@withContext Pair(it, null) }
+
+        val apkPath = app.applicationInfo.sourceDir
+        if (apkPath.isNullOrBlank()) {
+            return@withContext Pair(null, "Unable to locate Vibex APK path")
+        }
+
+        val secret = AdbKeyStore.getOrCreateDaemonSecret(app)
+        val (token, deferred) = prepareShellWait("wireless_adb")
+        val launchCmd = buildShellLaunchCommand(app.packageName, apkPath, token, secret)
+
+        try {
+            AdbTlsClient.connect(app, endpoint.host, endpoint.port).use { adb ->
+                val out = adb.execShell(launchCmd, maxWaitMs = 8_000)
+                Log.i(TAG, "Wireless ADB bootstrap output: ${out.trim()}")
+            }
+        } catch (t: Throwable) {
+            clearShellWait(token)
+            return@withContext Pair(null, t.message ?: "Wireless ADB connection failed")
+        }
+
+        val svc = withTimeoutOrNull(8_000L) { deferred.await() }
+        if (svc == null) {
+            clearShellWait(token)
+            val tail = readBootstrapLogTail()
+            val detail = if (tail.isNotBlank()) " ($tail)" else ""
+            return@withContext Pair(null, "Timed out waiting for virtual-screen shell service$detail")
+        }
+        Pair(svc, null)
+    }
+
+    /**
+     * Returns the bound [IVScreenPrivileged] service, connecting on demand via:
+     * 1. Existing bound Binder
+     * 2. Running shell daemon loopback rebind
+     * 3. Built-in Wireless ADB (if already paired and local connect port is discoverable)
+     * 4. Shizuku UserService
+     * 5. Root `su 2000` / `su 0` shell bootstrap
      */
     suspend fun ensureBound(context: Context): IVScreenPrivileged? {
-        boundService.get()?.let { existing ->
-            if (existing.asBinder().pingBinder()) return existing
-            boundService.set(null)
-        }
-        if (!isShizukuGranted()) return null
+        currentService()?.let { return it }
+        val app = context.applicationContext
 
+        // 1. Rebind running shell daemon if alive (works even with wireless debugging off)
+        tryRebindRunningDaemon(app)?.let { return it }
+
+        // 2. Built-in Wireless ADB if already paired and connect service is live
+        if (AdbKeyStore.isPaired(app)) {
+            val ep = WirelessAdbCoordinator.currentConnectEndpoint()
+                ?: AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 2_500L)
+            if (ep != null) {
+                val (svc, _) = bootstrapViaWirelessAdb(app, ep)
+                if (svc != null) return svc
+            }
+        }
+
+        // 3. Shizuku UserService
+        if (isShizukuGranted()) {
+            ensureShizukuBound(app)?.let { return it }
+        }
+
+        // 4. Root shell bootstrap
+        if (isRootAvailable()) {
+            bootstrapViaRoot(app)?.let { return it }
+        }
+
+        return null
+    }
+
+    private suspend fun ensureShizukuBound(context: Context): IVScreenPrivileged? {
         val deferred = synchronized(this) {
-            boundService.get()?.let { if (it.asBinder().pingBinder()) return it }
-            val existingDeferred = pendingBind
+            currentService()?.let { return it }
+            val existingDeferred = pendingShizukuBind
             if (existingDeferred != null && !existingDeferred.isCompleted) {
                 existingDeferred
             } else {
                 val created = CompletableDeferred<IVScreenPrivileged?>()
-                pendingBind = created
+                pendingShizukuBind = created
                 val args = Shizuku.UserServiceArgs(
-                    ComponentName(context.packageName, VScreenPrivilegedService::class.java.name)
+                    ComponentName(context.packageName, VScreenPrivilegedService::class.java.name),
                 )
                     .daemon(false)
                     .processNameSuffix(USER_SERVICE_SUFFIX)
@@ -140,7 +348,7 @@ object PrivilegeBridge {
                     Shizuku.bindUserService(args, serviceConnection)
                 } catch (t: Throwable) {
                     Log.e(TAG, "Shizuku.bindUserService failed", t)
-                    pendingBind = null
+                    pendingShizukuBind = null
                     created.complete(null)
                 }
                 created
@@ -149,24 +357,103 @@ object PrivilegeBridge {
         return withTimeoutOrNull(8_000L) { deferred.await() }
     }
 
+    private suspend fun bootstrapViaRoot(context: Context): IVScreenPrivileged? = withContext(Dispatchers.IO) {
+        val apkPath = context.applicationInfo.sourceDir ?: return@withContext null
+        val secret = AdbKeyStore.getOrCreateDaemonSecret(context)
+        val (token, deferred) = prepareShellWait("root")
+        val launchCmd = buildShellLaunchCommand(context.packageName, apkPath, token, secret)
+        val out = runSuCommand(launchCmd)
+        if (out == null) {
+            clearShellWait(token)
+            return@withContext null
+        }
+        val svc = withTimeoutOrNull(8_000L) { deferred.await() }
+        if (svc == null) {
+            clearShellWait(token)
+        }
+        svc
+    }
+
+    private fun prepareShellWait(source: String): Pair<String, CompletableDeferred<IVScreenPrivileged?>> {
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        val token = bytes.joinToString("") { "%02x".format(it) }
+        val deferred = CompletableDeferred<IVScreenPrivileged?>()
+        synchronized(shellBindLock) {
+            expectedShellToken = token
+            pendingShellSource = source
+            pendingShellDeferred = deferred
+        }
+        return token to deferred
+    }
+
+    private fun clearShellWait(token: String) {
+        synchronized(shellBindLock) {
+            if (expectedShellToken == token) {
+                expectedShellToken = null
+                pendingShellDeferred?.complete(null)
+                pendingShellDeferred = null
+            }
+        }
+    }
+
+    private fun buildShellLaunchCommand(
+        packageName: String,
+        apkPath: String,
+        oneTimeToken: String,
+        daemonSecret: String,
+    ): String {
+        val quotedApk = apkPath.replace("'", "'\\''")
+        val cfg = VScreenShellMain.BOOTSTRAP_CFG_PATH
+        val pidFile = VScreenShellMain.PID_FILE_PATH
+        val logFile = VScreenShellMain.LOG_FILE_PATH
+        val mainClass = VScreenShellMain::class.java.name
+        return buildString {
+            append("umask 077; ")
+            append("printf '%s\\n%s\\n' '$oneTimeToken' '$daemonSecret' > '$cfg'; ")
+            append("if [ -f '$pidFile' ]; then kill $(cat '$pidFile') 2>/dev/null || true; fi; ")
+            append("if command -v setsid >/dev/null 2>&1; then ")
+            append("CLASSPATH='$quotedApk' setsid app_process /system/bin --nice-name=vibex_vscreen_svc $mainClass $packageName < '$cfg' > '$logFile' 2>&1 & ")
+            append("else ")
+            append("CLASSPATH='$quotedApk' nohup app_process /system/bin --nice-name=vibex_vscreen_svc $mainClass $packageName < '$cfg' > '$logFile' 2>&1 & ")
+            append("fi; ")
+            append("echo VIBEX_LAUNCHED")
+        }
+    }
+
+    private fun readBootstrapLogTail(): String {
+        return try {
+            val f = File(VScreenShellMain.LOG_FILE_PATH)
+            if (!f.exists()) return ""
+            f.readLines().takeLast(3).joinToString(" | ").take(240)
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     fun currentService(): IVScreenPrivileged? {
         val svc = boundService.get() ?: return null
-        return if (svc.asBinder().pingBinder()) svc else {
+        return if (svc.asBinder().pingBinder()) {
+            svc
+        } else {
             boundService.set(null)
+            boundSource.set("none")
             null
         }
     }
 
     fun unbind() {
-        val args = userServiceArgs ?: return
-        try {
-            Shizuku.unbindUserService(args, serviceConnection, true)
-        } catch (t: Throwable) {
-            Log.w(TAG, "unbindUserService failed", t)
-        } finally {
-            boundService.set(null)
+        val args = userServiceArgs
+        if (args != null) {
+            try {
+                Shizuku.unbindUserService(args, serviceConnection, true)
+            } catch (t: Throwable) {
+                Log.w(TAG, "unbindUserService failed", t)
+            }
             userServiceArgs = null
         }
+        boundService.set(null)
+        boundSource.set("none")
     }
 
     /**
