@@ -1539,7 +1539,7 @@ pub fn agent_rows(data: &ManagementData, strings: Strings) -> Vec<ConfigRow> {
                 .detail(
                     strings.config_field_tools(),
                     format!(
-                        "{} {} · {} {}",
+                        "{} {} · {} {} · Phone {}",
                         strings.config_action_browser_tools(),
                         if data
                             .agent_tools
@@ -1553,6 +1553,14 @@ pub fn agent_rows(data: &ManagementData, strings: Strings) -> Vec<ConfigRow> {
                         if data
                             .agent_tools
                             .enabled(agent.id.as_str(), vibex_core::AgentBuiltinTool::Computer)
+                        {
+                            strings.config_state_on()
+                        } else {
+                            strings.config_state_off()
+                        },
+                        if data
+                            .agent_tools
+                            .enabled(agent.id.as_str(), vibex_core::AgentBuiltinTool::Phone)
                         {
                             strings.config_state_on()
                         } else {

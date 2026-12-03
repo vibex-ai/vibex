@@ -43558,6 +43558,35 @@ fn management_agent_computer_tool_tip(agent_id: &str, enabled: bool, ready: bool
     }
 }
 
+/// The hover tip for an Agent card's phone-control icon.
+fn management_agent_phone_tool_tip(agent_id: &str, enabled: bool) -> String {
+    if vibex_desktop_runtime::BrowserRuntime::delivery_for(agent_id)
+        == vibex_core::BrowserToolDelivery::Unavailable
+    {
+        return management_locale_text(
+            "Phone control is unavailable for this Agent — it cannot receive MCP tools.",
+            "该 Agent 无法使用手机控制：它不接收 MCP 工具。",
+            "該 Agent 無法使用手機控制：它不接收 MCP 工具。",
+        )
+        .to_string();
+    }
+    if enabled {
+        management_locale_text(
+            "Phone control is on for this Agent. Click to turn it off.",
+            "此 Agent 已启用手机控制（虚拟副屏），点击可关闭。",
+            "此 Agent 已啟用手機控制（虛擬副屏），點擊可關閉。",
+        )
+        .to_string()
+    } else {
+        management_locale_text(
+            "Phone control is off for this Agent. Click to turn it on.",
+            "此 Agent 已关闭手机控制（虚拟副屏），点击可启用。",
+            "此 Agent 已關閉手機控制（虛擬副屏），點擊可啟用。",
+        )
+        .to_string()
+    }
+}
+
 /// What clicking an Agent card's built-in tool icon does.
 enum ManagementAgentToolAction {
     Toggle {
@@ -43686,6 +43715,18 @@ fn management_agent_tool_icons(
             ManagementAgentToolAction::None
         }
     };
+    let phone_enabled = tools.enabled(agent_id, AgentBuiltinTool::Phone);
+    let phone_action = if vibex_desktop_runtime::BrowserRuntime::delivery_for(agent_id)
+        == BrowserToolDelivery::Unavailable
+    {
+        ManagementAgentToolAction::None
+    } else {
+        ManagementAgentToolAction::Toggle {
+            agent_id: agent_id.to_string(),
+            tool: AgentBuiltinTool::Phone,
+            enabled: !phone_enabled,
+        }
+    };
     h_flex()
         .flex_none()
         .items_center()
@@ -43704,6 +43745,14 @@ fn management_agent_tool_icons(
             management_agent_computer_tool_tip(agent_id, computer_enabled, computer_ready),
             computer_enabled,
             computer_action,
+            cx,
+        ))
+        .child(management_agent_tool_icon(
+            format!("management-agent-phone-tool-{agent_id}"),
+            "icons/vibex/smartphone.svg",
+            management_agent_phone_tool_tip(agent_id, phone_enabled),
+            phone_enabled,
+            phone_action,
             cx,
         ))
         .into_any_element()

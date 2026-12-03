@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 
 use gpui::{
     Anchor, AnyElement, App, ClipboardItem, Context, Entity, IntoElement, KeyDownEvent, Render,
@@ -15,6 +20,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     notification::NotificationType,
     pagination::Pagination,
+    switch::Switch,
     tab::{Tab, TabBar},
     tag::Tag,
     v_flex,
@@ -32,10 +38,11 @@ use vibex_core::{
     RemoteRevokeDeviceRequest, RequestId, VibexError, VibexResult, unix_timestamp_ms,
 };
 use vibex_desktop_runtime::{
-    DesktopRuntime, RemoteConnectivityController, RemoteConnectivityMethod,
+    DesktopRuntime, PhoneRuntime, RemoteConnectivityController, RemoteConnectivityMethod,
     RemoteConnectivitySnapshot, RemoteHandle, RemoteMethodState, RemoteRecoveryAction,
     normalize_https_origin,
 };
+use vibex_phone::{PhoneControlState, PhoneDeviceInfo};
 
 use crate::{
     gpui_ext::{DOCS_REMOTE_MOBILE_URL, docs_help_button},
@@ -174,6 +181,10 @@ enum RemoteAccessAction {
     RenameDevice {
         device_id: String,
         display_name: String,
+    },
+    SetPhoneControlAllowed {
+        device_id: String,
+        allowed: bool,
     },
 }
 
@@ -407,6 +418,8 @@ struct PairingViewState {
     /// Device ids with a live connection, refreshed by the presence poll while
     /// the device list is open.
     connected_devices: BTreeSet<String>,
+    /// Per-device virtual-screen readiness and PC-side allowlist state.
+    phone_devices: BTreeMap<String, PhoneDeviceInfo>,
 }
 
 /// One light hint the Remote Access page has to show.
@@ -475,6 +488,7 @@ impl Default for PairingViewState {
             deleting_device: None,
             renaming_device: None,
             connected_devices: BTreeSet::new(),
+            phone_devices: BTreeMap::new(),
         }
     }
 }
@@ -780,6 +794,7 @@ struct OfferPollOutcome {
 pub(crate) struct RemoteAccessPairing {
     controller: RemoteConnectivityController,
     remote: RemoteHandle,
+    phone: Arc<PhoneRuntime>,
     state: PairingViewState,
     direct_origin: Entity<InputState>,
     relay_origin: Entity<InputState>,
@@ -839,6 +854,7 @@ impl RemoteAccessPairing {
         Self {
             controller: runtime.remote_connectivity(),
             remote: runtime.management().remote(),
+            phone: runtime.phone(),
             state: PairingViewState::default(),
             direct_origin,
             relay_origin,
@@ -891,6 +907,9 @@ impl RemoteAccessPairing {
                 device_id,
                 display_name,
             } => self.rename_device(device_id, display_name, cx),
+            RemoteAccessAction::SetPhoneControlAllowed { device_id, allowed } => {
+                self.set_phone_control_allowed(device_id, allowed, cx);
+            }
             RemoteAccessAction::SelectConnectionEntry(entry) => {
                 if !self.state.is_connection_entry_selectable(entry) {
                     return;
@@ -1003,6 +1022,7 @@ impl RemoteAccessPairing {
     /// a pairing or a revoke changes the registry.
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         let remote = self.remote.clone();
+        let phone = self.phone.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let devices = remote.list_devices();
             let audit_count = remote
@@ -1013,7 +1033,8 @@ impl RemoteAccessPairing {
                 .map(|records| records.len())
                 .unwrap_or_default();
             let connected = remote.connected_device_ids();
-            (devices, audit_count, connected)
+            let phone_devices = phone_device_map(phone.device_summaries());
+            (devices, audit_count, connected, phone_devices)
         });
         self.devices_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -1021,18 +1042,19 @@ impl RemoteAccessPairing {
                 let _ = entity.update(cx, |this, cx| {
                     this.devices_task = None;
                     match outcome {
-                        Ok((Ok(devices), audit_count, connected)) => {
+                        Ok((Ok(devices), audit_count, connected, phone_devices)) => {
                             this.state.devices = devices;
                             this.state.audit_count = audit_count;
                             this.state.audit_count_capped =
                                 audit_count >= DEVICE_AUDIT_COUNT_LIMIT as usize;
                             this.state.connected_devices = connected_device_keys(connected);
+                            this.state.phone_devices = phone_devices;
                             this.state.devices_loaded = true;
                             this.state.devices_error = None;
                             // A revoke can empty the page the pager was on.
                             this.state.select_device_page(this.state.device_page);
                         }
-                        Ok((Err(error), _, _)) => this.state.devices_error = Some(error.code),
+                        Ok((Err(error), _, _, _)) => this.state.devices_error = Some(error.code),
                         Err(_) => {
                             this.state.devices_error =
                                 Some("remote_device_list_task_failed".to_string())
@@ -1042,6 +1064,22 @@ impl RemoteAccessPairing {
                 });
             },
         ));
+    }
+
+    fn set_phone_control_allowed(
+        &mut self,
+        device_id: String,
+        allowed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.phone.set_device_allowed(&device_id, allowed) {
+            self.state.devices_error = Some(error.code);
+            cx.notify();
+            return;
+        }
+        self.state.phone_devices = phone_device_map(self.phone.device_summaries());
+        self.state.devices_error = None;
+        cx.notify();
     }
 
     /// Refreshes only the presence set while the device list stays open.
@@ -1055,19 +1093,25 @@ impl RemoteAccessPairing {
             return;
         }
         let remote = self.remote.clone();
+        let phone = self.phone.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             tokio::time::sleep(DEVICE_PRESENCE_POLL_INTERVAL).await;
-            remote.connected_device_ids()
+            let connected = remote.connected_device_ids();
+            let phone_devices = phone_device_map(phone.device_summaries());
+            (connected, phone_devices)
         });
         self.presence_poll_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
                     this.presence_poll_task = None;
-                    if let Ok(connected) = outcome {
+                    if let Ok((connected, phone_devices)) = outcome {
                         let connected = connected_device_keys(connected);
-                        if connected != this.state.connected_devices {
+                        let changed = connected != this.state.connected_devices
+                            || phone_devices != this.state.phone_devices;
+                        if changed {
                             this.state.connected_devices = connected;
+                            this.state.phone_devices = phone_devices;
                             cx.notify();
                         }
                     }
@@ -2858,8 +2902,14 @@ impl RemoteAccessPairing {
         } else {
             cx.theme().muted_foreground
         };
+        let phone_info = self.state.phone_devices.get(&device_key);
+        let phone_allowed = phone_info.is_some_and(|info| info.allowed_on_desktop);
+        let phone_pill = (!revoked)
+            .then(|| phone_info.and_then(phone_vscreen_pill))
+            .flatten();
         let device_id = device_key;
         let device_name = device.display_name.clone();
+        let phone_device_id = device_id.clone();
         let restore_device_id = device_id.clone();
         let restore_device_name = device_name.clone();
         let delete_device_id = device_id.clone();
@@ -2867,6 +2917,7 @@ impl RemoteAccessPairing {
         let rename_device_id = device_id.clone();
         let rename_device_name = device_name.clone();
         let entity = cx.weak_entity();
+        let phone_entity = entity.clone();
         let restore_entity = entity.clone();
         let delete_entity = entity.clone();
         let rename_entity = entity.clone();
@@ -2915,7 +2966,10 @@ impl RemoteAccessPairing {
                                     .child(status_pill(
                                         device_status_label(device.status),
                                         status_color,
-                                    )),
+                                    ))
+                                    .when_some(phone_pill, |row, (label, color)| {
+                                        row.child(status_pill(label, color))
+                                    }),
                             )
                             .child(
                                 h_flex()
@@ -2944,6 +2998,31 @@ impl RemoteAccessPairing {
             )
             .when(!revoked, |row| {
                 row.child(
+                    Switch::new(SharedString::from(format!(
+                        "phone-control-device-{phone_device_id}"
+                    )))
+                    .small()
+                    .checked(phone_allowed)
+                    .disabled(pending)
+                    .label(locale::text("Phone control", "手机控制", "手機控制"))
+                    .tooltip(locale::text(
+                        "Allow local Agents to operate this Android phone on a virtual screen",
+                        "允许本机 Agent 通过虚拟副屏控制此手机",
+                        "允許本機 Agent 透過虛擬副屏控制此手機",
+                    ))
+                    .on_click(move |checked, _, cx| {
+                        let _ = phone_entity.update(cx, |this, cx| {
+                            this.dispatch_action(
+                                RemoteAccessAction::SetPhoneControlAllowed {
+                                    device_id: phone_device_id.clone(),
+                                    allowed: *checked,
+                                },
+                                cx,
+                            )
+                        });
+                    }),
+                )
+                .child(
                     Button::new(SharedString::from(format!("revoke-device-{device_id}")))
                         .small()
                         .danger()
@@ -5158,6 +5237,49 @@ fn connected_device_keys(device_ids: Vec<DeviceId>) -> BTreeSet<String> {
         .into_iter()
         .map(|device_id| device_id.as_str().to_string())
         .collect()
+}
+
+fn phone_device_map(devices: Vec<PhoneDeviceInfo>) -> BTreeMap<String, PhoneDeviceInfo> {
+    devices
+        .into_iter()
+        .map(|info| (info.device_id.clone(), info))
+        .collect()
+}
+
+fn phone_vscreen_pill(info: &PhoneDeviceInfo) -> Option<(&'static str, ColorName)> {
+    match info.control_state {
+        PhoneControlState::AiActive => Some((
+            locale::text("AI controlling", "AI 控制中", "AI 控制中"),
+            ColorName::Blue,
+        )),
+        PhoneControlState::AiThinking => Some((
+            locale::text("AI thinking", "AI 思考中", "AI 思考中"),
+            ColorName::Amber,
+        )),
+        PhoneControlState::UserTakeover => Some((
+            locale::text("User takeover", "用户接管中", "用戶接管中"),
+            ColorName::Green,
+        )),
+        PhoneControlState::UserStopped => Some((
+            locale::text("Stopped", "已急停", "已急停"),
+            ColorName::Red,
+        )),
+        PhoneControlState::Idle | PhoneControlState::Unknown => {
+            if info.ready {
+                Some((
+                    locale::text("VScreen ready", "副屏就绪", "副屏就緒"),
+                    ColorName::Green,
+                ))
+            } else if info.online && (info.vscreen_supported || info.allowed_on_desktop) {
+                Some((
+                    locale::text("VScreen setup", "副屏待配置", "副屏待設定"),
+                    ColorName::Amber,
+                ))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn device_status_label(status: RemoteDeviceStatus) -> &'static str {

@@ -33353,6 +33353,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-phone@0.1.13:450e50912b64b981",
+      "name": "vibex-phone",
+      "version": "0.1.13",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-phone@0.1.13",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/phone"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-relay@0.1.13:0c0a0267098c7864",
       "name": "vibex-relay",
       "version": "0.1.13",
@@ -39910,7 +39946,7 @@
     },
     {
       "type": "file",
-      "bom-ref": "asset:vibex-desktop-reviewed-icons:2900c8ad09aa6e0a",
+      "bom-ref": "asset:vibex-desktop-reviewed-icons:a55a6c4d0d9b933e",
       "name": "Vibex Desktop GPUI reviewed icon bundle",
       "version": "0.1.1",
       "licenses": [
@@ -39921,7 +39957,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "2900c8ad09aa6e0a8226fbe6639e95086bc1c4b93172100d3c3caa003c49f4d1"
+          "content": "a55a6c4d0d9b933e2361dbfdf410262d3442e578ee71bc6e65783819158ef803"
         }
       ],
       "externalReferences": [
@@ -39941,7 +39977,7 @@
         },
         {
           "name": "vibex:file-count",
-          "value": "237"
+          "value": "238"
         },
         {
           "name": "vibex:selected-license",
@@ -40419,7 +40455,7 @@
       "dependsOn": []
     },
     {
-      "ref": "asset:vibex-desktop-reviewed-icons:2900c8ad09aa6e0a",
+      "ref": "asset:vibex-desktop-reviewed-icons:a55a6c4d0d9b933e",
       "dependsOn": []
     },
     {
@@ -48099,6 +48135,7 @@
         "cargo:vibex-model-catalog@0.1.13:1bc02d71b534700b",
         "cargo:vibex-model-gateway@0.1.13:5811db0c4b687e85",
         "cargo:vibex-operator@0.1.13:00a27b49ec568a47",
+        "cargo:vibex-phone@0.1.13:450e50912b64b981",
         "cargo:vibex-relay@0.1.13:0c0a0267098c7864",
         "cargo:vibex-remote@0.1.13:b2402acf3d0333d8",
         "cargo:vibex-terminal-ui@0.1.13:81e25774d4aead5f",
@@ -48111,7 +48148,7 @@
       "ref": "cargo:vibex-desktop@0.1.13:8be20e5fa4f9b6f0",
       "dependsOn": [
         "asset:vibex-desktop-application-icons:6d723c8f201e9676",
-        "asset:vibex-desktop-reviewed-icons:2900c8ad09aa6e0a",
+        "asset:vibex-desktop-reviewed-icons:a55a6c4d0d9b933e",
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:axum@0.8.9:c19b7c6f923b580a",
         "cargo:base64@0.22.1:c19b7c6f923b580a",
@@ -48166,6 +48203,7 @@
         "cargo:vibex-core@0.1.13:a1f32ad3e304847a",
         "cargo:vibex-desktop-model@0.1.13:3eccb8226f5ee757",
         "cargo:vibex-desktop-runtime@0.1.13:7b92bf06aa544433",
+        "cargo:vibex-phone@0.1.13:450e50912b64b981",
         "cargo:vibex-remote-client@0.1.13:fbf177affd133cad",
         "cargo:vibex-terminal@0.1.13:73363de7836b4dd0",
         "cargo:vibex-tui@0.1.13:97b7354da06442ef",
@@ -48292,6 +48330,23 @@
         "cargo:uuid@1.23.3:c19b7c6f923b580a",
         "cargo:vibex-core@0.1.13:a1f32ad3e304847a",
         "cargo:vibex-db@0.1.13:b0d5d96e1f6cacc2"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-phone@0.1.13:450e50912b64b981",
+      "dependsOn": [
+        "cargo:async-trait@0.1.92:c19b7c6f923b580a",
+        "cargo:axum@0.8.9:c19b7c6f923b580a",
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:reqwest@0.13.4:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:thiserror@2.0.18:c19b7c6f923b580a",
+        "cargo:tokio@1.52.3:c19b7c6f923b580a",
+        "cargo:tracing@0.1.44:c19b7c6f923b580a",
+        "cargo:uuid@1.23.3:c19b7c6f923b580a",
+        "cargo:vibex-core@0.1.13:a1f32ad3e304847a"
       ]
     },
     {

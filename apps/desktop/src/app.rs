@@ -56106,6 +56106,19 @@ impl VibexWorkbench {
                     }
                 }
             }
+            AgentBuiltinTool::Phone => {
+                if vibex_desktop_runtime::BrowserRuntime::delivery_for(agent_id)
+                    == vibex_core::BrowserToolDelivery::Unavailable
+                {
+                    SessionToolAvailability::Unavailable(locale::text(
+                        "This Agent cannot receive phone control tools",
+                        "该 Agent 无法接收手机控制工具",
+                        "該 Agent 無法接收手機控制工具",
+                    ))
+                } else {
+                    SessionToolAvailability::Available
+                }
+            }
         }
     }
 
@@ -56134,6 +56147,10 @@ impl VibexWorkbench {
             AgentBuiltinTool::Computer => (
                 "icons/vibex/monitor.svg",
                 locale::text("Computer use", "电脑操作", "電腦操作"),
+            ),
+            AgentBuiltinTool::Phone => (
+                "icons/vibex/smartphone.svg",
+                locale::text("Phone control", "手机控制", "手機控制"),
             ),
         };
         let disabled = self.agent_action_pending
@@ -56215,6 +56232,7 @@ impl VibexWorkbench {
             .gap(px(2.0))
             .child(self.render_session_tool_toggle(AgentBuiltinTool::Browser, cx))
             .child(self.render_session_tool_toggle(AgentBuiltinTool::Computer, cx))
+            .child(self.render_session_tool_toggle(AgentBuiltinTool::Phone, cx))
             .when(overridden, |this| {
                 this.child(
                     Button::new("new-session-tools-reset")
@@ -57312,33 +57330,29 @@ impl VibexWorkbench {
             && self.session_capabilities_session.as_ref() == Some(&session.id);
         let session_id = session.id.clone();
         let trigger_session_id = session_id.clone();
-        let enabled_count = states.iter().filter(|state| state.enabled).count();
-        let summary = match enabled_count {
-            0 => locale::text("No session tools", "未启用会话能力", "未啟用會話能力").to_string(),
-            2 => locale::text(
-                "Browser and computer use",
-                "浏览器与电脑操作",
-                "瀏覽器與電腦操作",
+        let enabled_names: Vec<&'static str> = states
+            .iter()
+            .filter(|state| state.enabled)
+            .map(|state| match state.tool {
+                AgentBuiltinTool::Browser => {
+                    locale::text("Browser tools", "浏览器工具", "瀏覽器工具")
+                }
+                AgentBuiltinTool::Computer => {
+                    locale::text("Computer use", "电脑操作", "電腦操作")
+                }
+                AgentBuiltinTool::Phone => {
+                    locale::text("Phone control", "手机控制", "手機控制")
+                }
+            })
+            .collect();
+        let summary = if enabled_names.is_empty() {
+            locale::text("No session tools", "未启用会话能力", "未啟用會話能力").to_string()
+        } else {
+            format!(
+                "{}: {}",
+                locale::text("Session tools", "会话能力", "會話能力"),
+                enabled_names.join(" · ")
             )
-            .to_string(),
-            _ => {
-                let name = states
-                    .iter()
-                    .find(|state| state.enabled)
-                    .map(|state| match state.tool {
-                        AgentBuiltinTool::Browser => {
-                            locale::text("Browser tools", "浏览器工具", "瀏覽器工具")
-                        }
-                        AgentBuiltinTool::Computer => {
-                            locale::text("Computer use", "电脑操作", "電腦操作")
-                        }
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "{}: {name}",
-                    locale::text("Session tools", "会话能力", "會話能力")
-                )
-            }
         };
         let glyphs = states
             .iter()
@@ -57346,6 +57360,7 @@ impl VibexWorkbench {
                 let icon = match state.tool {
                     AgentBuiltinTool::Browser => "icons/vibex/globe.svg",
                     AgentBuiltinTool::Computer => "icons/vibex/monitor.svg",
+                    AgentBuiltinTool::Phone => "icons/vibex/smartphone.svg",
                 };
                 let color = match (&state.availability, state.enabled) {
                     (SessionToolAvailability::Unavailable(_), _) => {
@@ -57447,6 +57462,15 @@ impl VibexWorkbench {
                             "Screen and input control, approved each time.",
                             "屏幕与输入控制，逐次审批。",
                             "螢幕與輸入控制，逐次審批。",
+                        ),
+                    ),
+                    AgentBuiltinTool::Phone => (
+                        "icons/vibex/smartphone.svg",
+                        locale::text("Phone control", "手机控制", "手機控制"),
+                        locale::text(
+                            "Virtual-screen control on paired Android phones.",
+                            "通过虚拟副屏控制已配对的安卓手机。",
+                            "透過虛擬副屏控制已配對的安卓手機。",
                         ),
                     ),
                 };
@@ -58252,6 +58276,10 @@ impl VibexWorkbench {
                 AgentBuiltinTool::Computer => (
                     sidebar_icon("icons/vibex/monitor.svg"),
                     locale::text("Computer use", "电脑操作", "電腦操作"),
+                ),
+                AgentBuiltinTool::Phone => (
+                    sidebar_icon("icons/vibex/smartphone.svg"),
+                    locale::text("Phone control", "手机控制", "手機控制"),
                 ),
             };
             let label_state = match &tool_state.availability {
@@ -64827,6 +64855,7 @@ impl VibexWorkbench {
                         let icon = match state.tool {
                             AgentBuiltinTool::Browser => "icons/vibex/globe.svg",
                             AgentBuiltinTool::Computer => "icons/vibex/monitor.svg",
+                            AgentBuiltinTool::Phone => "icons/vibex/smartphone.svg",
                         };
                         Icon::default()
                             .path(icon)
@@ -70732,6 +70761,12 @@ impl VibexWorkbench {
             .cached(StyleRefinement::default().flex_1().min_h_0())
             .into_any_element();
         let runtime_controls = self.render_runtime_controls(live_session_id.as_ref(), cx);
+        let phone_control_strip = self.render_active_phone_control_strip(
+            live_session_id.as_ref(),
+            content_max_width,
+            content_insets,
+            cx,
+        );
         let conversation_find = include_composer
             .then(|| self.render_conversation_find(cx))
             .flatten();
@@ -70835,6 +70870,7 @@ impl VibexWorkbench {
                     .min_w_0()
                     .overflow_hidden()
                     .child(runtime_controls)
+                    .when_some(phone_control_strip, |this, strip| this.child(strip))
                     .when(pending_permission, |this| {
                         // Tauri parity: "Permission waiting for review" alert above the timeline.
                         // The alert doubles as the jump affordance: the request
@@ -73905,6 +73941,167 @@ impl VibexWorkbench {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_conversation_find(window, cx)
                                 })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Compact control strip shown above the timeline ONLY while this session
+    /// holds an active virtual-screen lease on a paired Android phone.
+    fn render_active_phone_control_strip(
+        &self,
+        session_id: Option<&VibexSessionId>,
+        content_max_width: Option<f32>,
+        content_insets: SessionContentInsets,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let session_id = session_id?;
+        let runtime = self.local_authority()?;
+        let phone = runtime.phone();
+        let lease = phone.active_lease_for_session(session_id.as_str())?;
+        let device_info = phone
+            .device_summaries()
+            .into_iter()
+            .find(|info| info.device_id == lease.device_id);
+        let device_name = device_info
+            .as_ref()
+            .map(|info| info.display_name.clone())
+            .unwrap_or_else(|| lease.device_id.clone());
+        let app_label = device_info
+            .as_ref()
+            .and_then(|info| {
+                info.foreground_app_label
+                    .clone()
+                    .or_else(|| info.foreground_package.clone())
+            })
+            .filter(|label| !label.is_empty());
+        let state_label = match lease.control_state {
+            vibex_phone::PhoneControlState::AiActive => {
+                locale::text("AI controlling", "AI 控制中", "AI 控制中")
+            }
+            vibex_phone::PhoneControlState::AiThinking => {
+                locale::text("AI thinking", "AI 思考中", "AI 思考中")
+            }
+            vibex_phone::PhoneControlState::UserTakeover => {
+                locale::text("User takeover", "用户接管中", "用戶接管中")
+            }
+            vibex_phone::PhoneControlState::UserStopped => {
+                locale::text("Stopped", "已急停", "已急停")
+            }
+            vibex_phone::PhoneControlState::Idle | vibex_phone::PhoneControlState::Unknown => {
+                locale::text("Virtual screen active", "虚拟副屏运行中", "虛擬副屏運行中")
+            }
+        };
+        let status_line = match app_label {
+            Some(app) => format!("{device_name} · {app} · {state_label}"),
+            None => format!("{device_name} · {state_label}"),
+        };
+        let accent = match lease.control_state {
+            vibex_phone::PhoneControlState::UserTakeover => cx.theme().success,
+            vibex_phone::PhoneControlState::AiThinking => cx.theme().warning,
+            vibex_phone::PhoneControlState::UserStopped => cx.theme().danger,
+            _ => cx.theme().primary,
+        };
+        let release_device_id = lease.device_id.clone();
+        let stop_device_id = lease.device_id;
+        let release_phone = Arc::clone(&phone);
+        let stop_phone = phone;
+        let entity = cx.weak_entity();
+        let stop_entity = entity.clone();
+
+        Some(
+            h_flex()
+                .w_full()
+                .flex_none()
+                .justify_center()
+                .px(px(content_insets.horizontal))
+                .pt_2()
+                .child(
+                    h_flex()
+                        .id("active-phone-control-strip")
+                        .w_full()
+                        .when_some(content_max_width, |this, max_width| {
+                            this.max_w(px(max_width))
+                        })
+                        .min_h(px(40.0))
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(accent.opacity(0.45))
+                        .bg(accent.opacity(0.08))
+                        .px_3()
+                        .py_1p5()
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::default()
+                                        .path("icons/vibex/smartphone.svg")
+                                        .size(px(15.0))
+                                        .text_color(accent),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(status_line),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("active-phone-release")
+                                        .xsmall()
+                                        .label(locale::text("Release", "释放手机", "釋放手機"))
+                                        .on_click(move |_, _, cx| {
+                                            let phone = Arc::clone(&release_phone);
+                                            let device_id = release_device_id.clone();
+                                            let entity = entity.clone();
+                                            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                                                let _ = phone.release_device(&device_id, false).await;
+                                            });
+                                            cx.spawn(async move |cx| {
+                                                let _ = runner.await;
+                                                let _ = entity.update(cx, |_, cx| cx.notify());
+                                            })
+                                            .detach();
+                                        }),
+                                )
+                                .child(
+                                    Button::new("active-phone-stop")
+                                        .xsmall()
+                                        .danger()
+                                        .label(locale::text(
+                                            "Stop control",
+                                            "急停控制",
+                                            "急停控制",
+                                        ))
+                                        .on_click(move |_, _, cx| {
+                                            let phone = Arc::clone(&stop_phone);
+                                            let device_id = stop_device_id.clone();
+                                            let entity = stop_entity.clone();
+                                            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                                                let _ = phone.stop_device_control(&device_id).await;
+                                            });
+                                            cx.spawn(async move |cx| {
+                                                let _ = runner.await;
+                                                let _ = entity.update(cx, |_, cx| cx.notify());
+                                            })
+                                            .detach();
+                                        }),
+                                ),
                         ),
                 )
                 .into_any_element(),
@@ -92960,6 +93157,11 @@ fn terminal_tool_unavailable_reason(
             "This Agent's native terminal cannot receive computer use",
             "该 Agent 的原生终端无法接收电脑操作",
             "該 Agent 的原生終端無法接收電腦操作",
+        )),
+        AgentBuiltinTool::Phone => Some(locale::text(
+            "This Agent's native terminal cannot receive phone control tools",
+            "该 Agent 的原生终端无法接收手机控制工具",
+            "該 Agent 的原生終端無法接收手機控制工具",
         )),
     }
 }
@@ -130939,6 +131141,7 @@ mod tests {
             .expect("the toggle group should remain inspectable");
         assert!(toggles.contains("AgentBuiltinTool::Browser"));
         assert!(toggles.contains("AgentBuiltinTool::Computer"));
+        assert!(toggles.contains("AgentBuiltinTool::Phone"));
         assert!(toggles.contains("new-session-tools-reset"));
         assert!(
             toggles.contains("self.new_session_tools.is_inherit()"),

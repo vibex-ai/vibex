@@ -364,6 +364,13 @@ const VIBEX_ASSETS: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "icons/vibex/smartphone.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/smartphone.svg"
+        )),
+    ),
+    (
         "icons/vibex/circle-slash.svg",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
