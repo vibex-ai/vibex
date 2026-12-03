@@ -24,7 +24,6 @@
 //! reader needs one press to end it.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -101,6 +100,8 @@ pub struct PhoneSurface {
     last_frame_at_ms: i64,
     /// The device-side stream, once opened.
     stream: Option<PhoneStreamResult>,
+    /// The in-flight start or stop, so the panel can show it is working.
+    stream_task: Option<Task<()>>,
     frame_task: Task<()>,
     stop_inflight: bool,
 }
@@ -132,6 +133,7 @@ impl PhoneSurface {
             frames_seen: 0,
             last_frame_at_ms: 0,
             stream: None,
+            stream_task: None,
             frame_task: Task::ready(()),
             stop_inflight: false,
         };
@@ -143,16 +145,6 @@ impl PhoneSurface {
     /// The shell this instance draws.
     pub fn mode(&self) -> ComputerPanelMode {
         self.mode
-    }
-
-    /// Runs one runtime future on the runtime's own Tokio executor.
-    ///
-    /// GPUI's executor has no reactor, so a service call made straight from a
-    /// render would panic with "there is no reactor running". These calls are
-    /// short (one RPC each), so blocking the UI thread for their duration is the
-    /// honest trade for a viewer panel.
-    fn run<F: std::future::Future>(&self, future: F) -> F::Output {
-        self.tokio.block_on(future)
     }
 
     fn stream_request(&self) -> PhoneStreamStartRequest {
@@ -186,52 +178,74 @@ impl PhoneSurface {
         self.phase = SurfacePhase::Connecting;
         self.message = None;
         cx.notify();
-        // One RPC, bounded by its own timeout. Blocking the UI thread for it is
-        // the same trade the computer-use panel makes for its snapshot reads.
-        let outcome = self
-            .tokio
-            .block_on(runtime.stream_start(&device_id, request))
-            .map_err(|err| err.message.clone());
-        match outcome {
-            Ok(stream) => {
-                self.stream = Some(stream);
-                self.phase = SurfacePhase::Live;
-                self.message = None;
-            }
-            Err(err) if err.contains("STREAM_UNSUPPORTED") => {
-                self.stream = None;
-                self.phase = SurfacePhase::Unsupported;
-                self.message = Some(
-                    locale::text(
-                        "This phone cannot stream live frames; the timeline still shows each step.",
-                        "此手机不支持实时画面，时间线仍会显示每一步截图。",
-                        "此手機不支援即時畫面，時間軸仍會顯示每一步截圖。",
-                    )
-                    .into(),
-                );
-            }
-            Err(err) => {
-                self.stream = None;
-                self.phase = SurfacePhase::Failed;
-                self.message = Some(SharedString::from(err));
-            }
-        }
+        // The RPC runs on the runtime's own executor and reports back, so the
+        // panel never blocks the UI thread waiting for a phone to answer — a
+        // device that is slow to start a stream would otherwise freeze the
+        // window it is about to draw into.
+        self.stream_task = Some(cx.spawn(async move |this, cx| {
+            let tokio = match this.update(cx, |surface, _| surface.tokio.clone()) {
+                Ok(tokio) => tokio,
+                Err(_) => return,
+            };
+            let outcome = tokio
+                .spawn(async move { runtime.stream_start(&device_id, request).await })
+                .await;
+            let outcome = match outcome {
+                Ok(result) => result.map_err(|err| err.message.clone()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = this.update(cx, |surface, cx| {
+                surface.stream_task = None;
+                match outcome {
+                    Ok(stream) => {
+                        surface.stream = Some(stream);
+                        surface.phase = SurfacePhase::Live;
+                        surface.message = None;
+                    }
+                    Err(err) if err.contains("STREAM_UNSUPPORTED") => {
+                        surface.stream = None;
+                        surface.phase = SurfacePhase::Unsupported;
+                        surface.message = Some(
+                            locale::text(
+                                "This phone cannot stream live frames; the timeline still shows each step.",
+                                "此手机不支持实时画面，时间线仍会显示每一步截图。",
+                                "此手機不支援即時畫面，時間軸仍會顯示每一步截圖。",
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(err) => {
+                        surface.stream = None;
+                        surface.phase = SurfacePhase::Failed;
+                        surface.message = Some(SharedString::from(err));
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Stops the device-side stream.
     ///
     /// Called when the panel closes or hides. Best-effort on purpose: the goal
     /// is no frames in flight, and a device that already stopped has met it.
-    pub fn close_stream(&mut self) {
+    pub fn close_stream(&mut self, cx: &mut Context<Self>) {
         let Some(stream) = self.stream.take() else {
             return;
         };
         let runtime = self.runtime.clone();
         let device_id = self.device_id.clone();
         let _ = stream;
-        self.run(async move {
-            let _ = runtime.stream_stop(&device_id).await;
-        });
+        // Fire and forget: the panel is going away, so there is no state left to
+        // report a failure to. The device stopping on its own already meets the
+        // goal, which is that no frames are in flight.
+        let tokio = self.tokio.clone();
+        cx.spawn(async move |_, _| {
+            let _ = tokio
+                .spawn(async move { runtime.stream_stop(&device_id).await })
+                .await;
+        })
+        .detach();
     }
 
     /// Follows the frame broadcast and paints the newest picture.
@@ -245,21 +259,17 @@ impl PhoneSurface {
         self.frame_task = cx.spawn(async move |this, cx| {
             let mut frames = runtime.subscribe_frames();
             loop {
-                let received = tokio::time::timeout(Duration::from_secs(2), frames.recv()).await;
-                let frame = match received {
-                    Ok(Ok(frame)) => frame,
+                // A plain await on the channel, never `tokio::time`: this task
+                // runs on GPUI's executor, which has no Tokio reactor, so a
+                // timer here would panic with "there is no reactor running".
+                // `recv` needs nothing but a waker, and the task itself is
+                // owned by the panel, so dropping the panel ends the loop.
+                let frame = match frames.recv().await {
+                    Ok(frame) => frame,
                     // A lagging receiver is normal for a viewer: the next frame
                     // supersedes the ones it missed.
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
-                    // Nothing arrived; check that the panel still exists and
-                    // keep waiting.
-                    Err(_) => {
-                        if this.update(cx, |_, _| ()).is_err() {
-                            return;
-                        }
-                        continue;
-                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
                 if frame.device_id.as_str() != device_id {
                     continue;
@@ -292,18 +302,33 @@ impl PhoneSurface {
         cx.notify();
         let runtime = self.runtime.clone();
         let device_id = self.device_id.clone();
-        let stopped = self
-            .tokio
-            .block_on(runtime.stop_device_control(&device_id))
-            .map_err(|err| err.message.clone());
-        self.stop_inflight = false;
-        // The stream outlives the control session: the reader may still want to
-        // see the phone after stopping the Agent, so frames keep coming and only
-        // the Agent's authority ends.
-        if let Err(err) = stopped {
-            self.message = Some(SharedString::from(err));
-        }
-        cx.notify();
+        // The stop is the one action that must not wait on anything, so it is
+        // dispatched and the panel repaints immediately; the button reads as
+        // pressed while the phone is being told.
+        self.stream_task = Some(cx.spawn(async move |this, cx| {
+            let tokio = match this.update(cx, |surface, _| surface.tokio.clone()) {
+                Ok(tokio) => tokio,
+                Err(_) => return,
+            };
+            let stopped = tokio
+                .spawn(async move { runtime.stop_device_control(&device_id).await })
+                .await;
+            let stopped = match stopped {
+                Ok(result) => result.map_err(|err| err.message.clone()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = this.update(cx, |surface, cx| {
+                surface.stop_inflight = false;
+                surface.stream_task = None;
+                // The stream outlives the control session: the reader may still
+                // want to see the phone after stopping the Agent, so frames keep
+                // coming and only the Agent's authority ends.
+                if let Err(err) = stopped {
+                    surface.message = Some(SharedString::from(err));
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -406,7 +431,7 @@ impl PhoneSurface {
                             .label("×")
                             .on_click(move |_, _, cx| {
                                 let _ = entity_for_close.update(cx, |surface, cx| {
-                                    surface.close_stream();
+                                    surface.close_stream(cx);
                                     cx.emit(PhoneSurfaceEvent::Closed);
                                 });
                             }),
@@ -518,5 +543,67 @@ fn relative_age(at_ms: i64) -> String {
         "now".to_string()
     } else {
         format!("{}s ago", elapsed / 1_000)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_is_decoded_with_the_dimensions_the_card_needs() {
+        // A 2x3 JPEG stands in for a phone frame: the panel keeps the aspect
+        // ratio from these dimensions, so they have to survive decoding.
+        let mut jpeg = Vec::new();
+        {
+            let image = image::RgbImage::from_pixel(2, 3, image::Rgb([40, 80, 120]));
+            let mut cursor = std::io::Cursor::new(&mut jpeg);
+            image::DynamicImage::ImageRgb8(image)
+                .write_to(&mut cursor, image::ImageFormat::Jpeg)
+                .expect("encode the test frame");
+        }
+        let (_, (width, height)) = decode_frame(&jpeg).expect("the frame decodes");
+        assert_eq!((width, height), (2, 3));
+    }
+
+    #[test]
+    fn an_undecodable_frame_is_dropped_rather_than_fatal() {
+        // A truncated frame must not tear the panel down: the next one arrives
+        // shortly, and a viewer that closes on a bad frame is worse than one
+        // that shows the previous picture for another moment.
+        assert!(decode_frame(b"not a jpeg").is_none());
+    }
+
+    #[test]
+    fn the_frame_age_is_reported_without_a_clock() {
+        assert_eq!(relative_age(unix_timestamp_ms()), "now");
+        assert!(relative_age(unix_timestamp_ms() - 5_000).contains("s ago"));
+    }
+
+    /// The frame loop must not reach for a Tokio timer.
+    ///
+    /// This task runs on GPUI's executor, which has no Tokio reactor; a
+    /// `tokio::time` call there panics with "there is no reactor running" and
+    /// takes the whole app down the moment a reader opens the panel. The guard
+    /// reads this file rather than running a loop, because the failure only
+    /// happens on the real executor.
+    #[test]
+    fn the_frame_loop_never_reaches_for_a_tokio_timer() {
+        let source = include_str!("phone_surface.rs");
+        // Only the production code: this test's own strings name the very
+        // calls it forbids, and a guard that matches itself proves nothing.
+        let production = source.split("#[cfg(test)]").next().unwrap_or_default();
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["tokio::time", "block_on"] {
+            assert!(
+                !code.contains(forbidden),
+                "`{forbidden}` panics on GPUI's executor or freezes the UI thread; \
+                 the panel must await the channel and spawn onto the runtime instead"
+            );
+        }
     }
 }
