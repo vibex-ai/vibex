@@ -4071,7 +4071,7 @@ fn delayed_or_stale_running_snapshot_does_not_clear_stop_pause(cx: &mut TestAppC
             idle.updated_at_ms = 100;
             workbench.apply_desktop_event(DesktopEvent::SessionUpdated(idle), cx);
             workbench.set_session_turn_pending(&session_id, true);
-            workbench.pause_next_auto_continue(&session_id);
+            workbench.pause_next_auto_continue(&session_id, cx);
 
             let mut delayed_running = session(0);
             delayed_running.state = AgentSessionState::Running;
@@ -4091,7 +4091,7 @@ fn delayed_or_stale_running_snapshot_does_not_clear_stop_pause(cx: &mut TestAppC
             settled.state = AgentSessionState::Idle;
             settled.updated_at_ms = 200;
             workbench.apply_desktop_event(DesktopEvent::SessionUpdated(settled), cx);
-            workbench.pause_next_auto_continue(&session_id);
+            workbench.pause_next_auto_continue(&session_id, cx);
 
             let mut stale_running = session(0);
             stale_running.state = AgentSessionState::Running;
@@ -4152,6 +4152,113 @@ fn disabling_auto_continue_clears_countdown_and_probe_state(cx: &mut TestAppCont
                     .contains_key(session_id.as_str()),
                 "disabling auto-continue must clear probe retry backoff state"
             );
+        });
+    });
+}
+
+/// A stop survives a relaunch.
+///
+/// Stop holds back only the continuation of the turn in front of the reader, so
+/// it is not the persisted session pause: there is no badge and the preference
+/// stays on. The decision is still the reader's, and forgetting it on relaunch
+/// re-judged the stopped turn as unfinished and continued it seconds later —
+/// which is exactly what a stop is asked to prevent.
+#[gpui::test]
+fn a_stopped_turn_stays_stopped_across_a_relaunch(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let session_id = session(0).id.clone();
+
+    let persisted = cx.update(|_, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_auto_continue_enabled(session_id.clone(), true, cx);
+            workbench.pause_next_auto_continue(&session_id, cx);
+            assert!(
+                workbench
+                    .auto_continue_stopped_session_ids
+                    .contains(session_id.as_str()),
+                "a stop must be recorded in the set the relaunch restores from"
+            );
+            assert!(
+                !workbench
+                    .auto_continue_paused_session_ids
+                    .contains(session_id.as_str()),
+                "a stop is not the persisted pause: no badge, no resume entry"
+            );
+            assert!(
+                workbench.auto_continue_enabled(&session_id),
+                "a stop leaves the session's preference on"
+            );
+            workbench.ui_state.clone()
+        })
+    });
+    assert!(
+        persisted
+            .session
+            .auto_continue_stopped_session_ids
+            .contains(session_id.as_str()),
+        "the stop has to reach the file a relaunch reads"
+    );
+
+    // The relaunch: a fresh workbench built from the state that was left on
+    // disk, meeting the same unfinished turn the reader had stopped.
+    let (restarted, cx, _) = fixture(cx, 1);
+    cx.update(|window, cx| {
+        restarted.update(cx, |workbench, cx| {
+            workbench.apply_loaded_ui_state(persisted.clone(), cx);
+            let mut settled = session(0);
+            settled.state = AgentSessionState::Idle;
+            settled.updated_at_ms = 70;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(settled), cx);
+            workbench.cache_auto_continue_turn_status(&session_id, 70, Some(false), cx);
+            workbench.sync_auto_continue_for_session(&session_id, cx);
+            assert!(
+                workbench.auto_continue_enabled(&session_id),
+                "the preference is restored, so the session still reads as armed"
+            );
+            assert!(
+                workbench
+                    .auto_continue_remaining_seconds(&session_id)
+                    .is_none(),
+                "a relaunch must not continue the turn the reader stopped"
+            );
+            assert!(
+                !workbench
+                    .auto_continue_paused_session_ids
+                    .contains(session_id.as_str()),
+                "the relaunch restores a stop, not a session pause"
+            );
+            assert!(
+                !workbench.auto_continue_paused_turn_session_ids.is_empty(),
+                "the restored stop holds the turn back through the turn pause"
+            );
+
+            // A turn the reader starts afterwards is a different turn, and the
+            // stop no longer speaks for it.
+            let mut next_running = session(0);
+            next_running.state = AgentSessionState::Running;
+            next_running.updated_at_ms = 90;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(next_running), cx);
+            assert!(
+                !workbench
+                    .auto_continue_paused_turn_session_ids
+                    .contains(session_id.as_str()),
+                "a new turn lifts the stop"
+            );
+            assert!(
+                !workbench
+                    .auto_continue_stopped_session_ids
+                    .contains(session_id.as_str()),
+                "a new turn also lifts the durably recorded stop"
+            );
+            assert!(
+                !workbench
+                    .ui_state
+                    .session
+                    .auto_continue_stopped_session_ids
+                    .contains(session_id.as_str()),
+                "the lift reaches the file too, or the next launch restores a stop whose turn is over"
+            );
+            let _ = window;
         });
     });
 }

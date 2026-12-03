@@ -2718,6 +2718,13 @@ RuntimeMenuPlacement { anchor, height, trigger_offset }
   while the session's auto-continue preference stays on and the next turn is
   evaluated normally. The pause must survive the running revision it was set
   on and suppress the revision the turn settles into; only a new turn lifts it.
+  The turn pause itself is transient, so the stop is also recorded in its own
+  persisted set (`autoContinueStoppedSessionIds`) and restored as the turn pause
+  on the next launch: a relaunch that forgot it re-judged the stopped turn as
+  unfinished and continued it seconds later. Keep the two sets apart — the stop
+  set carries no pause badge and no "Resume auto continue" entry — and lift both
+  together when the reader resumes, switches auto-continue off, or starts a new
+  turn.
   A session-level suspension is the reader's own action — pausing the countdown,
   or the row menu — and is persisted so a restart cannot silently resume it.
   Switching auto-continue off is the only thing that cancels the preference,

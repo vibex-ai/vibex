@@ -13638,6 +13638,16 @@ pub struct VibexWorkbench {
     auto_continue_disabled_project_ids: BTreeSet<String>,
     auto_continue_session_ids: BTreeSet<String>,
     auto_continue_paused_session_ids: BTreeSet<String>,
+    /// The persisted form of [`Self::auto_continue_paused_turn_session_ids`].
+    ///
+    /// A stop holds back the continuation of the turn in front of the reader
+    /// without suspending the preference, so it is not the same thing as
+    /// `auto_continue_paused_session_ids`. It is still the reader's own
+    /// decision about that turn, and a relaunch that forgot it re-judged the
+    /// stopped turn as unfinished and continued it seconds later. The set is
+    /// what the launch restores the turn pause from; every path that lifts the
+    /// turn pause lifts this with it.
+    auto_continue_stopped_session_ids: BTreeSet<String>,
     auto_continue_paused_turn_session_ids: BTreeSet<String>,
     auto_continue_handled_turns: BTreeMap<String, i64>,
     auto_continue_turn_statuses: BTreeMap<String, AutoContinueTurnStatus>,
@@ -14354,6 +14364,8 @@ impl VibexWorkbench {
         let auto_continue_session_ids = restored_auto_continue_session_ids(&ui_state.session);
         let auto_continue_paused_session_ids =
             ui_state.session.auto_continue_paused_session_ids.clone();
+        let auto_continue_stopped_session_ids =
+            ui_state.session.auto_continue_stopped_session_ids.clone();
         let initial_locale = locale::apply_locale(ui_state.appearance.locale);
         match vibex_desktop_runtime::network_proxy::initialize(&ui_state.network_proxy) {
             Ok(normalized) => ui_state.network_proxy = normalized,
@@ -15379,7 +15391,12 @@ impl VibexWorkbench {
             auto_continue_disabled_project_ids,
             auto_continue_session_ids,
             auto_continue_paused_session_ids,
-            auto_continue_paused_turn_session_ids: BTreeSet::new(),
+            auto_continue_stopped_session_ids: auto_continue_stopped_session_ids.clone(),
+            // A stop is a decision about one turn, and the relaunch is looking
+            // at that same unfinished turn: restoring it as the turn pause is
+            // what keeps the continuation from firing before the reader has
+            // seen the transcript they stopped. A new turn lifts it again.
+            auto_continue_paused_turn_session_ids: auto_continue_stopped_session_ids,
             auto_continue_handled_turns: BTreeMap::new(),
             auto_continue_turn_statuses: BTreeMap::new(),
             auto_continue_probe_attempts: BTreeMap::new(),
@@ -17185,6 +17202,7 @@ impl VibexWorkbench {
                             for added_id in newly_enabled_ids {
                                 self.auto_continue_paused_turn_session_ids
                                     .remove(added_id.as_str());
+                                self.lift_auto_continue_stop(added_id.as_str());
                                 self.auto_continue_handled_turns.remove(added_id.as_str());
                                 if let Ok(session_id) = VibexSessionId::parse(added_id) {
                                     self.sync_auto_continue_for_session(&session_id, cx);
@@ -17592,6 +17610,8 @@ impl VibexWorkbench {
         let auto_continue_session_ids = restored_auto_continue_session_ids(&state.session);
         let auto_continue_paused_session_ids =
             state.session.auto_continue_paused_session_ids.clone();
+        let auto_continue_stopped_session_ids =
+            state.session.auto_continue_stopped_session_ids.clone();
         let selected_session_id = state
             .workbench
             .selected_session_id
@@ -17642,6 +17662,11 @@ impl VibexWorkbench {
         self.auto_continue_disabled_project_ids = auto_continue_disabled_project_ids;
         self.auto_continue_session_ids = auto_continue_session_ids;
         self.auto_continue_paused_session_ids = auto_continue_paused_session_ids;
+        self.auto_continue_stopped_session_ids = auto_continue_stopped_session_ids.clone();
+        // The reload describes the same unfinished turns the launch did, so a
+        // stop that was durably recorded holds them back here too.
+        self.auto_continue_paused_turn_session_ids
+            .extend(auto_continue_stopped_session_ids);
         self.sidebar_state.row_order = self.ui_state.sidebar.session_order.clone();
         self.sidebar_state.pinned_ids = self.ui_state.sidebar.pinned_session_ids.clone();
         self.sidebar_state.collapsed_ids = self.ui_state.sidebar.collapsed_project_ids.clone();
@@ -25919,6 +25944,8 @@ impl VibexWorkbench {
             .retain(|id| valid_session_ids.contains(id));
         self.auto_continue_paused_turn_session_ids
             .retain(|id| valid_session_ids.contains(id));
+        self.auto_continue_stopped_session_ids
+            .retain(|id| valid_session_ids.contains(id));
         self.auto_continue_handled_turns
             .retain(|id, _| valid_session_ids.contains(id));
         self.auto_continue_turn_statuses
@@ -26266,6 +26293,7 @@ impl VibexWorkbench {
             {
                 self.auto_continue_paused_turn_session_ids
                     .remove(session.id.as_str());
+                self.lift_auto_continue_stop(session.id.as_str());
             }
             // The completion probe for the superseded revision can no longer
             // answer for this one. Re-arm a waiting auto-send queue so the
@@ -26328,6 +26356,7 @@ impl VibexWorkbench {
                 .insert(session_id.as_str().to_string(), revision);
             self.auto_continue_paused_turn_session_ids
                 .remove(session_id.as_str());
+            self.lift_auto_continue_stop(session_id.as_str());
             self.auto_continue_handled_turns.remove(session_id.as_str());
             self.auto_continue_probe_attempts
                 .remove(session_id.as_str());
@@ -27025,6 +27054,10 @@ impl VibexWorkbench {
             .session
             .auto_continue_paused_session_ids
             .clone_from(&self.auto_continue_paused_session_ids);
+        self.ui_state
+            .session
+            .auto_continue_stopped_session_ids
+            .clone_from(&self.auto_continue_stopped_session_ids);
         self.queue_ui_state();
         self.publish_sidebar_invalidation();
         cx.notify();
@@ -27047,6 +27080,7 @@ impl VibexWorkbench {
                 .insert(session_id.as_str().to_string());
             self.auto_continue_paused_turn_session_ids
                 .remove(session_id.as_str());
+            self.lift_auto_continue_stop(session_id.as_str());
             self.auto_continue_handled_turns.remove(session_id.as_str());
             self.auto_continue_paused_session_ids
                 .remove(session_id.as_str());
@@ -27057,6 +27091,7 @@ impl VibexWorkbench {
             self.auto_continue_session_ids.remove(session_id.as_str());
             self.auto_continue_paused_turn_session_ids
                 .remove(session_id.as_str());
+            self.lift_auto_continue_stop(session_id.as_str());
             self.auto_continue_handled_turns.remove(session_id.as_str());
             self.auto_continue_paused_session_ids
                 .remove(session_id.as_str());
@@ -27419,7 +27454,13 @@ impl VibexWorkbench {
     /// the "Resume auto continue" entry — belongs to the reader's explicit
     /// pause of the countdown, and switching auto-continue off belongs to the
     /// switch. Neither is a side effect of stopping a turn.
-    fn pause_next_auto_continue(&mut self, session_id: &VibexSessionId) {
+    ///
+    /// The decision outlives the process even though it is only about one turn:
+    /// the reader stopped the turn they were reading, and a relaunch that
+    /// forgot that re-judged it as unfinished and continued it seconds later.
+    /// It travels in its own set, so the badge and the resume entry stay the
+    /// pause button's alone.
+    fn pause_next_auto_continue(&mut self, session_id: &VibexSessionId, cx: &mut Context<Self>) {
         if let Some(countdown) = self.auto_continue_countdowns.remove(session_id.as_str()) {
             self.auto_continue_handled_turns.insert(
                 session_id.as_str().to_string(),
@@ -27431,7 +27472,46 @@ impl VibexWorkbench {
         if self.auto_continue_enabled(session_id) {
             self.auto_continue_paused_turn_session_ids
                 .insert(session_id.as_str().to_string());
+            if self
+                .auto_continue_stopped_session_ids
+                .insert(session_id.as_str().to_string())
+            {
+                self.mirror_auto_continue_stopped_session_ids(cx);
+            }
         }
+    }
+
+    /// Drops a stop because the turn it held back is over.
+    ///
+    /// The removal has to reach the file as well: a stop left there is restored
+    /// as a pause by the next launch, which is the very resurrection the
+    /// persisted set exists to avoid. It reports whether the set changed, so a
+    /// caller can keep the write to once per stop rather than once per snapshot.
+    fn lift_auto_continue_stop(&mut self, session_id: &str) -> bool {
+        if !self.auto_continue_stopped_session_ids.remove(session_id) {
+            return false;
+        }
+        self.ui_state
+            .session
+            .auto_continue_stopped_session_ids
+            .clone_from(&self.auto_continue_stopped_session_ids);
+        self.queue_ui_state();
+        self.publish_sidebar_invalidation();
+        true
+    }
+
+    /// Writes the stop's hold into the persisted state it is restored from.
+    ///
+    /// Deliberately narrow: only the stop set moves, so a stop never rewrites
+    /// the reader's pause set or their auto-continue preferences.
+    fn mirror_auto_continue_stopped_session_ids(&mut self, cx: &mut Context<Self>) {
+        self.ui_state
+            .session
+            .auto_continue_stopped_session_ids
+            .clone_from(&self.auto_continue_stopped_session_ids);
+        self.queue_ui_state();
+        self.publish_sidebar_invalidation();
+        cx.notify();
     }
 
     fn pause_auto_continue(&mut self, session_id: &VibexSessionId, cx: &mut Context<Self>) {
@@ -27480,6 +27560,9 @@ impl VibexWorkbench {
             .clone_from(&self.auto_continue_paused_session_ids);
         self.auto_continue_paused_turn_session_ids
             .remove(session_id.as_str());
+        // Resuming is the reader asking for the continuation a stop held back,
+        // so the durably recorded hold goes with the in-memory one.
+        self.lift_auto_continue_stop(session_id.as_str());
         self.auto_continue_handled_turns.remove(session_id.as_str());
         self.queue_ui_state();
         self.invalidate_sidebar_projection_cache();
@@ -36906,7 +36989,7 @@ impl VibexWorkbench {
                 let had_countdown = self
                     .auto_continue_countdowns
                     .contains_key(session_id.as_str());
-                self.pause_next_auto_continue(&session_id);
+                self.pause_next_auto_continue(&session_id, cx);
                 had_countdown
             }
             DesktopEvent::MessageSubmission(event) => match event {
@@ -46161,8 +46244,9 @@ impl VibexWorkbench {
         // An explicit user interrupt holds back the continuation that would
         // have followed the stopped turn. It is not a cancel: the session's
         // auto-continue preference stays on, and it is not a persisted
-        // suspension either — that belongs to the reader's own pause.
-        self.pause_next_auto_continue(&session_id);
+        // suspension either — that belongs to the reader's own pause. It is
+        // persisted, though, so a relaunch cannot continue the stopped turn.
+        self.pause_next_auto_continue(&session_id, cx);
         self.notification_suppressed_session_ids
             .insert(session_id.as_str().to_string());
         let has_queued_messages = self
@@ -57511,6 +57595,7 @@ impl VibexWorkbench {
             .clear();
         self.auto_continue_session_ids.clear();
         self.auto_continue_paused_session_ids.clear();
+        self.auto_continue_stopped_session_ids.clear();
         self.auto_continue_paused_turn_session_ids.clear();
         self.auto_continue_handled_turns.clear();
         self.auto_continue_probe_attempts.clear();
@@ -57526,6 +57611,10 @@ impl VibexWorkbench {
         self.ui_state
             .session
             .auto_continue_paused_session_ids
+            .clear();
+        self.ui_state
+            .session
+            .auto_continue_stopped_session_ids
             .clear();
     }
 
@@ -57582,6 +57671,8 @@ impl VibexWorkbench {
         let auto_continue_session_ids = restored_auto_continue_session_ids(&snapshot.session);
         let auto_continue_paused_session_ids =
             snapshot.session.auto_continue_paused_session_ids.clone();
+        let auto_continue_stopped_session_ids =
+            snapshot.session.auto_continue_stopped_session_ids.clone();
         let selected_session_id = snapshot
             .workbench
             .selected_session_id
@@ -57632,6 +57723,9 @@ impl VibexWorkbench {
         self.auto_continue_disabled_project_ids = auto_continue_disabled_project_ids;
         self.auto_continue_session_ids = auto_continue_session_ids;
         self.auto_continue_paused_session_ids = auto_continue_paused_session_ids;
+        self.auto_continue_stopped_session_ids = auto_continue_stopped_session_ids.clone();
+        self.auto_continue_paused_turn_session_ids
+            .extend(auto_continue_stopped_session_ids);
         self.sidebar_state.row_order = self.ui_state.sidebar.session_order.clone();
         self.sidebar_state.pinned_ids = self.ui_state.sidebar.pinned_session_ids.clone();
         self.sidebar_state.collapsed_ids = self.ui_state.sidebar.collapsed_project_ids.clone();
@@ -133801,16 +133895,20 @@ mod tests {
         // A stop pauses the turn it interrupted, not the session: the
         // preference stays on, and only the reader's own pause or switch may
         // suspend or cancel it.
-        assert!(interrupt.contains("self.pause_next_auto_continue(&session_id)"));
+        assert!(interrupt.contains("self.pause_next_auto_continue(&session_id, cx)"));
         assert!(!interrupt.contains("self.pause_auto_continue("));
         assert!(!interrupt.contains("set_auto_continue_enabled"));
 
         let pause_next = source
             .split_once("    fn pause_next_auto_continue(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn pause_auto_continue("))
+            .and_then(|(_, tail)| tail.split_once("\n    /// Writes the stop's hold"))
             .map(|(body, _)| body)
             .expect("the stop's turn-scoped pause should remain inspectable");
         assert!(pause_next.contains("auto_continue_paused_turn_session_ids"));
+        // The stop's hold is durably recorded in its own set, so a relaunch
+        // cannot continue the turn the reader stopped — while the pause set
+        // stays the pause button's alone.
+        assert!(pause_next.contains("auto_continue_stopped_session_ids"));
         assert!(!pause_next.contains("auto_continue_paused_session_ids"));
         assert!(!pause_next.contains("set_auto_continue_enabled"));
 

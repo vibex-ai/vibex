@@ -1759,6 +1759,18 @@ pub struct SessionUiState {
     /// resumes it or sends a new message.
     #[serde(default)]
     pub auto_continue_paused_session_ids: BTreeSet<String>,
+    /// Sessions whose last turn the reader stopped.
+    ///
+    /// A stop holds back the continuation of the turn in front of the reader
+    /// without suspending the session's preference: no pause badge, no "Resume
+    /// auto continue" entry, and the next turn continues on its own again. The
+    /// hold is still the reader's own decision, so it has to outlive the
+    /// process — before this set existed a relaunch re-judged the stopped turn
+    /// as unfinished and continued it seconds later. It is dropped when a new
+    /// turn starts, when the reader resumes, or when the preference is switched
+    /// off.
+    #[serde(default)]
+    pub auto_continue_stopped_session_ids: BTreeSet<String>,
     /// The pending-request set the "Permission waiting for review" alert was
     /// dismissed for, by session. Persisted so acknowledging a request survives
     /// a restart; a new request changes the set and brings the alert back.
@@ -1829,6 +1841,7 @@ impl Default for SessionUiState {
             auto_continue_project_ids: BTreeSet::new(),
             auto_continue_session_overrides: BTreeMap::new(),
             auto_continue_paused_session_ids: BTreeSet::new(),
+            auto_continue_stopped_session_ids: BTreeSet::new(),
             dismissed_permission_alerts: BTreeMap::new(),
             auto_archive_after_days: None,
         }
@@ -2247,6 +2260,7 @@ impl DesktopUiStateV1 {
         normalize_set(&mut self.session.auto_continue_project_ids, 1_000);
         normalize_set(&mut self.session.auto_continue_disabled_project_ids, 1_000);
         normalize_set(&mut self.session.auto_continue_paused_session_ids, 1_000);
+        normalize_set(&mut self.session.auto_continue_stopped_session_ids, 1_000);
         self.session.auto_continue_session_overrides =
             std::mem::take(&mut self.session.auto_continue_session_overrides)
                 .into_iter()
@@ -2329,6 +2343,9 @@ impl DesktopUiStateV1 {
             .retain(|id, _| references.session_ids.contains(id));
         self.session
             .auto_continue_paused_session_ids
+            .retain(|id| references.session_ids.contains(id));
+        self.session
+            .auto_continue_stopped_session_ids
             .retain(|id| references.session_ids.contains(id));
         self.session
             .dismissed_permission_alerts
@@ -4156,6 +4173,45 @@ mod tests {
 
         assert!(!decoded.desktop_behavior.show_update_prompts);
         assert!(!decoded.desktop_behavior.auto_update);
+    }
+
+    /// A stop is a persisted decision of its own, not a session pause.
+    ///
+    /// The two sets travel through the same file but mean different things: a
+    /// stop holds back one turn and paints no badge, so it must not arrive as
+    /// `autoContinuePausedSessionIds` — and it must actually survive the write
+    /// and read, or the relaunch continues the turn the reader stopped.
+    #[test]
+    fn a_stopped_turn_round_trips_without_becoming_a_session_pause() {
+        let mut state = DesktopUiStateV1::default();
+        state
+            .session
+            .auto_continue_stopped_session_ids
+            .insert("session_stopped".to_string());
+
+        let decoded = decode_and_migrate(&serde_json::to_vec(&state).unwrap()).unwrap();
+
+        assert!(
+            decoded
+                .session
+                .auto_continue_stopped_session_ids
+                .contains("session_stopped"),
+            "the stop has to come back, or a relaunch continues the stopped turn"
+        );
+        assert!(
+            decoded.session.auto_continue_paused_session_ids.is_empty(),
+            "a stop is not the reader's session pause"
+        );
+
+        // A file written before the set existed still reads as "no stops", so
+        // upgrading does not resurrect old turns.
+        let mut legacy = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
+        legacy["session"]
+            .as_object_mut()
+            .unwrap()
+            .remove("autoContinueStoppedSessionIds");
+        let decoded = decode_and_migrate(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(decoded.session.auto_continue_stopped_session_ids.is_empty());
     }
 
     #[test]
