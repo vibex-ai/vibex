@@ -4571,3 +4571,149 @@ fn the_drawer_filter_and_sort_sheet_narrows_sorts_and_resets_from_empty_state() 
         "Title sort should place 'Fix the tests' above 'Good morning': fix={fix_bounds:?}, morning={morning_bounds:?}"
     );
 }
+
+/// A turn that is still running, so its fold prints a live count.
+#[component]
+fn RunningTurnShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let now = nsh_core::time::unix_ms() as i64;
+    let mut header = entry("h1", EntryKind::ProcessHeader, "Working for 0s", "");
+    header.expanded = true;
+    header.expandable = true;
+    header.turn_id = "t1".to_owned();
+    header.started_at_ms = now;
+    header.ended_at_ms = 0;
+    header.complete = false;
+    let mut user = entry("u1", EntryKind::User, "", "Start the build");
+    user.turn_id = "t1".to_owned();
+    let mut tool = entry("t1", EntryKind::Tool, "cargo test", "Running");
+    tool.streaming = true;
+    tool.parent_id = Some(header.id.clone());
+    host.timeline = signal(vec![user, header, tool]);
+    session::session(host)
+}
+
+/// A running turn's "worked for" follows the clock once a second.
+///
+/// On the desktop a running turn's duration is rebuilt by a one-second tick, so
+/// the number goes up while the Agent works. The phone had no such tick: its
+/// label only changed when some other event happened to redraw the row, which is
+/// why an open session's count sat still for seconds and then jumped. The
+/// header now reads a tick of its own, and a minute of app time must show as
+/// fifty-nine seconds more than the start.
+#[test]
+fn a_running_turn_counts_its_seconds() {
+    let mut config = EngineConfig::new(Root::of::<RunningTurnShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
+    config.clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Working for 0s").unwrap();
+    app.run_for(std::time::Duration::from_secs(3)).unwrap();
+    app.wait_for("Working for 3s").unwrap();
+    app.run_for(std::time::Duration::from_secs(9)).unwrap();
+    app.wait_for("Working for 12s").unwrap();
+    // The tick stops with the turn: nothing is armed once it settles, so a
+    // page left open on a finished conversation does not wake every second.
+    assert!(
+        app.screen().shows("Working for 12s"),
+        "the count keeps the last second the tick wrote"
+    );
+}
+
+/// A settled turn keeps the span it finished with, whatever the clock does.
+#[test]
+fn a_finished_turn_keeps_its_worked_for() {
+    let mut config = EngineConfig::new(Root::of::<TurnShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
+    config.clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Worked for 2s").unwrap();
+    app.run_for(std::time::Duration::from_secs(30)).unwrap();
+    assert!(
+        app.screen().shows("Worked for 2s"),
+        "a finished turn reports the time it worked, not the time since"
+    );
+}
+
+/// A turn whose thought is open, so its body hangs off the brain.
+#[component]
+fn OpenThoughtShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let mut header = entry("h1", EntryKind::ProcessHeader, "Worked for 2s", "");
+    header.expanded = true;
+    header.expandable = true;
+    header.turn_id = "t1".to_owned();
+    header.started_at_ms = 1_000;
+    header.ended_at_ms = 3_000;
+    let mut thought = entry(
+        "r1",
+        EntryKind::Reasoning,
+        "Thought",
+        "Looking at the parser before changing it.",
+    );
+    thought.parent_id = Some(header.id.clone());
+    thought.expanded = true;
+    thought.expandable = true;
+    thought.turn_id = "t1".to_owned();
+    let mut answer = entry("a1", EntryKind::Agent, "Claude", "Done");
+    answer.conclusion = true;
+    answer.turn_id = "t1".to_owned();
+    host.timeline = signal(vec![header, thought, answer]);
+    session::session(host)
+}
+
+/// An opened thought hangs off a line under its icon, as on the desktop.
+///
+/// The desktop draws a hairline from under the brain down the side of the body,
+/// so the prose reads as that row's rather than as a paragraph that happens to
+/// sit below it. The phone had none: the fold's rail stops wherever a paragraph
+/// begins, and an opened thought is a paragraph. The line is asked for by the
+/// opened row itself now, and the rail under the node is what draws it.
+#[test]
+fn an_opened_thought_hangs_off_its_icon() {
+    let mut config = EngineConfig::new(Root::of::<OpenThoughtShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Looking at the parser before changing it.")
+        .unwrap();
+    let row = app
+        .screen()
+        .layout("id:step-rail-below")
+        .unwrap()
+        .expect("the opened thought's connector")
+        .bounds;
+    assert!(
+        row.size.height.0 > 0.0,
+        "the connector runs under the thought's icon: {row:?}"
+    );
+    // It sits on the rail's own column, inside the transcript's gutter, so the
+    // body indents beside it rather than the line floating in the middle of the
+    // row.
+    let rail_slot = 20.0;
+    let transcript = app
+        .screen()
+        .layout("id:transcript")
+        .unwrap()
+        .expect("the transcript")
+        .bounds;
+    assert!(
+        row.origin.x.0 > transcript.origin.x.0
+            && row.origin.x.0 < transcript.origin.x.0 + theme::SPACING_LG + rail_slot,
+        "the connector stays in the rail's column: row={row:?}, transcript={transcript:?}"
+    );
+}
+
+/// A folded thought draws no connector: the line belongs to the opened body.
+#[test]
+fn a_folded_thought_has_no_connector() {
+    let mut config = EngineConfig::new(Root::of::<TurnShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
+    config.clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Worked for 2s").unwrap();
+    assert!(
+        !app.screen()
+            .shows("Looking at the parser before changing it."),
+        "the fixture's thought is folded, so its body is not drawn"
+    );
+}

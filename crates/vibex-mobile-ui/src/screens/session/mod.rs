@@ -2227,6 +2227,45 @@ fn timeline_view(
     let loading_older = host.loading_older;
     let on_load_older = host.on_load_older.clone();
     let show_older_row = computed(move || has_older.get() || loading_older.get());
+    // The elapsed label on a running turn's fold counts, on the desktop, once a
+    // second: its loader repaints the header and the number is rebuilt from
+    // wall time. Nothing else here changes while an Agent works, so without a
+    // tick of its own the phone's "worked for" only moved when some other event
+    // happened to redraw the row — the reason it lagged seconds behind the
+    // desktop. A finished fold keeps its settled span and never reads the tick.
+    let seconds_tick = signal(0u64);
+    {
+        let running = computed(move || {
+            source.with(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.kind == EntryKind::ProcessHeader && !entry.complete)
+            })
+        });
+        // One loop runs while a turn is running, and every change of `running`
+        // retires the loop that watched the previous answer: a settled
+        // transcript does not keep waking the device once a second, and a turn
+        // that stops and starts again never leaves two counters going.
+        let generation = Rc::new(Cell::new(0u64));
+        effect(move || {
+            let mine = generation.get().wrapping_add(1);
+            generation.set(mine);
+            if !running.get() {
+                return;
+            }
+            let generation = generation.clone();
+            let tick = seconds_tick;
+            drop(spawn(async move {
+                loop {
+                    timer(std::time::Duration::from_secs(1)).await;
+                    if generation.get() != mine {
+                        break;
+                    }
+                    tick.update(|tick| *tick = tick.wrapping_add(1));
+                }
+            }));
+        });
+    }
     let row_actions = TranscriptActions {
         find: FindMarking {
             query: find_query,
@@ -2243,6 +2282,7 @@ fn timeline_view(
         visible,
         show_older_row,
         loading_older,
+        tick: seconds_tick,
         reveal: reveal_row.clone(),
         clock: crate::ui::activity::ActivityClock::start(),
         open_file: {
@@ -2893,6 +2933,10 @@ struct TranscriptActions {
     open_file: Rc<dyn Fn(&str)>,
     /// The clock every working mark in the transcript turns by.
     clock: crate::ui::activity::ActivityClock,
+    /// A signal that changes once a second while a turn is running, so the
+    /// elapsed label on a working fold is rebuilt while the Agent works
+    /// instead of only when some other event redraws the row.
+    tick: Signal<u64>,
     /// What the find bar is looking for, and which hit it is on. Every row
     /// reads it: the matched words are marked where they sit, and the row
     /// holding the current hit paints it stronger than the rest.
@@ -3039,8 +3083,9 @@ fn step(
     body: impl IntoElement,
 ) -> impl IntoElement {
     let node_top = (STEP_HEIGHT - RAIL_NODE) / 2.0;
-    let segment = || {
+    let segment = |id: &'static str| {
         view()
+            .test_id(id)
             .absolute()
             .left(px((RAIL_SLOT - 1.0) / 2.0))
             .w(px(1.0))
@@ -3056,13 +3101,13 @@ fn step(
                 .flex_shrink_0()
                 .relative()
                 .child(
-                    segment()
+                    segment("step-rail-above")
                         .top(px(0.0))
                         .h(px(node_top - RAIL_GAP))
                         .style_when(move || !rail.above.get(), |style| style.hidden()),
                 )
                 .child(
-                    segment()
+                    segment("step-rail-below")
                         .top(px(node_top + RAIL_NODE + RAIL_GAP))
                         .bottom(px(0.0))
                         .style_when(move || !rail.below.get(), |style| style.hidden()),
@@ -3300,6 +3345,7 @@ fn entry_element(
         reveal,
         open_file,
         clock,
+        tick,
         find,
         ..
     } = actions;
@@ -3394,6 +3440,7 @@ fn entry_element(
                         agent,
                         rail,
                         clock,
+                        tick,
                         on_toggle_turn.clone(),
                         find.query,
                         find_active,
@@ -3724,6 +3771,9 @@ fn process_header_row(
     agent: Memo<String>,
     rail: Rail,
     clock: crate::ui::activity::ActivityClock,
+    // Counts once a second while the turn runs; reading it rebuilds the
+    // duration from wall time, the way the desktop's timer does.
+    tick: Signal<u64>,
     on_toggle: Rc<dyn Fn(&str)>,
     query: Signal<String>,
     active: Memo<bool>,
@@ -3734,10 +3784,16 @@ fn process_header_row(
         } else {
             copy::text("Working for", "工作了", "工作了")
         };
-        format!(
-            "{label} {}",
-            work_duration(started_at_ms.get(), ended_at_ms.get(), complete.get())
-        )
+        // A running fold follows the second as it changes. A finished one must
+        // not: its number is the turn's own span, so it reads the settled
+        // timestamps and the tick is only there to keep a live row moving.
+        let elapsed = if complete.get() {
+            work_duration(started_at_ms.get(), ended_at_ms.get(), true)
+        } else {
+            let _second = tick.get();
+            work_duration(started_at_ms.get(), ended_at_ms.get(), false)
+        };
+        format!("{label} {elapsed}")
     });
     let running = computed(move || !complete.get());
     // The mark is the Agent that ran the turn, as the desktop's header leads
@@ -3972,8 +4028,17 @@ fn reasoning_row(
     active: Memo<bool>,
 ) -> impl IntoElement {
     let title = computed(move || copy::text("Thought", "思考", "思考").to_owned());
+    // An opened thought hangs off its icon: the desktop draws a hairline from
+    // under the brain down beside the body, so the prose reads as that row's
+    // rather than as a paragraph that happens to sit below it. The fold's own
+    // rail deliberately stops at a paragraph (`starts_prose`), so the line the
+    // body needs is asked for here instead of being inherited.
+    let opened_rail = Rail {
+        above: rail.above,
+        below: computed(move || rail.below.get() || expanded.get()),
+    };
     step(
-        rail,
+        opened_rail,
         step_node(icon!("brain"), move || {
             if streaming.get() {
                 theme::accent_blue()

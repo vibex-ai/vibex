@@ -12124,6 +12124,7 @@ fn prepend_older_timeline_page(page: &mut TimelinePage, older: TimelinePage) -> 
     };
     if older.session_id != page.session_id
         || older.items.is_empty()
+        || older.omitted.as_ref().is_some_and(|gap| !gap.is_empty())
         || older.items.iter().any(|item| item.sequence >= newer_start)
     {
         return false;
@@ -12132,6 +12133,9 @@ fn prepend_older_timeline_page(page: &mut TimelinePage, older: TimelinePage) -> 
     items.append(&mut page.items);
     page.start_sequence = items.first().map(|item| item.sequence);
     page.items = items;
+    // The page now opens where the older one did, so its leading end is what
+    // describes the merged window. `omitted` stays with the newest page: a hole
+    // it reported is in the middle of the span this read did not fill.
     page.has_older = older.has_older;
     page.starts_at_turn_start = older.starts_at_turn_start;
     page.leading_turn_start = older.leading_turn_start;
@@ -12391,22 +12395,84 @@ async fn fetch_timeline_incremental_or_full(
 }
 
 /// Fetches the newest turn-windowed page of a session's timeline.
+///
+/// The runtime already answers a turn-windowed read: `initial_timeline_request`
+/// asks for `MOBILE_TIMELINE_TURN_WINDOW` turns and the database lands the page
+/// on a turn boundary, reporting it in `starts_at_turn_start`. Walking further
+/// back here duplicated that work, and on a session whose newest turn alone
+/// exceeds the byte budget the walk could never satisfy `min_turns`, so it
+/// spent all its pages and the open timed out before the conversation appeared.
+/// Older turns stay reachable through the page's own `has_older` cursor.
+///
+/// A session with a live turn is answered from two bands — the turns above it
+/// and the newest rows of it — and the cap between them leaves the live turn's
+/// middle out. That page says so through `omitted`, and it is refused here
+/// rather than installed: the hole is in the middle of the page's own span, so
+/// `has_older` is false while stored rows are missing and no later scroll would
+/// ever ask for them. The contiguous read that replaces it cannot omit anything,
+/// which is exactly the recovery the desktop's install performs.
 async fn fetch_page(
     backend: Arc<dyn AgentBackend>,
     session_id: VibexSessionId,
 ) -> BackendResult<TimelinePage> {
-    let page = backend
-        .fetch_timeline(initial_timeline_request(session_id.clone()))
-        .await?;
-    // The runtime already answers a turn-windowed read: `initial_timeline_request`
-    // asks for `MOBILE_TIMELINE_TURN_WINDOW` turns and the database lands the
-    // page on a turn boundary, reporting it in `starts_at_turn_start`. Walking
-    // further back here duplicated that work, and on a session whose newest
-    // turn alone exceeds the byte budget the walk could never satisfy
-    // `min_turns`, so it spent all its pages and the open timed out before the
-    // conversation appeared. Take the runtime's window as it is; older turns
-    // stay reachable through the page's own `has_older` cursor.
+    let window_backend = backend.clone();
+    let fetch_id = session_id.clone();
+    let recovery_backend = backend;
+    let recovery_id = session_id;
+    fetch_newest_page(
+        move || async move {
+            window_backend
+                .fetch_timeline(initial_timeline_request(fetch_id))
+                .await
+        },
+        move || async move { fetch_contiguous_page(recovery_backend, recovery_id).await },
+    )
+    .await
+}
+
+/// [`fetch_page`]'s two reads, apart from the backend that answers them.
+///
+/// The turn-windowed read is asked first. A page that reports a gap in its own
+/// span is refused and the contiguous read answers instead; every other page —
+/// including the empty one of a brand-new session — is taken as it came.
+async fn fetch_newest_page<F, Fut, R, RFut>(
+    read_window: F,
+    read_contiguous: R,
+) -> BackendResult<TimelinePage>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = BackendResult<TimelinePage>>,
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = BackendResult<TimelinePage>>,
+{
+    let page = read_window().await?;
+    if page.omitted.as_ref().is_some_and(|gap| !gap.is_empty()) {
+        return read_contiguous().await;
+    }
     Ok(page)
+}
+
+/// Reads the newest window with no turn window, so the read cannot band it.
+///
+/// `max_turns: None` is what tells the store a page that skips stored rows is
+/// not acceptable: the ordinary window stays anchored at the newest row and
+/// pages the live turn in one contiguous run. It is asked for only as the
+/// recovery from a page that reported such a hole, so the ordinary open keeps
+/// its turn window.
+async fn fetch_contiguous_page(
+    backend: Arc<dyn AgentBackend>,
+    session_id: VibexSessionId,
+) -> BackendResult<TimelinePage> {
+    backend
+        .fetch_timeline(FetchTimelineRequest {
+            session_id,
+            after_sequence: None,
+            before_sequence: None,
+            limit: TIMELINE_LIMIT,
+            max_turns: None,
+            max_bytes: Some(vibex_core::REMOTE_TIMELINE_PAGE_MAX_BYTES),
+        })
+        .await
 }
 
 /// Sends `text` (and any attachments) and reads back only the incremental
@@ -16741,6 +16807,87 @@ mod terminal_lifecycle_tests {
         assert_eq!(
             older.max_bytes,
             Some(vibex_core::REMOTE_TIMELINE_PAGE_MAX_BYTES)
+        );
+    }
+
+    /// A page that skipped stored rows is not installed; the read asks again
+    /// without a turn window.
+    ///
+    /// A session with a live turn is answered from two bands, and the cap
+    /// between them leaves the live turn's middle out. The page says so through
+    /// `omitted`, and while that hole is on screen the missing rows are
+    /// unreachable: they sit inside the page's own span, so `has_older` is false
+    /// and no scroll would ever ask for them. Installed as-is, an opened running
+    /// session showed the newest rows and the turns above it with its own
+    /// working rows missing — the timeline the reader was watching grow on the
+    /// desktop. The recovery read cannot band anything, so it is the one answer
+    /// that always fills the window.
+    #[test]
+    fn a_banded_page_is_reread_contiguously() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let session_id = vibex_core::VibexSessionId::new();
+        let item = synthetic_timeline_item(
+            &session_id,
+            100,
+            vibex_core::TimelineItemKind::AgentMessage,
+            "Newest row of the live turn",
+        );
+        let banded = TimelinePage {
+            session_id: session_id.clone(),
+            items: vec![item.clone()],
+            start_sequence: Some(100),
+            end_sequence: Some(100),
+            has_older: false,
+            has_newer: false,
+            starts_at_turn_start: false,
+            leading_turn_start: Some(vibex_core::TimelineTurnStart {
+                sequence: 100,
+                timestamp_ms: 100_000,
+            }),
+            omitted: Some(vibex_core::TimelineSequenceGap {
+                after: 2,
+                before: 40,
+            }),
+        };
+        let contiguous = TimelinePage {
+            session_id: session_id.clone(),
+            items: vec![item],
+            start_sequence: Some(100),
+            end_sequence: Some(100),
+            has_older: false,
+            has_newer: false,
+            starts_at_turn_start: false,
+            leading_turn_start: None,
+            omitted: None,
+        };
+        let contiguous_asked = Arc::new(AtomicBool::new(false));
+        let asked = contiguous_asked.clone();
+        let recovery = contiguous.clone();
+        let page = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(super::fetch_newest_page(
+                move || async move { Ok(banded) },
+                move || {
+                    let page = recovery.clone();
+                    let asked = asked.clone();
+                    async move {
+                        asked.store(true, Ordering::SeqCst);
+                        Ok(page)
+                    }
+                },
+            ))
+            .expect("the recovery read answers");
+        assert!(
+            contiguous_asked.load(Ordering::SeqCst),
+            "a page with a hole in it must be re-read without a turn window"
+        );
+        assert!(
+            page.omitted.is_none(),
+            "the recovered page describes a whole window"
         );
     }
 
