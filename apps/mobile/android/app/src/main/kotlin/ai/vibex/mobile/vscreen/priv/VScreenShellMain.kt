@@ -98,29 +98,42 @@ object VScreenShellMain {
             runRebindLoop(serverSocket, shellContext, targetPackage, binder, daemonSecret, localPort)
         }
 
-        val delivered = deliverBinderToApp(shellContext, targetPackage, binder, initialToken, localPort)
-        Log.i(TAG, "VScreenShellMain ready uid=${Process.myUid()} pid=${Process.myPid()} port=$localPort delivered=$delivered")
+        var delivered = deliverBinderToApp(shellContext, targetPackage, binder, initialToken, localPort)
+        note("ready uid=${Process.myUid()} pid=${Process.myPid()} port=$localPort delivered=$delivered")
         if (!delivered) {
             // Retry briefly in case the app's ContentProvider was still warming up.
-            var ok = false
             for (attempt in 1..5) {
                 Thread.sleep(300L)
                 if (deliverBinderToApp(shellContext, targetPackage, binder, initialToken, localPort)) {
-                    ok = true
+                    delivered = true
                     break
                 }
             }
-            if (!ok) {
-                Log.e(TAG, "Could not deliver Binder to $targetPackage; exiting")
-                try {
-                    serverSocket.close()
-                } catch (_: Throwable) {
-                }
-                System.exit(4)
-            }
+        }
+        if (!delivered) {
+            // The Binder could not be handed over, but the daemon itself is
+            // healthy and reachable on its loopback port. Exiting here is what
+            // turned a recoverable hand-off miss into "the service never
+            // started": the app can still rebind with the persisted secret, and
+            // the port file tells it where. Stay up and let it try.
+            note("could not deliver Binder to $targetPackage; staying up for loopback rebind on port $localPort")
         }
 
         Looper.loop()
+    }
+
+    /**
+     * Records a line in the bootstrap log the app reads back on failure.
+     *
+     * `Log.*` output only reaches logcat, which a release build's user cannot
+     * see; without this the app reported a bare timeout with no reason.
+     */
+    private fun note(message: String) {
+        Log.i(TAG, message)
+        try {
+            File(LOG_FILE_PATH).appendText("$message\n")
+        } catch (_: Throwable) {
+        }
     }
 
     private fun readCredentials(args: Array<String>): Pair<String, String> {
@@ -296,9 +309,11 @@ object VScreenShellMain {
         }
 
         // Primary path for standalone app_process: IActivityManager.getContentProviderExternal
-        if (deliverViaActivityManager(authority, extras)) {
+        val deliveredByAm = deliverViaActivityManager(authority, extras)
+        if (deliveredByAm) {
             return true
         }
+        Log.w(TAG, "ActivityManager provider handoff did not deliver; trying ContentResolver")
 
         // Fallback path: direct ContentResolver.call via shellContext
         return try {
@@ -320,7 +335,11 @@ object VScreenShellMain {
         var amService: Any? = null
         try {
             val amClass = Class.forName("android.app.ActivityManager")
-            amService = amClass.getMethod("getService").invoke(null) ?: return false
+            amService = amClass.getMethod("getService").invoke(null)
+            if (amService == null) {
+                Log.w(TAG, "ActivityManager.getService() returned null")
+                return false
+            }
             val getProvider = amService.javaClass.getMethod(
                 "getContentProviderExternal",
                 String::class.java,
@@ -328,9 +347,18 @@ object VScreenShellMain {
                 IBinder::class.java,
                 String::class.java,
             )
-            val holder = getProvider.invoke(amService, authority, 0, tokenBinder, "*cmd*") ?: return false
+            val holder = getProvider.invoke(amService, authority, 0, tokenBinder, "*cmd*")
+            if (holder == null) {
+                Log.w(TAG, "getContentProviderExternal($authority) returned no holder")
+                return false
+            }
             val providerField = holder.javaClass.getField("provider")
-            val provider = providerField.get(holder) ?: return false
+            val provider = providerField.get(holder)
+            if (provider == null) {
+                Log.w(TAG, "content provider holder for $authority carries no provider")
+                return false
+            }
+            Log.i(TAG, "calling $authority through the provider obtained from ActivityManager")
 
             val result: Bundle? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val attr = AttributionSource.Builder(Process.myUid())

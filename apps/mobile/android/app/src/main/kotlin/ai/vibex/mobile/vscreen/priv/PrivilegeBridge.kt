@@ -49,12 +49,17 @@ object PrivilegeBridge {
     private var userServiceArgs: Shizuku.UserServiceArgs? = null
 
     private val shellBindLock = Any()
-    @Volatile
-    private var expectedShellToken: String? = null
+    /**
+     * Outstanding shell hand-offs, keyed by their single-use token.
+     *
+     * More than one can be in flight at once — a port probe, the Wireless ADB
+     * bootstrap, and a status refresh all ask for a shell at the same time — so
+     * a single slot let a later request overwrite an earlier token and made the
+     * daemon's delivery look forged. Each token now keeps its own waiter.
+     */
+    private val pendingShellTokens = HashMap<String, CompletableDeferred<IVScreenPrivileged?>>()
     @Volatile
     private var pendingShellSource: String = "wireless_adb"
-    @Volatile
-    private var pendingShellDeferred: CompletableDeferred<IVScreenPrivileged?>? = null
 
     @Volatile
     private var rootAvailableCache: Boolean? = null
@@ -174,9 +179,9 @@ object PrivilegeBridge {
         daemonPort: Int,
     ): Boolean {
         synchronized(shellBindLock) {
-            val expected = expectedShellToken
-            if (expected.isNullOrBlank() || expected != token) {
-                Log.w(TAG, "Rejected shell Binder registration with mismatched token")
+            val pending = pendingShellTokens.remove(token)
+            if (pending == null) {
+                Log.w(TAG, "Rejected shell Binder registration with unknown token")
                 return false
             }
             if (!binder.pingBinder()) {
@@ -190,12 +195,16 @@ object PrivilegeBridge {
             }
             boundService.set(iface)
             boundSource.set(pendingShellSource)
-            expectedShellToken = null
             if (daemonPort in 1..65535) {
                 AdbKeyStore.setLastDaemonPort(context, daemonPort)
             }
-            pendingShellDeferred?.complete(iface)
-            pendingShellDeferred = null
+            pending.complete(iface)
+            // A daemon can only serve one Binder, so every other waiter is
+            // satisfied by this same registration instead of timing out.
+            for ((_, other) in pendingShellTokens) {
+                other.complete(iface)
+            }
+            pendingShellTokens.clear()
             Log.i(TAG, "Registered shell Binder via ${boundSource.get()} (port=$daemonPort)")
         }
         PhoneRpcDispatcher.emitReadinessChanged()
@@ -280,13 +289,22 @@ object PrivilegeBridge {
         }
 
         val svc = withTimeoutOrNull(8_000L) { deferred.await() }
-        if (svc == null) {
-            clearShellWait(token)
-            val tail = readBootstrapLogTail()
-            val detail = if (tail.isNotBlank()) " ($tail)" else ""
-            return@withContext Pair(null, "Timed out waiting for virtual-screen shell service$detail")
+        if (svc != null) {
+            return@withContext Pair(svc, null)
         }
-        Pair(svc, null)
+        clearShellWait(token)
+
+        // The daemon may be up but have missed the Binder hand-off (a cold
+        // ContentProvider, a ROM that dropped the external call). It publishes
+        // its loopback port, so one rebind turns that into a working service
+        // instead of a dead end.
+        val rebound = tryRebindRunningDaemon(app)
+        if (rebound != null) {
+            return@withContext Pair(rebound, null)
+        }
+        val tail = readBootstrapLogTail()
+        val detail = if (tail.isNotBlank()) " ($tail)" else ""
+        Pair(null, "Timed out waiting for virtual-screen shell service$detail")
     }
 
     /**
@@ -380,20 +398,15 @@ object PrivilegeBridge {
         val token = bytes.joinToString("") { "%02x".format(it) }
         val deferred = CompletableDeferred<IVScreenPrivileged?>()
         synchronized(shellBindLock) {
-            expectedShellToken = token
+            pendingShellTokens[token] = deferred
             pendingShellSource = source
-            pendingShellDeferred = deferred
         }
         return token to deferred
     }
 
     private fun clearShellWait(token: String) {
         synchronized(shellBindLock) {
-            if (expectedShellToken == token) {
-                expectedShellToken = null
-                pendingShellDeferred?.complete(null)
-                pendingShellDeferred = null
-            }
+            pendingShellTokens.remove(token)?.complete(null)
         }
     }
 
@@ -410,6 +423,10 @@ object PrivilegeBridge {
         val mainClass = VScreenShellMain::class.java.name
         return buildString {
             append("umask 077; ")
+            // The daemon runs as shell, so a log it creates is 0600 and the app
+            // cannot read the failure detail back. Create it readable first; the
+            // launch redirect truncates it without changing its mode.
+            append(": > '$logFile'; chmod 0644 '$logFile' 2>/dev/null || true; ")
             append("printf '%s\\n%s\\n' '$oneTimeToken' '$daemonSecret' > '$cfg'; ")
             append("if [ -f '$pidFile' ]; then kill $(cat '$pidFile') 2>/dev/null || true; fi; ")
             append("if command -v setsid >/dev/null 2>&1; then ")
@@ -425,7 +442,11 @@ object PrivilegeBridge {
         return try {
             val f = File(VScreenShellMain.LOG_FILE_PATH)
             if (!f.exists()) return ""
-            f.readLines().takeLast(3).joinToString(" | ").take(240)
+            f.readLines()
+                .filter { it.isNotBlank() }
+                .takeLast(3)
+                .joinToString(" | ")
+                .take(240)
         } catch (_: Throwable) {
             ""
         }
