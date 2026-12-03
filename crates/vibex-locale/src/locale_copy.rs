@@ -12244,6 +12244,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Перечисление моделей…",
     },
     CopyRow {
+        en: "Live updates fell behind by {skipped} events; the latest state was reloaded",
+        ja: "ライブ更新が {skipped} 件遅れました。最新の状態を読み直しました",
+        ko: "실시간 업데이트가 {skipped}개 뒤처져 최신 상태를 다시 읽었습니다",
+        de: "Live-Aktualisierungen hinkten um {skipped} Ereignisse hinterher; der neueste Stand wurde neu geladen",
+        fr: "Les mises à jour en direct ont pris {skipped} événements de retard ; l'état le plus récent a été rechargé",
+        es: "Las actualizaciones en vivo se retrasaron {skipped} eventos; se recargó el estado más reciente",
+        pt_br: "As atualizações ao vivo ficaram {skipped} eventos atrás; o estado mais recente foi recarregado",
+        ru: "Живые обновления отстали на {skipped} событий; последнее состояние загружено заново",
+    },
+    CopyRow {
         en: "Live window",
         ja: "ライブウィンドウ",
         ko: "라이브 윈도우",

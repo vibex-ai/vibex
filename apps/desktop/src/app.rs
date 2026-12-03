@@ -698,6 +698,13 @@ struct RuntimeRegistryNotification;
 /// reason on screen instead of stacking a queue of them.
 struct RuntimeNoteErrorNotification;
 
+/// Replace-by-id marker for the hint that reports a live-event gap.
+///
+/// A gap is a one-off account of a stream that fell behind and has already been
+/// re-read, so it is announced the moment it is repaired and never waits in the
+/// manager's note line. One id keeps a second gap from stacking a second card.
+struct LiveStreamLaggedNotification;
+
 /// Replace-by-id marker for the hint that reports a normalized conversation
 /// mode.
 ///
@@ -1789,6 +1796,44 @@ const SETTINGS_CORNER_ACTIONS_WIDTH: f32 =
 struct FailoverNotice {
     message: String,
     expires_at_ms: i64,
+}
+
+/// One repaired gap in a live event stream, as the reader is told about it.
+///
+/// The count is what the broadcast receiver skipped, so the sentence can say
+/// how much the stream fell behind. The stream itself is deliberately absent:
+/// which bridge lagged — the transcript, the session list, the runtime status —
+/// is a detail of how the workbench is wired, and the reader's question on
+/// seeing this is only whether the conversation they are looking at is whole.
+/// The card says it was reloaded, which is what the workbench did about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveStreamLagged {
+    skipped: u64,
+}
+
+/// The sentence that reports one repaired gap, in the reader's language.
+///
+/// Written out per locale rather than through a format string because the
+/// count sits in the middle of the sentence and the ten shipped languages put
+/// it in different places; the seven added languages carry their own row keyed
+/// by the English source, with `{skipped}` filled in.
+fn live_stream_lagged_message(locale: locale::ResolvedLocale, skipped: u64) -> String {
+    match locale {
+        locale::ResolvedLocale::ZhCn => {
+            format!("实时更新落后了 {skipped} 条事件，已重新读取最新状态")
+        }
+        locale::ResolvedLocale::ZhTw => {
+            format!("即時更新落後了 {skipped} 個事件，已重新讀取最新狀態")
+        }
+        locale::ResolvedLocale::En => {
+            format!("Live updates fell behind by {skipped} events; the latest state was reloaded")
+        }
+        other => vibex_ui::locale_copy::fill(
+            other.shared(),
+            "Live updates fell behind by {skipped} events; the latest state was reloaded",
+            &[("skipped", skipped.to_string())],
+        ),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4739,6 +4784,32 @@ impl VibexWorkbench {
                 window,
                 hint_notification(NotificationType::Error, locale::localize_ui_message(&error))
                     .id::<RuntimeNoteErrorNotification>()
+                    .autohide(true),
+                cx,
+            );
+        });
+    }
+
+    /// Announces a repaired live-event gap on the window's hint layer.
+    ///
+    /// The gap is already answered by the authoritative re-read that raised
+    /// this note, so the card is an explanation, not a request: it says how far
+    /// the stream fell behind and that the state was reloaded, then hides
+    /// itself. Riding the top-centered layer is what keeps it from outliving
+    /// the moment — the manager's note line would hold it until some later
+    /// action happened to overwrite it, which is exactly how a transient gap
+    /// became a permanent strip under the instance list.
+    fn present_live_stream_lagged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(lagged) = self.live_stream_lagged.take() else {
+            return;
+        };
+        let message = live_stream_lagged_message(self.resolved_locale(), lagged.skipped);
+        window.defer(cx, move |window, cx| {
+            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            hint_layer::push(
+                window,
+                hint_notification(NotificationType::Info, message)
+                    .id::<LiveStreamLaggedNotification>()
                     .autohide(true),
                 cx,
             );
@@ -12598,8 +12669,19 @@ pub struct VibexWorkbench {
     runtime_status: RuntimeStatus,
     /// Progress the runtime manager reports in place — connecting, restoring,
     /// upgrading. It is not a failure channel: failures wait in
-    /// [`Self::runtime_note_error`] for the hint layer instead.
+    /// [`Self::runtime_note_error`] for the hint layer instead. Nothing that has
+    /// already finished belongs here; see [`Self::live_stream_lagged`].
     runtime_note: Option<String>,
+    /// A live-event gap that has already been repaired, waiting for
+    /// [`Self::present_live_stream_lagged`] to announce it once.
+    ///
+    /// A gap is a fact about a moment — the stream fell behind, the workbench
+    /// re-read the authority, and the transcript is whole again — so it is a
+    /// transient hint rather than manager progress. Kept out of
+    /// [`Self::runtime_note`] so the note line describes only actions still
+    /// running, and out of the reach of the panel, whose reader could otherwise
+    /// find a stale gap under the instance list long after the repair.
+    live_stream_lagged: Option<LiveStreamLagged>,
     /// A failed runtime action, waiting for
     /// [`Self::present_runtime_note_error`] to hand it to the hint layer.
     ///
@@ -14893,6 +14975,7 @@ impl VibexWorkbench {
             shared_management: None,
             runtime_status: RuntimeStatus::Starting,
             runtime_note: None,
+            live_stream_lagged: None,
             runtime_note_error: None,
             runtime_registry_error: None,
             ui_state,
@@ -17775,14 +17858,28 @@ impl VibexWorkbench {
         if self.runtime_manager_open {
             self.close_runtime_manager(cx);
         } else {
-            self.runtime_manager_open = true;
-            self.runtime_manager_stage = RuntimeManagerStage::List;
-            self.runtime_manager_target = None;
-            self.runtime_rename_active = false;
-            self.runtime_remove_pending = None;
-            self.runtime_note = None;
-            cx.notify();
+            self.open_runtime_manager(cx);
         }
+    }
+
+    /// Opens the manager at its list stage.
+    ///
+    /// Both ways in — the title bar's popover and the keyboard command — land
+    /// here, because they open the same panel and a reader should not be able to
+    /// tell which one they used. The note line is dropped only when no switch
+    /// is running: a stale note from a finished action must not greet the next
+    /// reader, while "Connecting…" describes work still in flight and has to
+    /// survive the panel being opened to watch it.
+    fn open_runtime_manager(&mut self, cx: &mut Context<Self>) {
+        self.runtime_manager_open = true;
+        self.runtime_manager_stage = RuntimeManagerStage::List;
+        self.runtime_manager_target = None;
+        self.runtime_rename_active = false;
+        self.runtime_remove_pending = None;
+        if self.runtime_switch_pending.is_none() {
+            self.runtime_note = None;
+        }
+        cx.notify();
     }
 
     /// Opens the capability panel for one session.
@@ -22737,7 +22834,13 @@ impl VibexWorkbench {
                     .open(open)
                     .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                         if *open {
-                            this.runtime_manager_open = true;
+                            // The popover opens the same panel the command
+                            // does, so it takes the same path: one entry point
+                            // keeps the two from disagreeing about what a
+                            // freshly opened manager shows.
+                            if !this.runtime_manager_open {
+                                this.open_runtime_manager(cx);
+                            }
                             cx.notify();
                         } else {
                             this.close_runtime_manager(cx);
@@ -36782,9 +36885,11 @@ impl VibexWorkbench {
                     &self.ui_state.workbench.active_tab,
                     self.new_session_open,
                 );
-                self.runtime_note = Some(format!(
-                    "{stream:?} stream lagged by {skipped}; authoritative refetch required"
-                ));
+                // A gap is reported by the repair that follows it, not by the
+                // manager's note line: the panel is not open most of the time,
+                // so a note there would either go unseen or wait until a reader
+                // happened to look, long after the stream was whole again.
+                self.live_stream_lagged = Some(LiveStreamLagged { skipped });
                 if refetch.timeline {
                     self.timeline.mark_lagged();
                 }
@@ -114733,6 +114838,7 @@ impl Render for VibexWorkbench {
         self.present_archive_undo_notice(window, cx);
         self.present_runtime_registry_error(window, cx);
         self.present_runtime_note_error(window, cx);
+        self.present_live_stream_lagged(window, cx);
         self.present_agent_failure_hints(window, cx);
         self.present_runtime_mode_notices(window, cx);
         self.present_new_session_error(window, cx);
@@ -134844,6 +134950,127 @@ mod tests {
             .expect("runtime connect failure handling should remain inspectable");
         assert!(connect_failure.contains("self.runtime_note_error = Some(message.clone());"));
         assert!(!connect_failure.contains("self.runtime_note = Some(message"));
+    }
+
+    /// A live-event gap is a repaired moment, so it is announced once by the
+    /// notification layer and never parked in the manager's note line.
+    ///
+    /// The note line only exists while the manager is open, so a gap written
+    /// there was invisible at the moment it happened and then still on screen
+    /// the next time the panel was opened — long after the re-read had made the
+    /// transcript whole. The hint says the same thing at the moment it is true,
+    /// and hides itself.
+    #[test]
+    fn live_stream_gaps_use_top_light_notifications_instead_of_the_runtime_note() {
+        let source = include_str!("app.rs");
+        let lagged = source
+            .split_once("            DesktopEvent::Lagged {")
+            .and_then(|(_, tail)| tail.split_once("if refetch.timeline {"))
+            .map(|(body, _)| body)
+            .expect("the lagged branch should remain inspectable");
+        assert!(
+            lagged.contains("self.live_stream_lagged = Some(LiveStreamLagged { skipped });"),
+            "a gap is queued for the hint layer"
+        );
+        assert!(
+            !lagged.contains("self.runtime_note"),
+            "a gap must not outlive the repair in the manager's note line"
+        );
+
+        let presenter = source
+            .split_once("    fn present_live_stream_lagged(")
+            .and_then(|(_, tail)| tail.split_once("\n    }\n}"))
+            .map(|(body, _)| body)
+            .expect("the lagged presenter should remain inspectable");
+        assert!(presenter.contains("self.live_stream_lagged.take()"));
+        assert!(presenter.contains("live_stream_lagged_message("));
+        assert!(presenter.contains("NotificationType::Info"));
+        assert!(presenter.contains(".id::<LiveStreamLaggedNotification>()"));
+        assert!(presenter.contains(".autohide(true)"));
+        assert!(presenter.contains("hint_layer::push("));
+        assert!(presenter.contains("Anchor::TopCenter"));
+
+        let render = source
+            .split_once("impl Render for VibexWorkbench")
+            .and_then(|(_, tail)| tail.split_once("\n}\n\npub fn bind_foundation_keys"))
+            .map(|(body, _)| body)
+            .expect("workbench renderer should remain inspectable");
+        assert!(render.contains("self.present_live_stream_lagged(window, cx);"));
+    }
+
+    /// The manager's two entry points open the same panel, so they take the
+    /// same path.
+    ///
+    /// The popover used to set `runtime_manager_open` by hand while only the
+    /// keyboard command cleared the note line. Which note a reader saw
+    /// therefore depended on how they opened the panel, and a stale gap stayed
+    /// visible through one door and vanished through the other.
+    #[test]
+    fn opening_the_runtime_manager_has_one_entry_point() {
+        let source = include_str!("app.rs");
+        // This test names the assignment it rejects, so only the production
+        // region of the file is inspected.
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .map_or(source, |(head, _)| head);
+        assert!(
+            !production.contains("this.runtime_manager_open = true;"),
+            "the popover must not open the panel behind the command's back"
+        );
+        let open = source
+            .split_once("    fn open_runtime_manager(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Opens the capability panel"))
+            .map(|(body, _)| body)
+            .expect("the manager's open path should remain inspectable");
+        assert!(open.contains("self.runtime_manager_open = true;"));
+        assert!(
+            open.contains("self.runtime_switch_pending.is_none()"),
+            "a switch in flight is progress the panel was opened to watch"
+        );
+        assert!(open.contains("self.runtime_note = None;"));
+
+        let popover = source
+            .split_once("Popover::new(\"runtime-manager-popover\")")
+            .and_then(|(_, tail)| tail.split_once(".trigger(trigger)"))
+            .map(|(body, _)| body)
+            .expect("the manager popover should remain inspectable");
+        assert!(popover.contains("this.open_runtime_manager(cx);"));
+
+        let command = source
+            .split_once("    fn toggle_runtime_manager(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Opens the manager at its list stage"))
+            .map(|(body, _)| body)
+            .expect("the manager toggle should remain inspectable");
+        assert!(command.contains("self.open_runtime_manager(cx);"));
+    }
+
+    /// The gap sentence carries the count in the reader's language, including
+    /// the seven languages whose copy is keyed by the English source.
+    #[test]
+    fn live_stream_gap_message_is_localized_and_counts_the_events() {
+        assert_eq!(
+            live_stream_lagged_message(locale::ResolvedLocale::En, 759),
+            "Live updates fell behind by 759 events; the latest state was reloaded"
+        );
+        for locale in [
+            locale::ResolvedLocale::ZhCn,
+            locale::ResolvedLocale::ZhTw,
+            locale::ResolvedLocale::Ja,
+        ] {
+            let message = live_stream_lagged_message(locale, 759);
+            assert!(
+                message.contains("759"),
+                "{locale:?} must keep the skipped count in the sentence"
+            );
+            assert!(
+                !message.contains("{skipped}"),
+                "{locale:?} must fill the placeholder rather than leave it"
+            );
+        }
+        assert!(
+            live_stream_lagged_message(locale::ResolvedLocale::ZhCn, 759).contains("759 条"),
+            "the Chinese sentence places its own counter after the number"
+        );
     }
 
     /// A rejected create-session attempt is answered by the notification layer,
