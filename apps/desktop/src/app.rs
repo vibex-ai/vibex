@@ -79259,8 +79259,9 @@ impl VibexWorkbench {
                 let available_width =
                     (self.estimated_timeline_content_width() - 2.0 * rem_size).max(0.0);
                 activity_row_height
-                    + timeline_image::estimated_preview_body_height(
-                        Some((frame.width, frame.height)),
+                    + timeline_phone::estimated_frame_body_height(
+                        frame.width,
+                        frame.height,
                         available_width,
                         rem_size,
                     )

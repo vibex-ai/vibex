@@ -112,3 +112,50 @@ fn a_swipe_trail_leaves_the_ends_to_the_dots() {
     assert!(f32::from(trail[0].x) > 0.0);
     assert!(f32::from(trail.last().unwrap().x) < 100.0);
 }
+
+#[test]
+fn a_marker_inside_a_json_output_envelope_is_found() {
+    // This is the shape a result has once an adapter has wrapped it:
+    // `{"output":"[phone-frame] ref=... width=... \n{...}"}`. The line is no
+    // longer at the start of the text, and the JSON-escaped newline glues the
+    // payload onto the last value.
+    let tool = tool_with_output(
+        r#"{"output":"[phone-frame] ref=/home/me/.vibex/phone-frames/s1/1-snap-720x1584.jpg width=720 height=1584\n{\n  \"device_id\": \"d1\"\n}"}"#,
+    );
+    let frame = frame_for_tool(&tool).expect("the enveloped marker resolves");
+    assert_eq!(frame.width, 720);
+    assert_eq!(frame.height, 1584);
+    assert_eq!(frame.gesture, None);
+    assert!(frame.path.ends_with("1-snap-720x1584.jpg"));
+}
+
+#[test]
+fn an_enveloped_tap_marker_keeps_its_point() {
+    let tool = tool_with_output(
+        r#"{"output":"[phone-frame] ref=/tmp/f.jpg width=720 height=1584 kind=tap x=378 y=1111\n{\"device_id\":\"d1\"}"}"#,
+    );
+    let frame = frame_for_tool(&tool).expect("the enveloped marker resolves");
+    assert_eq!(frame.gesture, Some(PhoneGesture::Point { x: 378, y: 1111 }));
+}
+
+#[test]
+fn a_tall_frame_keeps_its_aspect_ratio_instead_of_being_squashed() {
+    // The viewed-image caps are sized for a landscape figure; a 9:20 screen
+    // under them collapsed to a 76px-wide strip. A frame card has its own caps.
+    let card = frame_size(720, 1584, 1200.0, 16.0);
+    let (width, height) = (f32::from(card.width), f32::from(card.height));
+    assert!(width > 150.0, "a phone frame stays legible, got {width}");
+    assert!(
+        (width / height - 720.0 / 1584.0).abs() < 0.01,
+        "the aspect ratio is preserved, got {width}x{height}"
+    );
+}
+
+#[test]
+fn a_frame_is_never_enlarged_past_its_own_pixels() {
+    let card = frame_size(200, 400, 1200.0, 16.0);
+    assert_eq!(
+        (f32::from(card.width), f32::from(card.height)),
+        (200.0, 400.0)
+    );
+}

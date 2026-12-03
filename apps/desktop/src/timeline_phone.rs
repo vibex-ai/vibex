@@ -26,6 +26,19 @@ mod tests;
 /// Prefix that marks the machine-readable frame line.
 pub(super) const FRAME_MARKER: &str = "[phone-frame]";
 
+/// Largest width a frame card may draw, in rem.
+const FRAME_MAX_WIDTH_REMS: f32 = 13.0;
+
+/// Largest height a frame card may draw, in rem.
+///
+/// A phone screen is far taller than it is wide, so the viewed-image caps (a
+/// landscape figure) squash it into an unreadable strip. The card is bounded by
+/// height instead and takes the width that height implies.
+const FRAME_MAX_HEIGHT_REMS: f32 = 26.0;
+
+/// Smallest edge a frame card may draw, in rem, keeping tiny frames clickable.
+const FRAME_MIN_EDGE_REMS: f32 = 3.0;
+
 /// The gesture a phone action drove, in the frame's own upright pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PhoneGesture {
@@ -78,19 +91,27 @@ pub(super) fn frame_for_tool(tool: &vibex_core::ToolCallPayload) -> Option<Phone
 
 /// Reads one `[phone-frame] ...` line into a [`PhoneFrame`].
 fn parse_marker(text: &str) -> Option<PhoneFrame> {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with(FRAME_MARKER))?;
+    // The line can arrive bare (a complete result) or inside a JSON envelope
+    // (`{"output":"[phone-frame] ...\n..."}`) once a result has been through an
+    // adapter, so the marker is located anywhere in the text rather than only
+    // at the start of a line.
+    let start = text.find(FRAME_MARKER)?;
     let mut reference: Option<&str> = None;
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
     let mut kind: Option<&str> = None;
     let mut coordinates: [Option<i32>; 4] = [None; 4];
-    for token in line[FRAME_MARKER.len()..].split_whitespace() {
+    for token in text[start + FRAME_MARKER.len()..].split_whitespace() {
         let Some((key, value)) = token.split_once('=') else {
-            continue;
+            // Anything that is not a `key=value` ends the marker line: the
+            // JSON envelope's `{`, or the observation text that follows it.
+            break;
         };
+        // A JSON-escaped newline glues the next line onto the last value.
+        let value = value
+            .split(['\\', '"', '{', '}'])
+            .next()
+            .unwrap_or_default();
         match key {
             "ref" => reference = Some(value),
             "width" => width = value.parse().ok(),
@@ -100,7 +121,9 @@ fn parse_marker(text: &str) -> Option<PhoneFrame> {
             "y" => coordinates[1] = value.parse().ok(),
             "x2" => coordinates[2] = value.parse().ok(),
             "y2" => coordinates[3] = value.parse().ok(),
-            _ => {}
+            // The marker's own fields come first; anything else is the result
+            // text that follows it, which must not be read as part of the line.
+            _ => break,
         }
     }
     let reference = reference.filter(|reference| !reference.is_empty())?;
@@ -123,6 +146,62 @@ fn parse_marker(text: &str) -> Option<PhoneFrame> {
         height,
         gesture,
     })
+}
+
+/// The card size for a frame of `width` x `height` upright pixels.
+///
+/// The picture keeps its aspect ratio and is bounded by a height that suits a
+/// tall screen and a width that suits the column it sits in. A frame is never
+/// enlarged past its own pixels, so a tap dot stays where the device put it.
+pub(super) fn frame_size(
+    width: u32,
+    height: u32,
+    available_width: f32,
+    rem_size: f32,
+) -> Size<Pixels> {
+    let rem_size = if rem_size.is_finite() && rem_size > 0.0 {
+        rem_size
+    } else {
+        16.0
+    };
+    let max_width = (rem_size * FRAME_MAX_WIDTH_REMS).min(if available_width.is_finite() {
+        available_width
+    } else {
+        f32::INFINITY
+    });
+    let min_edge = rem_size * FRAME_MIN_EDGE_REMS;
+    let max_width = max_width.max(min_edge);
+    let max_height = rem_size * FRAME_MAX_HEIGHT_REMS;
+    if width == 0 || height == 0 {
+        return size(px(max_width), px(max_width * 20.0 / 9.0));
+    }
+    let (intrinsic_width, intrinsic_height) = (width as f32, height as f32);
+    let scale = (max_width / intrinsic_width)
+        .min(max_height / intrinsic_height)
+        .min(1.0);
+    size(
+        px((intrinsic_width * scale)
+            .max(min_edge.min(max_width))
+            .round()),
+        px((intrinsic_height * scale)
+            .max(min_edge.min(max_height))
+            .round()),
+    )
+}
+
+/// The first-layout height of the expanded frame body (card plus bottom pad).
+pub(super) fn estimated_frame_body_height(
+    width: u32,
+    height: u32,
+    available_width: f32,
+    rem_size: f32,
+) -> f32 {
+    let rem_size = if rem_size.is_finite() && rem_size > 0.0 {
+        rem_size
+    } else {
+        16.0
+    };
+    f32::from(frame_size(width, height, available_width, rem_size).height) + rem_size * 0.5
 }
 
 /// The label a frame row shows beside its activity icon.
@@ -172,8 +251,7 @@ pub(super) fn frame_card(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let size =
-        timeline_image::preview_size(Some((frame.width, frame.height)), available_width, rem_size);
+    let size = frame_size(frame.width, frame.height, available_width, rem_size);
     let source_path: Arc<Path> = Arc::from(frame.path.clone().into_boxed_path());
     let source = ImageSource::Resource(Resource::Path(source_path));
     let points = gesture_points(frame, size);
