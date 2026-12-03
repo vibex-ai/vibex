@@ -9,7 +9,10 @@ pub mod codes {
     pub const DISABLED_BY_USER: &str = "DISABLED_BY_USER";
     pub const APP_IN_USE_ON_MAIN: &str = "APP_IN_USE_ON_MAIN";
     pub const APP_BLOCKED: &str = "APP_BLOCKED";
+    pub const APP_READ_ONLY: &str = "APP_READ_ONLY";
     pub const OPENED_ELSEWHERE: &str = "OPENED_ELSEWHERE";
+    pub const STRONG_CONFIRM_DENIED: &str = "STRONG_CONFIRM_DENIED";
+    pub const HANDOFF_FAILED: &str = "HANDOFF_FAILED";
     pub const USER_TAKEOVER: &str = "USER_TAKEOVER";
     pub const USER_STOPPED: &str = "USER_STOPPED";
     pub const STALE_EPOCH: &str = "STALE_EPOCH";

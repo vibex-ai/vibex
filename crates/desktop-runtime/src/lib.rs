@@ -4050,9 +4050,7 @@ impl DesktopRuntime {
                 "remote connectivity startup reconciliation failed"
             );
         }
-        if let Err(error) =
-            startup_stage_async("phone_runtime_start", self.phone.start()).await
-        {
+        if let Err(error) = startup_stage_async("phone_runtime_start", self.phone.start()).await {
             tracing::warn!(
                 target: "vibex_desktop",
                 error_code = %error.code,

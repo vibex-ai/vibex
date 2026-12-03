@@ -40,6 +40,35 @@ native and WASM clients consume those Rust contracts directly.
   spoofing), and fails in-flight requests and emits `phone.device_disconnected`
   if the device drops its last active socket.
 
+## Phone Virtual-Screen RPCs
+
+An Android client that advertises `android_vscreen.v1` answers these
+`device_rpc_request` methods. Params and results are snake_case JSON; a failure
+carries `{code, message, retryable}` in the RPC error, never a partial result.
+
+- `device.phone.status` — readiness, privilege mode, control state, epoch.
+- `device.phone.list_apps` — launcher apps plus work-profile/clone entries, each
+  with `user_id`, `profile_label`, and `access_mode` (`allowed` / `read_only` /
+  `blocked`).
+- `device.phone.launch_app` — `package_name`, `user_id`, `mute_audio`; refuses
+  `APP_IN_USE_ON_MAIN` and `APP_BLOCKED`.
+- `device.phone.observe` — upright JPEG as a `phone_screen_frame` binary frame
+  bound to this `request_id`, plus the numbered accessibility tree.
+- `device.phone.act` — `action` plus its params. `require_strong_confirm: true`
+  asks the phone for an on-device biometric confirmation the Agent cannot
+  satisfy; a refusal is `STRONG_CONFIRM_DENIED`. A task that lands on the user's
+  main display reports `opened_elsewhere: true` with the package.
+- `device.phone.handoff` — `direction` (`to_user` / `from_user`), `reason`, and
+  `move_to_main`. `to_user` fences the Agent and optionally moves the task to
+  the main display; `from_user` brings the app back and resumes AI control.
+- `device.phone.app_policy_list` / `app_policy_set` / `app_policy_reset` — the
+  phone's own per-app access policy, so a Desktop surface can mirror it.
+- `device.phone.session_end` — parks or closes the display and restores every
+  muted package.
+
+`phone.handoff`, `phone.control_state_changed`, and `phone.readiness_changed`
+travel back as `device_event`s so both ends converge without polling.
+
 ## Session Metadata And History
 
 The `agent_session` list/detail requests accept `timelineLimit: 0` to omit

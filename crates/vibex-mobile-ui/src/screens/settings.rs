@@ -26,6 +26,7 @@ pub enum SettingsPage {
     Notifications,
     Device,
     PhoneControl,
+    PhoneAppPolicy,
     About,
 }
 
@@ -40,10 +41,16 @@ impl SettingsPage {
             SettingsPage::Notifications => copy::text("Notifications", "通知", "通知"),
             SettingsPage::Device => copy::text("This device", "本机", "本機"),
             SettingsPage::PhoneControl => copy::text("Phone control", "手机控制", "手機控制"),
+            SettingsPage::PhoneAppPolicy => {
+                copy::text("App access policy", "应用访问策略", "應用存取策略")
+            }
             SettingsPage::About => copy::text("About", "关于", "關於"),
         }
     }
 }
+
+/// Sets one Android app's access mode (`allowed` / `read_only` / `blocked`).
+pub type AppAccessModeHandler = Rc<dyn Fn(&str, &str)>;
 
 /// Live readiness and control state of Android virtual-screen phone control.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -68,6 +75,21 @@ pub struct PhoneControlUiState {
     pub display_active: bool,
     pub foreground_app: Option<String>,
     pub self_test_active: bool,
+    pub blocked_app_count: u32,
+    pub read_only_app_count: u32,
+    pub app_policies: Vec<PhoneAppPolicyEntry>,
+}
+
+/// One app row on the phone-side app access policy page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhoneAppPolicyEntry {
+    pub package_name: String,
+    pub label: String,
+    pub access_mode: String,
+    pub is_default_blocked: bool,
+    pub is_overridden: bool,
+    pub locked: bool,
+    pub reason: Option<String>,
 }
 
 /// Callbacks and reactive state for the Android virtual-screen settings page.
@@ -86,6 +108,9 @@ pub struct PhoneControlSettingsHost {
     pub on_stop_ai: Rc<dyn Fn()>,
     pub on_open_overlay: Rc<dyn Fn()>,
     pub on_refresh: Rc<dyn Fn()>,
+    pub on_open_app_policy: Rc<dyn Fn()>,
+    pub on_set_app_access_mode: AppAccessModeHandler,
+    pub on_reset_app_policies: Rc<dyn Fn()>,
 }
 
 /// The page's outer gutter.
@@ -210,6 +235,7 @@ fn body(host: SettingsHost, page: SettingsPage, confirm_clear: Signal<bool>) -> 
         SettingsPage::Notifications => notifications_page(host).into_element(),
         SettingsPage::Device => device_page(host).into_element(),
         SettingsPage::PhoneControl => phone_control_page(host).into_element(),
+        SettingsPage::PhoneAppPolicy => phone_app_policy_page(host).into_element(),
         SettingsPage::About => about_page(host).into_element(),
     }
 }
@@ -329,8 +355,7 @@ fn root_page(host: SettingsHost, confirm_clear: Signal<bool>) -> impl IntoElemen
                     pc_state.with(|s| {
                         if !s.enabled_by_user {
                             copy::text("Off", "关", "關").to_owned()
-                        } else if s.control_state == "ai_active"
-                            || s.control_state == "ai_thinking"
+                        } else if s.control_state == "ai_active" || s.control_state == "ai_thinking"
                         {
                             copy::text("AI active", "AI 控制中", "AI 控制中").to_owned()
                         } else if s.control_state == "user_takeover" {
@@ -1184,7 +1209,11 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
 
     let behavior_rows: Vec<AnyElement> = vec![
         toggle_row(
-            copy::text("Auto-mute virtual display", "副屏应用自动静音", "副屏應用自動靜音"),
+            copy::text(
+                "Auto-mute virtual display",
+                "副屏应用自动静音",
+                "副屏應用自動靜音",
+            ),
             copy::text(
                 "Mutes apps launched by AI and restores audio when finished",
                 "AI 启动应用时自动静音，结束后自动恢复音量",
@@ -1217,7 +1246,11 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                     .child(
                         text(move || {
                             if state.with(|s| s.self_test_active) {
-                                copy::text("Stop virtual screen test", "停止副屏测试", "停止副屏測試")
+                                copy::text(
+                                    "Stop virtual screen test",
+                                    "停止副屏测试",
+                                    "停止副屏測試",
+                                )
                             } else {
                                 copy::text("Test virtual screen", "测试虚拟副屏", "測試虛擬副屏")
                             }
@@ -1239,51 +1272,48 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
             .into_element(),
     ];
 
-    let active_controls = when(
-        move || state.with(|s| s.display_active),
-        {
-            let open_overlay = pc.on_open_overlay.clone();
-            let stop_ai = pc.on_stop_ai.clone();
-            move || {
-                plain_card(vec![
-                    action_row(
-                        icon(include_str!("../../assets/icons/monitor.svg")),
-                        copy::text("Show floating preview", "显示副屏悬浮窗", "顯示副屏懸浮窗"),
-                        copy::text(
-                            "Bring back the live virtual-screen preview window",
-                            "重新唤起实时虚拟副屏预览浮窗",
-                            "重新喚起即時虛擬副屏預覽浮窗",
-                        ),
-                        false,
-                        true,
-                        {
-                            let open_overlay = open_overlay.clone();
-                            move || open_overlay()
-                        },
-                    )
-                    .into_element(),
-                    divider().into_element(),
-                    action_row(
-                        icon(include_str!("../../assets/icons/square.svg")),
-                        copy::text("Emergency stop AI", "紧急停止 AI 控制", "緊急停止 AI 控制"),
-                        copy::text(
-                            "Immediately cancels in-flight touches and locks AI out",
-                            "立即中断正在执行的触控并锁定 AI 控制权",
-                            "立即中斷正在執行的觸控並鎖定 AI 控制權",
-                        ),
-                        true,
-                        false,
-                        {
-                            let stop_ai = stop_ai.clone();
-                            move || stop_ai()
-                        },
-                    )
-                    .into_element(),
-                ])
-                .into_element()
-            }
-        },
-    );
+    let active_controls = when(move || state.with(|s| s.display_active), {
+        let open_overlay = pc.on_open_overlay.clone();
+        let stop_ai = pc.on_stop_ai.clone();
+        move || {
+            plain_card(vec![
+                action_row(
+                    icon(include_str!("../../assets/icons/monitor.svg")),
+                    copy::text("Show floating preview", "显示副屏悬浮窗", "顯示副屏懸浮窗"),
+                    copy::text(
+                        "Bring back the live virtual-screen preview window",
+                        "重新唤起实时虚拟副屏预览浮窗",
+                        "重新喚起即時虛擬副屏預覽浮窗",
+                    ),
+                    false,
+                    true,
+                    {
+                        let open_overlay = open_overlay.clone();
+                        move || open_overlay()
+                    },
+                )
+                .into_element(),
+                divider().into_element(),
+                action_row(
+                    icon(include_str!("../../assets/icons/square.svg")),
+                    copy::text("Emergency stop AI", "紧急停止 AI 控制", "緊急停止 AI 控制"),
+                    copy::text(
+                        "Immediately cancels in-flight touches and locks AI out",
+                        "立即中断正在执行的触控并锁定 AI 控制权",
+                        "立即中斷正在執行的觸控並鎖定 AI 控制權",
+                    ),
+                    true,
+                    false,
+                    {
+                        let stop_ai = stop_ai.clone();
+                        move || stop_ai()
+                    },
+                )
+                .into_element(),
+            ])
+            .into_element()
+        }
+    });
 
     view()
         .w_full()
@@ -1295,6 +1325,25 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
         .child(plain_card(checklist_rows))
         .child(section_label(copy::text("Virtual display", "副屏行为", "副屏行為")))
         .child(plain_card(behavior_rows))
+        .child(section_label(copy::text("Safety", "安全策略", "安全策略")))
+        .child(plain_card(vec![
+            action_row(
+                icon(include_str!("../../assets/icons/shield-alert.svg")),
+                copy::text("App access policy", "应用访问策略", "應用存取策略"),
+                copy::text(
+                    "Choose which apps AI may open, observe, or never touch",
+                    "设置 AI 可打开、只读观察或完全禁止的应用",
+                    "設定 AI 可開啟、唯讀觀察或完全禁止的應用",
+                ),
+                false,
+                true,
+                {
+                    let open_policy = pc.on_open_app_policy.clone();
+                    move || open_policy()
+                },
+            )
+            .into_element(),
+        ]))
         .child(active_controls)
         .child(footer_note(copy::text(
             "Both this switch and the Desktop paired-device toggle must be enabled before an Agent can control this phone.",
@@ -1302,6 +1351,247 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
             "手機端與電腦端配對裝置開關均需開啟後，PC Agent 才可控制此手機。",
         )))
         .into_element()
+}
+
+fn phone_app_policy_page(host: SettingsHost) -> impl IntoElement {
+    let Some(pc) = host.phone_control else {
+        return view()
+            .w_full()
+            .flex_col()
+            .child(footer_note(copy::text(
+                "App access policy requires Android 11 (API 30) or newer.",
+                "应用访问策略需要 Android 11（API 30）及以上系统。",
+                "應用存取策略需要 Android 11（API 30）及以上系統。",
+            )))
+            .into_element();
+    };
+    let state = pc.state;
+    let on_set = pc.on_set_app_access_mode.clone();
+    let on_reset = pc.on_reset_app_policies.clone();
+    let on_refresh = pc.on_refresh.clone();
+
+    let summary = plain_card(vec![
+        phone_checklist_row(
+            copy::text("Blocked apps", "禁止访问的应用", "禁止存取的應用"),
+            move || state.with(|s| format!("{}", s.blocked_app_count)),
+            move || state.with(|s| s.blocked_app_count == 0),
+            move || copy::text("Review", "查看", "檢視"),
+            {
+                let refresh = on_refresh.clone();
+                Rc::new(move || refresh())
+            },
+        )
+        .into_element(),
+        divider().into_element(),
+        phone_checklist_row(
+            copy::text(
+                "Read-only apps",
+                "只读应用（可观察不可操作）",
+                "唯讀應用（可觀察不可操作）",
+            ),
+            move || state.with(|s| format!("{}", s.read_only_app_count)),
+            move || state.with(|s| s.read_only_app_count == 0),
+            move || copy::text("Review", "查看", "檢視"),
+            {
+                let refresh = on_refresh.clone();
+                Rc::new(move || refresh())
+            },
+        )
+        .into_element(),
+        divider().into_element(),
+        action_row(
+            icon(include_str!("../../assets/icons/refresh.svg")),
+            copy::text("Restore defaults", "恢复默认策略", "恢復預設策略"),
+            copy::text(
+                "Financial, credential, and installer apps return to blocked",
+                "金融、密码管理与安装器类应用恢复为默认禁止",
+                "金融、密碼管理與安裝器類應用恢復為預設禁止",
+            ),
+            false,
+            false,
+            {
+                let reset = on_reset.clone();
+                move || reset()
+            },
+        )
+        .into_element(),
+    ]);
+
+    let list = dynamic(move || {
+        let entries = state.with(|s| s.app_policies.clone());
+        if entries.is_empty() {
+            return plain_card(vec![
+                phone_checklist_row(
+                    copy::text(
+                        "No apps reported yet",
+                        "尚未获取应用列表",
+                        "尚未取得應用清單",
+                    ),
+                    move || {
+                        copy::text(
+                            "Tap refresh to load this phone's apps",
+                            "点击上方刷新以载入本机应用",
+                            "點擊上方重新整理以載入本機應用",
+                        )
+                        .to_owned()
+                    },
+                    || false,
+                    || copy::text("Refresh", "刷新", "重新整理"),
+                    {
+                        let refresh = on_refresh.clone();
+                        Rc::new(move || refresh())
+                    },
+                )
+                .into_element(),
+            ])
+            .into_element();
+        }
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (index, entry) in entries.into_iter().enumerate() {
+            if index > 0 {
+                rows.push(divider().into_element());
+            }
+            let pkg = entry.package_name.clone();
+            let next_mode = match entry.access_mode.as_str() {
+                "allowed" => "read_only",
+                "read_only" => "blocked",
+                _ => "allowed",
+            };
+            let set_mode = on_set.clone();
+            let locked = entry.locked;
+            let detail = if locked {
+                copy::text(
+                    "Vibex itself can never run inside the virtual display",
+                    "Vibex 自身永远不会在虚拟屏中运行",
+                    "Vibex 自身永遠不會在虛擬螢幕中執行",
+                )
+                .to_owned()
+            } else if let Some(reason) = entry.reason.as_deref() {
+                reason.to_owned()
+            } else {
+                match entry.access_mode.as_str() {
+                    "read_only" => copy::text(
+                        "AI can observe this app but not tap or type",
+                        "AI 可观察该应用，但无法点击或输入",
+                        "AI 可觀察該應用，但無法點擊或輸入",
+                    ),
+                    "blocked" => copy::text(
+                        "AI cannot open or drive this app",
+                        "AI 无法打开或操作该应用",
+                        "AI 無法開啟或操作該應用",
+                    ),
+                    _ => copy::text(
+                        "AI may open and drive this app",
+                        "AI 可打开并操作该应用",
+                        "AI 可開啟並操作該應用",
+                    ),
+                }
+                .to_owned()
+            };
+            rows.push(
+                policy_app_row(
+                    entry.label,
+                    entry.package_name,
+                    entry.access_mode,
+                    detail,
+                    locked,
+                    move || {
+                        if !locked {
+                            set_mode(&pkg, next_mode);
+                        }
+                    },
+                )
+                .into_element(),
+            );
+        }
+        plain_card(rows).into_element()
+    });
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(CARD_GAP))
+        .child(section_label(copy::text("Summary", "概览", "概覽")))
+        .child(summary)
+        .child(section_label(copy::text("Per-app policy", "逐应用策略", "逐應用策略")))
+        .child(list)
+        .child(footer_note(copy::text(
+            "Tap a row to cycle Allowed / Read-only / Blocked. Financial, password-manager, authenticator, and installer apps stay blocked by default.",
+            "点击一行可在「允许 / 只读 / 禁止」间切换；金融、密码管理、验证器与安装器类应用默认禁止。",
+            "點擊一列可在「允許 / 唯讀 / 禁止」間切換；金融、密碼管理、驗證器與安裝器類應用預設禁止。",
+        )))
+        .into_element()
+}
+
+fn policy_app_row(
+    label: String,
+    package_name: String,
+    access_mode: String,
+    detail: String,
+    locked: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let (badge_label, badge_color) = match access_mode.as_str() {
+        "blocked" => (copy::text("Blocked", "禁止", "禁止"), theme::accent_red()),
+        "read_only" => (
+            copy::text("Read-only", "只读", "唯讀"),
+            theme::accent_yellow(),
+        ),
+        _ => (
+            copy::text("Allowed", "允许", "允許"),
+            theme::accent_success(),
+        ),
+    };
+    button()
+        .w_full()
+        .min_h(px(ROW_MIN))
+        .px(px(16.0))
+        .py(px(9.0))
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .opacity(if locked { 0.55_f32 } else { 1.0_f32 })
+        .active(|style| style.opacity(0.8))
+        .on_press(on_press)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    text(label)
+                        .truncate()
+                        .text_size(px(theme::font_body()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground),
+                )
+                .child(
+                    text(package_name)
+                        .truncate()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(subtitle_text),
+                )
+                .child(
+                    text(detail)
+                        .text_size(px(theme::font_micro()))
+                        .text_color(subtitle_text),
+                ),
+        )
+        .child(
+            view()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(10.0))
+                .bg(badge_color.opacity(0.16))
+                .child(
+                    text(badge_label)
+                        .text_size(px(theme::font_micro()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(badge_color),
+                ),
+        )
 }
 
 fn phone_checklist_row(

@@ -22,9 +22,9 @@ pub use policy::{
     sanitize_untrusted_text,
 };
 pub use types::{
-    PhoneActRequest, PhoneActResult, PhoneActionKind, PhoneActiveLeaseSnapshot, PhoneAppEntry,
-    PhoneControlState, PhoneDeviceInfo, PhoneLaunchAppRequest, PhoneLaunchAppResult,
-    PhoneListAppsRequest, PhoneObserveRequest, PhoneObserveResult, PhonePrivilegeMode, PhoneRect,
-    PhoneScreenshotFrame, PhoneSessionEndRequest, PhoneSessionEndResult, PhoneStatusSnapshot,
-    PhoneUiNode,
+    PhoneActRequest, PhoneActResult, PhoneActionKind, PhoneActiveLeaseSnapshot, PhoneAppAccessMode,
+    PhoneAppEntry, PhoneControlState, PhoneDeviceInfo, PhoneHandoffDirection, PhoneHandoffRequest,
+    PhoneHandoffResult, PhoneLaunchAppRequest, PhoneLaunchAppResult, PhoneListAppsRequest,
+    PhoneObserveRequest, PhoneObserveResult, PhonePrivilegeMode, PhoneRect, PhoneScreenshotFrame,
+    PhoneSessionEndRequest, PhoneSessionEndResult, PhoneStatusSnapshot, PhoneUiNode,
 };

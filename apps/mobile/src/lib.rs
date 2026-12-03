@@ -307,6 +307,9 @@ fn root_view(
                                 on_stop_ai: Rc::new(move || {
                                     state.set(phone_control::perform_action("stop_ai", ""));
                                 }),
+                                on_return_to_ai: Rc::new(move || {
+                                    state.set(phone_control::perform_action("return_to_ai", ""));
+                                }),
                             });
                         }
                         session_screen::session(host).into_element()
@@ -411,7 +414,10 @@ fn settings_host(
                 state.set(phone_control::perform_action(action, ""));
             }),
             on_wireless_adb_repair: Rc::new(move || {
-                state.set(phone_control::perform_action("reset_wireless_adb_pairing", ""));
+                state.set(phone_control::perform_action(
+                    "reset_wireless_adb_pairing",
+                    "",
+                ));
             }),
             on_request_shizuku: Rc::new(move || {
                 state.set(phone_control::perform_action("request_shizuku", ""));
@@ -442,6 +448,19 @@ fn settings_host(
             }),
             on_refresh: Rc::new(move || {
                 state.set(phone_control::perform_action("refresh_status", ""));
+            }),
+            on_open_app_policy: Rc::new(move || {
+                state.set(phone_control::perform_action("list_app_policies", ""));
+                page.set(SettingsPage::PhoneAppPolicy);
+            }),
+            on_set_app_access_mode: Rc::new(move |package, mode| {
+                let arg = format!("{package}|{mode}");
+                state.set(phone_control::perform_action("set_app_access_mode", &arg));
+                state.set(phone_control::perform_action("list_app_policies", ""));
+            }),
+            on_reset_app_policies: Rc::new(move || {
+                state.set(phone_control::perform_action("reset_app_policies", ""));
+                state.set(phone_control::perform_action("list_app_policies", ""));
             }),
         })
     } else {

@@ -23,9 +23,10 @@ use vibex_core::{
 use vibex_db::{PermissionRepository, RemoteDeviceRepository};
 use vibex_phone::{
     PhoneActRequest, PhoneActResult, PhoneActiveLeaseSnapshot, PhoneAppEntry, PhoneApprovalRequest,
-    PhoneControlState, PhoneDeviceInfo, PhoneDriver, PhoneError, PhoneLaunchAppRequest,
-    PhoneLaunchAppResult, PhoneListAppsRequest, PhoneMcpEndpoint, PhoneMcpHandler, PhoneMcpHost,
-    PhoneMcpSession, PhoneObserveRequest, PhoneObserveResult, PhonePermissionDecision, PhonePolicy,
+    PhoneControlState, PhoneDeviceInfo, PhoneDriver, PhoneError, PhoneHandoffDirection,
+    PhoneHandoffRequest, PhoneHandoffResult, PhoneLaunchAppRequest, PhoneLaunchAppResult,
+    PhoneListAppsRequest, PhoneMcpEndpoint, PhoneMcpHandler, PhoneMcpHost, PhoneMcpSession,
+    PhoneObserveRequest, PhoneObserveResult, PhonePermissionDecision, PhonePolicy,
     PhonePrivilegeMode, PhoneResult, PhoneScreenshotFrame, PhoneSessionEndRequest,
     PhoneSessionEndResult, PhoneStatusSnapshot, PhoneUiNode, codes,
 };
@@ -133,16 +134,8 @@ impl RemotePhoneDriver {
             .into_iter()
             .map(|c| (c.device_id.as_str().to_string(), c))
             .collect();
-        let allowed = self
-            .allowlist
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let readiness = self
-            .readiness
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let allowed = self.allowlist.lock().map(|g| g.clone()).unwrap_or_default();
+        let readiness = self.readiness.lock().map(|g| g.clone()).unwrap_or_default();
 
         let stored = vibex_db::open_database(&self.db_path)
             .ok()
@@ -181,7 +174,9 @@ impl RemotePhoneDriver {
                 enabled_on_phone,
                 allowed_on_desktop,
                 ready,
-                privilege: cached.map(|c| c.privilege).unwrap_or(PhonePrivilegeMode::None),
+                privilege: cached
+                    .map(|c| c.privilege)
+                    .unwrap_or(PhonePrivilegeMode::None),
                 control_state: cached
                     .map(|c| c.control_state)
                     .unwrap_or(PhoneControlState::Idle),
@@ -215,7 +210,9 @@ impl RemotePhoneDriver {
                 ready: vscreen_supported
                     && allowed_on_desktop
                     && cached.map(|c| c.ready).unwrap_or(true),
-                privilege: cached.map(|c| c.privilege).unwrap_or(PhonePrivilegeMode::None),
+                privilege: cached
+                    .map(|c| c.privilege)
+                    .unwrap_or(PhonePrivilegeMode::None),
                 control_state: cached
                     .map(|c| c.control_state)
                     .unwrap_or(PhoneControlState::Idle),
@@ -332,10 +329,12 @@ impl PhoneDriver for RemotePhoneDriver {
         }
         let wire: WireObserve = serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid observe response: {err}")))?;
-        let screenshot = frame.filter(|b| !b.is_empty()).map(|bytes| PhoneScreenshotFrame {
-            mime_type: wire.mime_type.unwrap_or_else(|| "image/jpeg".to_string()),
-            bytes,
-        });
+        let screenshot = frame
+            .filter(|b| !b.is_empty())
+            .map(|bytes| PhoneScreenshotFrame {
+                mime_type: wire.mime_type.unwrap_or_else(|| "image/jpeg".to_string()),
+                bytes,
+            });
         Ok(PhoneObserveResult {
             snapshot_id: if wire.snapshot_id.is_empty() {
                 format!("snap-{}", unix_timestamp_ms())
@@ -354,12 +353,53 @@ impl PhoneDriver for RemotePhoneDriver {
     }
 
     async fn act(&self, device_id: &str, request: PhoneActRequest) -> PhoneResult<PhoneActResult> {
+        let timeout_ms = if request
+            .params
+            .get("require_strong_confirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            75_000
+        } else {
+            20_000
+        };
         let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
         let (result, _) = self
-            .rpc(device_id, "device.phone.act", params, 20_000, None)
+            .rpc(device_id, "device.phone.act", params, timeout_ms, None)
             .await?;
-        serde_json::from_value(result)
-            .map_err(|err| PhoneError::internal(format!("invalid act response: {err}")))
+        let act_res: PhoneActResult = serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid act response: {err}")))?;
+        if act_res.opened_elsewhere
+            && let Ok(mut map) = self.readiness.lock()
+            && let Some(entry) = map.get_mut(device_id)
+        {
+            entry.control_state = PhoneControlState::UserTakeover;
+        }
+        Ok(act_res)
+    }
+
+    async fn handoff(
+        &self,
+        device_id: &str,
+        request: PhoneHandoffRequest,
+    ) -> PhoneResult<PhoneHandoffResult> {
+        let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
+        let (result, _) = self
+            .rpc(device_id, "device.phone.handoff", params, 20_000, None)
+            .await?;
+        let handoff: PhoneHandoffResult = serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid handoff response: {err}")))?;
+        if let Ok(mut map) = self.readiness.lock() {
+            let entry = map.entry(device_id.to_string()).or_default();
+            entry.control_state = handoff.control_state;
+            if handoff.epoch > 0 {
+                entry.epoch = entry.epoch.max(handoff.epoch);
+            }
+            if let Some(pkg) = handoff.foreground_package.clone() {
+                entry.foreground_package = Some(pkg);
+            }
+        }
+        Ok(handoff)
     }
 
     async fn session_end(
@@ -617,6 +657,41 @@ impl PhoneRuntime {
         self.release_device(device_id, true).await
     }
 
+    /// Hands the running app to the user's main screen, or brings it back to
+    /// the virtual display, from Desktop UI.
+    pub async fn handoff_device(
+        &self,
+        device_id: &str,
+        direction: PhoneHandoffDirection,
+        reason: &str,
+    ) -> VibexResult<PhoneHandoffResult> {
+        let result = self
+            .driver
+            .handoff(
+                device_id,
+                PhoneHandoffRequest {
+                    direction,
+                    reason: reason.to_string(),
+                    move_to_main: direction == PhoneHandoffDirection::ToUser,
+                },
+            )
+            .await
+            .map_err(|err| VibexError::process("phone_handoff_failed", err.message.clone()))?;
+        self.policy.update_control_state_from_event(
+            device_id,
+            result.control_state,
+            Some(result.epoch),
+        );
+        if let Ok(mut map) = self.readiness.lock() {
+            let entry = map.entry(device_id.to_string()).or_default();
+            entry.control_state = result.control_state;
+            if result.epoch > 0 {
+                entry.epoch = entry.epoch.max(result.epoch);
+            }
+        }
+        Ok(result)
+    }
+
     pub async fn shutdown(&self) {
         if let Some(task) = self.event_task.lock().await.take() {
             task.abort();
@@ -791,6 +866,21 @@ impl PhoneMcpHost for PhoneRuntimeHost {
                     .and_then(Value::as_str)
                     .unwrap_or("action")
             ),
+            "phone.handoff" => {
+                let dir = payload
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("to_user");
+                let reason = payload
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("manual step");
+                if dir == "from_user" {
+                    format!("Returned phone app to AI: {reason}")
+                } else {
+                    format!("Handed off phone app to user: {reason}")
+                }
+            }
             "phone.session_ended" => "Released phone virtual screen".to_string(),
             other => other.to_string(),
         };

@@ -5,6 +5,8 @@ import ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService
 import ai.vibex.mobile.vscreen.adb.AdbKeyStore
 import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
 import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
+import ai.vibex.mobile.vscreen.ui.StrongConfirmCoordinator
+import ai.vibex.mobile.vscreen.ui.VScreenHandoffNotifier
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -20,7 +22,11 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -88,6 +94,7 @@ object VScreenEngine {
     )
 
     private val listeners = CopyOnWriteArraySet<Listener>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateRef = AtomicReference(ControlState.IDLE)
     private val latestFrame = AtomicReference<Bitmap?>(null)
     private val frameSeq = AtomicLong(0)
@@ -99,7 +106,14 @@ object VScreenEngine {
     private val currentRotation = AtomicInteger(0)
     private val foregroundPackage = AtomicReference<String?>(null)
     private val foregroundLabel = AtomicReference<String?>(null)
+    private val foregroundUserId = AtomicInteger(0)
     private val selfTestActive = AtomicBoolean(false)
+    /// True while the controlled app is sitting on the user's main screen after a
+    /// handoff, so returning control has to move it back onto the virtual display.
+    private val handedOffToMain = AtomicBoolean(false)
+    /// Last observed top package on the user's main display, used to attribute a
+    /// task move to the action that caused it instead of a pre-existing state.
+    private val lastMainTopPackage = AtomicReference<String?>(null)
 
     private var drainThread: HandlerThread? = null
     private var drainHandler: Handler? = null
@@ -119,6 +133,8 @@ object VScreenEngine {
     fun getLatestFrame(): Bitmap? = latestFrame.get()
     fun getForegroundPackage(): String? = foregroundPackage.get()
     fun getForegroundLabel(): String? = foregroundLabel.get()
+    fun getForegroundUserId(): Int = foregroundUserId.get()
+    fun isHandedOffToMain(): Boolean = handedOffToMain.get()
     fun getDisplaySize(): Pair<Int, Int> = Pair(currentWidth.get(), currentHeight.get())
     fun isSelfTestActive(): Boolean = selfTestActive.get()
 
@@ -218,6 +234,9 @@ object VScreenEngine {
             foregroundPackage.get()?.let { put("foreground_package", it) }
             foregroundLabel.get()?.let { put("foreground_app", it) }
             put("self_test_active", selfTestActive.get())
+            val policyCounts = VScreenAppPolicy.cachedCounts()
+            put("blocked_app_count", policyCounts.first)
+            put("read_only_app_count", policyCounts.second)
             put("width", currentWidth.get())
             put("height", currentHeight.get())
             put("rotation", currentRotation.get())
@@ -226,7 +245,7 @@ object VScreenEngine {
         }
     }
 
-    fun listInstalledApps(
+    suspend fun listInstalledApps(
         context: Context,
         filter: String?,
         includeSystem: Boolean = false,
@@ -278,19 +297,65 @@ object VScreenEngine {
 
         val arr = JSONArray()
         for ((label, pkg, isSystem) in items.take(limit.coerceIn(1, 300))) {
-            arr.put(
-                JSONObject().apply {
-                    put("package_name", pkg)
-                    put("label", label)
-                    put("user_id", 0)
-                    put("blocked", false)
-                    put("is_system", isSystem)
-                }
-            )
+            arr.put(appEntryJson(context, pkg, label, 0, null, isSystem))
         }
+
+        // Work profiles and cloned apps live under a non-zero Android user id.
+        // Only a privileged shell can enumerate them, so this is best-effort.
+        val profiles = try {
+            PrivilegeBridge.currentService()?.listUserProfilesJson()
+        } catch (_: Throwable) {
+            null
+        }
+        var profileCount = 0
+        if (!profiles.isNullOrBlank()) {
+            try {
+                val parsed: JSONArray = JSONObject(profiles).optJSONArray("profiles") ?: JSONArray()
+                for (i in 0 until parsed.length()) {
+                    val profile: JSONObject = parsed.optJSONObject(i) ?: continue
+                    val userId = profile.optInt("user_id", 0)
+                    if (userId <= 0) continue
+                    val profileLabel = profile.optString("profile_label", "User $userId")
+                    val packages = profile.optJSONArray("packages") ?: continue
+                    for (j in 0 until packages.length()) {
+                        val pkg = packages.optString(j, "").trim()
+                        if (pkg.isEmpty() || !seen.add("$userId:$pkg")) continue
+                        if (query.isNotEmpty() && !pkg.lowercase().contains(query)) continue
+                        if (arr.length() >= limit.coerceIn(1, 300)) break
+                        arr.put(appEntryJson(context, pkg, pkg, userId, profileLabel, false))
+                        profileCount++
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "listUserProfilesJson parse failed", t)
+            }
+        }
+
         return JSONObject().apply {
             put("apps", arr)
-            put("total", items.size)
+            put("total", items.size + profileCount)
+            put("profile_count", profileCount)
+        }
+    }
+
+    private fun appEntryJson(
+        context: Context,
+        packageName: String,
+        label: String,
+        userId: Int,
+        profileLabel: String?,
+        isSystem: Boolean,
+    ): JSONObject {
+        val decision = VScreenAppPolicy.resolve(context, packageName)
+        return JSONObject().apply {
+            put("package_name", packageName)
+            put("label", label)
+            put("user_id", userId)
+            profileLabel?.let { put("profile_label", it) }
+            put("access_mode", decision.mode.wireValue)
+            put("blocked", decision.mode == VScreenAppPolicy.AccessMode.BLOCKED)
+            decision.reason?.let { put("block_reason", it) }
+            put("is_system", isSystem)
         }
     }
 
@@ -363,7 +428,7 @@ object VScreenEngine {
         if (state == ControlState.USER_TAKEOVER) {
             return RpcResult(
                 ok = false,
-                errorCode = "USER_TAKEN_OVER",
+                errorCode = "USER_TAKEOVER",
                 errorMessage = "User currently holds manual control of the virtual screen",
                 retryable = true,
             )
@@ -373,6 +438,15 @@ object VScreenEngine {
                 ok = false,
                 errorCode = "SELF_PACKAGE_BLOCKED",
                 errorMessage = "Refusing to launch Vibex inside its own virtual display",
+            )
+        }
+        // Read-only apps may be opened for observation; `act` refuses to drive them.
+        val launchDecision = VScreenAppPolicy.resolve(context, packageName)
+        if (launchDecision.mode == VScreenAppPolicy.AccessMode.BLOCKED) {
+            return RpcResult(
+                ok = false,
+                errorCode = "APP_BLOCKED",
+                errorMessage = launchDecision.reason ?: "App is blocked by phone app policy",
             )
         }
 
@@ -403,6 +477,8 @@ object VScreenEngine {
         val label = resolveAppLabel(context, packageName)
         foregroundPackage.set(packageName)
         foregroundLabel.set(label)
+        foregroundUserId.set(userId)
+        lastMainTopPackage.set(mainTopPackage(svc))
         transitionState(ControlState.AI_ACTIVE)
 
         val epoch = try {
@@ -513,7 +589,7 @@ object VScreenEngine {
         if (state == ControlState.USER_TAKEOVER) {
             return RpcResult(
                 ok = false,
-                errorCode = "USER_TAKEN_OVER",
+                errorCode = "USER_TAKEOVER",
                 errorMessage = "User currently holds manual control of the virtual screen",
                 retryable = true,
             )
@@ -536,7 +612,6 @@ object VScreenEngine {
                 errorMessage = "Shizuku privileged service is disconnected",
             )
 
-        transitionState(ControlState.AI_ACTIVE)
         val currentEpoch = try {
             svc.epoch
         } catch (t: Throwable) {
@@ -547,6 +622,58 @@ object VScreenEngine {
 
         val action = request.optString("action", "").lowercase()
         val params = request.optJSONObject("params") ?: request
+
+        // Per-app user policy: read-only apps may be observed but never driven.
+        val activePackage = foregroundPackage.get()
+        if (activePackage != null && action != "wait") {
+            val decision = VScreenAppPolicy.resolve(context, activePackage)
+            if (decision.mode == VScreenAppPolicy.AccessMode.BLOCKED) {
+                return RpcResult(
+                    ok = false,
+                    errorCode = "APP_BLOCKED",
+                    errorMessage = decision.reason ?: "App is blocked by phone app policy",
+                )
+            }
+            if (decision.mode == VScreenAppPolicy.AccessMode.READ_ONLY) {
+                return RpcResult(
+                    ok = false,
+                    errorCode = "APP_READ_ONLY",
+                    errorMessage = "App is read-only by user app policy (AI may observe but not tap or type)",
+                )
+            }
+        }
+
+        // High-risk actions can require an on-device biometric confirmation the
+        // Agent cannot satisfy remotely.
+        var strongConfirmed = false
+        val requireStrongConfirm = params.optBoolean(
+            "require_strong_confirm",
+            request.optBoolean("require_strong_confirm", false),
+        )
+        if (requireStrongConfirm) {
+            val confirmReason = params.optString(
+                "confirm_reason",
+                request.optString("confirm_reason", "AI 请求执行敏感操作"),
+            )
+            val appLabel = foregroundLabel.get() ?: activePackage ?: "当前应用"
+            val approved = StrongConfirmCoordinator.requestConfirmation(
+                context = context,
+                appName = appLabel,
+                actionSummary = action,
+                reason = confirmReason,
+                timeoutMs = 45_000L,
+            )
+            if (!approved) {
+                return RpcResult(
+                    ok = false,
+                    errorCode = "STRONG_CONFIRM_DENIED",
+                    errorMessage = "User did not approve this sensitive action on the phone",
+                )
+            }
+            strongConfirmed = true
+        }
+
+        transitionState(ControlState.AI_ACTIVE)
         var via = "privileged_input"
         val ok = when (action) {
             "tap", "long_press" -> {
@@ -650,7 +777,7 @@ object VScreenEngine {
             if (currentState == ControlState.USER_TAKEOVER) {
                 return RpcResult(
                     ok = false,
-                    errorCode = "USER_TAKEN_OVER",
+                    errorCode = "USER_TAKEOVER",
                     errorMessage = "Action cancelled because user took over manual control",
                     retryable = true,
                 )
@@ -667,6 +794,17 @@ object VScreenEngine {
         } catch (_: Throwable) {
             epoch
         }
+        // Main-screen spillover detection: the action must never have moved the
+        // controlled app onto the user's primary display. Only a transition
+        // counts, so an app the user already had open on the main screen does
+        // not look like a spillover.
+        val openedElsewherePackage =
+            if (action == "tap" || action == "long_press" || action == "key") {
+                detectMainScreenSpillover(svc, context)
+            } else {
+                null
+            }
+
         val payload = JSONObject().apply {
             put("action", action)
             put("ok", true)
@@ -675,9 +813,207 @@ object VScreenEngine {
             put("display_id", displayId)
             put("control_state", stateRef.get().wireValue)
             foregroundPackage.get()?.let { put("foreground_package", it) }
-            put("opened_elsewhere", false)
+            put("opened_elsewhere", openedElsewherePackage != null)
+            if (openedElsewherePackage != null) {
+                put("opened_elsewhere_package", openedElsewherePackage)
+            }
+            put("strong_confirmed", strongConfirmed)
+        }
+
+        if (openedElsewherePackage != null) {
+            handedOffToMain.set(true)
+            transitionState(ControlState.USER_TAKEOVER)
+            VScreenHandoffNotifier.show(
+                context = context,
+                appLabel = foregroundLabel.get() ?: openedElsewherePackage,
+                reason = "应用已跳到主屏，AI 已暂停，请处理后再交还",
+                movedToMain = true,
+            )
         }
         return RpcResult(ok = true, payloadJson = payload)
+    }
+
+    private fun epochOf(svc: IVScreenPrivileged): Long = try {
+        svc.epoch
+    } catch (_: Throwable) {
+        0L
+    }
+
+    private fun mainTopPackage(svc: IVScreenPrivileged): String? {
+        val raw = try {
+            svc.getMainTopAppJson()
+        } catch (_: Throwable) {
+            return null
+        }
+        return try {
+            JSONObject(raw).optString("foreground_package", "").ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun detectMainScreenSpillover(
+        svc: IVScreenPrivileged,
+        context: Context,
+    ): String? {
+        val controlled = foregroundPackage.get() ?: return null
+        if (controlled == context.packageName) return null
+        val after = mainTopPackage(svc) ?: return null
+        // The previous value is unknown only on the first action of a session,
+        // where a spillover cannot be attributed to this action anyway.
+        val before = lastMainTopPackage.getAndSet(after)
+        return after.takeIf { it == controlled && it != before }
+    }
+
+    /**
+     * Hands the virtual-screen task to the user's main screen (`to_user`) or
+     * brings it back to the virtual display (`from_user`).
+     */
+    suspend fun handoff(
+        context: Context,
+        direction: String,
+        reason: String,
+        moveToMain: Boolean,
+    ): RpcResult {
+        val state = stateRef.get()
+        if (state == ControlState.USER_STOPPED) {
+            return RpcResult(
+                ok = false,
+                errorCode = "USER_STOPPED",
+                errorMessage = "User stopped AI control on phone; a handoff cannot resume it",
+            )
+        }
+        val displayId = currentDisplayId.get()
+        if (displayId <= 0) {
+            return RpcResult(
+                ok = false,
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Virtual display is not active",
+            )
+        }
+        val svc = PrivilegeBridge.currentService()
+            ?: PrivilegeBridge.ensureBound(context)
+            ?: return RpcResult(
+                ok = false,
+                errorCode = "PRIVILEGE_UNAVAILABLE",
+                errorMessage = "Privileged virtual-screen service is disconnected",
+            )
+
+        val appLabel = foregroundLabel.get() ?: foregroundPackage.get() ?: "当前应用"
+        if (direction == "from_user") {
+            val pkg = foregroundPackage.get()
+                ?: return RpcResult(
+                    ok = false,
+                    errorCode = "HANDOFF_FAILED",
+                    errorMessage = "No foreground app to bring back to the virtual display",
+                )
+            // If the app never left the virtual display (a plain takeover), there
+            // is nothing to move back and relaunching would reset its UI state.
+            if (!handedOffToMain.get()) {
+                VScreenHandoffNotifier.cancel(context)
+                transitionState(ControlState.AI_ACTIVE)
+                return RpcResult(
+                    ok = true,
+                    payloadJson = JSONObject().apply {
+                        put("ok", true)
+                        put("direction", "from_user")
+                        put("control_state", stateRef.get().wireValue)
+                        put("epoch", epochOf(svc))
+                        put("moved_to_main", false)
+                        put("returned_to_virtual", true)
+                        put("foreground_package", pkg)
+                    },
+                )
+            }
+            val userId = foregroundUserId.get()
+            val mute = isAutoMuteEnabled(context)
+            val raw = try {
+                svc.movePackageToVirtualDisplayJson(pkg, userId, mute)
+            } catch (t: Throwable) {
+                return RpcResult(ok = false, errorCode = "HANDOFF_FAILED", errorMessage = t.message)
+            }
+            val json = try {
+                JSONObject(raw)
+            } catch (_: Throwable) {
+                JSONObject().put("ok", false)
+            }
+            val returned = json.optBoolean("returned_to_virtual", json.optBoolean("ok", false))
+            if (!returned) {
+                return RpcResult(
+                    ok = false,
+                    errorCode = json.optString("code", "HANDOFF_FAILED"),
+                    errorMessage = json.optString("message", "Unable to return $pkg to the virtual display"),
+                )
+            }
+            VScreenHandoffNotifier.cancel(context)
+            handedOffToMain.set(false)
+            transitionState(ControlState.AI_ACTIVE)
+            val epoch = try {
+                svc.epoch
+            } catch (_: Throwable) {
+                json.optLong("epoch", 0L)
+            }
+            return RpcResult(
+                ok = true,
+                payloadJson = JSONObject().apply {
+                    put("ok", true)
+                    put("direction", "from_user")
+                    put("control_state", stateRef.get().wireValue)
+                    put("epoch", epoch)
+                    put("moved_to_main", false)
+                    put("returned_to_virtual", true)
+                    put("foreground_package", json.optString("package_name", pkg))
+                },
+            )
+        }
+
+        // to_user: fence the Agent first, then optionally move the task to display 0.
+        var moved = false
+        var epoch = 0L
+        if (moveToMain) {
+            val raw = try {
+                svc.moveTopTaskToMainJson()
+            } catch (t: Throwable) {
+                Log.w(TAG, "moveTopTaskToMainJson failed", t)
+                null
+            }
+            if (!raw.isNullOrBlank()) {
+                val json = try {
+                    JSONObject(raw)
+                } catch (_: Throwable) {
+                    JSONObject()
+                }
+                moved = json.optBoolean("moved_to_main", false)
+                epoch = json.optLong("epoch", 0L)
+            }
+        } else {
+            try {
+                epoch = svc.fenceAndCancel("handoff_to_user")
+            } catch (_: Throwable) {
+            }
+        }
+        if (epoch <= 0L) {
+            epoch = try {
+                svc.epoch
+            } catch (_: Throwable) {
+                0L
+            }
+        }
+        handedOffToMain.set(moved)
+        transitionState(ControlState.USER_TAKEOVER)
+        VScreenHandoffNotifier.show(context, appLabel, reason, moved)
+        return RpcResult(
+            ok = true,
+            payloadJson = JSONObject().apply {
+                put("ok", true)
+                put("direction", "to_user")
+                put("control_state", stateRef.get().wireValue)
+                put("epoch", epoch)
+                put("moved_to_main", moved)
+                put("returned_to_virtual", false)
+                foregroundPackage.get()?.let { put("foreground_package", it) }
+            },
+        )
     }
 
     /**
@@ -690,6 +1026,39 @@ object VScreenEngine {
             Log.w(TAG, "fenceAndCancel(user_takeover) failed", t)
         }
         transitionState(ControlState.USER_TAKEOVER)
+    }
+
+    /**
+     * Brings the handed-off app back onto the virtual display and resumes AI
+     * control. Falls back to a plain state transition when the move is not
+     * possible (for example the user already closed the app).
+     */
+    fun requestReturnToAi(context: Context) {
+        val app = context.applicationContext
+        if (currentDisplayId.get() <= 0) {
+            returnToAi()
+            return
+        }
+        // A takeover that never moved the app keeps it on the virtual display,
+        // so only the handoff case needs the app moved back.
+        if (!handedOffToMain.get()) {
+            VScreenHandoffNotifier.cancel(app)
+            returnToAi()
+            return
+        }
+        scope.launch {
+            val result = try {
+                handoff(app, "from_user", "user_returned_control", false)
+            } catch (t: Throwable) {
+                Log.w(TAG, "handoff(from_user) failed", t)
+                null
+            }
+            if (result == null || !result.ok) {
+                // The user may have closed the app; release the fence anyway.
+                handedOffToMain.set(false)
+                returnToAi()
+            }
+        }
     }
 
     /**
@@ -767,6 +1136,8 @@ object VScreenEngine {
         currentDisplayId.set(-1)
         foregroundPackage.set(null)
         foregroundLabel.set(null)
+        handedOffToMain.set(false)
+        lastMainTopPackage.set(null)
         latestFrame.set(null)
         transitionState(ControlState.IDLE)
         for (l in listeners) {

@@ -11,8 +11,9 @@ use crate::error::{PhoneError, PhoneResult, codes};
 use crate::policy::{PhonePolicy, fence_phone_screen_data};
 use crate::tools;
 use crate::types::{
-    PhoneActRequest, PhoneActionKind, PhoneDeviceInfo, PhoneLaunchAppRequest, PhoneListAppsRequest,
-    PhoneObserveRequest, PhoneSessionEndRequest,
+    PhoneActRequest, PhoneActionKind, PhoneAppAccessMode, PhoneDeviceInfo, PhoneHandoffDirection,
+    PhoneHandoffRequest, PhoneLaunchAppRequest, PhoneListAppsRequest, PhoneObserveRequest,
+    PhoneSessionEndRequest,
 };
 
 /// Stable id of the built-in phone virtual-screen MCP server.
@@ -113,11 +114,7 @@ impl PhoneMcpHandler {
     }
 
     /// Handles one JSON-RPC message; returns `None` for notifications.
-    pub async fn handle_message(
-        &self,
-        session: &PhoneMcpSession,
-        message: Value,
-    ) -> Option<Value> {
+    pub async fn handle_message(&self, session: &PhoneMcpSession, message: Value) -> Option<Value> {
         let id = message.get("id")?.clone();
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let params = message.get("params").cloned().unwrap_or(Value::Null);
@@ -169,6 +166,7 @@ impl PhoneMcpHandler {
             "phone_launch_app" => self.tool_launch_app(session, &args).await,
             "phone_observe" => self.tool_observe(session, &args).await,
             "phone_act" => self.tool_act(session, &args).await,
+            "phone_handoff" => self.tool_handoff(session, &args).await,
             "phone_session_end" => self.tool_session_end(session, &args).await,
             "" => Err(PhoneError::invalid_argument("`name` is required")),
             other => Err(PhoneError::invalid_argument(format!(
@@ -261,10 +259,16 @@ impl PhoneMcpHandler {
         for app in &mut apps {
             if let Err(err) = self.policy.check_package_allowed(&app.package_name) {
                 app.blocked = true;
+                app.access_mode = PhoneAppAccessMode::Blocked;
                 if app.block_reason.is_none() {
                     app.block_reason = Some(err.code);
                 }
+            } else if app.blocked {
+                app.access_mode = PhoneAppAccessMode::Blocked;
             }
+            // Mirror the phone's own decision so later actions can enforce it.
+            self.policy
+                .remember_package_access_mode(&app.package_name, app.access_mode);
         }
         let payload = json!({
             "device_id": device.device_id,
@@ -286,6 +290,7 @@ impl PhoneMcpHandler {
             .ok_or_else(|| PhoneError::invalid_argument("`package_name` is required"))?
             .to_string();
         self.policy.check_package_allowed(&package_name)?;
+        self.policy.check_package_launch_allowed(&package_name)?;
         self.policy.ensure_lease(
             &device.device_id,
             &device.display_name,
@@ -299,10 +304,11 @@ impl PhoneMcpHandler {
             .unwrap_or(true);
 
         // First launch of a package in this session asks the user for consent.
-        if !self
-            .policy
-            .is_package_approved(&device.device_id, &session.agent_session_id, &package_name)
-            && let Some(host) = self.host.as_ref()
+        if !self.policy.is_package_approved(
+            &device.device_id,
+            &session.agent_session_id,
+            &package_name,
+        ) && let Some(host) = self.host.as_ref()
         {
             let approval = PhoneApprovalRequest {
                 device_id: device.device_id.clone(),
@@ -520,6 +526,8 @@ impl PhoneMcpHandler {
             "direction",
             "text",
             "key",
+            "require_strong_confirm",
+            "confirm_reason",
         ] {
             if let Some(val) = args.get(key) {
                 action_params.insert(key.to_string(), val.clone());
@@ -527,6 +535,16 @@ impl PhoneMcpHandler {
         }
         let params_value = Value::Object(action_params);
         validate_act_params(action, &params_value)?;
+
+        // The phone may have marked the running app read-only or blocked after
+        // the Agent last listed apps; refuse to drive it.
+        if action != PhoneActionKind::Wait
+            && let Some(pkg) = self
+                .policy
+                .current_foreground_package(&device.device_id, &session.agent_session_id)
+        {
+            self.policy.check_package_action_allowed(&pkg)?;
+        }
 
         self.policy.check_loop_guard(
             &session.agent_session_id,
@@ -563,6 +581,13 @@ impl PhoneMcpHandler {
                     &params_value,
                     outcome.ok,
                 );
+                if outcome.opened_elsewhere {
+                    self.policy.update_control_state_from_event(
+                        &device.device_id,
+                        crate::types::PhoneControlState::UserTakeover,
+                        Some(outcome.epoch),
+                    );
+                }
                 if let Some(host) = self.host.as_ref() {
                     host.report_event(
                         session,
@@ -575,6 +600,8 @@ impl PhoneMcpHandler {
                             "epoch": outcome.epoch,
                             "foreground_package": outcome.foreground_package,
                             "opened_elsewhere": outcome.opened_elsewhere,
+                            "opened_elsewhere_package": outcome.opened_elsewhere_package,
+                            "strong_confirmed": outcome.strong_confirmed,
                         }),
                     )
                     .await;
@@ -588,8 +615,16 @@ impl PhoneMcpHandler {
                 ))
             }
             Err(err) => {
-                // Do not trip LoopGuard on user-initiated stops; return immediately.
-                if err.code != codes::USER_STOPPED && err.code != codes::USER_TAKEOVER {
+                // Do not trip LoopGuard on user-initiated or policy-enforced pauses.
+                let bypass_loop_guard = matches!(
+                    err.code.as_str(),
+                    codes::USER_STOPPED
+                        | codes::USER_TAKEOVER
+                        | codes::STRONG_CONFIRM_DENIED
+                        | codes::APP_READ_ONLY
+                        | codes::OPENED_ELSEWHERE
+                );
+                if !bypass_loop_guard {
                     self.policy.record_action_outcome(
                         &session.agent_session_id,
                         &device.device_id,
@@ -601,6 +636,83 @@ impl PhoneMcpHandler {
                 Err(err)
             }
         }
+    }
+
+    async fn tool_handoff(&self, session: &PhoneMcpSession, args: &Value) -> PhoneResult<Value> {
+        let device = self.resolve_target_device(args).await?;
+        self.policy.ensure_lease(
+            &device.device_id,
+            &device.display_name,
+            &session.agent_session_id,
+        )?;
+        let direction: PhoneHandoffDirection = args
+            .get("direction")
+            .cloned()
+            .ok_or_else(|| {
+                PhoneError::invalid_argument("`direction` is required (`to_user` or `from_user`)")
+            })
+            .and_then(|v| {
+                serde_json::from_value(v).map_err(|_| {
+                    PhoneError::invalid_argument("`direction` must be `to_user` or `from_user`")
+                })
+            })?;
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PhoneError::invalid_argument("`reason` is required for phone_handoff"))?
+            .to_string();
+        let move_to_main = args
+            .get("move_to_main")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let result = self
+            .driver
+            .handoff(
+                &device.device_id,
+                PhoneHandoffRequest {
+                    direction,
+                    reason: reason.clone(),
+                    move_to_main,
+                },
+            )
+            .await?;
+
+        self.policy.update_control_state_from_event(
+            &device.device_id,
+            result.control_state,
+            (result.epoch > 0).then_some(result.epoch),
+        );
+        self.policy
+            .reset_loop_guard(&session.agent_session_id, &device.device_id);
+
+        if let Some(host) = self.host.as_ref() {
+            host.report_event(
+                session,
+                "phone.handoff",
+                json!({
+                    "device_id": device.device_id,
+                    "device_name": device.display_name,
+                    "direction": direction.as_str(),
+                    "reason": reason,
+                    "control_state": result.control_state.as_str(),
+                    "moved_to_main": result.moved_to_main,
+                    "returned_to_virtual": result.returned_to_virtual,
+                }),
+            )
+            .await;
+        }
+
+        Ok(text_tool_result(
+            serde_json::to_string_pretty(&json!({
+                "device_id": device.device_id,
+                "device_name": device.display_name,
+                "handoff": result,
+            }))
+            .unwrap_or_else(|_| "{}".to_string()),
+        ))
     }
 
     async fn tool_session_end(
@@ -820,7 +932,10 @@ mod tests {
             Some("sess_123")
         );
         assert_eq!(verify_session_token("wrong-key", &token), None);
-        assert_eq!(verify_session_token("secret-key", "ctok_sess_123_abc"), None);
+        assert_eq!(
+            verify_session_token("secret-key", "ctok_sess_123_abc"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -845,12 +960,15 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], PHONE_MCP_SERVER_ID);
 
         let list = handler
-            .handle_message(&s1, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .handle_message(
+                &s1,
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            )
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
 
-        // 2. phone_list_devices & phone_list_apps marks Alipay/Vibex blocked
+        // 2. phone_list_devices & phone_list_apps marks Alipay/Vibex blocked and includes work profile
         let apps = handler
             .handle_message(
                 &s1,
@@ -866,6 +984,8 @@ mod tests {
         let apps_text = apps["result"]["content"][0]["text"].as_str().unwrap();
         assert!(apps_text.contains("com.example.notes"));
         assert!(apps_text.contains("APP_BLOCKED"));
+        assert!(apps_text.contains("\"user_id\": 10"));
+        assert!(apps_text.contains("Work"));
 
         // 3. Blocked app cannot be launched
         let blocked = handler
@@ -1029,7 +1149,8 @@ mod tests {
             decision: PhonePermissionDecision::Deny,
             prompts: AtomicUsize::new(0),
         });
-        let deny_handler = PhoneMcpHandler::new(driver.clone(), policy.clone()).with_host(deny_host);
+        let deny_handler =
+            PhoneMcpHandler::new(driver.clone(), policy.clone()).with_host(deny_host);
         let s1 = session("agent-deny");
         let denied = deny_handler
             .handle_message(
@@ -1129,5 +1250,284 @@ mod tests {
                 .unwrap()
                 .contains("LOOP_GUARD_TRIPPED")
         );
+    }
+
+    #[tokio::test]
+    async fn phase2_phone_reported_access_mode_is_enforced_on_pc() {
+        let driver = Arc::new(MockPhoneDriver::with_default_device("dev-4", "Pixel 9"));
+        let policy = Arc::new(PhonePolicy::new());
+        let handler = PhoneMcpHandler::new(driver.clone(), policy.clone());
+        let s1 = session("agent-policy");
+
+        let launch = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_launch_app",
+                        "arguments": { "package_name": "com.example.notes" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(launch["result"]["isError"], false);
+
+        // The phone's policy page marks the running app read-only; the next
+        // action must be refused with APP_READ_ONLY before it reaches the device.
+        policy.remember_package_access_mode("com.example.notes", PhoneAppAccessMode::ReadOnly);
+        let read_only = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_act",
+                        "arguments": { "action": "tap", "x": 120, "y": 240 }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_only["result"]["isError"], true);
+        assert!(
+            read_only["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("APP_READ_ONLY")
+        );
+        // The refused tap never reached the device.
+        assert!(driver.recorded_actions().is_empty());
+
+        // Wait is a no-op and stays allowed so an Agent can still pace itself.
+        let waited = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_act",
+                        "arguments": { "action": "wait", "duration_ms": 60 }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waited["result"]["isError"], false);
+
+        // A read-only app may still be opened for observation.
+        let reopened = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_launch_app",
+                        "arguments": { "package_name": "com.example.notes" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reopened["result"]["isError"], false);
+
+        // A blocked app cannot be launched at all.
+        policy.remember_package_access_mode("com.example.notes", PhoneAppAccessMode::Blocked);
+        let blocked = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_launch_app",
+                        "arguments": { "package_name": "com.example.notes" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(
+            blocked["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("APP_BLOCKED")
+        );
+    }
+
+    #[tokio::test]
+    async fn phase2_handoff_strong_confirm_and_read_only_do_not_trip_loop_guard() {
+        let driver = Arc::new(MockPhoneDriver::with_default_device("dev-3", "OnePlus 12"));
+        let policy = Arc::new(PhonePolicy::new());
+        let handler = PhoneMcpHandler::new(driver.clone(), policy.clone());
+        let s1 = session("agent-p2");
+
+        // Launch app in work profile (user_id: 10)
+        let launch = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_launch_app",
+                        "arguments": {
+                            "package_name": "com.example.notes",
+                            "user_id": 10
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(launch["result"]["isError"], false);
+
+        // Act with require_strong_confirm forwards fields and marks strong_confirmed
+        let confirmed = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_act",
+                        "arguments": {
+                            "action": "tap",
+                            "x": 500,
+                            "y": 900,
+                            "require_strong_confirm": true,
+                            "confirm_reason": "Confirm order submission"
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(confirmed["result"]["isError"], false);
+        let confirm_text = confirmed["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(confirm_text.contains("\"strong_confirmed\": true"));
+        let recorded = driver.recorded_actions();
+        assert_eq!(
+            recorded.last().unwrap().1.params["require_strong_confirm"],
+            true
+        );
+        assert_eq!(
+            recorded.last().unwrap().1.params["confirm_reason"],
+            "Confirm order submission"
+        );
+
+        // Handoff to user pauses AI; subsequent act fails with USER_TAKEOVER
+        let to_user = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_handoff",
+                        "arguments": {
+                            "direction": "to_user",
+                            "reason": "Complete SMS verification",
+                            "move_to_main": true
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_user["result"]["isError"], false);
+        let to_user_text = to_user["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(to_user_text.contains("\"moved_to_main\": true"));
+        assert!(to_user_text.contains("\"control_state\": \"user_takeover\""));
+
+        let blocked_while_handed_off = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_act",
+                        "arguments": { "action": "tap", "x": 100, "y": 100 }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_while_handed_off["result"]["isError"], true);
+        assert!(
+            blocked_while_handed_off["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("USER_TAKEOVER")
+        );
+
+        // Handoff back from user resumes AI control
+        let from_user = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_handoff",
+                        "arguments": {
+                            "direction": "from_user",
+                            "reason": "Verification complete"
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(from_user["result"]["isError"], false);
+        let from_user_text = from_user["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(from_user_text.contains("\"returned_to_virtual\": true"));
+        assert!(from_user_text.contains("\"control_state\": \"ai_active\""));
+
+        // APP_READ_ONLY / STRONG_CONFIRM_DENIED errors must NOT trip LoopGuard
+        driver.set_act_failure(
+            "dev-3",
+            Some(PhoneError::new(
+                codes::APP_READ_ONLY,
+                "App is read-only by user policy",
+            )),
+        );
+        for attempt in 0..5 {
+            let res = handler
+                .handle_message(
+                    &s1,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 20 + attempt,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "phone_act",
+                            "arguments": { "action": "tap", "x": 100, "y": 200 }
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+            let text = res["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("APP_READ_ONLY"));
+            assert!(!text.contains("LOOP_GUARD_TRIPPED"));
+        }
     }
 }

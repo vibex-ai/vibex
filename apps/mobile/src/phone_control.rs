@@ -18,7 +18,7 @@ use vibex_core::{
     RemoteBinaryFrameKind, RemoteDeviceEventV2, RemoteDeviceRpcErrorV2, RemoteDeviceRpcRequestV2,
     RemoteDeviceRpcResponseV2, RemoteProtocolVersion, RequestId, unix_timestamp_ms,
 };
-use vibex_mobile_ui::screens::settings::PhoneControlUiState;
+use vibex_mobile_ui::screens::settings::{PhoneAppPolicyEntry, PhoneControlUiState};
 use vibex_remote_client::RemoteTransport;
 
 static ACTIVE_TRANSPORT: OnceLock<Mutex<Option<Arc<dyn RemoteTransport>>>> = OnceLock::new();
@@ -110,10 +110,7 @@ pub fn detach_transport() {
     }
 }
 
-fn handle_incoming_rpc(
-    transport: Arc<dyn RemoteTransport>,
-    request: RemoteDeviceRpcRequestV2,
-) {
+fn handle_incoming_rpc(transport: Arc<dyn RemoteTransport>, request: RemoteDeviceRpcRequestV2) {
     #[cfg(target_os = "android")]
     {
         let req_id = request.request_id.as_str().to_owned();
@@ -123,7 +120,9 @@ fn handle_incoming_rpc(
             .as_ref()
             .and_then(|v| serde_json::to_string(v).ok())
             .unwrap_or_else(|| "{}".to_owned());
-        let timeout_ms = i32::try_from(request.timeout_ms).unwrap_or(20_000).max(1_000);
+        let timeout_ms = i32::try_from(request.timeout_ms)
+            .unwrap_or(20_000)
+            .max(1_000);
         if android_jni::dispatch_rpc(&req_id, &method, &params_json, timeout_ms) {
             return;
         }
@@ -149,10 +148,7 @@ fn handle_incoming_rpc(
 
 /// Called from Android JNI when Kotlin completes an incoming PC Agent RPC.
 pub fn on_rpc_response(request_id: String, envelope_json: String, jpeg_bytes: Option<Vec<u8>>) {
-    let transport = transport_slot()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
+    let transport = transport_slot().lock().ok().and_then(|guard| guard.clone());
     let Some(transport) = transport else {
         return;
     };
@@ -268,10 +264,7 @@ pub fn on_device_event(kind: String, payload_json: String) {
         bump_revision();
     }
 
-    let transport = transport_slot()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
+    let transport = transport_slot().lock().ok().and_then(|guard| guard.clone());
     if let Some(transport) = transport {
         let event = RemoteDeviceEventV2 {
             event_id: vibex_core::EventId::new(),
@@ -361,7 +354,10 @@ fn update_cached_from_value(v: &Value) {
                 .get("battery_unrestricted")
                 .and_then(Value::as_bool)
                 .unwrap_or(guard.battery_unrestricted),
-            ready: v.get("ready").and_then(Value::as_bool).unwrap_or(guard.ready),
+            ready: v
+                .get("ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.ready),
             control_state: v
                 .get("control_state")
                 .and_then(Value::as_str)
@@ -380,6 +376,51 @@ fn update_cached_from_value(v: &Value) {
                 .get("self_test_active")
                 .and_then(Value::as_bool)
                 .unwrap_or(guard.self_test_active),
+            blocked_app_count: v
+                .get("blocked_app_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(guard.blocked_app_count as u64) as u32,
+            read_only_app_count: v
+                .get("read_only_app_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(guard.read_only_app_count as u64)
+                as u32,
+            app_policies: v
+                .get("app_policies")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            Some(PhoneAppPolicyEntry {
+                                package_name: row.get("package_name")?.as_str()?.to_owned(),
+                                label: row
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                access_mode: row
+                                    .get("access_mode")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("allowed")
+                                    .to_owned(),
+                                is_default_blocked: row
+                                    .get("is_default_blocked")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                is_overridden: row
+                                    .get("is_overridden")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                locked: row.get("locked").and_then(Value::as_bool).unwrap_or(false),
+                                reason: row
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| guard.app_policies.clone()),
         };
         if *guard != next {
             *guard = next;
@@ -421,7 +462,12 @@ pub(crate) mod android_jni {
         }
     }
 
-    pub fn dispatch_rpc(request_id: &str, method: &str, params_json: &str, timeout_ms: i32) -> bool {
+    pub fn dispatch_rpc(
+        request_id: &str,
+        method: &str,
+        params_json: &str,
+        timeout_ms: i32,
+    ) -> bool {
         let guard = match slot().lock() {
             Ok(g) => g,
             Err(_) => return false,

@@ -4,6 +4,7 @@ import ai.vibex.mobile.NativeHost
 import ai.vibex.mobile.vscreen.adb.AdbKeyStore
 import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
 import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
+import ai.vibex.mobile.vscreen.ui.VScreenHandoffNotifier
 import ai.vibex.mobile.vscreen.ui.VScreenOverlay
 import android.Manifest
 import android.app.Activity
@@ -102,6 +103,7 @@ object PhoneRpcDispatcher {
             }
             // Quietly re-attach if the shell daemon is already running from before an app restart.
             scope.launch {
+                VScreenAppPolicy.refreshCounts(app)
                 if (PrivilegeBridge.tryRebindRunningDaemon(app) != null) {
                     emitReadinessChanged()
                 }
@@ -138,7 +140,7 @@ object PhoneRpcDispatcher {
         }
 
         scope.launch {
-            val budget = timeoutMs.toLong().coerceIn(2_000L, 60_000L)
+            val budget = timeoutMs.toLong().coerceIn(2_000L, 90_000L)
             val result = withTimeoutOrNull(budget) {
                 dispatchMethod(ctx, method, paramsJson)
             }
@@ -174,6 +176,9 @@ object PhoneRpcDispatcher {
     @JvmStatic
     fun handleLocalAction(action: String, arg: String?): String {
         val ctx = appContext ?: return getStatusJson()
+        var includePolicies = action.startsWith("list_app_policies") ||
+            action == "set_app_access_mode" ||
+            action == "reset_app_policies"
         when (action) {
             "set_enabled" -> {
                 val enabled = arg == "true" || arg == "1"
@@ -308,12 +313,27 @@ object PhoneRpcDispatcher {
                 emitReadinessChanged()
             }
 
+            "cancel_handoff" -> {
+                VScreenHandoffNotifier.cancel(ctx)
+            }
+
             "stop_ai" -> {
                 VScreenEngine.userStop("mobile_ui_emergency_stop")
             }
 
+            "set_app_access_mode" -> {
+                val parts = (arg ?: "").split('|', limit = 2)
+                if (parts.size == 2) {
+                    VScreenAppPolicy.setAccessMode(ctx, parts[0], parts[1])
+                }
+            }
+
+            "reset_app_policies" -> {
+                VScreenAppPolicy.resetOverrides(ctx)
+            }
+
             "return_to_ai" -> {
-                VScreenEngine.returnToAi()
+                VScreenEngine.requestReturnToAi(ctx)
             }
 
             "open_overlay" -> {
@@ -328,6 +348,10 @@ object PhoneRpcDispatcher {
                 }
             }
 
+            "list_app_policies" -> {
+                VScreenAppPolicy.refreshCounts(ctx)
+            }
+
             "refresh_status" -> {
                 PrivilegeBridge.isRootAvailable(forceRefresh = true)
                 scope.launch {
@@ -337,7 +361,20 @@ object PhoneRpcDispatcher {
                 emitReadinessChanged()
             }
         }
-        return getStatusJson()
+        if (!includePolicies) {
+            return getStatusJson()
+        }
+        val status = VScreenEngine.buildStatusJson(ctx)
+        return try {
+            val policies = VScreenAppPolicy.listPoliciesJson(ctx)
+            status.put("app_policies", policies.optJSONArray("apps") ?: org.json.JSONArray())
+            status.put("blocked_app_count", policies.optInt("blocked_count", 0))
+            status.put("read_only_app_count", policies.optInt("read_only_count", 0))
+            status.toString()
+        } catch (t: Throwable) {
+            Log.w(TAG, "listPoliciesJson failed", t)
+            status.toString()
+        }
     }
 
     @JvmStatic
@@ -410,6 +447,66 @@ object PhoneRpcDispatcher {
 
             "device.phone.act" -> {
                 VScreenEngine.act(ctx, params)
+            }
+
+            "device.phone.handoff" -> {
+                val direction = params.optString("direction", "to_user").trim().lowercase()
+                if (direction != "to_user" && direction != "from_user") {
+                    return VScreenEngine.RpcResult(
+                        ok = false,
+                        errorCode = "INVALID_PARAMS",
+                        errorMessage = "handoff requires direction `to_user` or `from_user`",
+                    )
+                }
+                val reason = params.optString("reason", "").trim()
+                    .ifBlank { "manual_step" }
+                val moveToMain = if (params.has("move_to_main")) {
+                    params.optBoolean("move_to_main", true)
+                } else {
+                    direction == "to_user"
+                }
+                VScreenEngine.handoff(ctx, direction, reason, moveToMain)
+            }
+
+            "device.phone.app_policy_list" -> {
+                val policies = VScreenAppPolicy.listPoliciesJson(ctx)
+                VScreenEngine.RpcResult(
+                    ok = true,
+                    payloadJson = JSONObject()
+                        .put("apps", policies.optJSONArray("apps") ?: org.json.JSONArray())
+                        .put("blocked_count", policies.optInt("blocked_count", 0))
+                        .put("read_only_count", policies.optInt("read_only_count", 0))
+                        .put("total", policies.optInt("total", 0)),
+                )
+            }
+
+            "device.phone.app_policy_set" -> {
+                val pkg = params.optString("package_name", "").trim()
+                val mode = params.optString("access_mode", "").trim()
+                if (pkg.isEmpty() || mode.isEmpty()) {
+                    return VScreenEngine.RpcResult(
+                        ok = false,
+                        errorCode = "INVALID_PARAMS",
+                        errorMessage = "app_policy_set requires package_name and access_mode",
+                    )
+                }
+                val applied = VScreenAppPolicy.setAccessMode(ctx, pkg, mode)
+                if (!applied) {
+                    return VScreenEngine.RpcResult(
+                        ok = false,
+                        errorCode = "APP_BLOCKED",
+                        errorMessage = "Package $pkg cannot be re-policied (self package or invalid mode)",
+                    )
+                }
+                VScreenEngine.RpcResult(
+                    ok = true,
+                    payloadJson = JSONObject().put("package_name", pkg).put("access_mode", mode),
+                )
+            }
+
+            "device.phone.app_policy_reset" -> {
+                VScreenAppPolicy.resetOverrides(ctx)
+                VScreenEngine.RpcResult(ok = true, payloadJson = JSONObject().put("ok", true))
             }
 
             "device.phone.session_end" -> {

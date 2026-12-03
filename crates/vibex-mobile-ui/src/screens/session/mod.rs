@@ -971,6 +971,8 @@ pub struct PhoneControlBannerHost {
     pub state: Signal<crate::screens::settings::PhoneControlUiState>,
     pub on_open_overlay: Action,
     pub on_stop_ai: Action,
+    /// Returns control to the Agent after the user finished a handoff step.
+    pub on_return_to_ai: Action,
 }
 
 /// The session shell, or the terminal or files surface over it.
@@ -2044,86 +2046,113 @@ fn phone_control_banner(
     let state = pc.state;
     let on_open_overlay = pc.on_open_overlay;
     let on_stop_ai = pc.on_stop_ai;
-    when(move || state.with(|s| s.display_active), move || {
-        let on_open = on_open_overlay.clone();
-        let on_stop = on_stop_ai.clone();
-        view()
-            .z_index(2)
-            .w_full()
-            .flex_shrink_0()
-            .pt(move || {
-                if strip_above.get() {
-                    px(0.0)
-                } else {
-                    px(top_bar_inset())
-                }
-            })
-            .px(px(theme::SPACING_MD))
-            .pb(px(theme::SPACING_XS))
-            .child(
-                view()
-                    .w_full()
-                    .min_h(px(theme::ROUND_CONTROL))
-                    .pl(px(surface::ROW_INSET))
-                    .pr(px(theme::SPACING_XS))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(theme::RADIUS_BUTTON))
-                    .bg(theme::fill)
-                    .child(surface::status_dot(move || {
-                        state.with(|s| match s.control_state.as_str() {
-                            "user_takeover" => theme::accent_success(),
-                            "user_stopped" => theme::accent_red(),
-                            "ai_thinking" => theme::accent_yellow(),
-                            _ => theme::color_token("chart-1"),
-                        })
-                    }))
-                    .child(
-                        text(move || {
-                            state.with(|s| {
-                                let status = match s.control_state.as_str() {
-                                    "user_takeover" => {
-                                        copy::text("Virtual screen · Takeover", "副屏已接管", "副屏已接管")
-                                    }
-                                    "user_stopped" => {
-                                        copy::text("Virtual screen · Stopped", "副屏已急停", "副屏已急停")
-                                    }
-                                    _ => copy::text("Virtual screen active", "副屏运行中", "副屏執行中"),
-                                };
-                                match s.foreground_app.as_deref() {
-                                    Some(app) if !app.is_empty() => format!("{status} · {app}"),
-                                    _ => status.to_owned(),
-                                }
+    let on_return_to_ai = pc.on_return_to_ai;
+    when(
+        move || state.with(|s| s.display_active),
+        move || {
+            let on_open = on_open_overlay.clone();
+            let on_stop = on_stop_ai.clone();
+            let on_return = on_return_to_ai.clone();
+            view()
+                .z_index(2)
+                .w_full()
+                .flex_shrink_0()
+                .pt(move || {
+                    if strip_above.get() {
+                        px(0.0)
+                    } else {
+                        px(top_bar_inset())
+                    }
+                })
+                .px(px(theme::SPACING_MD))
+                .pb(px(theme::SPACING_XS))
+                .child(
+                    view()
+                        .w_full()
+                        .min_h(px(theme::ROUND_CONTROL))
+                        .pl(px(surface::ROW_INSET))
+                        .pr(px(theme::SPACING_XS))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .rounded(px(theme::RADIUS_BUTTON))
+                        .bg(theme::fill)
+                        .child(surface::status_dot(move || {
+                            state.with(|s| match s.control_state.as_str() {
+                                "user_takeover" => theme::accent_success(),
+                                "user_stopped" => theme::accent_red(),
+                                "ai_thinking" => theme::accent_yellow(),
+                                _ => theme::color_token("chart-1"),
                             })
-                        })
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(theme::font_caption()))
-                        .text_color(theme::text_secondary),
-                    )
-                    .child(action::link(
-                        copy::text("View", "看副屏", "看副屏"),
-                        move || on_open(),
-                    ))
-                    .child(
-                        button()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(10.0))
-                            .bg(theme::accent_red().opacity(0.16))
-                            .active(|style| style.opacity(0.75))
-                            .on_press(move || on_stop())
-                            .child(
-                                text(copy::text("Stop", "急停", "急停"))
-                                    .text_size(px(theme::font_caption()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::accent_red),
-                            ),
-                    ),
-            )
-    })
+                        }))
+                        .child(
+                            text(move || {
+                                state.with(|s| {
+                                    let status = match s.control_state.as_str() {
+                                        "user_takeover" => copy::text(
+                                            "Virtual screen · Takeover",
+                                            "副屏已接管",
+                                            "副屏已接管",
+                                        ),
+                                        "user_stopped" => copy::text(
+                                            "Virtual screen · Stopped",
+                                            "副屏已急停",
+                                            "副屏已急停",
+                                        ),
+                                        _ => copy::text(
+                                            "Virtual screen active",
+                                            "副屏运行中",
+                                            "副屏執行中",
+                                        ),
+                                    };
+                                    match s.foreground_app.as_deref() {
+                                        Some(app) if !app.is_empty() => format!("{status} · {app}"),
+                                        _ => status.to_owned(),
+                                    }
+                                })
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(theme::font_caption()))
+                            .text_color(theme::text_secondary),
+                        )
+                        .child(action::link(
+                            copy::text("View", "看副屏", "看副屏"),
+                            move || on_open(),
+                        ))
+                        .child(when(
+                            move || {
+                                state.with(|s| {
+                                    s.display_active && s.control_state == "user_takeover"
+                                })
+                            },
+                            move || {
+                                let on_return = on_return.clone();
+                                action::link(
+                                    copy::text("Return to AI", "交还 AI", "交還 AI"),
+                                    move || on_return(),
+                                )
+                            },
+                        ))
+                        .child(
+                            button()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(10.0))
+                                .bg(theme::accent_red().opacity(0.16))
+                                .active(|style| style.opacity(0.75))
+                                .on_press(move || on_stop())
+                                .child(
+                                    text(copy::text("Stop", "急停", "急停"))
+                                        .text_size(px(theme::font_caption()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_red),
+                                ),
+                        ),
+                )
+        },
+    )
     .into_element()
 }
 

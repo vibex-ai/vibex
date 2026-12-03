@@ -121,13 +121,19 @@ fn validate_perimeter(headers: &HeaderMap) -> Result<(), Response> {
         .and_then(|v| v.to_str().ok())
         .map(|v| v.trim().to_ascii_lowercase());
     let Some(host) = host else {
-        return Err(json_error(StatusCode::BAD_REQUEST, "phone_mcp_host_missing"));
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "phone_mcp_host_missing",
+        ));
     };
     let host_name = host
         .rsplit_once(':')
         .map(|(name, _)| name.to_string())
         .unwrap_or(host);
-    if !matches!(host_name.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+    if !matches!(
+        host_name.as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    ) {
         return Err(json_error(
             StatusCode::FORBIDDEN,
             "phone_mcp_host_not_loopback",

@@ -365,7 +365,7 @@ object VScreenOverlay {
                 setColor(Color.parseColor("#10B981"))
             }
             setOnClickListener {
-                VScreenEngine.returnToAi()
+                VScreenEngine.requestReturnToAi(ctx)
             }
         }
         val closeBtn = TextView(ctx).apply {

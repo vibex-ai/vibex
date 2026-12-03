@@ -112,7 +112,7 @@ class VScreenFullscreenActivity : Activity() {
 
         takeoverBtn = buildPillButton("接管", "#10B981") {
             if (VScreenEngine.getControlState() == VScreenEngine.ControlState.USER_TAKEOVER) {
-                VScreenEngine.returnToAi()
+                VScreenEngine.requestReturnToAi(this@VScreenFullscreenActivity)
             } else {
                 VScreenEngine.userTakeover()
             }

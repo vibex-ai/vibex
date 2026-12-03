@@ -18,4 +18,8 @@ interface IVScreenPrivileged {
     long getEpoch();
     long fenceAndCancel(String reason);
     String restoreAllMutedAudioJson();
+    String getMainTopAppJson();
+    String listUserProfilesJson();
+    String moveTopTaskToMainJson();
+    String movePackageToVirtualDisplayJson(String packageName, int userId, boolean muteAudio);
 }

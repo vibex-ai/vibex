@@ -8,7 +8,8 @@ use vibex_core::unix_timestamp_ms;
 
 use crate::error::{PhoneError, PhoneResult, codes};
 use crate::types::{
-    PhoneActionKind, PhoneActiveLeaseSnapshot, PhoneControlState, PhoneRect, PhoneUiNode,
+    PhoneActionKind, PhoneActiveLeaseSnapshot, PhoneAppAccessMode, PhoneControlState, PhoneRect,
+    PhoneUiNode,
 };
 
 /// Vibex's own Android package must never be moved into the virtual display.
@@ -219,6 +220,8 @@ pub struct PhonePolicy {
     leases: Mutex<HashMap<String, DeviceLease>>,
     loops: Mutex<HashMap<(String, String), LoopTracker>>,
     extra_blocked_packages: Mutex<HashSet<String>>,
+    /// Per-package access modes reported by the phone's own app policy page.
+    package_access_modes: Mutex<HashMap<String, PhoneAppAccessMode>>,
 }
 
 impl PhonePolicy {
@@ -231,6 +234,57 @@ impl PhonePolicy {
             .lock()
             .unwrap()
             .insert(package_name.into().trim().to_ascii_lowercase());
+    }
+
+    /// Records the access mode the phone reported for `package_name`, so later
+    /// actions honour a read-only or blocked decision made on the device.
+    pub fn remember_package_access_mode(&self, package_name: &str, mode: PhoneAppAccessMode) {
+        let normalized = package_name.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        self.package_access_modes
+            .lock()
+            .unwrap()
+            .insert(normalized, mode);
+    }
+
+    pub fn package_access_mode(&self, package_name: &str) -> Option<PhoneAppAccessMode> {
+        self.package_access_modes
+            .lock()
+            .unwrap()
+            .get(&package_name.trim().to_ascii_lowercase())
+            .copied()
+    }
+
+    /// Rejects launching an app the phone marked blocked. A read-only app may
+    /// still be opened for observation; only driving it is refused.
+    pub fn check_package_launch_allowed(&self, package_name: &str) -> PhoneResult<()> {
+        if self.package_access_mode(package_name) == Some(PhoneAppAccessMode::Blocked) {
+            return Err(PhoneError::new(
+                codes::APP_BLOCKED,
+                format!("package '{package_name}' is blocked by the phone's app access policy"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Rejects an action on an app the phone marked read-only.
+    pub fn check_package_action_allowed(&self, package_name: &str) -> PhoneResult<()> {
+        match self.package_access_mode(package_name) {
+            Some(PhoneAppAccessMode::Blocked) => Err(PhoneError::new(
+                codes::APP_BLOCKED,
+                format!("package '{package_name}' is blocked by the phone's app access policy"),
+            )),
+            Some(PhoneAppAccessMode::ReadOnly) => Err(PhoneError::new(
+                codes::APP_READ_ONLY,
+                format!(
+                    "package '{package_name}' is read-only by the phone's app access policy; AI may observe but not act"
+                ),
+            )
+            .with_hint("Ask the user to allow this app on the phone's App access policy page.")),
+            _ => Ok(()),
+        }
     }
 
     pub fn check_package_allowed(&self, package_name: &str) -> PhoneResult<()> {
@@ -299,11 +353,9 @@ impl PhonePolicy {
 
     pub fn is_package_approved(&self, device_id: &str, agent_session_id: &str, pkg: &str) -> bool {
         let guard = self.leases.lock().unwrap();
-        guard
-            .get(device_id)
-            .is_some_and(|lease| {
-                lease.agent_session_id == agent_session_id && lease.approved_packages.contains(pkg)
-            })
+        guard.get(device_id).is_some_and(|lease| {
+            lease.agent_session_id == agent_session_id && lease.approved_packages.contains(pkg)
+        })
     }
 
     pub fn remember_package_approval(&self, device_id: &str, agent_session_id: &str, pkg: &str) {
@@ -371,6 +423,19 @@ impl PhonePolicy {
             }
             lease.updated_at_ms = unix_timestamp_ms();
         }
+    }
+
+    pub fn current_foreground_package(
+        &self,
+        device_id: &str,
+        agent_session_id: &str,
+    ) -> Option<String> {
+        self.leases
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .filter(|lease| lease.agent_session_id == agent_session_id)
+            .and_then(|lease| lease.foreground_package.clone())
     }
 
     pub fn current_epoch(&self, device_id: &str, agent_session_id: &str) -> Option<u64> {

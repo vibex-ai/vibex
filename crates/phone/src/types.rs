@@ -42,6 +42,7 @@ impl PhoneControlState {
 pub enum PhonePrivilegeMode {
     #[default]
     None,
+    WirelessAdb,
     Shizuku,
     Root,
     #[serde(other)]
@@ -52,6 +53,7 @@ impl PhonePrivilegeMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::WirelessAdb => "wireless_adb",
             Self::Shizuku => "shizuku",
             Self::Root => "root",
             Self::Unknown => "unknown",
@@ -120,6 +122,18 @@ pub struct PhoneStatusSnapshot {
     pub android_api_level: Option<u32>,
 }
 
+/// User-configured access level for an Android application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneAppAccessMode {
+    #[default]
+    Allowed,
+    ReadOnly,
+    Blocked,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Launchable application entry on the Android device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,6 +142,10 @@ pub struct PhoneAppEntry {
     pub label: String,
     #[serde(default)]
     pub user_id: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_label: Option<String>,
+    #[serde(default)]
+    pub access_mode: PhoneAppAccessMode,
     #[serde(default)]
     pub blocked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,6 +386,54 @@ pub struct PhoneActResult {
     pub foreground_activity: Option<String>,
     #[serde(default)]
     pub opened_elsewhere: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_elsewhere_package: Option<String>,
+    #[serde(default)]
+    pub strong_confirmed: bool,
+}
+
+/// Direction for seamless handoff between the virtual display and the user's main screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneHandoffDirection {
+    ToUser,
+    FromUser,
+}
+
+impl PhoneHandoffDirection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ToUser => "to_user",
+            Self::FromUser => "from_user",
+        }
+    }
+}
+
+/// Request parameters for `device.phone.handoff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneHandoffRequest {
+    pub direction: PhoneHandoffDirection,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default = "default_true")]
+    pub move_to_main: bool,
+}
+
+/// Result of `device.phone.handoff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneHandoffResult {
+    pub ok: bool,
+    pub control_state: PhoneControlState,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub moved_to_main: bool,
+    #[serde(default)]
+    pub returned_to_virtual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package: Option<String>,
 }
 
 /// Request parameters for `device.phone.session_end`.
