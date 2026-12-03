@@ -1637,7 +1637,15 @@ fn seal_peer_outbound(
                 RemoteJsonMessageV2::RpcRequest(request) => request.correlation_id.clone(),
                 RemoteJsonMessageV2::RpcResponse(response) => response.correlation_id.clone(),
                 RemoteJsonMessageV2::Event(event) => event.correlation_id.clone(),
-                RemoteJsonMessageV2::Control(_) | RemoteJsonMessageV2::Unknown => None,
+                RemoteJsonMessageV2::DeviceRpcRequest(request) => {
+                    vibex_core::CorrelationId::parse(request.request_id.as_str()).ok()
+                }
+                RemoteJsonMessageV2::DeviceRpcResponse(response) => {
+                    vibex_core::CorrelationId::parse(response.request_id.as_str()).ok()
+                }
+                RemoteJsonMessageV2::DeviceEvent(_)
+                | RemoteJsonMessageV2::Control(_)
+                | RemoteJsonMessageV2::Unknown => None,
             };
             let payload = serde_json::to_value(message).map_err(|_| {
                 VibexError::validation(

@@ -31,6 +31,14 @@ native and WASM clients consume those Rust contracts directly.
 - Live attachments reauthenticate and authorize their domain before a stream is
   started. Terminal attachments include their workspace scope, and terminal
   input is generation-checked, authorized, and audited without retaining bytes.
+- Reverse device RPC (`device_rpc_request` / `device_rpc_response`) and
+  client-originated `device_event` messages run over the same Direct and Relay
+  v2 transport. A paired client advertises optional capabilities in `hello`
+  (such as `android_vscreen.v1`). The server initiates `device_rpc_request`
+  with a bounded timeout, binds any companion `phone_screen_frame` binary frame
+  to the authenticated `device_id` + `request_id` (preventing cross-device
+  spoofing), and fails in-flight requests and emits `phone.device_disconnected`
+  if the device drops its last active socket.
 
 ## Session Metadata And History
 

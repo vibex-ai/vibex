@@ -31,7 +31,8 @@ use vibex_core::{
     RelayTransportMode, RemoteAttachRequestV2, RemoteAttachmentAcceptedV2, RemoteAuthProof,
     RemoteBinaryFrame, RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse,
     RemoteClaimPairingOfferRequest, RemoteClaimPairingOfferResponse, RemoteCloseCode,
-    RemoteControlMessageV2, RemoteEventV2, RemoteHello, RemoteJsonMessageV2, RemotePing,
+    RemoteControlMessageV2, RemoteDeviceEventV2, RemoteDeviceRpcRequestV2,
+    RemoteDeviceRpcResponseV2, RemoteEventV2, RemoteHello, RemoteJsonMessageV2, RemotePing,
     RemoteProtocolVersionRange, RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteServerInfoV2,
     RemoteStreamCursor, RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
     RemoteWsTicketRequest, RemoteWsTicketResponse, RequestId, VibexError, unix_timestamp_ms,
@@ -1395,6 +1396,57 @@ pub trait RemoteTransport: BackendBound {
     fn seed_cursors(&self, _cursors: Vec<RemoteStreamCursor>) {}
     fn clear_unknown_mutation(&self, _request_id: &RequestId) {}
     fn acknowledge_domain_resync(&self, _domain: &str, _generation: u64, _sequence: u64) {}
+    fn set_device_rpc_handler(&self, _handler: Option<DeviceRpcHandler>) {}
+    fn send_device_rpc_response(
+        &self,
+        _response: RemoteDeviceRpcResponseV2,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::failed(
+                "remote_device_rpc_unsupported",
+                "this transport does not support reverse device RPC responses",
+            ))
+        })
+    }
+    fn send_device_event(&self, _event: RemoteDeviceEventV2) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::failed(
+                "remote_device_event_unsupported",
+                "this transport does not support client-originated device events",
+            ))
+        })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub type DeviceRpcHandler = Arc<dyn Fn(RemoteDeviceRpcRequestV2) + Send + Sync>;
+#[cfg(target_family = "wasm")]
+pub type DeviceRpcHandler = std::rc::Rc<dyn Fn(RemoteDeviceRpcRequestV2)>;
+
+static EXTRA_CLIENT_CAPABILITIES: std::sync::OnceLock<Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+/// Advertises or withdraws an optional client capability in future `RemoteHello`
+/// handshakes (for example `android_vscreen.v1` on Android devices that enabled
+/// virtual-screen control).
+pub fn set_extra_client_capability(capability: &str, enabled: bool) {
+    let lock = EXTRA_CLIENT_CAPABILITIES.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut caps) = lock.lock() {
+        let already = caps.iter().any(|existing| existing == capability);
+        if enabled && !already {
+            caps.push(capability.to_string());
+        } else if !enabled && already {
+            caps.retain(|existing| existing != capability);
+        }
+    }
+}
+
+pub fn extra_client_capabilities() -> Vec<String> {
+    EXTRA_CLIENT_CAPABILITIES
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .map(|caps| caps.clone())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1454,6 +1506,7 @@ struct TransportInner {
     event_waiters: Shared<Mutex<VecDeque<oneshot::Sender<Option<RemoteTransportEvent>>>>>,
     binary_events: Shared<Mutex<VecDeque<RemoteTransportEvent>>>,
     binary_event_waiters: Shared<Mutex<VecDeque<BinaryEventWaiter>>>,
+    device_rpc_handler: Shared<Mutex<Option<DeviceRpcHandler>>>,
     state: Shared<Mutex<RemoteConnectionSnapshot>>,
     sync: Shared<Mutex<DomainSyncEngine>>,
     server_info: Shared<Mutex<Option<RemoteServerInfoV2>>>,
@@ -1536,6 +1589,7 @@ impl TransportInner {
             event_waiters: Shared::new(Mutex::new(VecDeque::new())),
             binary_events: Shared::new(Mutex::new(VecDeque::new())),
             binary_event_waiters: Shared::new(Mutex::new(VecDeque::new())),
+            device_rpc_handler: Shared::new(Mutex::new(None)),
             state: Shared::new(Mutex::new(RemoteConnectionSnapshot::default())),
             sync: Shared::new(Mutex::new(sync)),
             server_info: Shared::new(Mutex::new(None)),
@@ -1952,12 +2006,20 @@ impl DirectWebSocketTransport {
             relay_auth: None,
             transport_endpoint: None,
             permission_context_hash: None,
-            capabilities: vec![
-                "rpc".to_string(),
-                "server_events".to_string(),
-                "binary_terminal".to_string(),
-                "binary_file_contract".to_string(),
-            ],
+            capabilities: {
+                let mut caps = vec![
+                    "rpc".to_string(),
+                    "server_events".to_string(),
+                    "binary_terminal".to_string(),
+                    "binary_file_contract".to_string(),
+                ];
+                for cap in extra_client_capabilities() {
+                    if !caps.iter().any(|existing| existing == &cap) {
+                        caps.push(cap);
+                    }
+                }
+                caps
+            },
             enabled_features: gateway.enabled_features.clone(),
             last_session_epoch,
             cursors,
@@ -2843,12 +2905,20 @@ impl RelayE2eeTransport {
             relay_auth: Some(self.config.remote.auth.clone()),
             transport_endpoint: Some(endpoint.clone()),
             permission_context_hash: Some(permission_context_hash),
-            capabilities: vec![
-                "rpc".to_string(),
-                "server_events".to_string(),
-                "binary_terminal".to_string(),
-                "binary_file_contract".to_string(),
-            ],
+            capabilities: {
+                let mut caps = vec![
+                    "rpc".to_string(),
+                    "server_events".to_string(),
+                    "binary_terminal".to_string(),
+                    "binary_file_contract".to_string(),
+                ];
+                for cap in extra_client_capabilities() {
+                    if !caps.iter().any(|existing| existing == &cap) {
+                        caps.push(cap);
+                    }
+                }
+                caps
+            },
             enabled_features: Vec::new(),
             last_session_epoch: self.state().session_epoch,
             cursors: self.cursors(),
@@ -3358,6 +3428,29 @@ impl RemoteTransport for DirectWebSocketTransport {
             sync.acknowledge_resync(domain, generation, sequence);
         }
     }
+
+    fn set_device_rpc_handler(&self, handler: Option<DeviceRpcHandler>) {
+        if let Ok(mut slot) = self.inner.device_rpc_handler.lock() {
+            *slot = handler;
+        }
+    }
+
+    fn send_device_rpc_response(
+        &self,
+        response: RemoteDeviceRpcResponseV2,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async move {
+            self.send_json(RemoteJsonMessageV2::DeviceRpcResponse(response))
+                .await
+        })
+    }
+
+    fn send_device_event(&self, event: RemoteDeviceEventV2) -> BackendFuture<'_, ()> {
+        Box::pin(async move {
+            self.send_json(RemoteJsonMessageV2::DeviceEvent(event))
+                .await
+        })
+    }
 }
 
 impl RemoteTransport for RelayE2eeTransport {
@@ -3691,6 +3784,39 @@ impl RemoteTransport for RelayE2eeTransport {
         if let Ok(mut sync) = self.inner.sync.lock() {
             sync.acknowledge_resync(domain, generation, sequence);
         }
+    }
+
+    fn set_device_rpc_handler(&self, handler: Option<DeviceRpcHandler>) {
+        if let Ok(mut slot) = self.inner.device_rpc_handler.lock() {
+            *slot = handler;
+        }
+    }
+
+    fn send_device_rpc_response(
+        &self,
+        response: RemoteDeviceRpcResponseV2,
+    ) -> BackendFuture<'_, ()> {
+        let direct = DirectWebSocketTransport {
+            config: self.config.remote.clone(),
+            inner: self.inner.clone(),
+        };
+        Box::pin(async move {
+            direct
+                .send_json(RemoteJsonMessageV2::DeviceRpcResponse(response))
+                .await
+        })
+    }
+
+    fn send_device_event(&self, event: RemoteDeviceEventV2) -> BackendFuture<'_, ()> {
+        let direct = DirectWebSocketTransport {
+            config: self.config.remote.clone(),
+            inner: self.inner.clone(),
+        };
+        Box::pin(async move {
+            direct
+                .send_json(RemoteJsonMessageV2::DeviceEvent(event))
+                .await
+        })
     }
 }
 
@@ -4799,7 +4925,15 @@ fn relay_correlation_for_json(message: &RemoteJsonMessageV2) -> Option<Correlati
             .or_else(|| CorrelationId::parse(request.request_id.as_str()).ok()),
         RemoteJsonMessageV2::RpcResponse(response) => response.correlation_id.clone(),
         RemoteJsonMessageV2::Event(event) => event.correlation_id.clone(),
-        RemoteJsonMessageV2::Control(_) | RemoteJsonMessageV2::Unknown => None,
+        RemoteJsonMessageV2::DeviceRpcRequest(request) => {
+            CorrelationId::parse(request.request_id.as_str()).ok()
+        }
+        RemoteJsonMessageV2::DeviceRpcResponse(response) => {
+            CorrelationId::parse(response.request_id.as_str()).ok()
+        }
+        RemoteJsonMessageV2::DeviceEvent(_)
+        | RemoteJsonMessageV2::Control(_)
+        | RemoteJsonMessageV2::Unknown => None,
     }
 }
 
@@ -5071,7 +5205,38 @@ fn dispatch_text(inner: &Shared<TransportInner>, text: &str) {
             );
         }
         RemoteJsonMessageV2::Control(control) => dispatch_control(inner, control),
-        RemoteJsonMessageV2::Unknown | RemoteJsonMessageV2::RpcRequest(_) => {}
+        RemoteJsonMessageV2::DeviceRpcRequest(request) => {
+            let handler = inner
+                .device_rpc_handler
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(handler) = handler {
+                handler(request);
+            } else {
+                let inner = inner.clone();
+                let response = RemoteDeviceRpcResponseV2::failure(
+                    request.request_id,
+                    "UNSUPPORTED",
+                    "this client has no device RPC handler registered",
+                    false,
+                );
+                spawn_background(async move {
+                    let mut writer = inner.writer.lock().await;
+                    if let Some(writer) = writer.as_mut() {
+                        let _ = send_transport_json(
+                            writer,
+                            &RemoteJsonMessageV2::DeviceRpcResponse(response),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+        RemoteJsonMessageV2::Unknown
+        | RemoteJsonMessageV2::RpcRequest(_)
+        | RemoteJsonMessageV2::DeviceRpcResponse(_)
+        | RemoteJsonMessageV2::DeviceEvent(_) => {}
     }
 }
 
@@ -5630,6 +5795,7 @@ pub struct AutoRemoteTransport {
     #[cfg(not(target_family = "wasm"))]
     reselection_abort: Shared<Mutex<Option<(u64, tokio::task::AbortHandle)>>>,
     app_backgrounded: Shared<AtomicBool>,
+    device_rpc_handler: Shared<Mutex<Option<DeviceRpcHandler>>>,
 }
 
 impl fmt::Debug for AutoRemoteTransport {
@@ -5673,6 +5839,7 @@ impl AutoRemoteTransport {
             #[cfg(not(target_family = "wasm"))]
             reselection_abort: Shared::new(Mutex::new(None)),
             app_backgrounded: Shared::new(AtomicBool::new(false)),
+            device_rpc_handler: Shared::new(Mutex::new(None)),
         })
     }
 
@@ -5797,6 +5964,12 @@ impl AutoRemoteTransport {
         transport: Shared<dyn RemoteTransport>,
         info: RemoteServerInfoV2,
     ) -> BackendResult<RemoteServerInfoV2> {
+        let handler = self
+            .device_rpc_handler
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        transport.set_device_rpc_handler(handler);
         *self.selected.lock().await = Some(transport.clone());
         if let Ok(mut active) = self.active.lock() {
             *active = route;
@@ -6474,6 +6647,47 @@ impl RemoteTransport for AutoRemoteTransport {
                 selected.acknowledge_domain_resync(&domain, generation, sequence);
             }
         });
+    }
+
+    fn set_device_rpc_handler(&self, handler: Option<DeviceRpcHandler>) {
+        if let Ok(mut slot) = self.device_rpc_handler.lock() {
+            *slot = handler.clone();
+        }
+        let transport = self.clone();
+        spawn_background(async move {
+            if let Ok(selected) = transport.selected().await {
+                selected.set_device_rpc_handler(handler);
+            }
+        });
+    }
+
+    fn send_device_rpc_response(
+        &self,
+        response: RemoteDeviceRpcResponseV2,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async move {
+            let selected = self.selected_for_operation().await?;
+            let result = selected.send_device_rpc_response(response).await;
+            if let Err(error) = &result
+                && error.kind == BackendErrorKind::Offline
+            {
+                self.schedule_reselection(false);
+            }
+            result
+        })
+    }
+
+    fn send_device_event(&self, event: RemoteDeviceEventV2) -> BackendFuture<'_, ()> {
+        Box::pin(async move {
+            let selected = self.selected_for_operation().await?;
+            let result = selected.send_device_event(event).await;
+            if let Err(error) = &result
+                && error.kind == BackendErrorKind::Offline
+            {
+                self.schedule_reselection(false);
+            }
+            result
+        })
     }
 }
 

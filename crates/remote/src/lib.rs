@@ -93,7 +93,8 @@ mod lan_pairing;
 mod pairing_v2;
 mod zero_config_pairing;
 pub use gateway::{
-    GatewayEventTasks, GatewaySubscriptions, RelayAttachmentTasks, RelayRemoteOutbound,
+    ConnectedDeviceCapabilitySnapshot, DeviceRpcCallOutcome, GatewayEventTasks,
+    GatewaySubscriptions, InboundDeviceEvent, RelayAttachmentTasks, RelayRemoteOutbound,
     RemoteGateway, RemoteGatewayConfig, RemoteGatewayDeploymentMode, RemoteGatewayPairingRoutes,
     RemoteGatewayPeerLimits, RemoteGatewayStatus, RemoteGatewayTlsIdentity, RemoteGatewayTlsPolicy,
 };
@@ -5580,13 +5581,18 @@ async fn dispatch_agent_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            let sessions = manager
-                .list_archived_sessions(
+            let page = manager
+                .list_archived_sessions_page(
                     (request.limit as usize).min(vibex_core::MAX_ARCHIVED_SESSION_PAGE_SIZE),
+                    request.offset as usize,
                 )
                 .await?;
-            serde_json::to_value(vibex_core::RemoteAgentArchivedSessionListResponse { sessions })
-                .map_err(remote_payload_encode_error)
+            serde_json::to_value(vibex_core::RemoteAgentArchivedSessionListResponse {
+                sessions: page.sessions,
+                total_count: Some(page.total_count as u64),
+                has_more: page.has_more,
+            })
+            .map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::GetSession(request) => {
             authorize_agent_action(
@@ -10477,6 +10483,7 @@ mod tests {
                     vibex_core::RemoteAgentArchivedSessionListRequest {
                         auth: reader.clone(),
                         limit,
+                        offset: 0,
                     },
                 ),
             )
@@ -10484,6 +10491,8 @@ mod tests {
             let page: vibex_core::RemoteAgentArchivedSessionListResponse =
                 serde_json::from_value(page.payload.unwrap()).unwrap();
             assert_eq!(page.sessions.len(), usize::from(limit > 0));
+            assert_eq!(page.total_count, Some(1));
+            assert_eq!(page.has_more, limit == 0);
             if limit > 0 {
                 assert_eq!(page.sessions[0].id, root.id);
             }
@@ -10527,6 +10536,7 @@ mod tests {
                 vibex_core::RemoteAgentArchivedSessionListRequest {
                     auth: reader,
                     limit: 10,
+                    offset: 0,
                 },
             ),
         )

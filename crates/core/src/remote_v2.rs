@@ -644,6 +644,121 @@ pub struct RemoteEventV2 {
     pub emitted_at_ms: i64,
 }
 
+pub const REMOTE_CAPABILITY_ANDROID_VSCREEN_V1: &str = "android_vscreen.v1";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceRpcRequestV2 {
+    pub request_id: RequestId,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<JsonValue>,
+    #[serde(default = "default_device_rpc_timeout_ms")]
+    pub timeout_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<VibexSessionId>,
+    pub created_at_ms: i64,
+}
+
+fn default_device_rpc_timeout_ms() -> u32 {
+    15_000
+}
+
+impl RemoteDeviceRpcRequestV2 {
+    pub fn new(
+        method: impl Into<String>,
+        params: Option<JsonValue>,
+        timeout_ms: u32,
+        session_id: Option<VibexSessionId>,
+    ) -> Self {
+        Self {
+            request_id: RequestId::new(),
+            method: method.into(),
+            params,
+            timeout_ms: timeout_ms.max(1_000),
+            session_id,
+            created_at_ms: unix_timestamp_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceRpcErrorV2 {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceRpcResponseV2 {
+    pub request_id: RequestId,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RemoteDeviceRpcErrorV2>,
+    #[serde(default)]
+    pub frame_attached: bool,
+    pub completed_at_ms: i64,
+}
+
+impl RemoteDeviceRpcResponseV2 {
+    pub fn success(request_id: RequestId, result: Option<JsonValue>, frame_attached: bool) -> Self {
+        Self {
+            request_id,
+            ok: true,
+            result,
+            error: None,
+            frame_attached,
+            completed_at_ms: unix_timestamp_ms(),
+        }
+    }
+
+    pub fn failure(
+        request_id: RequestId,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            request_id,
+            ok: false,
+            result: None,
+            error: Some(RemoteDeviceRpcErrorV2 {
+                code: code.into(),
+                message: message.into(),
+                retryable,
+            }),
+            frame_attached: false,
+            completed_at_ms: unix_timestamp_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceEventV2 {
+    pub event_id: EventId,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<JsonValue>,
+    pub emitted_at_ms: i64,
+}
+
+impl RemoteDeviceEventV2 {
+    pub fn new(kind: impl Into<String>, payload: Option<JsonValue>) -> Self {
+        Self {
+            event_id: EventId::new(),
+            kind: kind.into(),
+            payload,
+            emitted_at_ms: unix_timestamp_ms(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "body", rename_all = "snake_case")]
 pub enum RemoteJsonMessageV2 {
@@ -651,6 +766,9 @@ pub enum RemoteJsonMessageV2 {
     RpcRequest(RemoteRpcRequestV2),
     RpcResponse(RemoteRpcResponseV2),
     Event(RemoteEventV2),
+    DeviceRpcRequest(RemoteDeviceRpcRequestV2),
+    DeviceRpcResponse(RemoteDeviceRpcResponseV2),
+    DeviceEvent(RemoteDeviceEventV2),
     Unknown,
 }
 
@@ -680,6 +798,9 @@ impl<'de> Deserialize<'de> for RemoteJsonMessageV2 {
             "rpc_request" => decode!(RemoteRpcRequestV2, RpcRequest),
             "rpc_response" => decode!(RemoteRpcResponseV2, RpcResponse),
             "event" => decode!(RemoteEventV2, Event),
+            "device_rpc_request" => decode!(RemoteDeviceRpcRequestV2, DeviceRpcRequest),
+            "device_rpc_response" => decode!(RemoteDeviceRpcResponseV2, DeviceRpcResponse),
+            "device_event" => decode!(RemoteDeviceEventV2, DeviceEvent),
             _ => Ok(Self::Unknown),
         }
     }
@@ -696,6 +817,7 @@ pub enum RemoteBinaryFrameKind {
     FileUploadChunk,
     FileDownloadChunk,
     FileSnapshot,
+    PhoneScreenFrame,
     Unknown,
 }
 
@@ -709,6 +831,7 @@ impl_unknown_safe_enum!(
     "file_upload_chunk" => RemoteBinaryFrameKind::FileUploadChunk,
     "file_download_chunk" => RemoteBinaryFrameKind::FileDownloadChunk,
     "file_snapshot" => RemoteBinaryFrameKind::FileSnapshot,
+    "phone_screen_frame" => RemoteBinaryFrameKind::PhoneScreenFrame,
     "unknown" => RemoteBinaryFrameKind::Unknown,
 );
 
@@ -2781,5 +2904,69 @@ mod tests {
                 request
             );
         }
+    }
+
+    #[test]
+    fn device_rpc_and_phone_screen_frame_round_trip() {
+        let req = RemoteDeviceRpcRequestV2::new(
+            "device.phone.observe",
+            Some(serde_json::json!({ "includeScreenshot": true })),
+            12_000,
+            Some(VibexSessionId::parse("session_phone_test").unwrap()),
+        );
+        let req_msg = RemoteJsonMessageV2::DeviceRpcRequest(req.clone());
+        let encoded_req = serde_json::to_string(&req_msg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteJsonMessageV2>(&encoded_req).unwrap(),
+            req_msg
+        );
+
+        let resp = RemoteDeviceRpcResponseV2::success(
+            req.request_id.clone(),
+            Some(serde_json::json!({ "snapshotId": 42 })),
+            true,
+        );
+        let resp_msg = RemoteJsonMessageV2::DeviceRpcResponse(resp);
+        let encoded_resp = serde_json::to_string(&resp_msg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteJsonMessageV2>(&encoded_resp).unwrap(),
+            resp_msg
+        );
+
+        let event = RemoteDeviceEventV2::new(
+            "phone.control_state_changed",
+            Some(serde_json::json!({ "controlState": "user_stopped" })),
+        );
+        let event_msg = RemoteJsonMessageV2::DeviceEvent(event);
+        let encoded_event = serde_json::to_string(&event_msg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteJsonMessageV2>(&encoded_event).unwrap(),
+            event_msg
+        );
+
+        let frame = RemoteBinaryFrame {
+            header: RemoteBinaryFrameHeader {
+                protocol_version: crate::RemoteProtocolVersion {
+                    major: REMOTE_PROTOCOL_V2_MAJOR,
+                    minor: REMOTE_PROTOCOL_V2_MINOR,
+                },
+                kind: RemoteBinaryFrameKind::PhoneScreenFrame,
+                stream_id: "phone_vscreen".to_string(),
+                request_id: Some(req.request_id),
+                generation: 1,
+                sequence: 1,
+                offset: 0,
+                total_size: Some(4),
+                snapshot: true,
+                end_of_stream: true,
+                checksum_sha256: None,
+                payload_length: 4,
+            },
+            payload: vec![0xff, 0xd8, 0xff, 0xd9],
+        };
+        let bytes = frame.encode().unwrap();
+        let decoded = RemoteBinaryFrame::decode(&bytes).unwrap();
+        assert_eq!(decoded.header.kind, RemoteBinaryFrameKind::PhoneScreenFrame);
+        assert_eq!(decoded.payload, vec![0xff, 0xd8, 0xff, 0xd9]);
     }
 }

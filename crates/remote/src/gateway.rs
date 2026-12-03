@@ -31,19 +31,21 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use url::Url;
 use vibex_core::{
-    CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_LOCAL_LAN_TLS_HOSTNAME,
-    REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
-    RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
-    RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame, RemoteBinaryFrameHeader,
-    RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest, RemoteClaimPairingCodeRequest,
-    RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
-    RemoteClaimPairingOfferResponse, RemoteCloseCode, RemoteCloseReason, RemoteControlMessageV2,
-    RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse,
-    RemoteDeviceLanPairingResponse, RemoteDeviceListResponse, RemoteDevicePermissionLevel,
-    RemoteDeviceRequest, RemoteEventV2, RemoteHello, RemoteJsonMessageV2,
-    RemoteLanPairingDiscoverySummary, RemoteLanPairingRequest, RemoteLanPairingRequestAccepted,
-    RemoteLanPairingStatusRequest, RemoteLanPairingStatusResponse, RemoteLanPairingWindowSnapshot,
-    RemoteLiveEventEnvelope, RemoteMutationContract, RemoteOperationKind, RemotePairingCandidate,
+    CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
+    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
+    RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
+    RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
+    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest,
+    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse,
+    RemoteClaimPairingOfferRequest, RemoteClaimPairingOfferResponse, RemoteCloseCode,
+    RemoteCloseReason, RemoteControlMessageV2, RemoteCreatePairingOfferRequest,
+    RemoteCreatePairingOfferResponse, RemoteDeviceEventV2, RemoteDeviceLanPairingResponse,
+    RemoteDeviceListResponse, RemoteDevicePermissionLevel, RemoteDeviceRequest,
+    RemoteDeviceRpcRequestV2, RemoteDeviceRpcResponseV2, RemoteEventV2, RemoteHello,
+    RemoteJsonMessageV2, RemoteLanPairingDiscoverySummary, RemoteLanPairingRequest,
+    RemoteLanPairingRequestAccepted, RemoteLanPairingStatusRequest,
+    RemoteLanPairingStatusResponse, RemoteLanPairingWindowSnapshot, RemoteLiveEventEnvelope,
+    RemoteMutationContract, RemoteOperationKind, RemotePairingCandidate,
     RemotePairingOfferSummary, RemotePairingTransport, RemotePing, RemoteProtocolError,
     RemoteProtocolVersion, RemoteProtocolVersionRange, RemoteResyncRequired, RemoteRetryClass,
     RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteRpcResultMetadata, RemoteServerInfoV2,
@@ -1653,6 +1655,9 @@ impl RemoteGateway {
                 }
                 let connection = open_migrated_database(&self.inner.db_path)?;
                 RemoteTrustService::authenticate(&connection, proof.clone())?;
+                state
+                    .registry
+                    .update_device_capabilities(&context.device_id, hello.capabilities.clone());
                 Ok(vec![RemoteJsonMessageV2::Control(
                     RemoteControlMessageV2::ServerInfo(self.relay_server_info(context, &hello)?),
                 )])
@@ -1780,9 +1785,24 @@ impl RemoteGateway {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
                 Ok(Vec::new())
             }
+            RemoteJsonMessageV2::DeviceRpcResponse(response) => {
+                self.relay_authenticated_proof(context, authenticated_proof)?;
+                state
+                    .registry
+                    .complete_device_rpc(&context.device_id, response);
+                Ok(Vec::new())
+            }
+            RemoteJsonMessageV2::DeviceEvent(event) => {
+                self.relay_authenticated_proof(context, authenticated_proof)?;
+                state
+                    .registry
+                    .record_device_event(&context.device_id, event);
+                Ok(Vec::new())
+            }
             RemoteJsonMessageV2::Control(_)
             | RemoteJsonMessageV2::RpcResponse(_)
             | RemoteJsonMessageV2::Event(_)
+            | RemoteJsonMessageV2::DeviceRpcRequest(_)
             | RemoteJsonMessageV2::Unknown => Err(VibexError::validation(
                 "remote_relay_frame_direction_invalid",
                 "relay client sent a server-only or unknown Remote v2 frame",
@@ -1867,9 +1887,11 @@ impl RemoteGateway {
         let (outbound, receiver) = mpsc::channel(state.config.outbound_queue_capacity);
         let (frames, mut frame_receiver) = mpsc::channel(state.config.outbound_queue_capacity);
         let connection_id = RequestId::new();
-        let mut disconnect = state.registry.register(
+        let mut disconnect = state.registry.register_with_outbound(
             connection_id.clone(),
             context.device_id.clone(),
+            frames.clone(),
+            Vec::new(),
             state.config.max_connections,
         )?;
         let event_tasks = spawn_gateway_events(
@@ -2287,6 +2309,32 @@ impl RemoteGateway {
         self.inner.registry.connected_device_ids()
     }
 
+    /// Connected devices together with their advertised capabilities and latest
+    /// phone-control readiness / control-state snapshots.
+    pub fn connected_device_capabilities(&self) -> Vec<ConnectedDeviceCapabilitySnapshot> {
+        self.inner.registry.connected_device_capabilities()
+    }
+
+    /// Subscribes to unsolicited device-originated events (such as phone
+    /// readiness changes, manual takeover/stop, or disconnect notices).
+    pub fn subscribe_device_events(&self) -> broadcast::Receiver<InboundDeviceEvent> {
+        self.inner.registry.subscribe_device_events()
+    }
+
+    /// Sends a server-initiated Remote v2 device RPC to a connected paired
+    /// device (over either Direct WebSocket or Relay) and awaits its response
+    /// plus any attached `PhoneScreenFrame` binary payload.
+    pub async fn call_device_rpc(
+        &self,
+        device_id: &DeviceId,
+        request: RemoteDeviceRpcRequestV2,
+    ) -> VibexResult<DeviceRpcCallOutcome> {
+        self.inner
+            .registry
+            .call_device_rpc(device_id, request)
+            .await
+    }
+
     fn ensure_session_epoch(&self) -> u64 {
         let current = self.inner.session_epoch.load(Ordering::Acquire);
         if current != 0 {
@@ -2615,21 +2663,79 @@ struct CachedRpcResponse {
     grant_revision: u64,
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectedDeviceCapabilitySnapshot {
+    pub device_id: DeviceId,
+    pub capabilities: Vec<String>,
+    pub readiness: Option<JsonValue>,
+    pub control_state: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceRpcCallOutcome {
+    pub response: RemoteDeviceRpcResponseV2,
+    pub frame: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboundDeviceEvent {
+    pub device_id: DeviceId,
+    pub event: RemoteDeviceEventV2,
+}
+
+struct PendingDeviceRpc {
+    device_id: DeviceId,
+    tx: oneshot::Sender<VibexResult<DeviceRpcCallOutcome>>,
+    attached_frame: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
 struct ConnectionRegistry {
     connections: Arc<Mutex<HashMap<RequestId, ActiveConnection>>>,
+    pending_device_rpcs: Arc<Mutex<HashMap<String, PendingDeviceRpc>>>,
+    device_events: broadcast::Sender<InboundDeviceEvent>,
+}
+
+impl Default for ConnectionRegistry {
+    fn default() -> Self {
+        let (device_events, _) = broadcast::channel(128);
+        Self {
+            connections: Arc::new(Mutex::new(HashMap::new())),
+            pending_device_rpcs: Arc::new(Mutex::new(HashMap::new())),
+            device_events,
+        }
+    }
 }
 
 struct ActiveConnection {
     device_id: DeviceId,
     disconnect: watch::Sender<Option<RemoteCloseReason>>,
+    outbound: mpsc::Sender<OutboundFrame>,
+    capabilities: Vec<String>,
+    readiness: Option<JsonValue>,
+    control_state: Option<String>,
+    updated_at_ms: i64,
 }
 
 impl ConnectionRegistry {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn register(
         &self,
         connection_id: RequestId,
         device_id: DeviceId,
+        max_connections: usize,
+    ) -> VibexResult<watch::Receiver<Option<RemoteCloseReason>>> {
+        let (outbound, _rx) = mpsc::channel(1);
+        self.register_with_outbound(connection_id, device_id, outbound, Vec::new(), max_connections)
+    }
+
+    fn register_with_outbound(
+        &self,
+        connection_id: RequestId,
+        device_id: DeviceId,
+        outbound: mpsc::Sender<OutboundFrame>,
+        capabilities: Vec<String>,
         max_connections: usize,
     ) -> VibexResult<watch::Receiver<Option<RemoteCloseReason>>> {
         let mut connections = self.connections.lock().map_err(|_| gateway_state_error())?;
@@ -2646,15 +2752,293 @@ impl ConnectionRegistry {
             ActiveConnection {
                 device_id,
                 disconnect,
+                outbound,
+                capabilities,
+                readiness: None,
+                control_state: None,
+                updated_at_ms: unix_timestamp_ms(),
             },
         );
         Ok(receiver)
     }
 
-    fn unregister(&self, connection_id: &RequestId) {
+    fn update_device_capabilities(&self, device_id: &DeviceId, capabilities: Vec<String>) {
         if let Ok(mut connections) = self.connections.lock() {
-            connections.remove(connection_id);
+            let now = unix_timestamp_ms();
+            for connection in connections.values_mut() {
+                if &connection.device_id == device_id {
+                    connection.capabilities = capabilities.clone();
+                    connection.updated_at_ms = now;
+                }
+            }
         }
+    }
+
+    fn unregister(&self, connection_id: &RequestId) {
+        let removed_device = if let Ok(mut connections) = self.connections.lock() {
+            let removed = connections.remove(connection_id);
+            removed.and_then(|conn| {
+                let still_connected = connections
+                    .values()
+                    .any(|other| other.device_id == conn.device_id);
+                (!still_connected).then_some(conn.device_id)
+            })
+        } else {
+            None
+        };
+
+        if let Some(device_id) = removed_device {
+            let failed = if let Ok(mut pending) = self.pending_device_rpcs.lock() {
+                let keys: Vec<String> = pending
+                    .iter()
+                    .filter(|(_, item)| item.device_id == device_id)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                keys.into_iter()
+                    .filter_map(|key| pending.remove(&key))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            for item in failed {
+                let _ = item.tx.send(Err(VibexError::new(
+                    ErrorCategory::Remote,
+                    "remote_device_disconnected",
+                    "paired device disconnected while a device RPC was in flight",
+                )));
+            }
+            let _ = self.device_events.send(InboundDeviceEvent {
+                device_id,
+                event: RemoteDeviceEventV2::new("phone.device_disconnected", None),
+            });
+        }
+    }
+
+    fn record_device_event(&self, device_id: &DeviceId, event: RemoteDeviceEventV2) {
+        if let Ok(mut connections) = self.connections.lock() {
+            let now = unix_timestamp_ms();
+            for connection in connections.values_mut() {
+                if &connection.device_id != device_id {
+                    continue;
+                }
+                connection.updated_at_ms = now;
+                match event.kind.as_str() {
+                    "phone.readiness_changed" => {
+                        if let Some(payload) = &event.payload {
+                            connection.readiness = Some(payload.clone());
+                            if let Some(ready) = payload.get("ready").and_then(JsonValue::as_bool) {
+                                let has_cap = connection
+                                    .capabilities
+                                    .iter()
+                                    .any(|cap| cap == REMOTE_CAPABILITY_ANDROID_VSCREEN_V1);
+                                if ready && !has_cap {
+                                    connection
+                                        .capabilities
+                                        .push(REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string());
+                                } else if !ready && has_cap {
+                                    connection
+                                        .capabilities
+                                        .retain(|cap| cap != REMOTE_CAPABILITY_ANDROID_VSCREEN_V1);
+                                }
+                            }
+                            if let Some(state) = payload
+                                .get("controlState")
+                                .and_then(JsonValue::as_str)
+                            {
+                                connection.control_state = Some(state.to_string());
+                            }
+                        }
+                    }
+                    "phone.control_state_changed" => {
+                        if let Some(state) = event
+                            .payload
+                            .as_ref()
+                            .and_then(|p| p.get("controlState"))
+                            .and_then(JsonValue::as_str)
+                        {
+                            connection.control_state = Some(state.to_string());
+                        }
+                    }
+                    "phone.display_closed" => {
+                        connection.control_state = Some("idle".to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = self.device_events.send(InboundDeviceEvent {
+            device_id: device_id.clone(),
+            event,
+        });
+    }
+
+    fn attach_device_frame(
+        &self,
+        device_id: &DeviceId,
+        request_id: &RequestId,
+        payload: Vec<u8>,
+    ) -> bool {
+        let Ok(mut pending) = self.pending_device_rpcs.lock() else {
+            return false;
+        };
+        let Some(entry) = pending.get_mut(request_id.as_str()) else {
+            return false;
+        };
+        if &entry.device_id != device_id {
+            return false;
+        }
+        entry.attached_frame = Some(payload);
+        true
+    }
+
+    fn complete_device_rpc(&self, device_id: &DeviceId, response: RemoteDeviceRpcResponseV2) {
+        let entry = {
+            let Ok(mut pending) = self.pending_device_rpcs.lock() else {
+                return;
+            };
+            let matches_device = pending
+                .get(response.request_id.as_str())
+                .is_some_and(|item| &item.device_id == device_id);
+            if !matches_device {
+                return;
+            }
+            pending.remove(response.request_id.as_str())
+        };
+        if let Some(entry) = entry {
+            let _ = entry.tx.send(Ok(DeviceRpcCallOutcome {
+                response,
+                frame: entry.attached_frame,
+            }));
+        }
+    }
+
+    async fn call_device_rpc(
+        &self,
+        device_id: &DeviceId,
+        request: RemoteDeviceRpcRequestV2,
+    ) -> VibexResult<DeviceRpcCallOutcome> {
+        let outbound = {
+            let connections = self.connections.lock().map_err(|_| gateway_state_error())?;
+            let mut fallback = None;
+            let mut preferred = None;
+            for conn in connections.values() {
+                if &conn.device_id != device_id {
+                    continue;
+                }
+                if conn
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == REMOTE_CAPABILITY_ANDROID_VSCREEN_V1)
+                {
+                    preferred = Some(conn.outbound.clone());
+                    break;
+                }
+                fallback = Some(conn.outbound.clone());
+            }
+            preferred.or(fallback).ok_or_else(|| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "remote_device_offline",
+                    format!("paired device '{}' is not currently connected", device_id),
+                )
+            })?
+        };
+
+        let request_key = request.request_id.as_str().to_string();
+        let timeout_ms = request.timeout_ms.clamp(1_000, 120_000);
+        let serialized = serde_json::to_string(&RemoteJsonMessageV2::DeviceRpcRequest(request))
+            .map_err(|err| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "remote_device_rpc_encode_failed",
+                    format!("failed to encode device RPC request: {err}"),
+                )
+            })?;
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self
+                .pending_device_rpcs
+                .lock()
+                .map_err(|_| gateway_state_error())?;
+            pending.insert(
+                request_key.clone(),
+                PendingDeviceRpc {
+                    device_id: device_id.clone(),
+                    tx,
+                    attached_frame: None,
+                },
+            );
+        }
+
+        if outbound.send(OutboundFrame::Text(serialized)).await.is_err() {
+            if let Ok(mut pending) = self.pending_device_rpcs.lock() {
+                pending.remove(&request_key);
+            }
+            return Err(VibexError::new(
+                ErrorCategory::Remote,
+                "remote_device_send_failed",
+                "failed to deliver device RPC to paired device connection",
+            ));
+        }
+
+        match tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(VibexError::new(
+                ErrorCategory::Remote,
+                "remote_device_rpc_aborted",
+                "paired device RPC channel closed before completing",
+            )),
+            Err(_) => {
+                if let Ok(mut pending) = self.pending_device_rpcs.lock() {
+                    pending.remove(&request_key);
+                }
+                Err(VibexError::new(
+                    ErrorCategory::Remote,
+                    "remote_device_rpc_timeout",
+                    format!("paired device RPC timed out after {timeout_ms}ms"),
+                ))
+            }
+        }
+    }
+
+    fn subscribe_device_events(&self) -> broadcast::Receiver<InboundDeviceEvent> {
+        self.device_events.subscribe()
+    }
+
+    fn connected_device_capabilities(&self) -> Vec<ConnectedDeviceCapabilitySnapshot> {
+        let Ok(connections) = self.connections.lock() else {
+            return Vec::new();
+        };
+        let mut by_device: HashMap<DeviceId, ConnectedDeviceCapabilitySnapshot> = HashMap::new();
+        for conn in connections.values() {
+            let entry = by_device
+                .entry(conn.device_id.clone())
+                .or_insert_with(|| ConnectedDeviceCapabilitySnapshot {
+                    device_id: conn.device_id.clone(),
+                    capabilities: Vec::new(),
+                    readiness: None,
+                    control_state: None,
+                    updated_at_ms: conn.updated_at_ms,
+                });
+            for cap in &conn.capabilities {
+                if !entry.capabilities.iter().any(|existing| existing == cap) {
+                    entry.capabilities.push(cap.clone());
+                }
+            }
+            if conn.updated_at_ms >= entry.updated_at_ms {
+                entry.updated_at_ms = conn.updated_at_ms;
+                if conn.readiness.is_some() {
+                    entry.readiness = conn.readiness.clone();
+                }
+                if conn.control_state.is_some() {
+                    entry.control_state = conn.control_state.clone();
+                }
+            }
+        }
+        let mut list: Vec<_> = by_device.into_values().collect();
+        list.sort_by(|left, right| left.device_id.as_str().cmp(right.device_id.as_str()));
+        list
     }
 
     fn disconnect_device(&self, device_id: &DeviceId, reason: RemoteCloseReason) {
@@ -3338,9 +3722,11 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     };
 
     let connection_id = RequestId::new();
-    let mut disconnect = match state.registry.register(
+    let mut disconnect = match state.registry.register_with_outbound(
         connection_id.clone(),
         ticket.auth.device_id.clone(),
+        outbound_tx.clone(),
+        hello.capabilities.clone(),
         state.config.max_connections,
     ) {
         Ok(receiver) => receiver,
@@ -3752,6 +4138,18 @@ async fn handle_active_text(
             });
             true
         }
+        RemoteJsonMessageV2::DeviceRpcResponse(response) => {
+            state
+                .registry
+                .complete_device_rpc(&ticket.auth.device_id, response);
+            true
+        }
+        RemoteJsonMessageV2::DeviceEvent(event) => {
+            state
+                .registry
+                .record_device_event(&ticket.auth.device_id, event);
+            true
+        }
         RemoteJsonMessageV2::Unknown => {
             close_with_reason(
                 outbound,
@@ -3764,7 +4162,9 @@ async fn handle_active_text(
             .await;
             false
         }
-        RemoteJsonMessageV2::RpcResponse(_) | RemoteJsonMessageV2::Event(_) => {
+        RemoteJsonMessageV2::RpcResponse(_)
+        | RemoteJsonMessageV2::Event(_)
+        | RemoteJsonMessageV2::DeviceRpcRequest(_) => {
             close_with_reason(
                 outbound,
                 RemoteCloseReason {
@@ -4697,6 +5097,21 @@ async fn handle_active_binary(
         // explicit capability error is the honest answer: the client learns the
         // transport is not enabled instead of waiting for frames that never
         // arrive.
+        RemoteBinaryFrameKind::PhoneScreenFrame => {
+            let auth = authenticate_active_ticket(state, ticket)?;
+            let request_id = frame.header.request_id.ok_or_else(|| {
+                VibexError::validation(
+                    "remote_phone_frame_missing_request_id",
+                    "PhoneScreenFrame requires a requestId correlating to an active device RPC",
+                )
+            })?;
+            let _attached =
+                state
+                    .registry
+                    .attach_device_frame(&auth.device_id, &request_id, frame.payload);
+            sequences.insert(key, frame.header.sequence);
+            Ok(())
+        }
         RemoteBinaryFrameKind::BrowserFrame | RemoteBinaryFrameKind::BrowserInput => {
             Err(VibexError::capability(
                 "remote_browser_transport_not_enabled",
@@ -7994,6 +8409,93 @@ mod tests {
         registry.unregister(&first_socket);
         registry.unregister(&other_socket);
         assert!(registry.connected_device_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn connection_registry_routes_reverse_device_rpc_with_frame_and_events() {
+        let registry = ConnectionRegistry::default();
+        let phone = DeviceId::new();
+        let other = DeviceId::new();
+        let socket_id = RequestId::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        registry
+            .register_with_outbound(
+                socket_id.clone(),
+                phone.clone(),
+                tx,
+                vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+                8,
+            )
+            .unwrap();
+
+        let mut events = registry.subscribe_device_events();
+        registry.record_device_event(
+            &phone,
+            RemoteDeviceEventV2::new(
+                "phone.readiness_changed",
+                Some(serde_json::json!({
+                    "ready": true,
+                    "controlState": "idle",
+                    "privilege": "shizuku"
+                })),
+            ),
+        );
+        let received_event = events.recv().await.unwrap();
+        assert_eq!(received_event.device_id, phone);
+        assert_eq!(received_event.event.kind, "phone.readiness_changed");
+
+        let caps = registry.connected_device_capabilities();
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].control_state.as_deref(), Some("idle"));
+
+        let request = RemoteDeviceRpcRequestV2::new("device.phone.observe", None, 5_000, None);
+        let req_id = request.request_id.clone();
+        let reg_clone = registry.clone();
+        let phone_clone = phone.clone();
+        let rpc_task = tokio::spawn(async move {
+            reg_clone.call_device_rpc(&phone_clone, request).await
+        });
+
+        let outbound = rx.recv().await.expect("device RPC frame sent");
+        let OutboundFrame::Text(text) = outbound else {
+            panic!("expected text frame");
+        };
+        let decoded: RemoteJsonMessageV2 = serde_json::from_str(&text).unwrap();
+        assert!(matches!(decoded, RemoteJsonMessageV2::DeviceRpcRequest(_)));
+
+        // Cross-device spoofing must be ignored.
+        assert!(!registry.attach_device_frame(&other, &req_id, vec![1, 2, 3]));
+        registry.complete_device_rpc(
+            &other,
+            RemoteDeviceRpcResponseV2::failure(req_id.clone(), "SPOOF", "bad", false),
+        );
+
+        // Legitimate device attaches frame then completes RPC.
+        assert!(registry.attach_device_frame(&phone, &req_id, vec![0xff, 0xd8, 0xff, 0xd9]));
+        registry.complete_device_rpc(
+            &phone,
+            RemoteDeviceRpcResponseV2::success(
+                req_id.clone(),
+                Some(serde_json::json!({ "snapshotId": 7 })),
+                true,
+            ),
+        );
+
+        let outcome = rpc_task.await.unwrap().unwrap();
+        assert!(outcome.response.ok);
+        assert_eq!(outcome.frame, Some(vec![0xff, 0xd8, 0xff, 0xd9]));
+
+        // Pending RPC fails immediately on disconnect.
+        let req2 = RemoteDeviceRpcRequestV2::new("device.phone.status", None, 5_000, None);
+        let reg_clone = registry.clone();
+        let phone_clone = phone.clone();
+        let rpc_task2 = tokio::spawn(async move {
+            reg_clone.call_device_rpc(&phone_clone, req2).await
+        });
+        let _ = rx.recv().await.unwrap();
+        registry.unregister(&socket_id);
+        let err = rpc_task2.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "remote_device_disconnected");
     }
 
     fn pair_test_device(
