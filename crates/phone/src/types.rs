@@ -1,0 +1,416 @@
+//! Domain models for Android virtual-screen phone control.
+//!
+//! Sensitive payloads (screenshots, accessibility text, typed strings) are kept
+//! out of `Debug` summaries where appropriate so logs and audit rows never leak
+//! screen contents or user input.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Control ownership state machine on the Android virtual display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneControlState {
+    #[default]
+    Idle,
+    AiActive,
+    AiThinking,
+    UserTakeover,
+    UserStopped,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PhoneControlState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::AiActive => "ai_active",
+            Self::AiThinking => "ai_thinking",
+            Self::UserTakeover => "user_takeover",
+            Self::UserStopped => "user_stopped",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Active privilege channel on the Android device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhonePrivilegeMode {
+    #[default]
+    None,
+    Shizuku,
+    Root,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PhonePrivilegeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Shizuku => "shizuku",
+            Self::Root => "root",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Summary of an online paired Android device eligible for phone control.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneDeviceInfo {
+    pub device_id: String,
+    pub display_name: String,
+    pub online: bool,
+    pub vscreen_supported: bool,
+    pub enabled_on_phone: bool,
+    pub allowed_on_desktop: bool,
+    pub ready: bool,
+    #[serde(default)]
+    pub privilege: PhonePrivilegeMode,
+    #[serde(default)]
+    pub control_state: PhoneControlState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_app_label: Option<String>,
+}
+
+/// Detailed live status returned by `device.phone.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneStatusSnapshot {
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub enabled_by_user: bool,
+    #[serde(default)]
+    pub privilege: PhonePrivilegeMode,
+    #[serde(default)]
+    pub overlay_granted: bool,
+    #[serde(default)]
+    pub a11y_enabled: bool,
+    #[serde(default)]
+    pub battery_unrestricted: bool,
+    #[serde(default)]
+    pub control_state: PhoneControlState,
+    #[serde(default)]
+    pub display_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_activity: Option<String>,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub rotation: u32,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_api_level: Option<u32>,
+}
+
+/// Launchable application entry on the Android device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneAppEntry {
+    pub package_name: String,
+    pub label: String,
+    #[serde(default)]
+    pub user_id: i32,
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<String>,
+}
+
+/// Request parameters for `device.phone.list_apps`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneListAppsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub include_system: bool,
+}
+
+/// Request parameters for `device.phone.launch_app`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneLaunchAppRequest {
+    pub package_name: String,
+    #[serde(default)]
+    pub user_id: i32,
+    #[serde(default = "default_true")]
+    pub mute_audio: bool,
+    pub session_id: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Result of `device.phone.launch_app`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneLaunchAppResult {
+    pub display_id: i32,
+    pub epoch: u64,
+    pub foreground_package: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_activity: Option<String>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Bounds in upright logical pixels on the virtual display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PhoneRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PhoneRect {
+    pub fn center(&self) -> (i32, i32) {
+        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.right > self.left && self.bottom > self.top
+    }
+}
+
+/// Compact numbered accessibility UI node extracted from the virtual display.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneUiNode {
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_desc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    pub bounds: PhoneRect,
+    #[serde(default)]
+    pub clickable: bool,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub scrollable: bool,
+    #[serde(default)]
+    pub checked: Option<bool>,
+    #[serde(default)]
+    pub focused: bool,
+}
+
+impl fmt::Debug for PhoneUiNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhoneUiNode")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("bounds", &self.bounds)
+            .field("clickable", &self.clickable)
+            .field("editable", &self.editable)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Request parameters for `device.phone.observe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneObserveRequest {
+    #[serde(default = "default_true")]
+    pub include_screenshot: bool,
+    #[serde(default = "default_true")]
+    pub include_a11y_tree: bool,
+    #[serde(default = "default_max_width")]
+    pub max_width: u32,
+    #[serde(default = "default_jpeg_quality")]
+    pub jpeg_quality: u8,
+    #[serde(default = "default_wait_stable_ms")]
+    pub wait_stable_ms: u32,
+}
+
+fn default_max_width() -> u32 {
+    720
+}
+
+fn default_jpeg_quality() -> u8 {
+    70
+}
+
+fn default_wait_stable_ms() -> u32 {
+    350
+}
+
+impl Default for PhoneObserveRequest {
+    fn default() -> Self {
+        Self {
+            include_screenshot: true,
+            include_a11y_tree: true,
+            max_width: default_max_width(),
+            jpeg_quality: default_jpeg_quality(),
+            wait_stable_ms: default_wait_stable_ms(),
+        }
+    }
+}
+
+/// Compressed screenshot frame returned alongside `device.phone.observe`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PhoneScreenshotFrame {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for PhoneScreenshotFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhoneScreenshotFrame")
+            .field("mime_type", &self.mime_type)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Observation result combining metadata, accessibility tree, and optional frame.
+#[derive(Debug, Clone)]
+pub struct PhoneObserveResult {
+    pub snapshot_id: String,
+    pub epoch: u64,
+    pub foreground_package: Option<String>,
+    pub foreground_activity: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub rotation: u32,
+    pub nodes: Vec<PhoneUiNode>,
+    pub screenshot: Option<PhoneScreenshotFrame>,
+}
+
+/// Supported high-level actions in `phone_act` / `device.phone.act`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneActionKind {
+    Tap,
+    LongPress,
+    Swipe,
+    TypeText,
+    Key,
+    Scroll,
+    Wait,
+}
+
+impl PhoneActionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tap => "tap",
+            Self::LongPress => "long_press",
+            Self::Swipe => "swipe",
+            Self::TypeText => "type_text",
+            Self::Key => "key",
+            Self::Scroll => "scroll",
+            Self::Wait => "wait",
+        }
+    }
+}
+
+/// Request parameters for `device.phone.act`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneActRequest {
+    pub expected_epoch: u64,
+    pub action: PhoneActionKind,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default = "default_verify_after_ms")]
+    pub verify_after_ms: u32,
+}
+
+fn default_verify_after_ms() -> u32 {
+    250
+}
+
+impl fmt::Debug for PhoneActRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Deliberately omit `params` so typed text never enters logs.
+        f.debug_struct("PhoneActRequest")
+            .field("expected_epoch", &self.expected_epoch)
+            .field("action", &self.action)
+            .field("verify_after_ms", &self.verify_after_ms)
+            .finish()
+    }
+}
+
+/// Result of `device.phone.act`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneActResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub via: String,
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_activity: Option<String>,
+    #[serde(default)]
+    pub opened_elsewhere: bool,
+}
+
+/// Request parameters for `device.phone.session_end`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneSessionEndRequest {
+    #[serde(default)]
+    pub close_display: bool,
+    #[serde(default = "default_true")]
+    pub restore_audio: bool,
+}
+
+impl Default for PhoneSessionEndRequest {
+    fn default() -> Self {
+        Self {
+            close_display: false,
+            restore_audio: true,
+        }
+    }
+}
+
+/// Result of `device.phone.session_end`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneSessionEndResult {
+    #[serde(default)]
+    pub parked: bool,
+    #[serde(default)]
+    pub restored_audio_packages: Vec<String>,
+}
+
+/// Active phone-control lease summary exposed to Desktop UI and status queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneActiveLeaseSnapshot {
+    pub device_id: String,
+    pub device_name: String,
+    pub agent_session_id: String,
+    pub control_state: PhoneControlState,
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_app_label: Option<String>,
+    pub updated_at_ms: i64,
+}

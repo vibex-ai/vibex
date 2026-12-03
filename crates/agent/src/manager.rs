@@ -211,6 +211,8 @@ pub struct AgentManager {
     /// port every time computer use is started, so a switch turned off and on
     /// again has to reach sessions with the new address instead of a dead one.
     computer_mcp_tool: StdMutex<Option<ComputerMcpToolConfig>>,
+    /// The installed Android virtual-screen phone MCP launch configuration.
+    phone_mcp_tool: StdMutex<Option<PhoneMcpToolConfig>>,
     /// Where the sweep over histories written before the timeline folded its
     /// update runs on disk has got to.
     ///
@@ -413,6 +415,35 @@ fn computer_mcp_descriptors(
             headers: Vec::new(),
         },
     ]
+}
+
+/// Per-desktop-process launch metadata for the built-in Android virtual-screen
+/// phone MCP server.
+#[derive(Debug, Clone)]
+pub struct PhoneMcpToolConfig {
+    pub endpoint: String,
+    pub capability_token: String,
+}
+
+fn phone_mcp_descriptors(
+    tool: &PhoneMcpToolConfig,
+    session_id: &VibexSessionId,
+) -> Vec<ProviderRuntimeMcpServer> {
+    let session_token =
+        vibex_core::phone_mcp_session_token(&tool.capability_token, session_id.as_str());
+    vec![ProviderRuntimeMcpServer {
+        id: vibex_core::PHONE_MCP_SERVER_ID.to_string(),
+        display_name: "Phone virtual screen".to_string(),
+        transport: ProviderRuntimeMcpTransport::Http,
+        command: None,
+        args: Vec::new(),
+        env: Vec::new(),
+        url: Some(tool.endpoint.clone()),
+        headers: vec![(
+            "Authorization".to_string(),
+            format!("Bearer {session_token}"),
+        )],
+    }]
 }
 
 /// Builds the browser MCP descriptors for one Agent session.
@@ -714,6 +745,7 @@ impl AgentManager {
             vibex_use_host: OnceLock::new(),
             browser_mcp_tool: OnceLock::new(),
             computer_mcp_tool: StdMutex::new(None),
+            phone_mcp_tool: StdMutex::new(None),
             timeline_compaction_sweep: StdMutex::new(TimelineCompactionSweep::default()),
             agent_tool_preferences: StdMutex::new(vibex_core::AgentToolPreferences::default()),
             message_reactions_enabled: AtomicBool::new(true),
@@ -1036,6 +1068,35 @@ impl AgentManager {
             .and_then(|slot| slot.clone())
     }
 
+    /// Installs the built-in Android virtual-screen phone MCP launch configuration.
+    pub fn install_phone_mcp_tool(&self, config: PhoneMcpToolConfig) -> VibexResult<()> {
+        if !config.endpoint.starts_with("http://")
+            || config.capability_token.len() < 24
+            || config.capability_token.chars().any(char::is_whitespace)
+        {
+            return Err(VibexError::validation(
+                "phone_mcp_tool_config_invalid",
+                "phone MCP tool launch configuration is invalid",
+            ));
+        }
+        let mut slot = self.phone_mcp_tool.lock().map_err(|_| {
+            VibexError::process(
+                "phone_mcp_tool_lock_failed",
+                "the phone MCP tool configuration is unavailable",
+            )
+        })?;
+        *slot = Some(config);
+        Ok(())
+    }
+
+    /// The installed Android virtual-screen phone MCP launch configuration, if any.
+    pub fn phone_mcp_tool(&self) -> Option<PhoneMcpToolConfig> {
+        self.phone_mcp_tool
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
     /// Records one Agent's answer for one built-in tool panel.
     ///
     /// Takes effect when the next session's runtime resources are assembled;
@@ -1203,6 +1264,14 @@ impl AgentManager {
                         .push(("VIBEX_HOME".to_string(), home.to_string_lossy().to_string()));
                 }
             }
+        }
+        if provider_kind == ProviderKind::Acp
+            && enabled_tools.contains(&vibex_core::AgentBuiltinTool::Phone)
+            && let Some(tool) = self.phone_mcp_tool()
+        {
+            resources
+                .mcp_servers
+                .extend(phone_mcp_descriptors(&tool, session_id));
         }
         Ok(resources)
     }

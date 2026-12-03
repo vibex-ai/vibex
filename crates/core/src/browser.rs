@@ -27,6 +27,13 @@ pub const BROWSER_MCP_SERVER_ID: &str = "vibex-browser";
 /// Stable id of the built-in Agent delegation MCP server.
 pub const AGENT_DELEGATION_MCP_SERVER_ID: &str = "vibex-agent-delegation";
 
+/// Stable id of the built-in phone virtual-screen MCP server.
+pub const PHONE_MCP_SERVER_ID: &str = "vibex-phone";
+
+/// Prefix of the bearer token authenticating one Agent session against the
+/// runtime's phone MCP endpoint.
+pub const PHONE_MCP_TOKEN_PREFIX: &str = "ptok";
+
 /// MCP servers the runtime provides itself rather than the user configuring
 /// them.
 ///
@@ -39,11 +46,53 @@ pub const BUILTIN_MCP_SERVER_IDS: &[&str] = &[
     AGENT_DELEGATION_MCP_SERVER_ID,
     BROWSER_MCP_SERVER_ID,
     crate::computer::COMPUTER_MCP_SERVER_ID,
+    PHONE_MCP_SERVER_ID,
 ];
 
 /// True when an MCP server id belongs to the runtime itself.
 pub fn is_builtin_mcp_server_id(id: &str) -> bool {
     BUILTIN_MCP_SERVER_IDS.contains(&id)
+}
+
+/// Mints the phone MCP bearer token for one Agent session.
+pub fn phone_mcp_session_token(global_secret: &str, session_id: &str) -> String {
+    format!(
+        "{PHONE_MCP_TOKEN_PREFIX}_{session_id}_{}",
+        phone_mcp_session_mac(global_secret, session_id)
+    )
+}
+
+/// Verifies a phone MCP bearer token and returns the session id it authenticates.
+pub fn verify_phone_mcp_session_token(global_secret: &str, token: &str) -> Option<String> {
+    let rest = token
+        .strip_prefix(PHONE_MCP_TOKEN_PREFIX)?
+        .strip_prefix('_')?;
+    let (session_id, presented_mac) = rest.rsplit_once('_')?;
+    if session_id.is_empty() || presented_mac.is_empty() {
+        return None;
+    }
+    let expected = phone_mcp_session_mac(global_secret, session_id);
+    if !constant_time_eq(expected.as_bytes(), presented_mac.as_bytes()) {
+        return None;
+    }
+    Some(session_id.to_string())
+}
+
+fn phone_mcp_session_mac(global_secret: &str, session_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"vibex-phone-mcp-v1\0");
+    hasher.update(global_secret.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(session_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Prefix of the bearer token that authenticates one Agent session against the

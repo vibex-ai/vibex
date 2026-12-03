@@ -19,6 +19,7 @@ mod lan_pairing;
 mod management;
 pub mod network_proxy;
 mod operator;
+mod phone;
 mod rc_import;
 mod relay;
 mod remote_connectivity;
@@ -121,6 +122,7 @@ pub use operator::{
     MAX_OPERATOR_WAIT_MS, OperatorRuntimeController, RuntimeOperatorPort,
     apply_operator_env_overrides,
 };
+pub use phone::{PhoneRuntime, PhoneStepSummary};
 pub use rc_import::{
     RC_IMPORT_DIRECTORY, RcImportApply, RcImportPromptDecision, RcImportSource, RcImportStage,
     apply_pending_rc_import, discard_pending_rc_import, rc_import_pending,
@@ -3087,6 +3089,8 @@ pub struct DesktopRuntime {
     /// process, the CDP connection and the audit ledger all belong to the
     /// runtime; clients only subscribe.
     browser: Arc<BrowserRuntime>,
+    /// Android virtual-screen phone control runtime over `RemoteGateway`.
+    phone: Arc<PhoneRuntime>,
     /// The local model gateway. It owns one loopback listener and the
     /// request-level routing state Agents never see; the durable Provider
     /// configuration stays in the Provider service.
@@ -3621,6 +3625,11 @@ impl DesktopRuntime {
             agent.clone(),
             config.computer_use_enabled,
         );
+        let phone = PhoneRuntime::new(
+            config.home_dir.clone(),
+            agent.clone(),
+            remote.gateway.clone(),
+        );
         // The gateway reads the same Provider configuration the Config Center
         // writes, so it is assembled beside them. Its listener starts after the
         // runtime exists, and a bind failure degrades to direct Provider use
@@ -3702,6 +3711,7 @@ impl DesktopRuntime {
             polling: DesktopPollingPolicy::default(),
             browser: browser.clone(),
             computer: computer.clone(),
+            phone: phone.clone(),
             model_gateway: model_gateway.clone(),
             model_catalog: Arc::clone(&model_catalog),
             im_channels: Arc::clone(&im_channels),
@@ -4038,6 +4048,15 @@ impl DesktopRuntime {
                 target: "vibex_desktop",
                 error_code = %error.code,
                 "remote connectivity startup reconciliation failed"
+            );
+        }
+        if let Err(error) =
+            startup_stage_async("phone_runtime_start", self.phone.start()).await
+        {
+            tracing::warn!(
+                target: "vibex_desktop",
+                error_code = %error.code,
+                "phone virtual-screen runtime startup degraded"
             );
         }
         if let Err(error) = startup_stage("event_bridges_start", || self.spawn_event_bridges()) {
@@ -4974,6 +4993,11 @@ impl DesktopRuntime {
         Arc::clone(&self.browser)
     }
 
+    /// The Android virtual-screen phone control runtime over `RemoteGateway`.
+    pub fn phone(&self) -> Arc<PhoneRuntime> {
+        Arc::clone(&self.phone)
+    }
+
     pub fn providers(&self) -> ProviderHandle {
         self.providers.clone()
     }
@@ -5563,6 +5587,7 @@ impl DesktopRuntime {
         // and a privileged channel, and the helper must release held input
         // before the runtime exits.
         self.computer.shutdown().await;
+        self.phone.shutdown().await;
         if let Err(error) = self.agent.runtime_lifecycle.stop().await {
             record_shutdown_error(&mut first_error, error);
         }

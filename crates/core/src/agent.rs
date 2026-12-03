@@ -53,10 +53,12 @@ pub enum AgentBuiltinTool {
     /// The computer-use MCP tools, plus the CLI environment for Agents that
     /// cannot receive MCP servers at all.
     Computer,
+    /// The paired Android virtual-screen phone control MCP tools.
+    Phone,
 }
 
 impl AgentBuiltinTool {
-    pub const ALL: [Self; 2] = [Self::Browser, Self::Computer];
+    pub const ALL: [Self; 3] = [Self::Browser, Self::Computer, Self::Phone];
 
     /// Whether the panel reaches an Agent the user never configured.
     pub const fn default_enabled(self) -> bool {
@@ -67,6 +69,7 @@ impl AgentBuiltinTool {
         match self {
             Self::Browser => "browser",
             Self::Computer => "computer",
+            Self::Phone => "phone",
         }
     }
 }
@@ -74,7 +77,7 @@ impl AgentBuiltinTool {
 /// Which built-in tool panels each Agent receives.
 ///
 /// Stored as the *disabled* Agents per panel so an untouched install carries
-/// two empty sets, and an Agent that appears later (a new catalog entry, a
+/// empty sets, and an Agent that appears later (a new catalog entry, a
 /// custom ACP Agent) starts from the documented default instead of inheriting
 /// whatever the last row of a persisted map happened to hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +87,8 @@ pub struct AgentToolPreferences {
     browser_disabled: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     computer_disabled: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    phone_disabled: BTreeSet<String>,
 }
 
 /// One session's answer for one built-in tool panel.
@@ -208,6 +213,7 @@ impl AgentToolPreferences {
         match tool {
             AgentBuiltinTool::Browser => self.browser_disabled.contains(agent_id),
             AgentBuiltinTool::Computer => self.computer_disabled.contains(agent_id),
+            AgentBuiltinTool::Phone => self.phone_disabled.contains(agent_id),
         }
     }
 
@@ -223,6 +229,7 @@ impl AgentToolPreferences {
         let disabled = match tool {
             AgentBuiltinTool::Browser => &mut self.browser_disabled,
             AgentBuiltinTool::Computer => &mut self.computer_disabled,
+            AgentBuiltinTool::Phone => &mut self.phone_disabled,
         };
         if enabled {
             disabled.remove(agent_id);
@@ -236,6 +243,7 @@ impl AgentToolPreferences {
     pub fn normalize(&mut self) {
         normalize_agent_id_set(&mut self.browser_disabled);
         normalize_agent_id_set(&mut self.computer_disabled);
+        normalize_agent_id_set(&mut self.phone_disabled);
     }
 
     pub fn browser_disabled(&self) -> &BTreeSet<String> {
@@ -244,6 +252,10 @@ impl AgentToolPreferences {
 
     pub fn computer_disabled(&self) -> &BTreeSet<String> {
         &self.computer_disabled
+    }
+
+    pub fn phone_disabled(&self) -> &BTreeSet<String> {
+        &self.phone_disabled
     }
 }
 
@@ -1254,7 +1266,9 @@ mod tests {
         assert!(session.is_inherit());
         assert_eq!(
             session.resolve(&defaults, "claude"),
-            [AgentBuiltinTool::Browser].into_iter().collect()
+            [AgentBuiltinTool::Browser, AgentBuiltinTool::Phone]
+                .into_iter()
+                .collect()
         );
 
         // An explicit "on" beats a disabled Agent default, and an explicit
@@ -1264,7 +1278,9 @@ mod tests {
         assert!(!session.is_inherit());
         assert_eq!(
             session.resolve(&defaults, "claude"),
-            [AgentBuiltinTool::Computer].into_iter().collect()
+            [AgentBuiltinTool::Computer, AgentBuiltinTool::Phone]
+                .into_iter()
+                .collect()
         );
         assert!(!defaults.enabled("claude", AgentBuiltinTool::Computer));
 
@@ -1276,7 +1292,9 @@ mod tests {
         assert_eq!(session.choices, BTreeMap::new());
         assert_eq!(
             session.resolve(&defaults, "claude"),
-            [AgentBuiltinTool::Browser].into_iter().collect()
+            [AgentBuiltinTool::Browser, AgentBuiltinTool::Phone]
+                .into_iter()
+                .collect()
         );
     }
 
@@ -1312,17 +1330,18 @@ mod tests {
     #[test]
     fn builtin_tool_preferences_default_on_and_record_only_deviations() {
         let mut preferences = AgentToolPreferences::default();
-        // A fresh install carries two empty sets: every Agent starts from the
+        // A fresh install carries empty sets: every Agent starts from the
         // documented default, including one that appears after this was saved.
         assert!(preferences.enabled("claude", AgentBuiltinTool::Browser));
         assert!(preferences.enabled("claude", AgentBuiltinTool::Computer));
+        assert!(preferences.enabled("claude", AgentBuiltinTool::Phone));
         assert_eq!(
             serde_json::to_value(&preferences).unwrap(),
             serde_json::json!({})
         );
         assert_eq!(
             AgentBuiltinTool::ALL.map(AgentBuiltinTool::as_str),
-            ["browser", "computer"]
+            ["browser", "computer", "phone"]
         );
 
         preferences.set_enabled("claude", AgentBuiltinTool::Browser, false);

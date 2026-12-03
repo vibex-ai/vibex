@@ -10978,6 +10978,7 @@ dependencies = [
  "vibex-db",
  "vibex-desktop-model",
  "vibex-desktop-runtime",
+ "vibex-phone",
  "vibex-remote",
  "vibex-remote-client",
  "vibex-terminal",
@@ -11044,6 +11045,7 @@ dependencies = [
  "vibex-model-catalog",
  "vibex-model-gateway",
  "vibex-operator",
+ "vibex-phone",
  "vibex-relay",
  "vibex-remote",
  "vibex-terminal",
@@ -11246,6 +11248,24 @@ dependencies = [
  "uuid",
  "vibex-core",
  "vibex-db",
+]
+
+[[package]]
+name = "vibex-phone"
+version = "0.1.13"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+ "vibex-core",
 ]
 
 [[package]]

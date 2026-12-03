@@ -1,0 +1,846 @@
+//! Runtime composition for Android virtual-screen phone control.
+//!
+//! Bridges `vibex-phone` (`PhoneMcpHandler`, `PhonePolicy`, `PhoneMcpEndpoint`)
+//! with `RemoteGateway` reverse device RPCs (`device.phone.*`), per-device
+//! Desktop authorization persisted under the runtime home, and `PermissionRepository`
+//! approval cards for first-time app launches.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use vibex_core::{
+    DeviceId, PermissionActionDetail, PermissionRequest, PermissionRequestStatus,
+    PermissionResponseKind, PermissionRiskCategory, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
+    RemoteDeviceRpcRequestV2, RequestId, VibexError, VibexResult, VibexSessionId,
+    unix_timestamp_ms,
+};
+use vibex_db::{PermissionRepository, RemoteDeviceRepository};
+use vibex_phone::{
+    PhoneActRequest, PhoneActResult, PhoneActiveLeaseSnapshot, PhoneAppEntry, PhoneApprovalRequest,
+    PhoneControlState, PhoneDeviceInfo, PhoneDriver, PhoneError, PhoneLaunchAppRequest,
+    PhoneLaunchAppResult, PhoneListAppsRequest, PhoneMcpEndpoint, PhoneMcpHandler, PhoneMcpHost,
+    PhoneMcpSession, PhoneObserveRequest, PhoneObserveResult, PhonePermissionDecision, PhonePolicy,
+    PhonePrivilegeMode, PhoneResult, PhoneScreenshotFrame, PhoneSessionEndRequest,
+    PhoneSessionEndResult, PhoneStatusSnapshot, PhoneUiNode, codes,
+};
+use vibex_remote::{InboundDeviceEvent, RemoteGateway};
+
+use crate::AgentHandle;
+
+const PHONE_APPROVAL_TTL_MS: i64 = 120_000;
+const PHONE_APPROVAL_POLL_MS: u64 = 250;
+const PHONE_ALLOWLIST_FILE: &str = "phone-control-devices.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedPhoneAllowlist {
+    #[serde(default)]
+    allowed_device_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedPhoneReadiness {
+    enabled_on_phone: bool,
+    ready: bool,
+    privilege: PhonePrivilegeMode,
+    control_state: PhoneControlState,
+    foreground_package: Option<String>,
+    foreground_app_label: Option<String>,
+    epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PhoneStepSummary {
+    pub at_ms: i64,
+    pub device_id: String,
+    pub kind: String,
+    pub summary: String,
+}
+
+/// `PhoneDriver` backed by `RemoteGateway` reverse device RPCs (`device.phone.*`).
+pub struct RemotePhoneDriver {
+    gateway: RemoteGateway,
+    db_path: PathBuf,
+    allowlist: Arc<StdMutex<HashSet<String>>>,
+    readiness: Arc<StdMutex<HashMap<String, CachedPhoneReadiness>>>,
+    policy: Arc<PhonePolicy>,
+}
+
+impl RemotePhoneDriver {
+    async fn rpc(
+        &self,
+        device_id: &str,
+        method: &str,
+        params: Value,
+        timeout_ms: u32,
+        session_id: Option<String>,
+    ) -> PhoneResult<(Value, Option<Vec<u8>>)> {
+        let parsed_device_id = DeviceId::parse(device_id)
+            .map_err(|_| PhoneError::new(codes::DEVICE_NOT_FOUND, "invalid device_id"))?;
+        let parsed_session_id = session_id
+            .as_deref()
+            .and_then(|id| VibexSessionId::parse(id).ok());
+        let request = RemoteDeviceRpcRequestV2 {
+            request_id: RequestId::new(),
+            method: method.to_string(),
+            params: Some(params),
+            timeout_ms,
+            session_id: parsed_session_id,
+            created_at_ms: unix_timestamp_ms(),
+        };
+        let outcome = self
+            .gateway
+            .call_device_rpc(&parsed_device_id, request)
+            .await
+            .map_err(|err| {
+                let code = match err.code.as_str() {
+                    "remote_device_offline" | "remote_device_disconnected" => codes::DEVICE_OFFLINE,
+                    "remote_device_rpc_timeout" => codes::TIMEOUT,
+                    _ => codes::INTERNAL_ERROR,
+                };
+                PhoneError::new(code, err.message)
+            })?;
+        if !outcome.response.ok {
+            let err = outcome
+                .response
+                .error
+                .unwrap_or(vibex_core::RemoteDeviceRpcErrorV2 {
+                    code: codes::INTERNAL_ERROR.to_string(),
+                    message: "device RPC returned failure without details".to_string(),
+                    retryable: false,
+                });
+            let mut phone_err = PhoneError::new(err.code, err.message);
+            if err.retryable {
+                phone_err = phone_err.retryable();
+            }
+            return Err(phone_err);
+        }
+        Ok((
+            outcome.response.result.unwrap_or(Value::Null),
+            outcome.frame,
+        ))
+    }
+
+    fn snapshot_devices_sync(&self) -> Vec<PhoneDeviceInfo> {
+        let connected = self.gateway.connected_device_capabilities();
+        let connected_map: HashMap<String, _> = connected
+            .into_iter()
+            .map(|c| (c.device_id.as_str().to_string(), c))
+            .collect();
+        let allowed = self
+            .allowlist
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let readiness = self
+            .readiness
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let stored = vibex_db::open_database(&self.db_path)
+            .ok()
+            .and_then(|conn| RemoteDeviceRepository::list(&conn).ok())
+            .unwrap_or_default();
+
+        let mut seen = HashSet::new();
+        let mut devices = Vec::new();
+        for record in stored {
+            if record.detail.status != vibex_core::RemoteDeviceStatus::Active {
+                continue;
+            }
+            let id = record.detail.device_id.as_str().to_string();
+            seen.insert(id.clone());
+            let live = connected_map.get(&id);
+            let online = live.is_some();
+            let vscreen_supported = live.is_some_and(|c| {
+                c.capabilities
+                    .iter()
+                    .any(|cap| cap == REMOTE_CAPABILITY_ANDROID_VSCREEN_V1)
+            });
+            let cached = readiness.get(&id);
+            let enabled_on_phone = cached
+                .map(|c| c.enabled_on_phone)
+                .unwrap_or(vscreen_supported);
+            let allowed_on_desktop = allowed.contains(&id);
+            let ready = online
+                && vscreen_supported
+                && allowed_on_desktop
+                && cached.map(|c| c.ready).unwrap_or(true);
+            devices.push(PhoneDeviceInfo {
+                device_id: id.clone(),
+                display_name: record.detail.display_name,
+                online,
+                vscreen_supported,
+                enabled_on_phone,
+                allowed_on_desktop,
+                ready,
+                privilege: cached.map(|c| c.privilege).unwrap_or(PhonePrivilegeMode::None),
+                control_state: cached
+                    .map(|c| c.control_state)
+                    .unwrap_or(PhoneControlState::Idle),
+                active_session_id: self.policy.active_owner(&id),
+                foreground_package: cached.and_then(|c| c.foreground_package.clone()),
+                foreground_app_label: cached.and_then(|c| c.foreground_app_label.clone()),
+            });
+        }
+
+        // Also surface any connected device not yet present in stored list.
+        for (id, live) in connected_map {
+            if seen.contains(&id) {
+                continue;
+            }
+            let vscreen_supported = live
+                .capabilities
+                .iter()
+                .any(|cap| cap == REMOTE_CAPABILITY_ANDROID_VSCREEN_V1);
+            let cached = readiness.get(&id);
+            let enabled_on_phone = cached
+                .map(|c| c.enabled_on_phone)
+                .unwrap_or(vscreen_supported);
+            let allowed_on_desktop = allowed.contains(&id);
+            devices.push(PhoneDeviceInfo {
+                device_id: id.clone(),
+                display_name: id.clone(),
+                online: true,
+                vscreen_supported,
+                enabled_on_phone,
+                allowed_on_desktop,
+                ready: vscreen_supported
+                    && allowed_on_desktop
+                    && cached.map(|c| c.ready).unwrap_or(true),
+                privilege: cached.map(|c| c.privilege).unwrap_or(PhonePrivilegeMode::None),
+                control_state: cached
+                    .map(|c| c.control_state)
+                    .unwrap_or(PhoneControlState::Idle),
+                active_session_id: self.policy.active_owner(&id),
+                foreground_package: cached.and_then(|c| c.foreground_package.clone()),
+                foreground_app_label: cached.and_then(|c| c.foreground_app_label.clone()),
+            });
+        }
+
+        devices.sort_by(|a, b| {
+            a.display_name
+                .cmp(&b.display_name)
+                .then(a.device_id.cmp(&b.device_id))
+        });
+        devices
+    }
+}
+
+#[async_trait]
+impl PhoneDriver for RemotePhoneDriver {
+    async fn list_devices(&self) -> PhoneResult<Vec<PhoneDeviceInfo>> {
+        Ok(self.snapshot_devices_sync())
+    }
+
+    async fn status(&self, device_id: &str) -> PhoneResult<PhoneStatusSnapshot> {
+        let (result, _) = self
+            .rpc(device_id, "device.phone.status", json!({}), 10_000, None)
+            .await?;
+        let snapshot: PhoneStatusSnapshot = serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid status response: {err}")))?;
+        if let Ok(mut map) = self.readiness.lock() {
+            let entry = map.entry(device_id.to_string()).or_default();
+            entry.ready = snapshot.ready;
+            entry.enabled_on_phone = snapshot.enabled_by_user;
+            entry.privilege = snapshot.privilege;
+            entry.control_state = snapshot.control_state;
+            entry.foreground_package = snapshot.foreground_package.clone();
+            entry.epoch = snapshot.epoch;
+        }
+        Ok(snapshot)
+    }
+
+    async fn list_apps(
+        &self,
+        device_id: &str,
+        request: PhoneListAppsRequest,
+    ) -> PhoneResult<Vec<PhoneAppEntry>> {
+        let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
+        let (result, _) = self
+            .rpc(device_id, "device.phone.list_apps", params, 15_000, None)
+            .await?;
+        let apps_val = result.get("apps").cloned().unwrap_or(result);
+        serde_json::from_value(apps_val)
+            .map_err(|err| PhoneError::internal(format!("invalid list_apps response: {err}")))
+    }
+
+    async fn launch_app(
+        &self,
+        device_id: &str,
+        request: PhoneLaunchAppRequest,
+    ) -> PhoneResult<PhoneLaunchAppResult> {
+        let session_id = Some(request.session_id.clone());
+        let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
+        let (result, _) = self
+            .rpc(
+                device_id,
+                "device.phone.launch_app",
+                params,
+                25_000,
+                session_id,
+            )
+            .await?;
+        let launched: PhoneLaunchAppResult = serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid launch_app response: {err}")))?;
+        if let Ok(mut map) = self.readiness.lock() {
+            let entry = map.entry(device_id.to_string()).or_default();
+            entry.control_state = PhoneControlState::AiActive;
+            entry.foreground_package = Some(launched.foreground_package.clone());
+            entry.epoch = launched.epoch;
+        }
+        Ok(launched)
+    }
+
+    async fn observe(
+        &self,
+        device_id: &str,
+        request: PhoneObserveRequest,
+    ) -> PhoneResult<PhoneObserveResult> {
+        let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
+        let (result, frame) = self
+            .rpc(device_id, "device.phone.observe", params, 20_000, None)
+            .await?;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        struct WireObserve {
+            #[serde(default)]
+            snapshot_id: String,
+            #[serde(default)]
+            epoch: u64,
+            #[serde(default)]
+            foreground_package: Option<String>,
+            #[serde(default)]
+            foreground_activity: Option<String>,
+            #[serde(default)]
+            width: u32,
+            #[serde(default)]
+            height: u32,
+            #[serde(default)]
+            rotation: u32,
+            #[serde(default)]
+            nodes: Vec<PhoneUiNode>,
+            #[serde(default)]
+            mime_type: Option<String>,
+        }
+        let wire: WireObserve = serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid observe response: {err}")))?;
+        let screenshot = frame.filter(|b| !b.is_empty()).map(|bytes| PhoneScreenshotFrame {
+            mime_type: wire.mime_type.unwrap_or_else(|| "image/jpeg".to_string()),
+            bytes,
+        });
+        Ok(PhoneObserveResult {
+            snapshot_id: if wire.snapshot_id.is_empty() {
+                format!("snap-{}", unix_timestamp_ms())
+            } else {
+                wire.snapshot_id
+            },
+            epoch: wire.epoch,
+            foreground_package: wire.foreground_package,
+            foreground_activity: wire.foreground_activity,
+            width: wire.width,
+            height: wire.height,
+            rotation: wire.rotation,
+            nodes: wire.nodes,
+            screenshot,
+        })
+    }
+
+    async fn act(&self, device_id: &str, request: PhoneActRequest) -> PhoneResult<PhoneActResult> {
+        let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
+        let (result, _) = self
+            .rpc(device_id, "device.phone.act", params, 20_000, None)
+            .await?;
+        serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid act response: {err}")))
+    }
+
+    async fn session_end(
+        &self,
+        device_id: &str,
+        request: PhoneSessionEndRequest,
+    ) -> PhoneResult<PhoneSessionEndResult> {
+        let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
+        let (result, _) = self
+            .rpc(device_id, "device.phone.session_end", params, 15_000, None)
+            .await?;
+        if let Ok(mut map) = self.readiness.lock()
+            && let Some(entry) = map.get_mut(device_id)
+        {
+            entry.control_state = PhoneControlState::Idle;
+            entry.foreground_package = None;
+            entry.foreground_app_label = None;
+        }
+        serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid session_end response: {err}")))
+    }
+}
+
+/// Desktop runtime owner for Android virtual-screen phone control.
+pub struct PhoneRuntime {
+    home_dir: PathBuf,
+    capability_token: String,
+    agent: AgentHandle,
+    gateway: RemoteGateway,
+    policy: Arc<PhonePolicy>,
+    driver: Arc<RemotePhoneDriver>,
+    allowlist: Arc<StdMutex<HashSet<String>>>,
+    readiness: Arc<StdMutex<HashMap<String, CachedPhoneReadiness>>>,
+    recent_steps: Arc<StdMutex<Vec<PhoneStepSummary>>>,
+    endpoint: Mutex<Option<PhoneMcpEndpoint>>,
+    endpoint_url: Mutex<Option<String>>,
+    event_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl PhoneRuntime {
+    pub fn new(home_dir: PathBuf, agent: AgentHandle, gateway: RemoteGateway) -> Arc<Self> {
+        let db_path = agent.manager().database_path().to_path_buf();
+        let allowlist = Arc::new(StdMutex::new(load_allowlist(&home_dir)));
+        let readiness = Arc::new(StdMutex::new(HashMap::new()));
+        let policy = Arc::new(PhonePolicy::new());
+        let driver = Arc::new(RemotePhoneDriver {
+            gateway: gateway.clone(),
+            db_path,
+            allowlist: Arc::clone(&allowlist),
+            readiness: Arc::clone(&readiness),
+            policy: Arc::clone(&policy),
+        });
+        let capability_token = format!(
+            "pcap_{}_{}",
+            RequestId::new().as_str().replace('-', ""),
+            RequestId::new().as_str().replace('-', "")
+        );
+        Arc::new(Self {
+            home_dir,
+            capability_token,
+            agent,
+            gateway,
+            policy,
+            driver,
+            allowlist,
+            readiness,
+            recent_steps: Arc::new(StdMutex::new(Vec::new())),
+            endpoint: Mutex::new(None),
+            endpoint_url: Mutex::new(None),
+            event_task: Mutex::new(None),
+        })
+    }
+
+    /// Starts the loopback MCP server, registers `vibex-phone` with `AgentManager`,
+    /// and begins subscribing to device events from `RemoteGateway`.
+    pub async fn start(self: &Arc<Self>) -> VibexResult<()> {
+        let host: Arc<dyn PhoneMcpHost> = Arc::new(PhoneRuntimeHost {
+            runtime: Arc::clone(self),
+        });
+        let handler = Arc::new(
+            PhoneMcpHandler::new(
+                Arc::clone(&self.driver) as Arc<dyn PhoneDriver>,
+                Arc::clone(&self.policy),
+            )
+            .with_host(Arc::clone(&host)),
+        );
+        let endpoint = PhoneMcpEndpoint::start(handler, host)
+            .await
+            .map_err(|err| VibexError::process("phone_mcp_start_failed", err.message))?;
+        let url = endpoint.url();
+        *self.endpoint.lock().await = Some(endpoint);
+        *self.endpoint_url.lock().await = Some(url.clone());
+
+        self.agent
+            .manager()
+            .install_phone_mcp_tool(vibex_agent::PhoneMcpToolConfig {
+                endpoint: url,
+                capability_token: self.capability_token.clone(),
+            })?;
+
+        self.start_device_event_listener().await;
+        Ok(())
+    }
+
+    async fn start_device_event_listener(self: &Arc<Self>) {
+        let mut guard = self.event_task.lock().await;
+        if guard.is_some() {
+            return;
+        }
+        let mut rx = self.gateway.subscribe_device_events();
+        let runtime = Arc::clone(self);
+        *guard = Some(tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(inbound) => runtime.handle_device_event(inbound),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+    }
+
+    fn handle_device_event(&self, inbound: InboundDeviceEvent) {
+        let device_id = inbound.device_id.as_str().to_string();
+        let kind = inbound.event.kind.as_str();
+        let payload = inbound.event.payload.unwrap_or(Value::Null);
+        match kind {
+            "phone.readiness_changed" => {
+                if let Ok(mut map) = self.readiness.lock() {
+                    let entry = map.entry(device_id).or_default();
+                    if let Some(enabled) = payload.get("enabled_by_user").and_then(Value::as_bool) {
+                        entry.enabled_on_phone = enabled;
+                    }
+                    if let Some(ready) = payload.get("ready").and_then(Value::as_bool) {
+                        entry.ready = ready;
+                    }
+                    if let Some(priv_val) = payload.get("privilege").cloned()
+                        && let Ok(priv_mode) = serde_json::from_value(priv_val)
+                    {
+                        entry.privilege = priv_mode;
+                    }
+                }
+            }
+            "phone.control_state_changed" => {
+                let state = payload
+                    .get("control_state")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<PhoneControlState>(v).ok())
+                    .unwrap_or(PhoneControlState::Unknown);
+                let epoch = payload.get("epoch").and_then(Value::as_u64);
+                self.policy
+                    .update_control_state_from_event(&device_id, state, epoch);
+                if let Ok(mut map) = self.readiness.lock() {
+                    let entry = map.entry(device_id.clone()).or_default();
+                    entry.control_state = state;
+                    if let Some(e) = epoch {
+                        entry.epoch = entry.epoch.max(e);
+                    }
+                    if let Some(pkg) = payload.get("foreground_package").and_then(Value::as_str) {
+                        entry.foreground_package = Some(pkg.to_string());
+                    }
+                    if let Some(label) = payload.get("foreground_app_label").and_then(Value::as_str)
+                    {
+                        entry.foreground_app_label = Some(label.to_string());
+                    }
+                }
+                if state == PhoneControlState::Idle {
+                    self.policy.release_lease(&device_id, None);
+                }
+            }
+            "phone.display_closed" | "phone.device_disconnected" => {
+                self.policy.release_lease(&device_id, None);
+                if let Ok(mut map) = self.readiness.lock()
+                    && let Some(entry) = map.get_mut(&device_id)
+                {
+                    entry.control_state = PhoneControlState::Idle;
+                    entry.foreground_package = None;
+                    entry.foreground_app_label = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn device_summaries(&self) -> Vec<PhoneDeviceInfo> {
+        self.driver.snapshot_devices_sync()
+    }
+
+    pub fn is_device_allowed(&self, device_id: &str) -> bool {
+        self.allowlist
+            .lock()
+            .map(|g| g.contains(device_id))
+            .unwrap_or(false)
+    }
+
+    pub fn set_device_allowed(&self, device_id: &str, allowed: bool) -> VibexResult<()> {
+        let snapshot = {
+            let mut guard = self.allowlist.lock().map_err(|_| {
+                VibexError::process("phone_allowlist_lock_failed", "phone allowlist lock failed")
+            })?;
+            if allowed {
+                guard.insert(device_id.to_string());
+            } else {
+                guard.remove(device_id);
+            }
+            let mut sorted: Vec<_> = guard.iter().cloned().collect();
+            sorted.sort();
+            sorted
+        };
+        if !allowed {
+            self.policy.release_lease(device_id, None);
+        }
+        save_allowlist(&self.home_dir, &snapshot)
+    }
+
+    pub fn active_leases(&self) -> Vec<PhoneActiveLeaseSnapshot> {
+        self.policy.active_leases()
+    }
+
+    pub fn active_lease_for_session(
+        &self,
+        agent_session_id: &str,
+    ) -> Option<PhoneActiveLeaseSnapshot> {
+        self.policy
+            .active_leases()
+            .into_iter()
+            .find(|lease| lease.agent_session_id == agent_session_id)
+    }
+
+    pub fn recent_steps(&self) -> Vec<PhoneStepSummary> {
+        self.recent_steps
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Releases an active phone lease from Desktop UI (parks or closes display).
+    pub async fn release_device(&self, device_id: &str, close_display: bool) -> VibexResult<()> {
+        self.policy.release_lease(device_id, None);
+        let _ = self
+            .driver
+            .session_end(
+                device_id,
+                PhoneSessionEndRequest {
+                    close_display,
+                    restore_audio: true,
+                },
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Emergency-stops an active phone session from Desktop UI.
+    pub async fn stop_device_control(&self, device_id: &str) -> VibexResult<()> {
+        self.release_device(device_id, true).await
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(task) = self.event_task.lock().await.take() {
+            task.abort();
+        }
+        if let Some(endpoint) = self.endpoint.lock().await.take() {
+            endpoint.stop();
+        }
+        self.endpoint_url.lock().await.take();
+        for lease in self.policy.active_leases() {
+            let _ = self
+                .driver
+                .session_end(
+                    &lease.device_id,
+                    PhoneSessionEndRequest {
+                        close_display: false,
+                        restore_audio: true,
+                    },
+                )
+                .await;
+            self.policy.release_lease(&lease.device_id, None);
+        }
+    }
+}
+
+struct PhoneRuntimeHost {
+    runtime: Arc<PhoneRuntime>,
+}
+
+#[async_trait]
+impl PhoneMcpHost for PhoneRuntimeHost {
+    async fn resolve_token(&self, token: &str) -> Option<PhoneMcpSession> {
+        let session_id =
+            vibex_core::verify_phone_mcp_session_token(&self.runtime.capability_token, token)?;
+        let parsed = VibexSessionId::parse(&session_id).ok()?;
+        let session = self
+            .runtime
+            .agent
+            .manager()
+            .get_session(&parsed)
+            .await
+            .ok()?;
+        Some(PhoneMcpSession {
+            agent_session_id: session.id.as_str().to_string(),
+            workspace_id: Some(session.workspace_id.as_str().to_string()),
+            agent_label: session.agent_id.to_string(),
+        })
+    }
+
+    async fn request_permission(
+        &self,
+        session: &PhoneMcpSession,
+        request: &PhoneApprovalRequest,
+    ) -> PhonePermissionDecision {
+        let Ok(agent_session_id) = VibexSessionId::parse(&session.agent_session_id) else {
+            return PhonePermissionDecision::Deny;
+        };
+        let workspace_id = session
+            .workspace_id
+            .as_deref()
+            .and_then(|id| vibex_core::WorkspaceId::parse(id).ok());
+        let app_display = request
+            .app_label
+            .clone()
+            .unwrap_or_else(|| request.package_name.clone());
+        let requested_at_ms = unix_timestamp_ms();
+        let permission = PermissionRequest {
+            id: RequestId::new(),
+            session_id: agent_session_id,
+            project_id: None,
+            workspace_id,
+            provider_request_id: None,
+            risk_category: PermissionRiskCategory::CustomTool,
+            title: format!("Launch {app_display} on {}?", request.device_name),
+            details: vec![
+                PermissionActionDetail {
+                    label: "Device".to_string(),
+                    value: request.device_name.clone(),
+                },
+                PermissionActionDetail {
+                    label: "Package".to_string(),
+                    value: request.package_name.clone(),
+                },
+                PermissionActionDetail {
+                    label: "Display".to_string(),
+                    value: "Isolated Android virtual screen (main screen untouched)".to_string(),
+                },
+                PermissionActionDetail {
+                    label: "Agent".to_string(),
+                    value: session.agent_label.clone(),
+                },
+            ],
+            allowed_responses: vec![
+                PermissionResponseKind::Approve,
+                PermissionResponseKind::AlwaysAllowForSession,
+                PermissionResponseKind::Deny,
+            ],
+            response_options: Vec::new(),
+            status: PermissionRequestStatus::Pending,
+            requested_at_ms,
+            expires_at_ms: Some(requested_at_ms + PHONE_APPROVAL_TTL_MS),
+        };
+        if let Err(err) = self
+            .runtime
+            .agent
+            .manager()
+            .record_permission_request(permission.clone())
+            .await
+        {
+            tracing::warn!(
+                target: "vibex_phone",
+                code = %err.code,
+                "failed to record phone app launch approval request"
+            );
+            return PhonePermissionDecision::Deny;
+        }
+
+        let db_path = self.runtime.agent.manager().database_path().to_path_buf();
+        let deadline = requested_at_ms + PHONE_APPROVAL_TTL_MS;
+        loop {
+            tokio::time::sleep(Duration::from_millis(PHONE_APPROVAL_POLL_MS)).await;
+            let resolved = tokio::task::spawn_blocking({
+                let db_path = db_path.clone();
+                let req_id = permission.id.clone();
+                move || {
+                    let conn = vibex_db::open_database(&db_path).ok()?;
+                    PermissionRepository::get_request(&conn, &req_id).ok()?
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            match resolved.map(|r| r.status) {
+                Some(PermissionRequestStatus::Approved) => {
+                    return PhonePermissionDecision::AllowForSession;
+                }
+                Some(PermissionRequestStatus::Denied) | Some(PermissionRequestStatus::Expired) => {
+                    return PhonePermissionDecision::Deny;
+                }
+                _ => {}
+            }
+            if unix_timestamp_ms() >= deadline {
+                return PhonePermissionDecision::Deny;
+            }
+        }
+    }
+
+    async fn report_event(&self, _session: &PhoneMcpSession, kind: &str, payload: Value) {
+        let device_id = payload
+            .get("device_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let summary = match kind {
+            "phone.launched" => format!(
+                "Launched {} on virtual display",
+                payload
+                    .get("package_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("app")
+            ),
+            "phone.observed" => format!(
+                "Observed virtual screen ({} UI nodes)",
+                payload
+                    .get("node_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            ),
+            "phone.acted" => format!(
+                "Executed phone action: {}",
+                payload
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("action")
+            ),
+            "phone.session_ended" => "Released phone virtual screen".to_string(),
+            other => other.to_string(),
+        };
+        if let Ok(mut steps) = self.runtime.recent_steps.lock() {
+            steps.push(PhoneStepSummary {
+                at_ms: unix_timestamp_ms(),
+                device_id,
+                kind: kind.to_string(),
+                summary,
+            });
+            if steps.len() > 64 {
+                let overflow = steps.len() - 64;
+                steps.drain(0..overflow);
+            }
+        }
+    }
+}
+
+fn load_allowlist(home_dir: &Path) -> HashSet<String> {
+    let path = home_dir.join(PHONE_ALLOWLIST_FILE);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedPhoneAllowlist>(&raw).ok())
+        .map(|parsed| parsed.allowed_device_ids.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn save_allowlist(home_dir: &Path, ids: &[String]) -> VibexResult<()> {
+    let path = home_dir.join(PHONE_ALLOWLIST_FILE);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            VibexError::storage(
+                "phone_allowlist_dir_failed",
+                format!("failed to create phone allowlist directory: {err}"),
+            )
+        })?;
+    }
+    let payload = PersistedPhoneAllowlist {
+        allowed_device_ids: ids.to_vec(),
+    };
+    let encoded = serde_json::to_string_pretty(&payload).map_err(|err| {
+        VibexError::storage(
+            "phone_allowlist_encode_failed",
+            format!("failed to serialize phone allowlist: {err}"),
+        )
+    })?;
+    std::fs::write(&path, encoded).map_err(|err| {
+        VibexError::storage(
+            "phone_allowlist_write_failed",
+            format!("failed to write phone allowlist: {err}"),
+        )
+    })
+}
