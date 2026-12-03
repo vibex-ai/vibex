@@ -26,6 +26,10 @@ use vibex_relay::{
 };
 use vibex_remote::{RelayAttachmentTasks, RelayRemoteOutbound, RemoteDispatcher};
 
+const RELAY_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_MISSED_HEARTBEAT_ACKS: u32 = 3;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayClientSettings {
@@ -443,7 +447,13 @@ impl RelayClientRuntime {
                     .await;
                     return;
                 }
-                RelayLoopExit::Disconnected(reason) => {
+                RelayLoopExit::Disconnected {
+                    reason,
+                    reset_backoff,
+                } => {
+                    if reset_backoff {
+                        reconnect_attempt = 0;
+                    }
                     reconnect_attempt = reconnect_attempt.saturating_add(1);
                     let delay_ms = reconnect_delay_ms(&settings, reconnect_attempt);
                     // The Relay link is the only path a phone has to this
@@ -489,12 +499,12 @@ impl RelayClientRuntime {
         stop_rx: &mut oneshot::Receiver<()>,
     ) -> RelayLoopExit {
         let connect_result = tokio::select! {
-            result = connect_async(ws_url) => result,
+            result = tokio::time::timeout(RELAY_WS_CONNECT_TIMEOUT, connect_async(ws_url)) => result,
             _ = &mut *stop_rx => return RelayLoopExit::Stopped,
         };
         let (ws_stream, _) = match connect_result {
-            Ok(connected) => connected,
-            Err(err) => {
+            Ok(Ok(connected)) => connected,
+            Ok(Err(err)) => {
                 if let Some(relay_error) = parse_ws_handshake_relay_error(&err)
                     && relay_error.code == RelayErrorCode::TrafficLimitExceeded
                 {
@@ -503,7 +513,10 @@ impl RelayClientRuntime {
                         message: redact_error(relay_error.message),
                     };
                 }
-                return RelayLoopExit::Disconnected(redact_error(err.to_string()));
+                return RelayLoopExit::disconnected(redact_error(err.to_string()), false);
+            }
+            Err(_) => {
+                return RelayLoopExit::disconnected("Relay WebSocket handshake timed out", false);
             }
         };
         let (mut writer, mut reader) = ws_stream.split();
@@ -535,14 +548,16 @@ impl RelayClientRuntime {
         let encoded = match serde_json::to_string(&hello) {
             Ok(encoded) => encoded,
             Err(_) => {
-                return RelayLoopExit::Disconnected(
-                    "Relay registration frame could not be encoded".to_string(),
+                return RelayLoopExit::disconnected(
+                    "Relay registration frame could not be encoded",
+                    false,
                 );
             }
         };
-        if writer.send(Message::Text(encoded.into())).await.is_err() {
-            return RelayLoopExit::Disconnected(
-                "Relay registration frame could not be sent".to_string(),
+        if !send_ws_message(&mut writer, Message::Text(encoded.into())).await {
+            return RelayLoopExit::disconnected(
+                "Relay registration frame could not be sent",
+                false,
             );
         }
 
@@ -557,17 +572,31 @@ impl RelayClientRuntime {
 
         let mut heartbeat =
             tokio::time::interval(Duration::from_millis(settings.heartbeat_interval_ms.max(1)));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut heartbeat_sequence = 0_u64;
+        let mut unacked_heartbeats = 0_u32;
+        let mut received_heartbeat_ack = false;
         let mut sessions = HashMap::new();
         let (session_outbound_tx, mut session_outbound_rx) = mpsc::channel::<SessionOutbound>(128);
 
         loop {
             tokio::select! {
                 _ = &mut *stop_rx => {
-                    let _ = writer.send(Message::Close(None)).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        writer.send(Message::Close(None)),
+                    )
+                    .await;
                     return RelayLoopExit::Stopped;
                 }
                 _ = heartbeat.tick() => {
+                    if unacked_heartbeats >= MAX_MISSED_HEARTBEAT_ACKS {
+                        return RelayLoopExit::disconnected(
+                            "Relay heartbeat acknowledgment timed out",
+                            received_heartbeat_ack,
+                        );
+                    }
+                    unacked_heartbeats = unacked_heartbeats.saturating_add(1);
                     heartbeat_sequence = heartbeat_sequence.saturating_add(1);
                     let heartbeat = RelayControlMessage::Heartbeat(RelayHeartbeat {
                         room_id: settings.room_id.clone(),
@@ -577,10 +606,16 @@ impl RelayClientRuntime {
                         sent_at_ms: unix_timestamp_ms(),
                     });
                     let Ok(encoded) = serde_json::to_string(&heartbeat) else {
-                        return RelayLoopExit::Disconnected("Relay heartbeat could not be encoded".to_string());
+                        return RelayLoopExit::disconnected(
+                            "Relay heartbeat could not be encoded",
+                            received_heartbeat_ack,
+                        );
                     };
-                    if writer.send(Message::Text(encoded.into())).await.is_err() {
-                        return RelayLoopExit::Disconnected("Relay heartbeat could not be sent".to_string());
+                    if !send_ws_message(&mut writer, Message::Text(encoded.into())).await {
+                        return RelayLoopExit::disconnected(
+                            "Relay heartbeat could not be sent",
+                            received_heartbeat_ack,
+                        );
                     }
                 }
                 Some(outbound) = session_outbound_rx.recv() => {
@@ -591,30 +626,64 @@ impl RelayClientRuntime {
                         continue;
                     };
                     let Ok(encoded) = serde_json::to_string(&peer) else {
-                        return RelayLoopExit::Disconnected("Relay session frame could not be encoded".to_string());
+                        return RelayLoopExit::disconnected(
+                            "Relay session frame could not be encoded",
+                            received_heartbeat_ack,
+                        );
                     };
-                    if writer.send(Message::Text(encoded.into())).await.is_err() {
-                        return RelayLoopExit::Disconnected("Relay session frame could not be sent".to_string());
+                    if !send_ws_message(&mut writer, Message::Text(encoded.into())).await {
+                        return RelayLoopExit::disconnected(
+                            "Relay session frame could not be sent",
+                            received_heartbeat_ack,
+                        );
                     }
                 }
                 message = reader.next() => {
                     let Some(message) = message else {
-                        return RelayLoopExit::Disconnected("Relay WebSocket closed".to_string());
+                        return RelayLoopExit::disconnected(
+                            "Relay WebSocket closed",
+                            received_heartbeat_ack,
+                        );
                     };
                     let message = match message {
                         Ok(Message::Text(text)) => text.to_string(),
-                        Ok(Message::Close(_)) => return RelayLoopExit::Disconnected("Relay WebSocket closed".to_string()),
-                        Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => continue,
-                        Err(err) => return RelayLoopExit::Disconnected(redact_error(err.to_string())),
+                        Ok(Message::Close(_)) => {
+                            return RelayLoopExit::disconnected(
+                                "Relay WebSocket closed",
+                                received_heartbeat_ack,
+                            );
+                        }
+                        Ok(Message::Ping(payload)) => {
+                            if !send_ws_message(&mut writer, Message::Pong(payload)).await {
+                                return RelayLoopExit::disconnected(
+                                    "Relay WebSocket pong could not be sent",
+                                    received_heartbeat_ack,
+                                );
+                            }
+                            continue;
+                        }
+                        Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => continue,
+                        Err(err) => {
+                            return RelayLoopExit::disconnected(
+                                redact_error(err.to_string()),
+                                received_heartbeat_ack,
+                            );
+                        }
                     };
                     if let Ok(peer) = serde_json::from_str::<RelayPeerMessage>(&message) {
                         let responses = self.handle_peer_message(peer, &mut sessions).await;
                         for response in responses {
                             let Ok(encoded) = serde_json::to_string(&response) else {
-                                return RelayLoopExit::Disconnected("Relay peer response could not be encoded".to_string());
+                                return RelayLoopExit::disconnected(
+                                    "Relay peer response could not be encoded",
+                                    received_heartbeat_ack,
+                                );
                             };
-                            if writer.send(Message::Text(encoded.into())).await.is_err() {
-                                return RelayLoopExit::Disconnected("Relay peer response could not be sent".to_string());
+                            if !send_ws_message(&mut writer, Message::Text(encoded.into())).await {
+                                return RelayLoopExit::disconnected(
+                                    "Relay peer response could not be sent",
+                                    received_heartbeat_ack,
+                                );
                             }
                         }
                         self.install_session_outbound_forwarders(
@@ -626,15 +695,23 @@ impl RelayClientRuntime {
                     if let Ok(bridge) = serde_json::from_str::<RelayBridgeMessage>(&message) {
                         let response = self.handle_bridge_message(bridge, &mut sessions).await;
                         let Ok(encoded) = serde_json::to_string(&response) else {
-                            return RelayLoopExit::Disconnected("Relay bridge response could not be encoded".to_string());
+                            return RelayLoopExit::disconnected(
+                                "Relay bridge response could not be encoded",
+                                received_heartbeat_ack,
+                            );
                         };
-                        if writer.send(Message::Text(encoded.into())).await.is_err() {
-                            return RelayLoopExit::Disconnected("Relay bridge response could not be sent".to_string());
+                        if !send_ws_message(&mut writer, Message::Text(encoded.into())).await {
+                            return RelayLoopExit::disconnected(
+                                "Relay bridge response could not be sent",
+                                received_heartbeat_ack,
+                            );
                         }
                         continue;
                     }
                     match serde_json::from_str::<RelayControlMessage>(&message) {
                         Ok(RelayControlMessage::HeartbeatAck(ack)) => {
+                            unacked_heartbeats = 0;
+                            received_heartbeat_ack = true;
                             let mut status = self.inner.status.lock().await;
                             status.last_heartbeat_ack_ms = Some(ack.acknowledged_at_ms);
                             status.state = RelayClientConnectionState::Connected;
@@ -646,6 +723,16 @@ impl RelayClientRuntime {
                                 code: err.code.as_str().to_string(),
                                 message: redact_error(err.message),
                             };
+                        }
+                        Ok(RelayControlMessage::Error(err)) => {
+                            return RelayLoopExit::disconnected(
+                                format!(
+                                    "Relay server error ({}): {}",
+                                    err.code.as_str(),
+                                    redact_error(err.message)
+                                ),
+                                received_heartbeat_ack,
+                            );
                         }
                         _ => {}
                     }
@@ -1401,8 +1488,27 @@ impl RelayClientRuntime {
 
 enum RelayLoopExit {
     Stopped,
-    Disconnected(String),
+    Disconnected { reason: String, reset_backoff: bool },
     Fatal { code: String, message: String },
+}
+
+impl RelayLoopExit {
+    fn disconnected(reason: impl Into<String>, reset_backoff: bool) -> Self {
+        Self::Disconnected {
+            reason: reason.into(),
+            reset_backoff,
+        }
+    }
+}
+
+async fn send_ws_message<S>(writer: &mut S, message: Message) -> bool
+where
+    S: SinkExt<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(RELAY_WS_WRITE_TIMEOUT, writer.send(message)).await,
+        Ok(Ok(()))
+    )
 }
 
 fn parse_ws_handshake_relay_error(
@@ -2401,6 +2507,159 @@ mod tests {
             .await
             .expect("superseded forwarder should be aborted promptly")
             .expect_err("aborted forwarder drops its oneshot sender");
+    }
+
+    #[tokio::test]
+    async fn non_fatal_relay_error_triggers_disconnect_and_reconnect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (reconnected_tx, reconnected_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // Connection 1: send InvalidRoom without closing the TCP socket;
+            // the client must still disconnect and reconnect on its own.
+            let (stream1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(stream1).await.unwrap();
+            let _hello1 = ws1.next().await.unwrap().unwrap();
+            let err_frame = serde_json::to_string(&RelayControlMessage::Error(RelayError::new(
+                RelayErrorCode::InvalidRoom,
+                "relay room expired",
+            )))
+            .unwrap();
+            ws1.send(Message::Text(err_frame.into())).await.unwrap();
+
+            // Connection 2: accept reconnect and acknowledge a heartbeat.
+            let (stream2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+            let _hello2 = ws2.next().await.unwrap().unwrap();
+            let _ = reconnected_tx.send(());
+            while let Some(Ok(Message::Text(text))) = ws2.next().await {
+                if let Ok(RelayControlMessage::Heartbeat(hb)) =
+                    serde_json::from_str::<RelayControlMessage>(text.as_ref())
+                {
+                    let ack = serde_json::to_string(&RelayControlMessage::HeartbeatAck(
+                        vibex_core::RelayHeartbeatAck {
+                            room_id: hb.room_id,
+                            peer_id: hb.peer_id,
+                            connection_id: hb.connection_id,
+                            sequence: hb.sequence,
+                            acknowledged_at_ms: unix_timestamp_ms(),
+                        },
+                    ))
+                    .unwrap();
+                    let _ = ws2.send(Message::Text(ack.into())).await;
+                    break;
+                }
+            }
+            drop(ws1);
+        });
+
+        let runtime = RelayClientRuntime::new(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        runtime
+            .update_settings(RelayClientSettingsUpdate {
+                enabled: Some(true),
+                relay_url: Some(Some(format!("http://{addr}"))),
+                heartbeat_interval_ms: Some(30),
+                reconnect_initial_ms: Some(25),
+                reconnect_max_ms: Some(50),
+                ..RelayClientSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        runtime.start().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), reconnected_rx)
+            .await
+            .expect("client should reconnect after InvalidRoom error")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if runtime.get_status().await.last_heartbeat_ack_ms.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("reconnected client should receive HeartbeatAck");
+
+        let _ = runtime.stop().await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn missed_heartbeat_acks_trigger_reconnect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (reconnected_tx, reconnected_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // Connection 1: blackhole all heartbeats without closing TCP.
+            let (stream1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(stream1).await.unwrap();
+            let _hello1 = ws1.next().await.unwrap().unwrap();
+            let drain_ws1 =
+                tokio::spawn(async move { while let Some(Ok(_)) = ws1.next().await {} });
+
+            // Connection 2: must arrive once unacked heartbeats reach the threshold.
+            let (stream2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+            let _hello2 = ws2.next().await.unwrap().unwrap();
+            let _ = reconnected_tx.send(());
+            while let Some(Ok(Message::Text(text))) = ws2.next().await {
+                if let Ok(RelayControlMessage::Heartbeat(hb)) =
+                    serde_json::from_str::<RelayControlMessage>(text.as_ref())
+                {
+                    let ack = serde_json::to_string(&RelayControlMessage::HeartbeatAck(
+                        vibex_core::RelayHeartbeatAck {
+                            room_id: hb.room_id,
+                            peer_id: hb.peer_id,
+                            connection_id: hb.connection_id,
+                            sequence: hb.sequence,
+                            acknowledged_at_ms: unix_timestamp_ms(),
+                        },
+                    ))
+                    .unwrap();
+                    let _ = ws2.send(Message::Text(ack.into())).await;
+                    break;
+                }
+            }
+            drain_ws1.abort();
+        });
+
+        let runtime = RelayClientRuntime::new(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        runtime
+            .update_settings(RelayClientSettingsUpdate {
+                enabled: Some(true),
+                relay_url: Some(Some(format!("http://{addr}"))),
+                heartbeat_interval_ms: Some(30),
+                reconnect_initial_ms: Some(25),
+                reconnect_max_ms: Some(50),
+                ..RelayClientSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        runtime.start().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), reconnected_rx)
+            .await
+            .expect("client should reconnect after missing heartbeat ACKs")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if runtime.get_status().await.last_heartbeat_ack_ms.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("reconnected client should receive HeartbeatAck");
+
+        let _ = runtime.stop().await;
+        let _ = server.await;
     }
 
     fn cleanup_db(path: std::path::PathBuf) {

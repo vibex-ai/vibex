@@ -1280,7 +1280,7 @@ struct RoomState {
     pc_peer_id: RelayPeerId,
     pc_sender: mpsc::Sender<String>,
     pc_queued_bytes: std::sync::Arc<AtomicUsize>,
-    disconnect_tx: watch::Sender<()>,
+    disconnect_tx: watch::Sender<bool>,
     peers: HashMap<RelayPeerId, DeviceRoute>,
     created_at_ms: i64,
     last_seen_at_ms: i64,
@@ -1938,7 +1938,7 @@ impl RelayServerState {
 
     async fn health(&self) -> RelayHealthStatus {
         let mut rooms = self.inner.rooms.lock().await;
-        self.prune_locked(&mut rooms, unix_timestamp_ms());
+        self.prune_locked(&mut rooms, self.now_ms());
         let traffic_quota = self.traffic_quota_status();
         RelayHealthStatus {
             status: RelayServerStatus::Ok,
@@ -2016,11 +2016,11 @@ impl RelayServerState {
         pc_sender: mpsc::Sender<String>,
         pc_queued_bytes: std::sync::Arc<AtomicUsize>,
         client_ip: Option<IpAddr>,
-    ) -> Result<RelayConnectionId, RelayServerError> {
+    ) -> Result<(RelayConnectionId, watch::Receiver<bool>), RelayServerError> {
         // Charge the attempt before looking at the room table so a single
         // address cannot walk the namespace for free.
         self.reserve_client_ip_room(client_ip)?;
-        let now = unix_timestamp_ms();
+        let now = self.now_ms();
         let mut rooms = self.inner.rooms.lock().await;
         self.prune_locked(&mut rooms, now);
 
@@ -2040,12 +2040,12 @@ impl RelayServerState {
         }
 
         let connection_id = RelayConnectionId::new();
-        let (disconnect_tx, _) = watch::channel(());
+        let (disconnect_tx, room_disconnect_rx) = watch::channel(false);
         let sustained_bucket = self
             .config()
             .sustained_bytes_per_sec_per_room
             .zip(self.config().effective_room_burst_bytes())
-            .map(|(rate, burst)| TokenBucket::new(burst, rate, self.now_ms()));
+            .map(|(rate, burst)| TokenBucket::new(burst, rate, now));
         rooms.insert(
             room_id.clone(),
             RoomState {
@@ -2077,7 +2077,7 @@ impl RelayServerState {
             "relay room registered"
         );
 
-        Ok(connection_id)
+        Ok((connection_id, room_disconnect_rx))
     }
 
     async fn register_device(
@@ -2086,9 +2086,15 @@ impl RelayServerState {
         peer_id: RelayPeerId,
         sender: mpsc::Sender<String>,
         queued_bytes: std::sync::Arc<AtomicUsize>,
-    ) -> Result<(RelayConnectionId, watch::Receiver<()>, watch::Receiver<()>), RelayServerError>
-    {
-        let now = unix_timestamp_ms();
+    ) -> Result<
+        (
+            RelayConnectionId,
+            watch::Receiver<bool>,
+            watch::Receiver<()>,
+        ),
+        RelayServerError,
+    > {
+        let now = self.now_ms();
         let mut rooms = self.inner.rooms.lock().await;
         self.prune_locked(&mut rooms, now);
         let room = rooms.get_mut(&room_id).ok_or_else(|| {
@@ -2161,7 +2167,7 @@ impl RelayServerState {
                 .is_some_and(|route| &route.connection_id == connection_id)
         {
             room.peers.remove(peer_id);
-            room.last_seen_at_ms = unix_timestamp_ms();
+            room.last_seen_at_ms = self.now_ms();
         }
     }
 
@@ -2314,13 +2320,12 @@ impl RelayServerState {
                 "relay peer message sender or recipient is not registered",
             ));
         }
-        let now_wall = unix_timestamp_ms();
         if message.recipient_peer_id == room.pc_peer_id
             && let Some(route) = room.peers.get_mut(&message.sender_peer_id)
         {
-            route.last_seen_at_ms = now_wall;
+            route.last_seen_at_ms = now;
         }
-        room.last_seen_at_ms = now_wall;
+        room.last_seen_at_ms = now;
         Ok(())
     }
 
@@ -2339,13 +2344,15 @@ impl RelayServerState {
         }
     }
 
-    async fn touch_room(&self, room_id: &RelayRoomId, connection_id: &RelayConnectionId) {
+    async fn touch_room(&self, room_id: &RelayRoomId, connection_id: &RelayConnectionId) -> bool {
         let mut rooms = self.inner.rooms.lock().await;
         if let Some(room) = rooms.get_mut(room_id)
             && &room.connection_id == connection_id
         {
-            room.last_seen_at_ms = unix_timestamp_ms();
+            room.last_seen_at_ms = self.now_ms();
+            return true;
         }
+        false
     }
 
     async fn touch_device(
@@ -2359,8 +2366,21 @@ impl RelayServerState {
             && let Some(route) = room.peers.get_mut(peer_id)
             && &route.connection_id == connection_id
         {
-            route.last_seen_at_ms = unix_timestamp_ms();
+            route.last_seen_at_ms = self.now_ms();
         }
+    }
+
+    async fn is_pc_connection(
+        &self,
+        room_id: &RelayRoomId,
+        connection_id: &RelayConnectionId,
+    ) -> bool {
+        self.inner
+            .rooms
+            .lock()
+            .await
+            .get(room_id)
+            .is_some_and(|room| &room.connection_id == connection_id)
     }
 
     async fn is_pc_peer(&self, room_id: &RelayRoomId, peer_id: &RelayPeerId) -> bool {
@@ -2381,7 +2401,7 @@ impl RelayServerState {
     ) -> Result<RelayControlMessage, RelayServerError> {
         self.ensure_traffic_available()?;
         let (response_rx, timeout_ms) = {
-            let now = unix_timestamp_ms();
+            let now = self.now_ms();
             let mut rooms = self.inner.rooms.lock().await;
             self.prune_locked(&mut rooms, now);
             let config = self.config();
@@ -2435,7 +2455,7 @@ impl RelayServerState {
 
             let size = encoded.len();
             if let Some(bucket) = room.sustained_bucket.as_mut()
-                && !bucket.consume(size, self.now_ms())
+                && !bucket.consume(size, now)
             {
                 room.pending.remove(&correlation_id);
                 return Err(RelayServerError::new(
@@ -2544,7 +2564,7 @@ impl RelayServerState {
             );
             return;
         };
-        room.last_seen_at_ms = unix_timestamp_ms();
+        room.last_seen_at_ms = self.now_ms();
         let _ = pending.responder.send(message);
     }
 
@@ -2575,13 +2595,26 @@ impl RelayServerState {
                     alive
                 });
             }
-            let ttl_expired =
-                config.room_ttl_ms > 0 && now - room.created_at_ms > config.room_ttl_ms;
-            let heartbeat_expired = config.heartbeat_timeout_ms > 0
-                && now - room.last_seen_at_ms > config.heartbeat_timeout_ms;
+            // Persistent PC rooms stay registered as long as the PC remains
+            // active (heartbeats, bridge responses, and peer traffic refresh
+            // `last_seen_at_ms`). Using `created_at_ms` here evicted live
+            // desktop connections after `room_ttl_ms` (default 1h) even while
+            // heartbeating, leaving the PC socket alive without a room entry.
+            let idle_ms = now.saturating_sub(room.last_seen_at_ms);
+            let ttl_expired = config.room_ttl_ms > 0 && idle_ms > config.room_ttl_ms;
+            let heartbeat_expired =
+                config.heartbeat_timeout_ms > 0 && idle_ms > config.heartbeat_timeout_ms;
             let keep = !ttl_expired && !heartbeat_expired;
             if !keep {
-                info!(room_id = room_id.as_str(), "relay room expired");
+                let _ = room.disconnect_tx.send(true);
+                info!(
+                    room_id = room_id.as_str(),
+                    age_ms = now.saturating_sub(room.created_at_ms),
+                    idle_ms,
+                    ttl_expired,
+                    heartbeat_expired,
+                    "relay room expired"
+                );
             }
             keep
         });
@@ -2726,12 +2759,33 @@ fn ip_daily_traffic_limit_error() -> RelayServerError {
     )
 }
 
+const fn room_expired_error() -> RelayServerError {
+    RelayServerError::new(
+        StatusCode::GONE,
+        RelayErrorCode::InvalidRoom,
+        "relay room expired",
+    )
+    .retryable(true)
+}
+
 async fn wait_until_traffic_exhausted(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
     while rx.changed().await.is_ok() {
         if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn wait_until_room_expired(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
             return;
         }
     }
@@ -3389,7 +3443,7 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
     }
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(128);
     let queued_bytes = std::sync::Arc::new(AtomicUsize::new(0));
-    let connection_id = match state
+    let (connection_id, mut room_disconnect) = match state
         .register_room(
             room_id.clone(),
             peer_id,
@@ -3399,17 +3453,28 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
         )
         .await
     {
-        Ok(connection_id) => connection_id,
+        Ok(registered) => registered,
         Err(err) => {
             send_error_and_close(&mut ws_sender, err).await;
             return;
         }
     };
 
+    let heartbeat_timeout_ms = state.config().heartbeat_timeout_ms;
+    // Fallback eviction for half-open PC sockets when no HTTP request or other
+    // room event triggers `prune_locked`. 3x `heartbeat_timeout_ms` gives
+    // generous headroom over normal heartbeats while reclaiming zombie sockets.
+    let pc_idle_timeout = (heartbeat_timeout_ms > 0)
+        .then(|| Duration::from_millis(heartbeat_timeout_ms.saturating_mul(3).max(50) as u64));
+    let ws_write_timeout = Duration::from_secs(15);
+
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
     let writer_state = state.clone();
     let writer_room_id = room_id.clone();
     let mut writer_exhausted = state.subscribe_traffic_exhausted();
-    let writer = tokio::spawn(async move {
+    let mut writer_room_disconnect = room_disconnect.clone();
+    let mut writer = tokio::spawn(async move {
+        let _done_signal = writer_done_tx;
         loop {
             tokio::select! {
                 biased;
@@ -3421,8 +3486,17 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                     send_error_and_close(&mut ws_sender, traffic_limit_exceeded_error()).await;
                     break;
                 }
+                _ = wait_until_room_expired(&mut writer_room_disconnect) => {
+                    outbound_rx.close();
+                    while let Ok(pending) = outbound_rx.try_recv() {
+                        release_queue_bytes(&queued_bytes, pending.len());
+                    }
+                    send_error_and_close(&mut ws_sender, room_expired_error()).await;
+                    break;
+                }
                 maybe_encoded = outbound_rx.recv() => {
                     let Some(encoded) = maybe_encoded else {
+                        let _ = timeout(Duration::from_millis(150), ws_sender.close()).await;
                         break;
                     };
                     let bytes = encoded.len();
@@ -3449,7 +3523,10 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                         send_error_and_close(&mut ws_sender, traffic_limit_exceeded_error()).await;
                         break;
                     }
-                    if ws_sender.send(Message::Text(encoded.into())).await.is_err() {
+                    if !matches!(
+                        timeout(ws_write_timeout, ws_sender.send(Message::Text(encoded.into()))).await,
+                        Ok(Ok(()))
+                    ) {
                         // The frame was reserved but never written. Release it, and
                         // release everything still queued behind it: a leaked
                         // reservation is never reclaimed and eventually pins the
@@ -3469,18 +3546,48 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
     });
 
     let mut reader_exhausted = state.subscribe_traffic_exhausted();
+    let mut idle_sleep = pc_idle_timeout.map(|period| Box::pin(tokio::time::sleep(period)));
     loop {
         tokio::select! {
             biased;
             _ = wait_until_traffic_exhausted(&mut reader_exhausted) => break,
+            _ = wait_until_room_expired(&mut room_disconnect) => break,
+            _ = &mut writer_done_rx => break,
+            _ = async {
+                match idle_sleep.as_mut() {
+                    Some(sleep) => sleep.as_mut().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                info!(
+                    room_id = room_id.as_str(),
+                    connection_id = connection_id.as_str(),
+                    "relay PC idle timeout exceeded"
+                );
+                break;
+            }
             frame = ws_receiver.next() => {
                 let Some(frame) = frame else {
                     break;
                 };
                 match frame {
                     Ok(Message::Close(_)) => break,
-                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
+                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
+                        if let (Some(sleep), Some(period)) =
+                            (idle_sleep.as_mut(), pc_idle_timeout)
+                        {
+                            sleep.as_mut().reset(tokio::time::Instant::now() + period);
+                        }
+                        if !state.touch_room(&room_id, &connection_id).await {
+                            break;
+                        }
+                    }
                     Ok(frame) => {
+                        if let (Some(sleep), Some(period)) =
+                            (idle_sleep.as_mut(), pc_idle_timeout)
+                        {
+                            sleep.as_mut().reset(tokio::time::Instant::now() + period);
+                        }
                         if let Ok(text) = frame_text(frame) {
                             if let Err(err) = state
                                 .charge_client_ip_traffic(client_ip, text.len())
@@ -3498,7 +3605,7 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                             if !state.record_traffic_bytes(text.len()) {
                                 break;
                             }
-                            handle_pc_text(
+                            if !handle_pc_text(
                                 &state,
                                 &room_id,
                                 &connection_id,
@@ -3506,7 +3613,10 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                                 text.as_str(),
                                 client_ip,
                             )
-                            .await;
+                            .await
+                            {
+                                break;
+                            }
                         } else {
                             state.record_client_ip_violation(client_ip, "ws_invalid_frame");
                         }
@@ -3519,7 +3629,11 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
 
     state.unregister_room(&room_id, &connection_id).await;
     drop(outbound_tx);
-    if timeout(Duration::from_millis(200), writer).await.is_err() {
+    if timeout(Duration::from_millis(200), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
         debug!(
             room_id = room_id.as_str(),
             "relay PC writer timed out while closing"
@@ -3873,29 +3987,46 @@ async fn handle_pc_text(
     outbound_tx: &mpsc::Sender<String>,
     text: &str,
     client_ip: Option<IpAddr>,
-) {
+) -> bool {
     if let Ok(peer_message) = serde_json::from_str::<RelayPeerMessage>(text) {
-        if peer_message.room_id == *room_id
-            && state
+        if peer_message.room_id == *room_id {
+            if !state.is_pc_connection(room_id, connection_id).await {
+                if let Ok(encoded) = serde_json::to_string(&RelayControlMessage::Error(
+                    room_expired_error().relay_error(),
+                )) {
+                    let _ = outbound_tx.try_send(encoded);
+                }
+                return false;
+            }
+            if state
                 .is_pc_peer(room_id, &peer_message.sender_peer_id)
                 .await
-            && let Err(error) = state.route_peer_message(peer_message).await
-        {
-            if matches!(
-                error.code,
-                RelayErrorCode::BandwidthLimit
-                    | RelayErrorCode::RateLimit
-                    | RelayErrorCode::QueueLimit
-            ) {
-                state.record_client_ip_violation(client_ip, error.code.as_str());
+                && let Err(error) = state.route_peer_message(peer_message).await
+            {
+                if matches!(
+                    error.code,
+                    RelayErrorCode::BandwidthLimit
+                        | RelayErrorCode::RateLimit
+                        | RelayErrorCode::QueueLimit
+                ) {
+                    state.record_client_ip_violation(client_ip, error.code.as_str());
+                }
+                warn!(code = error.code.as_str(), "relay PC frame routing failed");
+                if error.code == RelayErrorCode::InvalidRoom {
+                    if let Ok(encoded) = serde_json::to_string(&RelayControlMessage::Error(
+                        room_expired_error().relay_error(),
+                    )) {
+                        let _ = outbound_tx.try_send(encoded);
+                    }
+                    return false;
+                }
             }
-            warn!(code = error.code.as_str(), "relay PC frame routing failed");
         }
-        return;
+        return true;
     }
     if let Ok(bridge) = serde_json::from_str::<RelayBridgeMessage>(text) {
         state.resolve_bridge_response(bridge).await;
-        return;
+        return true;
     }
 
     let Ok(message) = serde_json::from_str::<RelayControlMessage>(text) else {
@@ -3904,12 +4035,19 @@ async fn handle_pc_text(
             room_id = room_id.as_str(),
             "relay websocket ignored invalid JSON frame"
         );
-        return;
+        return true;
     };
 
     match message {
         RelayControlMessage::Heartbeat(heartbeat) if heartbeat.room_id == *room_id => {
-            state.touch_room(room_id, connection_id).await;
+            if !state.touch_room(room_id, connection_id).await {
+                if let Ok(encoded) = serde_json::to_string(&RelayControlMessage::Error(
+                    room_expired_error().relay_error(),
+                )) {
+                    let _ = outbound_tx.try_send(encoded);
+                }
+                return false;
+            }
             let ack = RelayControlMessage::HeartbeatAck(RelayHeartbeatAck {
                 room_id: room_id.clone(),
                 peer_id: heartbeat.peer_id,
@@ -3950,6 +4088,7 @@ async fn handle_pc_text(
             );
         }
     }
+    true
 }
 
 async fn send_error_and_close(
@@ -3958,9 +4097,17 @@ async fn send_error_and_close(
 ) {
     let message = RelayControlMessage::Error(err.relay_error());
     if let Ok(encoded) = serde_json::to_string(&message) {
-        let _ = ws_sender.send(Message::Text(encoded.into())).await;
+        let _ = timeout(
+            Duration::from_millis(500),
+            ws_sender.send(Message::Text(encoded.into())),
+        )
+        .await;
     }
-    let _ = ws_sender.send(Message::Close(None)).await;
+    let _ = timeout(
+        Duration::from_millis(500),
+        ws_sender.send(Message::Close(None)),
+    )
+    .await;
 }
 
 async fn send_peer_error_and_close(
@@ -3977,9 +4124,17 @@ async fn send_peer_error_and_close(
         message: RelayControlMessage::Error(err.relay_error()),
     };
     if let Ok(encoded) = serde_json::to_string(&message) {
-        let _ = ws_sender.send(Message::Text(encoded.into())).await;
+        let _ = timeout(
+            Duration::from_millis(500),
+            ws_sender.send(Message::Text(encoded.into())),
+        )
+        .await;
     }
-    let _ = ws_sender.send(Message::Close(None)).await;
+    let _ = timeout(
+        Duration::from_millis(500),
+        ws_sender.send(Message::Close(None)),
+    )
+    .await;
 }
 
 fn parse_registration(
@@ -4149,7 +4304,7 @@ mod tests {
         let room_id = RelayRoomId::new();
         let pc_peer_id = RelayPeerId::new();
         let (pc_sender, _) = mpsc::channel(1);
-        let pc_connection = state
+        let (pc_connection, _room_disconnect) = state
             .register_room(
                 room_id.clone(),
                 pc_peer_id,
@@ -4934,14 +5089,17 @@ mod tests {
         .unwrap();
     }
 
+    async fn health_status(router: RelayServerRouter) -> RelayHealthStatus {
+        let response = router
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        json_body(response).await
+    }
+
     async fn wait_for_active_rooms(router: RelayServerRouter, expected: usize) {
         for _ in 0..50 {
-            let response = router
-                .clone()
-                .oneshot(Request::get("/health").body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            let health: RelayHealthStatus = json_body(response).await;
+            let health = health_status(router.clone()).await;
             if health.active_rooms == expected {
                 return;
             }
@@ -6088,5 +6246,193 @@ mod tests {
             legacy_wait.is_err(),
             "legacy device without ws_ping_v1 should not receive unsolicited WS Ping frames, got {legacy_wait:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn active_heartbeating_room_survives_past_room_ttl_ms() {
+        let mut config = test_config();
+        config.room_ttl_ms = 120;
+        config.heartbeat_timeout_ms = 200;
+        let router = build_router(config);
+        let url = spawn_ws_server(router.clone()).await;
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+
+        let (mut pc, _) = connect_async(&url).await.unwrap();
+        let mut pc_hello = RelayHandshakeHello::new(room_id.clone(), pc_peer_id.clone(), "pc-pub");
+        pc_hello.role = RelayPeerRole::Pc;
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&RelayControlMessage::Hello(pc_hello))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        wait_for_active_rooms(router.clone(), 1).await;
+
+        // Keep heartbeating well beyond `room_ttl_ms` (5 * 45ms = 225ms > 120ms)
+        // while triggering `prune_locked` via `/health` on every tick.
+        for seq in 1..=5u64 {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            pc.send(ClientMessage::Text(
+                serde_json::to_string(&RelayControlMessage::Heartbeat(RelayHeartbeat {
+                    room_id: room_id.clone(),
+                    peer_id: pc_peer_id.clone(),
+                    connection_id: None,
+                    sequence: seq,
+                    sent_at_ms: unix_timestamp_ms(),
+                }))
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let ack_text = timeout(Duration::from_secs(2), pc.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap();
+            let ack: RelayControlMessage = serde_json::from_str(ack_text.as_ref()).unwrap();
+            assert!(matches!(ack, RelayControlMessage::HeartbeatAck(_)));
+
+            let health = health_status(router.clone()).await;
+            assert_eq!(health.active_rooms, 1, "room must stay alive on beat {seq}");
+        }
+
+        // A mobile device connecting after `room_ttl_ms` must still find the room.
+        let device_peer_id = RelayPeerId::new();
+        let (mut device, _) = connect_async(&url).await.unwrap();
+        let mut device_hello =
+            RelayHandshakeHello::new(room_id.clone(), device_peer_id.clone(), "device-pub");
+        device_hello.role = RelayPeerRole::Device;
+        device
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RelayControlMessage::Hello(device_hello))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let forwarded: RelayPeerMessage = serde_json::from_str(
+            timeout(Duration::from_secs(2), pc.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .as_ref(),
+        )
+        .unwrap();
+        assert_eq!(forwarded.sender_peer_id, device_peer_id);
+    }
+
+    #[tokio::test]
+    async fn expired_room_disconnects_pc_with_invalid_room_and_frees_connection() {
+        let mut config = test_config();
+        config.heartbeat_timeout_ms = 80;
+        let router = build_router(config);
+        let url = spawn_ws_server(router.clone()).await;
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+
+        let (mut pc, _) = connect_async(&url).await.unwrap();
+        let mut pc_hello = RelayHandshakeHello::new(room_id.clone(), pc_peer_id.clone(), "pc-pub");
+        pc_hello.role = RelayPeerRole::Pc;
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&RelayControlMessage::Hello(pc_hello))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        wait_for_active_rooms(router.clone(), 1).await;
+
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        let health = health_status(router.clone()).await;
+        assert_eq!(health.active_rooms, 0);
+
+        let frame = timeout(Duration::from_secs(2), pc.next())
+            .await
+            .expect("expired PC socket should receive an error frame")
+            .unwrap()
+            .unwrap();
+        let control: RelayControlMessage =
+            serde_json::from_str(frame.into_text().unwrap().as_ref()).unwrap();
+        match control {
+            RelayControlMessage::Error(err) => {
+                assert_eq!(err.code, RelayErrorCode::InvalidRoom);
+            }
+            other => panic!("expected InvalidRoom error on expiry, got {other:?}"),
+        }
+
+        // Socket must close immediately after the error frame so no zombie
+        // connection leaks in `active_connections`.
+        let next_frame = timeout(Duration::from_secs(2), pc.next())
+            .await
+            .expect("expired PC socket should close");
+        assert!(
+            matches!(next_frame, None | Some(Ok(ClientMessage::Close(_)))),
+            "expected close after expiry error, got {next_frame:?}"
+        );
+        drop(pc);
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if health_status(router.clone()).await.active_connections == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expired PC socket should release its active connection guard");
+    }
+
+    #[tokio::test]
+    async fn idle_half_open_pc_socket_is_evicted_without_external_prune() {
+        let mut config = test_config();
+        config.heartbeat_timeout_ms = 60;
+        let router = build_router(config);
+        let url = spawn_ws_server(router.clone()).await;
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+
+        let (mut pc, _) = connect_async(&url).await.unwrap();
+        let mut pc_hello = RelayHandshakeHello::new(room_id.clone(), pc_peer_id.clone(), "pc-pub");
+        pc_hello.role = RelayPeerRole::Pc;
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&RelayControlMessage::Hello(pc_hello))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        wait_for_active_rooms(router.clone(), 1).await;
+
+        // Do not call `/health` or send any frames; the PC socket's own idle
+        // timeout (3 * 60ms = 180ms) must close the socket and unregister the room.
+        let closed = timeout(Duration::from_secs(2), pc.next())
+            .await
+            .expect("idle PC socket should close on pc_idle_timeout");
+        assert!(
+            matches!(closed, None | Some(Ok(ClientMessage::Close(_)))),
+            "expected close on idle timeout, got {closed:?}"
+        );
+        drop(pc);
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let status = health_status(router.clone()).await;
+                if status.active_rooms == 0 && status.active_connections == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle PC socket should unregister room and release connection guard");
     }
 }
