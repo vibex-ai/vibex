@@ -87,6 +87,16 @@ public final class NativeHost {
     /** Emits an asynchronous phone device event (readiness, control state, display closed). */
     public static native void nativeOnPhoneDeviceEvent(String kind, String payloadJson);
 
+    /**
+     * Tells the host whether a live screen stream is open, so it only puts
+     * frames on the binary channel while a reader is actually watching.
+     */
+    public static native void nativeOnPhoneStreamState(boolean streaming);
+
+    /** Hands one encoded live frame to the host. Called on the frame drain thread. */
+    public static native void nativeOnPhoneStreamFrame(
+            String streamId, long sequence, byte[] jpegBytes);
+
     /** Invoked by Rust via JNI when a Remote v2 reverse device RPC arrives. */
     public static void dispatchPhoneRpc(
             String requestId, String method, String paramsJson, int timeoutMs) {

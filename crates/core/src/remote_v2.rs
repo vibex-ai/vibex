@@ -646,6 +646,19 @@ pub struct RemoteEventV2 {
 
 pub const REMOTE_CAPABILITY_ANDROID_VSCREEN_V1: &str = "android_vscreen.v1";
 
+/// The device can push a live screen stream, not just answer `observe` with one
+/// still. Advertised separately from `android_vscreen.v1` so a phone on an older
+/// build keeps working with the still-image path.
+pub const REMOTE_CAPABILITY_ANDROID_VSCREEN_STREAM_V1: &str = "android_vscreen.stream.v1";
+
+/// The device can merge on-device OCR boxes into a sparse accessibility tree.
+pub const REMOTE_CAPABILITY_ANDROID_VSCREEN_OCR_V1: &str = "android_vscreen.ocr.v1";
+
+/// Stream id prefix a live phone screen frame carries. A frame with a request id
+/// belongs to one `observe` call; one with this prefix belongs to an open
+/// stream and is broadcast to whoever is watching.
+pub const REMOTE_PHONE_STREAM_ID_PREFIX: &str = "phone-stream-";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDeviceRpcRequestV2 {

@@ -181,6 +181,18 @@ pub fn tools_list_payload() -> Value {
                 }
             },
             {
+                "name": "phone_ocr_status",
+                "description": "Report whether on-device text recognition is available for a phone. Recognition is an optional plugin used only when the accessibility tree is too sparse to act on (games, canvases, WebViews that publish nothing). The app ships no recognizer; a model is supplied by the user.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" }
+                    },
+                    "required": ["device_id"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "phone_session_end",
                 "description": "Release this session's phone control lease, park or close the virtual display, and restore muted app audio.",
                 "inputSchema": {

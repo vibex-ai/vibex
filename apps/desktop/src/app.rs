@@ -176,9 +176,9 @@ use vibex_desktop_model::{
     GitSelectionKey, GitWorkbenchMode, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS,
     MIN_EDITOR_AUTOSAVE_DELAY_MS, MessageSendKey, NavigationHistory, NetworkProxyMode,
     NetworkProxyUiState, NewSessionLocation, NewSessionProjectTicket, NewSessionSubmissionStage,
-    NewSessionTransport, NewSessionWorkspaceState, PreviewWindowMode,
-    RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode, ReasoningExpansionMode,
-    RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
+    NewSessionTransport, NewSessionWorkspaceState, PhoneLivePreviewRoute, PhoneUiState,
+    PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode,
+    ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
     SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SessionContentWidthMode,
     SessionGroupLayout, SessionGroupPane, SessionGroupSplitPosition, SessionGroupUiState,
     SessionUiState, SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
@@ -12651,6 +12651,10 @@ pub struct VibexWorkbench {
     /// The open computer-use panel window, so a mode change can replace it
     /// rather than stack a second panel beside the first.
     computer_panel_window: Option<AnyWindowHandle>,
+    /// The live phone preview window, when one is on screen. A panel owns the
+    /// only reason to stream, so this handle is also the stream's lifetime.
+    phone_panel_window: Option<AnyWindowHandle>,
+    phone_panel_device_id: Option<String>,
     /// The shell the open panel is actually in.
     ///
     /// The saved preference and the open shell differ on purpose: the automatic
@@ -14967,6 +14971,8 @@ impl VibexWorkbench {
             computer_status: None,
             computer_driver_task: None,
             computer_panel_window: None,
+            phone_panel_window: None,
+            phone_panel_device_id: None,
             computer_panel_open_mode: None,
             _computer_panel_closed_subscription: Some(computer_panel_closed_subscription),
             backend: None,
@@ -15819,6 +15825,132 @@ impl VibexWorkbench {
             self.computer_panel_window = None;
             self.computer_panel_open_mode = None;
             cx.notify();
+        }
+        if self.phone_panel_window.map(|handle| handle.window_id()) == Some(window_id) {
+            // Closing the panel is what stops the stream: the device must not
+            // keep encoding frames for a picture nobody is looking at.
+            self.phone_panel_window = None;
+            if let Some(device_id) = self.phone_panel_device_id.take()
+                && let Some(runtime) = self.local_authority()
+            {
+                let phone = runtime.phone();
+                if let Some(tokio) = self.computer_tokio.clone() {
+                    tokio.spawn(async move {
+                        let _ = phone.stream_stop(&device_id).await;
+                    });
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    /// Opens the live phone preview panel for one device.
+    ///
+    /// A panel is the only thing that asks the phone to stream, so this is also
+    /// where the stream begins. Re-opening an existing panel for the same device
+    /// raises it instead of starting a second stream.
+    pub(crate) fn open_phone_panel(&mut self, device_id: String, cx: &mut Context<Self>) {
+        // The reader's own switch decides whether live frames may be spent at
+        // all; a panel that opened anyway would be a stream they did not ask
+        // for.
+        if !self.ui_state.phone.live_preview_enabled {
+            if let Some(handle) = self.window_handle {
+                let message = locale::text(
+                    "Live phone preview is off. Turn it on in Settings › Phone.",
+                    "手机实时画面已关闭。可在 设置 › 手机 中开启。",
+                    "手機即時畫面已關閉。可在 設定 › 手機 中開啟。",
+                );
+                let _ = handle.update(cx, |_, window, cx| {
+                    hint_layer::push(
+                        window,
+                        hint_notification(NotificationType::Info, message),
+                        cx,
+                    );
+                });
+            }
+            return;
+        }
+        if let Some(handle) = self.phone_panel_window
+            && self.phone_panel_device_id.as_deref() == Some(device_id.as_str())
+        {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        let (Some(runtime), Some(tokio)) = (self.local_authority(), self.computer_tokio.clone())
+        else {
+            return;
+        };
+        let phone = runtime.phone();
+        let mode = self.computer_panel_mode();
+        let preview_max_width = self.ui_state.phone.live_preview_max_width;
+        let relay_allowed = self.ui_state.phone.live_preview_route.allows_relay();
+        // The Relay switch is a runtime decision, so the panel's preference is
+        // pushed into the gateway before any frame can cross it.
+        runtime.set_relay_live_preview(relay_allowed);
+        let options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                gpui::point(px(120.0), px(120.0)),
+                gpui::size(px(360.0), px(720.0)),
+            ))),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some(SharedString::from(locale::text(
+                    "Phone preview",
+                    "手机实时画面",
+                    "手機即時畫面",
+                ))),
+                ..Default::default()
+            }),
+            app_id: release_application_id().ok().map(str::to_string),
+            ..Default::default()
+        };
+        let appearance = self.ui_state.appearance.clone();
+        let backdrop = self.backdrop();
+        let workbench = cx.weak_entity();
+        let device_for_panel = device_id.clone();
+        let opened = cx.open_window(options, move |window, cx| {
+            theme::apply_appearance(&appearance, backdrop, Some(window), cx);
+            let surface = cx.new(|cx| {
+                crate::phone_surface::PhoneSurface::new_in(
+                    phone,
+                    tokio,
+                    mode,
+                    device_for_panel,
+                    None,
+                    preview_max_width,
+                    cx,
+                )
+            });
+            let surface_for_events = surface.clone();
+            cx.subscribe(
+                &surface_for_events,
+                move |_, event: &crate::phone_surface::PhoneSurfaceEvent, cx| {
+                    let workbench = workbench.clone();
+                    match event {
+                        crate::phone_surface::PhoneSurfaceEvent::Closed => {
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                if let Some(handle) = workbench.phone_panel_window.take() {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
+                                workbench.phone_panel_device_id = None;
+                                cx.notify();
+                            });
+                        }
+                        crate::phone_surface::PhoneSurfaceEvent::ModeRequested(_) => {}
+                    }
+                },
+            )
+            .detach();
+            cx.new(|cx| gpui_component::Root::new(surface, window, cx))
+        });
+        match opened {
+            Ok(handle) => {
+                self.phone_panel_window = Some(handle.into());
+                self.phone_panel_device_id = Some(device_id);
+            }
+            Err(error) => {
+                let _ = error;
+            }
         }
     }
 
@@ -56402,6 +56534,20 @@ impl VibexWorkbench {
 
     // ------------------------------------------------------------ computer use
 
+    /// Stores a phone preference and pushes it where it takes effect.
+    ///
+    /// The Relay switch is a runtime decision, so it is applied immediately
+    /// rather than at the next panel: a reader who turns live preview off
+    /// expects the next frame to be refused, not the next session.
+    fn set_phone_preferences(&mut self, next: PhoneUiState, cx: &mut Context<Self>) {
+        self.ui_state.phone = next;
+        if let Some(runtime) = self.runtime.clone() {
+            runtime.set_relay_live_preview(self.ui_state.phone.live_preview_route.allows_relay());
+        }
+        self.queue_ui_state();
+        cx.notify();
+    }
+
     fn computer_settings(&self) -> ComputerUiState {
         self.ui_state.computer
     }
@@ -74841,6 +74987,9 @@ impl VibexWorkbench {
         };
         let release_device_id = lease.device_id.clone();
         let stop_device_id = lease.device_id;
+        // Opening the panel is what starts the stream, so this button is the
+        // reader's one consent to spend bandwidth on live frames.
+        let preview_device_id = release_device_id.clone();
         let release_phone = Arc::clone(&phone);
         let stop_phone = phone;
         let entity = cx.weak_entity();
@@ -74897,6 +75046,14 @@ impl VibexWorkbench {
                                 .flex_none()
                                 .items_center()
                                 .gap_1p5()
+                                .child(
+                                    Button::new("active-phone-preview")
+                                        .xsmall()
+                                        .label(locale::text("Live view", "实时画面", "即時畫面"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_phone_panel(preview_device_id.clone(), cx);
+                                        })),
+                                )
                                 .child(
                                     Button::new("active-phone-release")
                                         .xsmall()
@@ -98688,6 +98845,7 @@ enum SettingsSection {
     Terminal,
     Browser,
     Computer,
+    Phone,
     Shortcuts,
     Data,
     Developer,
@@ -100568,6 +100726,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Terminal => locale::text("Terminal", "终端", "終端機"),
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
+        SettingsSection::Phone => locale::text("Phone", "手机", "手機"),
         SettingsSection::Shortcuts => locale::text("Shortcuts", "快捷键", "快速鍵"),
         SettingsSection::Data => locale::text("Data & Diagnostics", "数据与诊断", "資料與診斷"),
         SettingsSection::Developer => locale::text("Developer", "开发者", "開發者"),
@@ -103296,6 +103455,12 @@ impl FoundationSettings {
             .unwrap_or_default()
     }
 
+    fn phone_preferences(&self, cx: &App) -> PhoneUiState {
+        self.workbench
+            .read_with(cx, |this, _| this.ui_state.phone.clone())
+            .unwrap_or_default()
+    }
+
     fn browser_preferences(&self, cx: &App) -> BrowserUiState {
         self.workbench
             .read_with(cx, |this, _| this.ui_state.browser.clone())
@@ -104361,6 +104526,7 @@ impl FoundationSettings {
                     (SettingsSection::Terminal, IconName::SquareTerminal),
                     (SettingsSection::Browser, IconName::Globe),
                     (SettingsSection::Computer, IconName::Bot),
+                    (SettingsSection::Phone, IconName::Globe),
                 ],
             ),
             (
@@ -112946,6 +113112,140 @@ impl FoundationSettings {
         )
     }
 
+    /// The phone settings page.
+    ///
+    /// The live preview switch lives here rather than in the panel because it
+    /// is a spending decision, not a per-session one: a reader who turns it off
+    /// means "do not put video on the wire", and a panel that asked again every
+    /// time would be asking the same question.
+    fn render_phone_page(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
+        let phone = self.phone_preferences(cx);
+        let live_enabled = phone.live_preview_enabled;
+        let route = phone.live_preview_route;
+
+        let preview_row = setting_row(
+            locale::text("Live preview", "实时画面", "即時畫面"),
+            locale::text(
+                "Watch the phone move while the Agent drives it, instead of one still per step.                  Frames are only sent while the preview panel is on screen, and a frame whose                  pixels did not change is skipped.",
+                "在 Agent 操作手机时实时看到画面，而不是每一步只看一张截图。只有预览面板打开时才会推帧，画面没变时会跳过。",
+                "在 Agent 操作手機時即時看到畫面，而不是每一步只看一張截圖。只有預覽面板開啟時才會推幀，畫面沒變時會跳過。",
+            ),
+            Switch::new("phone-live-preview")
+                .small()
+                .checked(live_enabled)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    let enabled = *checked;
+                    let _ = this.workbench.update(cx, |workbench, cx| {
+                        let mut next = workbench.ui_state.phone.clone();
+                        next.live_preview_enabled = enabled;
+                        workbench.set_phone_preferences(next, cx);
+                    });
+                    cx.notify();
+                })),
+            stacked,
+            cx,
+        );
+
+        let route_control = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("phone-route-any")
+                    .xsmall()
+                    .when(route == PhoneLivePreviewRoute::AnyRoute, |b| b.primary())
+                    .label(locale::text("Any route", "任意线路", "任意線路"))
+                    .disabled(!live_enabled)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.workbench.update(cx, |workbench, cx| {
+                            let mut next = workbench.ui_state.phone.clone();
+                            next.live_preview_route = PhoneLivePreviewRoute::AnyRoute;
+                            workbench.set_phone_preferences(next, cx);
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("phone-route-direct")
+                    .xsmall()
+                    .when(route == PhoneLivePreviewRoute::DirectOnly, |b| b.primary())
+                    .label(locale::text("Direct only", "仅直连", "僅直連"))
+                    .disabled(!live_enabled)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.workbench.update(cx, |workbench, cx| {
+                            let mut next = workbench.ui_state.phone.clone();
+                            next.live_preview_route = PhoneLivePreviewRoute::DirectOnly;
+                            workbench.set_phone_preferences(next, cx);
+                        });
+                        cx.notify();
+                    })),
+            );
+
+        let route_row = setting_row(
+            locale::text("Relay live preview", "中继实时预览", "中繼即時畫面"),
+            locale::text(
+                "A live stream is the one phone feature whose cost grows with how long it runs.                  Allow it over the Relay, or keep it to a Direct connection where the bandwidth                  is your own network. On by default.",
+                "实时画面是手机功能里唯一会随时间持续消耗流量的：可以允许它走中继，也可以限制为只在直连时使用（走你自己的网络）。默认开启。",
+                "即時畫面是手機功能裡唯一會隨時間持續消耗流量的：可以允許它走中繼，也可以限制為只在直連時使用（走你自己的網路）。預設開啟。",
+            ),
+            route_control,
+            stacked,
+            cx,
+        );
+
+        let width_control =
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children([360u32, 480, 720].into_iter().map(|width| {
+                    let selected = phone.live_preview_max_width == width;
+                    Button::new(format!("phone-preview-width-{width}"))
+                        .xsmall()
+                        .when(selected, |b| b.primary())
+                        .label(SharedString::from(format!("{width}px")))
+                        .disabled(!live_enabled)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.workbench.update(cx, |workbench, cx| {
+                                let mut next = workbench.ui_state.phone.clone();
+                                next.live_preview_max_width = width;
+                                workbench.set_phone_preferences(next, cx);
+                            });
+                            cx.notify();
+                        }))
+                }));
+
+        let width_row = setting_row(
+            locale::text("Preview size", "预览尺寸", "預覽尺寸"),
+            locale::text(
+                "The longest edge of a preview frame. Smaller frames cost less bandwidth and                  are still enough to see what the Agent is doing.",
+                "预览画面的最长边。尺寸越小流量越省，看清 Agent 在做什么依然足够。",
+                "預覽畫面的最長邊。尺寸越小流量越省，看清 Agent 在做什麼依然足夠。",
+            ),
+            width_control,
+            stacked,
+            cx,
+        );
+
+        settings_page(
+            locale::text("Phone", "手机", "手機"),
+            locale::text(
+                "An Agent can drive a paired Android phone on an isolated virtual screen, leaving \
+                 your main screen alone. The live preview is how you watch that happen.",
+                "Agent 可以在隔离的虚拟副屏上操作已配对的 Android 手机，不打扰你的主屏。实时画面就是让你看到这一切的窗口。",
+                "Agent 可以在隔離的虛擬副屏上操作已配對的 Android 手機，不打擾你的主螢幕。即時畫面就是讓你看到這一切的視窗。",
+            ),
+            vec![
+                SettingsGroup::unlabeled(vec![preview_row]),
+                SettingsGroup::new(
+                    locale::text("Bandwidth", "流量", "流量"),
+                    vec![route_row, width_row],
+                ),
+            ],
+            cx,
+        )
+    }
+
     fn render_browser_page(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let browser = self.browser_preferences(cx);
         let start_page_select = settings_select(
@@ -114335,6 +114635,7 @@ impl Render for FoundationSettings {
             SettingsSection::Terminal => self.render_terminal_page(&terminal, stacked_rows, cx),
             SettingsSection::Browser => self.render_browser_page(stacked_rows, cx),
             SettingsSection::Computer => self.render_computer_page(stacked_rows, cx),
+            SettingsSection::Phone => self.render_phone_page(stacked_rows, cx),
             SettingsSection::Shortcuts => self.render_shortcuts_page(stacked_rows, strings, cx),
             SettingsSection::Data => self.render_data_page(stacked_rows, cx),
             SettingsSection::Developer => self.render_developer_page(stacked_rows, cx),

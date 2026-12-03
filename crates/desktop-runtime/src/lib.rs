@@ -340,6 +340,11 @@ impl DesktopRuntimeConfig {
         remote_gateway.tls_policy = tls_policy;
         remote_gateway.allowed_hosts = allowed_hosts;
         remote_gateway.allowed_origins = allowed_origins;
+        // On unless the deployment says otherwise: a paired phone's live panel
+        // is expected to work over whatever route exists, and an operator who
+        // pays for the Relay bandwidth is the one who would turn it off.
+        remote_gateway.relay_live_preview_enabled =
+            environment_bool("VIBEX_RELAY_LIVE_PREVIEW").unwrap_or(true);
         remote_gateway.trust_forwarded_headers = environment_bool("VIBEX_TRUST_FORWARDED_HEADERS")
             .unwrap_or(matches!(
                 tls_policy,
@@ -4992,6 +4997,16 @@ impl DesktopRuntime {
     }
 
     /// The Android virtual-screen phone control runtime over `RemoteGateway`.
+    /// Applies the reader's Relay live-preview preference to the running
+    /// gateway.
+    ///
+    /// The gateway refuses live frames on the Relay leg when this is off; it
+    /// never affects a Direct connection, where the bandwidth is the reader's
+    /// own network rather than a shared or metered link.
+    pub fn set_relay_live_preview(&self, enabled: bool) {
+        let _ = self.remote.gateway().set_relay_live_preview(enabled);
+    }
+
     pub fn phone(&self) -> Arc<PhoneRuntime> {
         Arc::clone(&self.phone)
     }

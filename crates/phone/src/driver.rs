@@ -10,8 +10,9 @@ use crate::types::{
     PhoneActRequest, PhoneActResult, PhoneAppAccessMode, PhoneAppEntry, PhoneControlState,
     PhoneDeviceInfo, PhoneHandoffDirection, PhoneHandoffRequest, PhoneHandoffResult,
     PhoneLaunchAppRequest, PhoneLaunchAppResult, PhoneListAppsRequest, PhoneObserveRequest,
-    PhoneObserveResult, PhonePrivilegeMode, PhoneRect, PhoneScreenshotFrame,
-    PhoneSessionEndRequest, PhoneSessionEndResult, PhoneStatusSnapshot, PhoneUiNode,
+    PhoneObserveResult, PhoneOcrStatus, PhonePrivilegeMode, PhoneRect, PhoneScreenshotFrame,
+    PhoneSessionEndRequest, PhoneSessionEndResult, PhoneStatusSnapshot, PhoneStreamResult,
+    PhoneStreamStartRequest, PhoneUiNode,
 };
 
 #[async_trait]
@@ -44,6 +45,33 @@ pub trait PhoneDriver: Send + Sync + 'static {
         device_id: &str,
         request: PhoneSessionEndRequest,
     ) -> PhoneResult<PhoneSessionEndResult>;
+
+    /// Asks the device to start pushing live screen frames.
+    ///
+    /// A driver that cannot stream returns `STREAM_UNSUPPORTED`; the caller
+    /// then shows stills instead of a live panel. It is not an error the user
+    /// has to act on, so it must not be reported as one.
+    async fn stream_start(
+        &self,
+        device_id: &str,
+        request: PhoneStreamStartRequest,
+    ) -> PhoneResult<PhoneStreamResult>;
+
+    /// Reports whether on-device text recognition can run on this device.
+    ///
+    /// A device that does not support it returns `STREAM_UNSUPPORTED`, which the
+    /// caller reports as "not available" rather than as a failure: recognition
+    /// is an optional fallback, and its absence is not a fault.
+    async fn ocr_status(&self, device_id: &str) -> PhoneResult<PhoneOcrStatus> {
+        let _ = device_id;
+        Ok(PhoneOcrStatus::default())
+    }
+
+    /// Asks the device to stop pushing live frames.
+    ///
+    /// Called when the panel closes, when the window loses visibility, and on
+    /// teardown. A driver must tolerate stopping a stream that already ended.
+    async fn stream_stop(&self, device_id: &str) -> PhoneResult<PhoneStreamResult>;
 }
 
 /// Deterministic in-memory mock driver for unit and MCP integration tests.
@@ -59,6 +87,9 @@ struct MockPhoneState {
     launch_failures: HashMap<String, PhoneError>,
     recorded_actions: Vec<(String, PhoneActRequest)>,
     ended_sessions: Vec<String>,
+    active_streams: HashMap<String, PhoneStreamResult>,
+    ocr_engine_linked: bool,
+    stream_counter: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +177,7 @@ impl MockPhoneDriver {
             ],
             nodes: vec![
                 PhoneUiNode {
+                    source: None,
                     id: 1,
                     role: Some("button".to_string()),
                     text: Some("New Note".to_string()),
@@ -164,6 +196,7 @@ impl MockPhoneDriver {
                     focused: false,
                 },
                 PhoneUiNode {
+                    source: None,
                     id: 2,
                     role: Some("edit_text".to_string()),
                     text: Some(
@@ -503,9 +536,69 @@ impl PhoneDriver for MockPhoneDriver {
             .collect();
         device.info.foreground_package = None;
         guard.ended_sessions.push(device_id.to_string());
+        guard.active_streams.remove(device_id);
         Ok(PhoneSessionEndResult {
             parked: true,
             restored_audio_packages: restored,
+        })
+    }
+
+    async fn ocr_status(&self, device_id: &str) -> PhoneResult<PhoneOcrStatus> {
+        let guard = self.state.lock().unwrap();
+        if !guard.devices.contains_key(device_id) {
+            return Err(PhoneError::new(codes::DEVICE_NOT_FOUND, "device not found"));
+        }
+        Ok(PhoneOcrStatus {
+            engine_linked: guard.ocr_engine_linked,
+            model_downloaded: guard.ocr_engine_linked,
+            sparse_tree_threshold: 4,
+        })
+    }
+
+    async fn stream_start(
+        &self,
+        device_id: &str,
+        request: PhoneStreamStartRequest,
+    ) -> PhoneResult<PhoneStreamResult> {
+        let mut guard = self.state.lock().unwrap();
+        let device = guard
+            .devices
+            .get(device_id)
+            .ok_or_else(|| PhoneError::new(codes::DEVICE_NOT_FOUND, "device not found"))?;
+        if !device.status.display_active {
+            return Err(PhoneError::new(
+                codes::DISPLAY_NOT_ACTIVE,
+                "virtual display is not active; launch an app first",
+            ));
+        }
+        let stream_id = format!("phone-stream-{device_id}-{}", guard.stream_counter);
+        guard.stream_counter += 1;
+        let started = PhoneStreamResult {
+            ok: true,
+            stream_id: Some(stream_id.clone()),
+            fps: request.fps,
+            max_width: request.max_width,
+            jpeg_quality: request.jpeg_quality,
+            skip_unchanged: request.skip_unchanged,
+            stopped: false,
+        };
+        guard
+            .active_streams
+            .insert(device_id.to_string(), started.clone());
+        Ok(started)
+    }
+
+    async fn stream_stop(&self, device_id: &str) -> PhoneResult<PhoneStreamResult> {
+        let mut guard = self.state.lock().unwrap();
+        let previous = guard.active_streams.remove(device_id);
+        Ok(PhoneStreamResult {
+            ok: true,
+            stream_id: previous.as_ref().and_then(|p| p.stream_id.clone()),
+            fps: previous.as_ref().map(|p| p.fps).unwrap_or(0),
+            max_width: previous.as_ref().map(|p| p.max_width).unwrap_or(0),
+            jpeg_quality: previous.as_ref().map(|p| p.jpeg_quality).unwrap_or(0),
+            skip_unchanged: previous.as_ref().map(|p| p.skip_unchanged).unwrap_or(true),
+            stopped: true,
         })
     }
 }

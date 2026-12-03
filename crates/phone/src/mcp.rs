@@ -187,6 +187,7 @@ impl PhoneMcpHandler {
             "phone_observe" => self.tool_observe(session, &args).await,
             "phone_act" => self.tool_act(session, &args).await,
             "phone_handoff" => self.tool_handoff(session, &args).await,
+            "phone_ocr_status" => self.tool_ocr_status(session, &args).await,
             "phone_session_end" => self.tool_session_end(session, &args).await,
             "" => Err(PhoneError::invalid_argument("`name` is required")),
             other => Err(PhoneError::invalid_argument(format!(
@@ -772,6 +773,22 @@ impl PhoneMcpHandler {
         ))
     }
 
+    /// Reports whether on-device text recognition can run on a phone.
+    ///
+    /// A capability question, not a control action: it holds no lease and
+    /// changes nothing, so an Agent can ask it before deciding whether a screen
+    /// it cannot read is worth another approach.
+    async fn tool_ocr_status(&self, session: &PhoneMcpSession, args: &Value) -> PhoneResult<Value> {
+        let device = self.resolve_target_device(args).await?;
+        self.policy.ensure_lease(
+            &device.device_id,
+            &device.display_name,
+            &session.agent_session_id,
+        )?;
+        let status = self.driver.ocr_status(&device.device_id).await?;
+        Ok(serde_json::to_value(status).unwrap_or(Value::Null))
+    }
+
     async fn tool_session_end(
         &self,
         session: &PhoneMcpSession,
@@ -1095,7 +1112,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+        // Seven control tools plus the OCR capability question.
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
 
         // 2. phone_list_devices & phone_list_apps marks Alipay/Vibex blocked and includes work profile
         let apps = handler

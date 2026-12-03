@@ -305,6 +305,41 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeOnPhoneRpcResponse(
     .resolve::<jni::errors::LogErrorAndDefault>()
 }
 
+/// Records whether a live phone screen stream is open on the device.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeOnPhoneStreamState(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    streaming: jni::sys::jboolean,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        crate::phone_control::set_streaming(streaming != 0);
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Delivers one encoded live phone frame to Rust for the binary channel.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeOnPhoneStreamFrame(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    stream_id: JString<'_>,
+    sequence: jni::sys::jlong,
+    jpeg_bytes: jni::objects::JByteArray<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if jpeg_bytes.is_null() {
+            return Ok(());
+        }
+        let id = stream_id.to_string();
+        let bytes = env.convert_byte_array(jpeg_bytes)?;
+        crate::phone_control::on_stream_frame(id, sequence as u64, bytes);
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
 /// Delivers an asynchronous Android virtual-screen device event to Rust.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeOnPhoneDeviceEvent(

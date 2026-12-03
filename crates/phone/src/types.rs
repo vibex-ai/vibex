@@ -215,6 +215,16 @@ impl PhoneRect {
 #[serde(rename_all = "snake_case")]
 pub struct PhoneUiNode {
     pub id: u32,
+    /// Where the node came from.
+    ///
+    /// `accessibility` is the tree the platform reported. `ocr` is a text box
+    /// the on-device recognizer found in the frame, merged in because the tree
+    /// was empty or sparse — a game, a canvas, a WebView that publishes
+    /// nothing. The distinction is kept because a reader acting on a
+    /// recognized word is trusting a guess about pixels, not a fact the
+    /// platform stated, and the two must never be presented as the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,6 +244,14 @@ pub struct PhoneUiNode {
     pub checked: Option<bool>,
     #[serde(default)]
     pub focused: bool,
+}
+
+impl PhoneUiNode {
+    /// Whether this node was recognized from pixels rather than reported by the
+    /// platform's accessibility tree.
+    pub fn is_from_ocr(&self) -> bool {
+        self.source.as_deref() == Some("ocr")
+    }
 }
 
 impl fmt::Debug for PhoneUiNode {
@@ -418,6 +436,98 @@ pub struct PhoneHandoffRequest {
     pub reason: String,
     #[serde(default = "default_true")]
     pub move_to_main: bool,
+}
+
+/// Request parameters for `device.phone.stream_start`.
+///
+/// A live stream exists so the reader can watch the phone while the Agent
+/// works. It is deliberately modest by default: a phone screen is legible at
+/// 480px, and every frame the phone encodes is a frame it has to send.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneStreamStartRequest {
+    /// Frames per second the device should aim for.
+    #[serde(default = "default_stream_fps")]
+    pub fps: u32,
+    /// Longest edge of the encoded frame, in pixels.
+    #[serde(default = "default_stream_max_width")]
+    pub max_width: u32,
+    /// JPEG quality, 30-95.
+    #[serde(default = "default_stream_jpeg_quality")]
+    pub jpeg_quality: u8,
+    /// Skip a frame whose pixels are identical to the previous one. The phone
+    /// screen is still most of the time, so this is what keeps a watched stream
+    /// from spending bandwidth on a picture nobody needs twice.
+    #[serde(default = "default_true")]
+    pub skip_unchanged: bool,
+}
+
+fn default_stream_fps() -> u32 {
+    5
+}
+
+fn default_stream_max_width() -> u32 {
+    480
+}
+
+fn default_stream_jpeg_quality() -> u8 {
+    55
+}
+
+/// Result of `device.phone.stream_start` / `device.phone.stream_stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneStreamResult {
+    pub ok: bool,
+    /// The device-side stream this result opened or closed, when one is live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+    #[serde(default)]
+    pub fps: u32,
+    #[serde(default)]
+    pub max_width: u32,
+    #[serde(default)]
+    pub jpeg_quality: u8,
+    #[serde(default)]
+    pub skip_unchanged: bool,
+    /// Set when the stream stopped because nothing was watching it any more.
+    #[serde(default)]
+    pub stopped: bool,
+}
+
+/// Result of `device.phone.ocr_status`.
+///
+/// Recognition is optional, so "not available" is an ordinary answer rather
+/// than an error: `engine_linked` says whether this build carries a recognizer
+/// at all, and `model_downloaded` whether one has a model to run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneOcrStatus {
+    #[serde(default)]
+    pub engine_linked: bool,
+    #[serde(default)]
+    pub model_downloaded: bool,
+    /// A tree with fewer nodes than this is read from pixels instead.
+    #[serde(default)]
+    pub sparse_tree_threshold: u32,
+}
+
+impl PhoneOcrStatus {
+    /// Whether recognition would actually run for an observation.
+    pub fn active(&self) -> bool {
+        self.engine_linked && self.model_downloaded
+    }
+}
+
+/// One live frame as the desktop receives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneLiveFrame {
+    pub device_id: String,
+    pub stream_id: String,
+    pub sequence: u64,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub received_at_ms: i64,
 }
 
 /// Result of `device.phone.handoff`.

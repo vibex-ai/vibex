@@ -2,6 +2,7 @@ package ai.vibex.mobile.vscreen.core
 
 import ai.vibex.mobile.vscreen.IVScreenPrivileged
 import ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService
+import ai.vibex.mobile.vscreen.ocr.VScreenOcr
 import ai.vibex.mobile.vscreen.adb.AdbKeyStore
 import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
 import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
@@ -548,10 +549,29 @@ object VScreenEngine {
             null
         }
 
-        val uiNodes = if (includeUiTree) {
+        var uiNodes = if (includeUiTree) {
             VScreenAccessibilityService.instance?.dumpUiTree(displayId, 80) ?: JSONArray()
         } else {
             JSONArray()
+        }
+        // A game, a canvas, or a WebView that publishes nothing leaves the tree
+        // empty and the Agent blind. When the reader has enabled recognition and
+        // the platform's own tree is too sparse to act on, the words are read
+        // from the frame instead — and every box is labelled `source: ocr` so a
+        // guess about pixels is never presented as a fact the platform stated.
+        var ocrApplied = false
+        if (includeUiTree && VScreenOcr.shouldRun(context, uiNodes.length())) {
+            val frame = latestFrame.get()
+            if (frame != null) {
+                val recognized = VScreenOcr.recognize(context, frame, displayId)
+                if (recognized.length() > 0) {
+                    ocrApplied = true
+                    val merged = JSONArray()
+                    for (i in 0 until uiNodes.length()) merged.put(uiNodes.get(i))
+                    for (i in 0 until recognized.length()) merged.put(recognized.get(i))
+                    uiNodes = merged
+                }
+            }
         }
 
         val seq = frameSeq.get()
@@ -567,6 +587,7 @@ object VScreenEngine {
             foregroundPackage.get()?.let { put("foreground_package", it) }
             foregroundLabel.get()?.let { put("foreground_app", it) }
             put("accessibility_available", VScreenAccessibilityService.isConnected())
+            put("ocr_applied", ocrApplied)
             put("nodes", uiNodes)
             put("ui_nodes", uiNodes)
             put("has_screenshot", jpegBytes != null)
@@ -1235,6 +1256,14 @@ object VScreenEngine {
                     } catch (_: Throwable) {
                     }
                 }
+                // A watched panel is served from the same drain: the frame is
+                // already in hand, so streaming costs an encode rather than a
+                // second capture.
+                try {
+                    pumpLiveFrame()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Live frame pump failed", t)
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "Frame drain error", t)
             } finally {
@@ -1276,6 +1305,153 @@ object VScreenEngine {
         }
         val m = Matrix().apply { postRotate(degrees) }
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+    }
+
+    /**
+     * One open live stream, as the phone is currently pushing it.
+     *
+     * The phone owns the cadence: it encodes on its own drain thread and drops
+     * frames it cannot keep up with. Nothing queues unboundedly here — a stream
+     * that falls behind shows an older picture rather than growing a backlog.
+     */
+    private class LiveStream(
+        val streamId: String,
+        val fps: Int,
+        val maxWidth: Int,
+        val jpegQuality: Int,
+        val skipUnchanged: Boolean,
+    ) {
+        val frameIntervalMs: Long = (1_000L / fps.coerceIn(1, 15))
+        @Volatile
+        var stopped: Boolean = false
+        var lastSentAtMs: Long = 0L
+        /** Hash of the pixels last sent, so an unchanged screen costs nothing. */
+        var lastFrameHash: Int = 0
+        var sequence: Long = 0L
+        var sentFrames: Long = 0L
+        var skippedFrames: Long = 0L
+    }
+
+    private val liveStream = AtomicReference<LiveStream?>(null)
+
+    private fun frameHash(bitmap: Bitmap): Int {
+        // Sampling a grid rather than every pixel: this runs on the drain
+        // thread and only needs to answer "is this the same screen", not to
+        // survive a cryptographic comparison.
+        val stepX = (bitmap.width / 16).coerceAtLeast(1)
+        val stepY = (bitmap.height / 32).coerceAtLeast(1)
+        var hash = 17
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                hash = hash * 31 + bitmap.getPixel(x, y)
+                x += stepX
+            }
+            y += stepY
+        }
+        return hash
+    }
+
+    /**
+     * Starts pushing live frames to the paired PC.
+     *
+     * Restarting replaces the running stream instead of adding a second one:
+     * the reader changing quality must not leave the previous stream encoding
+     * in the background.
+     */
+    fun streamStart(
+        context: Context,
+        fps: Int,
+        maxWidth: Int,
+        jpegQuality: Int,
+        skipUnchanged: Boolean,
+    ): RpcResult {
+        val displayId = currentDisplayId.get()
+        if (displayId <= 0) {
+            return RpcResult(
+                ok = false,
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Virtual display is not active; launch an app first",
+            )
+        }
+        if (latestFrame.get() == null) {
+            return RpcResult(
+                ok = false,
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "No frame has been captured yet",
+            )
+        }
+        val effectiveFps = fps.coerceIn(1, 15)
+        val effectiveWidth = maxWidth.coerceIn(240, 1080)
+        val effectiveQuality = jpegQuality.coerceIn(30, 95)
+        val stream = LiveStream(
+            streamId = "phone-stream-${System.currentTimeMillis()}",
+            fps = effectiveFps,
+            maxWidth = effectiveWidth,
+            jpegQuality = effectiveQuality,
+            skipUnchanged = skipUnchanged,
+        )
+        liveStream.set(stream)
+        PhoneStreamPump.start()
+        return RpcResult(
+            ok = true,
+            payloadJson = JSONObject().apply {
+                put("ok", true)
+                put("stream_id", stream.streamId)
+                put("fps", effectiveFps)
+                put("max_width", effectiveWidth)
+                put("jpeg_quality", effectiveQuality)
+                put("skip_unchanged", skipUnchanged)
+                put("stopped", false)
+            },
+        )
+    }
+
+    /** Stops pushing live frames. Safe to call when no stream is running. */
+    fun streamStop(): RpcResult {
+        val previous = liveStream.getAndSet(null)
+        previous?.stopped = true
+        PhoneStreamPump.stop()
+        return RpcResult(
+            ok = true,
+            payloadJson = JSONObject().apply {
+                put("ok", true)
+                if (previous != null) put("stream_id", previous.streamId)
+                put("fps", previous?.fps ?: 0)
+                put("max_width", previous?.maxWidth ?: 0)
+                put("jpeg_quality", previous?.jpegQuality ?: 0)
+                put("skip_unchanged", previous?.skipUnchanged ?: true)
+                put("stopped", true)
+            },
+        )
+    }
+
+    /**
+     * Encodes and hands over one frame if the stream is due for it.
+     *
+     * Called from the frame drain thread, so it must stay cheap: the cadence
+     * check and the unchanged-pixel check both run before any encoding.
+     */
+    internal fun pumpLiveFrame() {
+        val stream = liveStream.get() ?: return
+        if (stream.stopped) return
+        val now = System.currentTimeMillis()
+        if (now - stream.lastSentAtMs < stream.frameIntervalMs) return
+        val frame = latestFrame.get() ?: return
+        if (stream.skipUnchanged) {
+            val hash = frameHash(frame)
+            if (hash == stream.lastFrameHash) {
+                stream.skippedFrames++
+                return
+            }
+            stream.lastFrameHash = hash
+        }
+        val jpeg = encodeLatestFrameJpeg(stream.maxWidth, stream.jpegQuality) ?: return
+        stream.lastSentAtMs = now
+        stream.sequence++
+        stream.sentFrames++
+        PhoneStreamPump.publish(stream.streamId, stream.sequence, jpeg)
     }
 
     private fun encodeLatestFrameJpeg(maxWidth: Int, quality: Int): ByteArray? {

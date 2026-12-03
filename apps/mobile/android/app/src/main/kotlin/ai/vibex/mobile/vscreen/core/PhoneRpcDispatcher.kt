@@ -3,6 +3,8 @@ package ai.vibex.mobile.vscreen.core
 import ai.vibex.mobile.NativeHost
 import ai.vibex.mobile.vscreen.adb.AdbKeyStore
 import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
+import ai.vibex.mobile.vscreen.ocr.VScreenOcr
+import ai.vibex.mobile.vscreen.ocr.VScreenOcrEngine
 import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
 import ai.vibex.mobile.vscreen.ui.VScreenHandoffNotifier
 import ai.vibex.mobile.vscreen.ui.VScreenOverlay
@@ -442,6 +444,75 @@ object PhoneRpcDispatcher {
                     maxWidth = maxWidth,
                     jpegQuality = jpegQuality,
                     waitStableMs = waitStableMs,
+                )
+            }
+
+            "device.phone.stream_start" -> {
+                VScreenEngine.streamStart(
+                    context = ctx,
+                    fps = params.optInt("fps", 5),
+                    maxWidth = params.optInt("max_width", 480),
+                    jpegQuality = params.optInt("jpeg_quality", 55),
+                    skipUnchanged = if (params.has("skip_unchanged")) {
+                        params.optBoolean("skip_unchanged", true)
+                    } else {
+                        true
+                    },
+                )
+            }
+
+            "device.phone.stream_stop" -> VScreenEngine.streamStop()
+
+            "device.phone.ocr_status" -> {
+                val downloaded = VScreenOcr.isModelDownloaded(ctx)
+                VScreenEngine.RpcResult(
+                    ok = true,
+                    payloadJson = JSONObject().apply {
+                        put("ok", true)
+                        put("engine_linked", VScreenOcrEngine.isAvailable())
+                        put("model_downloaded", downloaded)
+                        put(
+                            "sparse_tree_threshold",
+                            VScreenOcr.SPARSE_TREE_NODE_THRESHOLD,
+                        )
+                    },
+                )
+            }
+
+            "device.phone.ocr_install" -> {
+                // The model is data the reader supplies: the app ships no
+                // recognizer, so there is nothing to fetch without being asked.
+                val sourcePath = params.optString("model_path", "").trim()
+                if (sourcePath.isEmpty()) {
+                    VScreenEngine.RpcResult(
+                        ok = false,
+                        errorCode = "INVALID_PARAMS",
+                        errorMessage = "ocr_install requires model_path",
+                    )
+                } else {
+                    val adopted = VScreenOcr.adoptModel(ctx, java.io.File(sourcePath))
+                    VScreenEngine.RpcResult(
+                        ok = adopted,
+                        payloadJson = JSONObject().apply {
+                            put("ok", adopted)
+                            put("model_downloaded", adopted)
+                            put("engine_linked", VScreenOcrEngine.isAvailable())
+                        },
+                        errorCode = if (adopted) null else "OCR_MODEL_REJECTED",
+                        errorMessage = if (adopted) null else "the model file could not be read",
+                    )
+                }
+            }
+
+            "device.phone.ocr_remove" -> {
+                VScreenOcr.removeModel(ctx)
+                VScreenEngine.RpcResult(
+                    ok = true,
+                    payloadJson = JSONObject().apply {
+                        put("ok", true)
+                        put("model_downloaded", false)
+                        put("engine_linked", VScreenOcrEngine.isAvailable())
+                    },
                 )
             }
 

@@ -14,7 +14,8 @@ use std::sync::{
 
 use serde_json::Value;
 use vibex_core::{
-    REMOTE_CAPABILITY_ANDROID_VSCREEN_V1, RemoteBinaryFrame, RemoteBinaryFrameHeader,
+    REMOTE_CAPABILITY_ANDROID_VSCREEN_STREAM_V1, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
+    REMOTE_PHONE_STREAM_ID_PREFIX, RemoteBinaryFrame, RemoteBinaryFrameHeader,
     RemoteBinaryFrameKind, RemoteDeviceEventV2, RemoteDeviceRpcErrorV2, RemoteDeviceRpcRequestV2,
     RemoteDeviceRpcResponseV2, RemoteProtocolVersion, RequestId, unix_timestamp_ms,
 };
@@ -22,6 +23,8 @@ use vibex_mobile_ui::screens::settings::{PhoneAppPolicyEntry, PhoneControlUiStat
 use vibex_remote_client::RemoteTransport;
 
 static ACTIVE_TRANSPORT: OnceLock<Mutex<Option<Arc<dyn RemoteTransport>>>> = OnceLock::new();
+/// Whether the Kotlin side currently has a live stream open.
+static STREAMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CACHED_STATE: OnceLock<Mutex<PhoneControlUiState>> = OnceLock::new();
 static STATE_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -83,6 +86,16 @@ pub fn perform_action(action: &str, arg: &str) -> PhoneControlUiState {
         let _ = (action, arg);
     }
     snapshot()
+}
+
+/// Whether this build can push a live screen stream.
+///
+/// The stream rides the same `ImageReader` drain the virtual screen already
+/// runs, so every build that has a virtual screen has it; the flag exists so a
+/// future platform without that drain can say so instead of advertising a
+/// capability it cannot honour.
+pub fn vscreen_stream_supported() -> bool {
+    cfg!(target_os = "android")
 }
 
 /// Updates the `android_vscreen.v1` capability advertisement in Remote v2 `Hello`.
@@ -232,6 +245,112 @@ pub fn on_rpc_response(request_id: String, envelope_json: String, jpeg_bytes: Op
         }
         if let Err(err) = transport.send_device_rpc_response(response).await {
             log::warn!("failed to send device RPC response: {err}");
+        }
+    });
+}
+
+/// Announces a stream-state change to the paired PC.
+///
+/// The PC decides whether a live panel is possible from the advertised
+/// capability, so a change has to arrive as an event rather than wait for the
+/// next status poll.
+fn emit_readiness_with_stream(streaming: bool) {
+    vibex_remote_client::set_extra_client_capability(
+        REMOTE_CAPABILITY_ANDROID_VSCREEN_STREAM_V1,
+        vscreen_stream_supported(),
+    );
+    let Some(transport) = transport_slot().lock().ok().and_then(|guard| guard.clone()) else {
+        return;
+    };
+    let payload = {
+        let guard = match state_slot().lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        serde_json::json!({
+            "ready": guard.ready,
+            "controlState": guard.control_state,
+            "streaming": streaming,
+            "streamCapable": guard.stream_capable,
+        })
+    };
+    let event = RemoteDeviceEventV2::new("phone.readiness_changed", Some(payload));
+    crate::runtime::handle().spawn(async move {
+        if let Err(err) = transport.send_device_event(event).await {
+            log::debug!("stream readiness event skipped: {err}");
+        }
+    });
+}
+
+/// Records whether the device is pushing a live stream.
+///
+/// The stream capability is advertised from this flag rather than from the
+/// build alone: a panel that was closed must stop claiming the device can
+/// stream, or the PC would open a stream the phone is not going to feed.
+pub fn set_streaming(streaming: bool) {
+    STREAMING.store(streaming, Ordering::Relaxed);
+    let stream_capable = vscreen_stream_supported();
+    if let Ok(mut guard) = state_slot().lock() {
+        guard.stream_capable = stream_capable;
+        guard.streaming = streaming;
+    }
+    bump_revision();
+    // The PC decides whether to open a live panel from the advertised
+    // capability, so the change has to reach it as an event rather than wait
+    // for the next status poll.
+    emit_readiness_with_stream(streaming);
+}
+
+/// Whether a live stream is currently open on the device.
+pub fn is_streaming() -> bool {
+    STREAMING.load(Ordering::Relaxed)
+}
+
+/// Puts one encoded live frame on the binary channel.
+///
+/// Runs on the Kotlin frame drain thread, so it hands the bytes to the runtime
+/// and returns: awaiting a socket write here would stall the drain that every
+/// other frame depends on.
+pub fn on_stream_frame(stream_id: String, sequence: u64, jpeg: Vec<u8>) {
+    if jpeg.is_empty() {
+        return;
+    }
+    let Some(transport) = transport_slot().lock().ok().and_then(|guard| guard.clone()) else {
+        return;
+    };
+    // A stream id that does not carry the prefix would be read by the gateway as
+    // a still belonging to a request, so it is normalized here rather than
+    // trusted from the device.
+    let stream_id = if stream_id.starts_with(REMOTE_PHONE_STREAM_ID_PREFIX) {
+        stream_id
+    } else {
+        format!("{REMOTE_PHONE_STREAM_ID_PREFIX}{stream_id}")
+    };
+    let payload_length = u32::try_from(jpeg.len()).unwrap_or(u32::MAX);
+    let frame = RemoteBinaryFrame {
+        header: RemoteBinaryFrameHeader {
+            protocol_version: RemoteProtocolVersion {
+                major: vibex_core::REMOTE_PROTOCOL_V2_MAJOR,
+                minor: vibex_core::REMOTE_PROTOCOL_V2_MINOR,
+            },
+            kind: RemoteBinaryFrameKind::PhoneScreenFrame,
+            stream_id,
+            // No request id: this frame belongs to a stream, not to one call.
+            request_id: None,
+            generation: 1,
+            sequence,
+            offset: 0,
+            total_size: Some(jpeg.len() as u64),
+            snapshot: false,
+            end_of_stream: false,
+            checksum_sha256: None,
+            payload_length,
+        },
+        payload: jpeg,
+    };
+    crate::runtime::handle().spawn(async move {
+        if let Err(err) = transport.send_binary(frame).await {
+            log::debug!("dropped a live phone frame: {err}");
         }
     });
 }
@@ -421,6 +540,14 @@ fn update_cached_from_value(v: &Value) {
                         .collect()
                 })
                 .unwrap_or_else(|| guard.app_policies.clone()),
+            stream_capable: v
+                .get("stream_capable")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.stream_capable),
+            streaming: v
+                .get("streaming")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.streaming),
         };
         if *guard != next {
             *guard = next;

@@ -94,9 +94,10 @@ mod pairing_v2;
 mod zero_config_pairing;
 pub use gateway::{
     ConnectedDeviceCapabilitySnapshot, DeviceRpcCallOutcome, GatewayEventTasks,
-    GatewaySubscriptions, InboundDeviceEvent, RelayAttachmentTasks, RelayRemoteOutbound,
-    RemoteGateway, RemoteGatewayConfig, RemoteGatewayDeploymentMode, RemoteGatewayPairingRoutes,
-    RemoteGatewayPeerLimits, RemoteGatewayStatus, RemoteGatewayTlsIdentity, RemoteGatewayTlsPolicy,
+    GatewaySubscriptions, InboundDeviceEvent, InboundPhoneFrame, RelayAttachmentTasks,
+    RelayRemoteOutbound, RemoteGateway, RemoteGatewayConfig, RemoteGatewayDeploymentMode,
+    RemoteGatewayPairingRoutes, RemoteGatewayPeerLimits, RemoteGatewayStatus,
+    RemoteGatewayTlsIdentity, RemoteGatewayTlsPolicy,
 };
 pub use zero_config_pairing::pinned_tls_certificate_base64;
 

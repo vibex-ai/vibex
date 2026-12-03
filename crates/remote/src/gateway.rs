@@ -32,27 +32,26 @@ use tokio::task::JoinHandle;
 use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
-    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
-    RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
-    RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
-    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest,
-    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse,
-    RemoteClaimPairingOfferRequest, RemoteClaimPairingOfferResponse, RemoteCloseCode,
-    RemoteCloseReason, RemoteControlMessageV2, RemoteCreatePairingOfferRequest,
-    RemoteCreatePairingOfferResponse, RemoteDeviceEventV2, RemoteDeviceLanPairingResponse,
-    RemoteDeviceListResponse, RemoteDevicePermissionLevel, RemoteDeviceRequest,
-    RemoteDeviceRpcRequestV2, RemoteDeviceRpcResponseV2, RemoteEventV2, RemoteHello,
-    RemoteJsonMessageV2, RemoteLanPairingDiscoverySummary, RemoteLanPairingRequest,
-    RemoteLanPairingRequestAccepted, RemoteLanPairingStatusRequest,
-    RemoteLanPairingStatusResponse, RemoteLanPairingWindowSnapshot, RemoteLiveEventEnvelope,
-    RemoteMutationContract, RemoteOperationKind, RemotePairingCandidate,
-    RemotePairingOfferSummary, RemotePairingTransport, RemotePing, RemoteProtocolError,
-    RemoteProtocolVersion, RemoteProtocolVersionRange, RemoteResyncRequired, RemoteRetryClass,
-    RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteRpcResultMetadata, RemoteServerInfoV2,
-    RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
-    RemoteWsTicketRequest, RemoteWsTicketResponse, RemoteZeroConfigLanPairingHello, RequestId,
-    TerminalId, VibexError, VibexResult, VibexSessionId, WorkspaceId, remote_permissions_for_level,
-    unix_timestamp_ms,
+    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PHONE_STREAM_ID_PREFIX,
+    REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
+    RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
+    RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame, RemoteBinaryFrameHeader,
+    RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest, RemoteClaimPairingCodeRequest,
+    RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
+    RemoteClaimPairingOfferResponse, RemoteCloseCode, RemoteCloseReason, RemoteControlMessageV2,
+    RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceEventV2,
+    RemoteDeviceLanPairingResponse, RemoteDeviceListResponse, RemoteDevicePermissionLevel,
+    RemoteDeviceRequest, RemoteDeviceRpcRequestV2, RemoteDeviceRpcResponseV2, RemoteEventV2,
+    RemoteHello, RemoteJsonMessageV2, RemoteLanPairingDiscoverySummary, RemoteLanPairingRequest,
+    RemoteLanPairingRequestAccepted, RemoteLanPairingStatusRequest, RemoteLanPairingStatusResponse,
+    RemoteLanPairingWindowSnapshot, RemoteLiveEventEnvelope, RemoteMutationContract,
+    RemoteOperationKind, RemotePairingCandidate, RemotePairingOfferSummary, RemotePairingTransport,
+    RemotePing, RemoteProtocolError, RemoteProtocolVersion, RemoteProtocolVersionRange,
+    RemoteResyncRequired, RemoteRetryClass, RemoteRpcRequestV2, RemoteRpcResponseV2,
+    RemoteRpcResultMetadata, RemoteServerInfoV2, RemoteSubscribeRequestV2,
+    RemoteSubscriptionAcceptedV2, RemoteTimeoutClass, RemoteWsTicketRequest,
+    RemoteWsTicketResponse, RemoteZeroConfigLanPairingHello, RequestId, TerminalId, VibexError,
+    VibexResult, VibexSessionId, WorkspaceId, remote_permissions_for_level, unix_timestamp_ms,
 };
 use vibex_db::RemotePairingOfferRepository;
 use vibex_terminal::TerminalManager;
@@ -382,6 +381,15 @@ pub struct RemoteGatewayConfig {
     /// identical either way; the kind only tells the operator whether the peer
     /// is a desktop they can also sit in front of or a headless server.
     pub server_kind: vibex_core::RemoteServerKind,
+    /// Whether a live phone screen stream may cross the Relay.
+    ///
+    /// On by default: a reader who paired a phone to watch it expects the panel
+    /// to work over whatever route is available. It can be turned off because a
+    /// live stream is the one feature whose cost scales with time — a still is
+    /// a few tens of kilobytes, a watched panel is that every frame — and a
+    /// metered or shared Relay is exactly where someone would want to say no.
+    /// Direct connections are unaffected: this governs the Relay leg only.
+    pub relay_live_preview_enabled: bool,
 }
 
 impl Default for RemoteGatewayConfig {
@@ -412,6 +420,7 @@ impl Default for RemoteGatewayConfig {
             max_in_flight_rpcs_per_connection: DEFAULT_MAX_IN_FLIGHT_RPCS_PER_CONNECTION,
             outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE_CAPACITY,
             ws_ticket_ttl_ms: DEFAULT_WS_TICKET_TTL_MS,
+            relay_live_preview_enabled: true,
         }
     }
 }
@@ -582,6 +591,13 @@ pub struct RemoteGateway {
 struct RemoteGatewayInner {
     config: RemoteGatewayConfig,
     config_state: RwLock<RemoteGatewayConfig>,
+    /// The live Relay preview switch as the connection handlers see it.
+    ///
+    /// `GatewayState` snapshots the config when a connection is established, so
+    /// a switch stored only there would take effect on the next connection
+    /// instead of the next frame. A reader who turns the stream off expects it
+    /// to stop, so the flag is shared and read per frame.
+    relay_live_preview: Arc<std::sync::atomic::AtomicBool>,
     config_guard: Mutex<()>,
     dispatcher: RemoteDispatcher,
     db_path: PathBuf,
@@ -697,6 +713,9 @@ impl RemoteGateway {
         Self {
             inner: Arc::new(RemoteGatewayInner {
                 config,
+                relay_live_preview: Arc::new(std::sync::atomic::AtomicBool::new(
+                    initial_config.relay_live_preview_enabled,
+                )),
                 config_state: RwLock::new(initial_config),
                 config_guard: Mutex::new(()),
                 dispatcher,
@@ -857,6 +876,29 @@ impl RemoteGateway {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *current = routes;
         *config = next_config;
+        Ok(())
+    }
+
+    /// Turns the Relay live-preview switch on or off without restarting the
+    /// listener.
+    ///
+    /// The switch governs frames already in flight, so it has to be readable by
+    /// the connection handler rather than baked into a config snapshot taken at
+    /// handshake time: a reader who turns it off expects the next frame to be
+    /// refused, not the next connection.
+    pub fn set_relay_live_preview(&self, enabled: bool) -> VibexResult<()> {
+        let mut state = self
+            .inner
+            .config_state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.relay_live_preview_enabled == enabled {
+            return Ok(());
+        }
+        state.relay_live_preview_enabled = enabled;
+        self.inner
+            .relay_live_preview
+            .store(enabled, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -1580,6 +1622,7 @@ impl RemoteGateway {
             peer_limiter: self.inner.peer_limiter.clone(),
             local_lan_info: self.local_lan_gateway_info(),
             session_epoch: context.session_epoch,
+            relay_live_preview: Arc::clone(&self.inner.relay_live_preview),
         };
         let auth = RemoteAuthContext {
             device_id: device.detail.device_id,
@@ -2035,6 +2078,7 @@ impl RemoteGateway {
                 peer_limiter: self.inner.peer_limiter.clone(),
                 local_lan_info: self.local_lan_gateway_info(),
                 session_epoch: context.session_epoch,
+                relay_live_preview: Arc::clone(&self.inner.relay_live_preview),
             },
             WsTicketRecord {
                 proof: RemoteAuthProof {
@@ -2089,6 +2133,7 @@ impl RemoteGateway {
             peer_limiter: self.inner.peer_limiter.clone(),
             local_lan_info: self.local_lan_gateway_info(),
             session_epoch: epoch,
+            relay_live_preview: Arc::clone(&self.inner.relay_live_preview),
         }))
     }
 
@@ -2112,6 +2157,7 @@ impl RemoteGateway {
             peer_limiter: self.inner.peer_limiter.clone(),
             local_lan_info: self.local_lan_gateway_info(),
             session_epoch: epoch,
+            relay_live_preview: Arc::clone(&self.inner.relay_live_preview),
         }))
     }
 
@@ -2321,6 +2367,16 @@ impl RemoteGateway {
         self.inner.registry.subscribe_device_events()
     }
 
+    /// Subscribes to live phone screen frames from every paired device.
+    ///
+    /// The receiver is lossy: a consumer that stops reading sees the oldest
+    /// queued frame dropped so the device is never blocked by a panel that was
+    /// closed without telling it. Callers filter by `device_id` and
+    /// `stream_id`; a stream that was never started sends nothing.
+    pub fn subscribe_phone_frames(&self) -> broadcast::Receiver<InboundPhoneFrame> {
+        self.inner.registry.subscribe_phone_frames()
+    }
+
     /// Sends a server-initiated Remote v2 device RPC to a connected paired
     /// device (over either Direct WebSocket or Relay) and awaits its response
     /// plus any attached `PhoneScreenFrame` binary payload.
@@ -2474,6 +2530,9 @@ struct GatewayState {
     peer_limiter: Arc<PeerRateLimiter>,
     local_lan_info: Option<LocalLanGatewayInfo>,
     session_epoch: u64,
+    /// Shared with the gateway so the Relay preview switch applies to frames
+    /// already in flight, not only to the next connection.
+    relay_live_preview: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Rate-limit identity of the current request, inserted by the security
@@ -2695,15 +2754,40 @@ struct ConnectionRegistry {
     connections: Arc<Mutex<HashMap<RequestId, ActiveConnection>>>,
     pending_device_rpcs: Arc<Mutex<HashMap<String, PendingDeviceRpc>>>,
     device_events: broadcast::Sender<InboundDeviceEvent>,
+    /// Live phone screen frames, fanned out to whoever is watching.
+    ///
+    /// A watched stream is lossy on purpose: when a consumer falls behind, the
+    /// newest picture is the only one worth having, so the oldest queued frame
+    /// is dropped rather than the sender being blocked. Nothing here is part of
+    /// the transcript; a dropped frame costs one stale picture, not a fact.
+    phone_frames: broadcast::Sender<InboundPhoneFrame>,
+}
+
+/// One live phone screen frame as it arrives from a paired device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboundPhoneFrame {
+    pub device_id: DeviceId,
+    /// The device-side stream this frame belongs to.
+    pub stream_id: String,
+    pub sequence: u64,
+    pub jpeg: Vec<u8>,
+    /// The frame's own metadata, when the device sent any as JSON.
+    pub meta: Option<JsonValue>,
+    pub received_at_ms: i64,
 }
 
 impl Default for ConnectionRegistry {
     fn default() -> Self {
         let (device_events, _) = broadcast::channel(128);
+        // Deep enough to absorb a slow repaint at 8 fps, shallow enough that a
+        // consumer that stopped reading holds only a fraction of a second of
+        // stale pictures.
+        let (phone_frames, _) = broadcast::channel(8);
         Self {
             connections: Arc::new(Mutex::new(HashMap::new())),
             pending_device_rpcs: Arc::new(Mutex::new(HashMap::new())),
             device_events,
+            phone_frames,
         }
     }
 }
@@ -2727,7 +2811,13 @@ impl ConnectionRegistry {
         max_connections: usize,
     ) -> VibexResult<watch::Receiver<Option<RemoteCloseReason>>> {
         let (outbound, _rx) = mpsc::channel(1);
-        self.register_with_outbound(connection_id, device_id, outbound, Vec::new(), max_connections)
+        self.register_with_outbound(
+            connection_id,
+            device_id,
+            outbound,
+            Vec::new(),
+            max_connections,
+        )
     }
 
     fn register_with_outbound(
@@ -2841,9 +2931,8 @@ impl ConnectionRegistry {
                                         .retain(|cap| cap != REMOTE_CAPABILITY_ANDROID_VSCREEN_V1);
                                 }
                             }
-                            if let Some(state) = payload
-                                .get("controlState")
-                                .and_then(JsonValue::as_str)
+                            if let Some(state) =
+                                payload.get("controlState").and_then(JsonValue::as_str)
                             {
                                 connection.control_state = Some(state.to_string());
                             }
@@ -2971,7 +3060,11 @@ impl ConnectionRegistry {
             );
         }
 
-        if outbound.send(OutboundFrame::Text(serialized)).await.is_err() {
+        if outbound
+            .send(OutboundFrame::Text(serialized))
+            .await
+            .is_err()
+        {
             if let Ok(mut pending) = self.pending_device_rpcs.lock() {
                 pending.remove(&request_key);
             }
@@ -3006,21 +3099,25 @@ impl ConnectionRegistry {
         self.device_events.subscribe()
     }
 
+    fn subscribe_phone_frames(&self) -> broadcast::Receiver<InboundPhoneFrame> {
+        self.phone_frames.subscribe()
+    }
+
     fn connected_device_capabilities(&self) -> Vec<ConnectedDeviceCapabilitySnapshot> {
         let Ok(connections) = self.connections.lock() else {
             return Vec::new();
         };
         let mut by_device: HashMap<DeviceId, ConnectedDeviceCapabilitySnapshot> = HashMap::new();
         for conn in connections.values() {
-            let entry = by_device
-                .entry(conn.device_id.clone())
-                .or_insert_with(|| ConnectedDeviceCapabilitySnapshot {
+            let entry = by_device.entry(conn.device_id.clone()).or_insert_with(|| {
+                ConnectedDeviceCapabilitySnapshot {
                     device_id: conn.device_id.clone(),
                     capabilities: Vec::new(),
                     readiness: None,
                     control_state: None,
                     updated_at_ms: conn.updated_at_ms,
-                });
+                }
+            });
             for cap in &conn.capabilities {
                 if !entry.capabilities.iter().any(|existing| existing == cap) {
                     entry.capabilities.push(cap.clone());
@@ -5099,12 +5196,51 @@ async fn handle_active_binary(
         // arrive.
         RemoteBinaryFrameKind::PhoneScreenFrame => {
             let auth = authenticate_active_ticket(state, ticket)?;
-            let request_id = frame.header.request_id.ok_or_else(|| {
-                VibexError::validation(
-                    "remote_phone_frame_missing_request_id",
-                    "PhoneScreenFrame requires a requestId correlating to an active device RPC",
-                )
-            })?;
+            // A frame with a request id answers one `observe`; a frame on a
+            // stream id is one picture of a live stream the device is pushing.
+            // The two are told apart by the id, so a still never lands in the
+            // stream and a stream frame never waits for a request that is not
+            // coming.
+            let Some(request_id) = frame.header.request_id else {
+                if !frame
+                    .header
+                    .stream_id
+                    .starts_with(REMOTE_PHONE_STREAM_ID_PREFIX)
+                {
+                    return Err(VibexError::validation(
+                        "remote_phone_frame_missing_request_id",
+                        "a PhoneScreenFrame outside a live stream requires a requestId correlating to an active device RPC",
+                    ));
+                }
+                // A live stream is the one phone feature whose cost grows with
+                // how long it runs, so the Relay leg honours the operator's
+                // switch. Refusing here rather than at `stream_start` keeps the
+                // check on the path that actually spends the bandwidth: a stream
+                // the phone started on its own cannot slip past it.
+                let relay_preview_allowed = state
+                    .relay_live_preview
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if ticket.relay_authenticated && !relay_preview_allowed {
+                    return Err(VibexError::capability(
+                        "remote_relay_live_preview_disabled",
+                        "live phone preview is disabled over the Relay on this runtime",
+                    ));
+                }
+                let meta = frame
+                    .header
+                    .total_size
+                    .map(|total| serde_json::json!({ "totalSize": total }));
+                let _ = state.registry.phone_frames.send(InboundPhoneFrame {
+                    device_id: auth.device_id,
+                    stream_id: frame.header.stream_id,
+                    sequence: frame.header.sequence,
+                    jpeg: frame.payload,
+                    meta,
+                    received_at_ms: unix_timestamp_ms(),
+                });
+                sequences.insert(key, frame.header.sequence);
+                return Ok(());
+            };
             let _attached =
                 state
                     .registry
@@ -8452,9 +8588,8 @@ mod tests {
         let req_id = request.request_id.clone();
         let reg_clone = registry.clone();
         let phone_clone = phone.clone();
-        let rpc_task = tokio::spawn(async move {
-            reg_clone.call_device_rpc(&phone_clone, request).await
-        });
+        let rpc_task =
+            tokio::spawn(async move { reg_clone.call_device_rpc(&phone_clone, request).await });
 
         let outbound = rx.recv().await.expect("device RPC frame sent");
         let OutboundFrame::Text(text) = outbound else {
@@ -8489,9 +8624,8 @@ mod tests {
         let req2 = RemoteDeviceRpcRequestV2::new("device.phone.status", None, 5_000, None);
         let reg_clone = registry.clone();
         let phone_clone = phone.clone();
-        let rpc_task2 = tokio::spawn(async move {
-            reg_clone.call_device_rpc(&phone_clone, req2).await
-        });
+        let rpc_task2 =
+            tokio::spawn(async move { reg_clone.call_device_rpc(&phone_clone, req2).await });
         let _ = rx.recv().await.unwrap();
         registry.unregister(&socket_id);
         let err = rpc_task2.await.unwrap().unwrap_err();
@@ -8546,6 +8680,7 @@ mod tests {
             peer_limiter: gateway.inner.peer_limiter.clone(),
             local_lan_info: gateway.local_lan_gateway_info(),
             session_epoch: epoch,
+            relay_live_preview: Arc::clone(&gateway.inner.relay_live_preview),
         }
     }
 

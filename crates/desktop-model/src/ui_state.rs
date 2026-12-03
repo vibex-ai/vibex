@@ -2015,6 +2015,10 @@ pub struct DesktopUiStateV1 {
     /// desktop, how much approval it needs, and how long one call may take.
     #[serde(default)]
     pub computer: crate::ComputerUiState,
+    /// Phone-control preferences: whether a live preview may stream, and over
+    /// which route.
+    #[serde(default)]
+    pub phone: crate::PhoneUiState,
     pub right_rail: RightRailUiState,
     #[serde(default)]
     pub session: SessionUiState,
@@ -2059,6 +2063,7 @@ impl Default for DesktopUiStateV1 {
             terminal: TerminalUiState::default(),
             terminal_preferences: TerminalPreferencesUiState::default(),
             browser: crate::BrowserUiState::default(),
+            phone: crate::PhoneUiState::default(),
             computer: crate::ComputerUiState::default(),
             right_rail: RightRailUiState::default(),
             session: SessionUiState::default(),

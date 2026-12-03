@@ -65,9 +65,38 @@ carries `{code, message, retryable}` in the RPC error, never a partial result.
   phone's own per-app access policy, so a Desktop surface can mirror it.
 - `device.phone.session_end` — parks or closes the display and restores every
   muted package.
+- `device.phone.ocr_status` — `engine_linked`, `model_downloaded`, and the
+  sparse-tree threshold. Recognition is an optional plugin; its absence is an
+  ordinary answer, not a failure.
 
 `phone.handoff`, `phone.control_state_changed`, and `phone.readiness_changed`
 travel back as `device_event`s so both ends converge without polling.
+
+### Live screen stream
+
+A client that advertises `android_vscreen.stream.v1` can ask the phone to push
+frames instead of answering one `observe` with one still.
+
+- `device.phone.stream_start` — `fps`, `max_width`, `jpeg_quality`, and
+  `skip_unchanged`. Defaults are deliberately modest (5 fps, 480 px, quality 55)
+  because a live stream is the one phone feature whose cost grows with how long
+  it runs.
+- `device.phone.stream_stop` — closes the stream. Safe to call when none is open.
+
+Each frame is a `phone_screen_frame` binary frame whose `stream_id` starts with
+`phone-stream-` and which carries **no** `request_id`. That is what tells it
+apart from a still: a still is bound to a request, a stream frame is broadcast to
+whoever is watching. A frame with neither is rejected.
+
+The desktop only opens a stream while the preview panel is on screen, and the
+phone skips a frame whose pixels did not change, so an idle screen costs
+nothing. Frames are latest-value at every hop; a consumer that falls behind
+drops the oldest picture rather than the sender blocking.
+
+`android_vscreen.ocr.v1` marks a device whose build can merge recognized text
+boxes into a sparse accessibility tree. Such nodes carry `source: "ocr"`, and
+the observation text says so, because a recognized word is a guess about pixels
+rather than a fact the platform stated.
 
 ## Session Metadata And History
 

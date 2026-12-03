@@ -31,6 +31,7 @@ pub mod pdf_surface;
 #[allow(dead_code)]
 mod pdf_worker;
 pub mod performance_log;
+pub mod phone_surface;
 pub mod platform;
 pub mod primitives;
 pub mod remote_access_pairing;

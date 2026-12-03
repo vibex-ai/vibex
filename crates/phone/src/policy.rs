@@ -127,6 +127,17 @@ pub fn fence_phone_screen_data(
     if nodes.is_empty() {
         lines.push("(no accessibility nodes extracted; rely on screenshot)".to_string());
     } else {
+        // Recognition is a fallback for screens the platform does not describe,
+        // so the header says when it was used: an Agent reading a recognized
+        // word is trusting a guess about pixels rather than a stated fact.
+        if nodes.iter().any(|node| node.is_from_ocr()) {
+            lines.push(
+                "note=some nodes were recognized from the frame by on-device OCR and are \
+                 marked ocr; their text and boxes are a guess about pixels, not a platform \
+                 fact, so confirm a target before acting on one"
+                    .to_string(),
+            );
+        }
         for node in nodes {
             let role = node
                 .role
@@ -166,8 +177,9 @@ pub fn fence_phone_screen_data(
             if let Some(d) = desc {
                 label.push_str(&format!(" desc={d:?}"));
             }
+            let origin = if node.is_from_ocr() { " ocr" } else { "" };
             lines.push(format!(
-                "[#{}] {} ({},{},{},{}){}{}",
+                "[#{}] {} ({},{},{},{}){}{}{}",
                 node.id,
                 role,
                 node.bounds.left,
@@ -179,7 +191,8 @@ pub fn fence_phone_screen_data(
                 } else {
                     format!(" [{}]", flags.join(","))
                 },
-                label
+                label,
+                origin
             ));
         }
     }
@@ -638,4 +651,66 @@ fn action_signature(action: PhoneActionKind, params: &Value) -> String {
         return format!("type_text:len={len}");
     }
     format!("{}:{}", action.as_str(), params)
+}
+
+#[cfg(test)]
+mod ocr_provenance_tests {
+    use super::*;
+    use crate::types::PhoneRect;
+
+    fn node(id: u32, text: &str, source: Option<&str>) -> PhoneUiNode {
+        PhoneUiNode {
+            id,
+            source: source.map(str::to_string),
+            role: Some("text".to_string()),
+            text: Some(text.to_string()),
+            content_desc: None,
+            resource_id: None,
+            bounds: PhoneRect {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 40,
+            },
+            clickable: false,
+            editable: false,
+            scrollable: false,
+            checked: None,
+            focused: false,
+        }
+    }
+
+    #[test]
+    fn a_recognized_node_is_marked_so_it_is_never_read_as_a_stated_fact() {
+        let fenced = fence_phone_screen_data(
+            Some("com.example.game"),
+            None,
+            1080,
+            2400,
+            0,
+            &[node(1, "Settings", Some("ocr"))],
+        );
+        assert!(
+            fenced.contains(" ocr\n") || fenced.ends_with(" ocr"),
+            "the node line carries its origin: {fenced}"
+        );
+        assert!(
+            fenced.contains("note=some nodes were recognized"),
+            "the header warns that a target is a guess: {fenced}"
+        );
+    }
+
+    #[test]
+    fn an_accessibility_node_carries_no_ocr_marker() {
+        let fenced = fence_phone_screen_data(
+            Some("com.example.app"),
+            None,
+            1080,
+            2400,
+            0,
+            &[node(1, "Save", None)],
+        );
+        assert!(!fenced.contains(" ocr"), "no origin marker: {fenced}");
+        assert!(!fenced.contains("note=some nodes"), "no warning: {fenced}");
+    }
 }

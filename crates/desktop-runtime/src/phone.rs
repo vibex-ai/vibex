@@ -26,11 +26,12 @@ use vibex_phone::{
     PhoneControlState, PhoneDeviceInfo, PhoneDriver, PhoneError, PhoneHandoffDirection,
     PhoneHandoffRequest, PhoneHandoffResult, PhoneLaunchAppRequest, PhoneLaunchAppResult,
     PhoneListAppsRequest, PhoneMcpEndpoint, PhoneMcpHandler, PhoneMcpHost, PhoneMcpSession,
-    PhoneObserveRequest, PhoneObserveResult, PhonePermissionDecision, PhonePolicy,
+    PhoneObserveRequest, PhoneObserveResult, PhoneOcrStatus, PhonePermissionDecision, PhonePolicy,
     PhonePrivilegeMode, PhoneResult, PhoneScreenshotFrame, PhoneSessionEndRequest,
-    PhoneSessionEndResult, PhoneStatusSnapshot, PhoneUiNode, codes,
+    PhoneSessionEndResult, PhoneStatusSnapshot, PhoneStreamResult, PhoneStreamStartRequest,
+    PhoneUiNode, codes,
 };
-use vibex_remote::{InboundDeviceEvent, RemoteGateway};
+use vibex_remote::{InboundDeviceEvent, InboundPhoneFrame, RemoteGateway};
 
 use crate::AgentHandle;
 
@@ -400,6 +401,41 @@ impl PhoneDriver for RemotePhoneDriver {
             }
         }
         Ok(handoff)
+    }
+
+    async fn ocr_status(&self, device_id: &str) -> PhoneResult<PhoneOcrStatus> {
+        let (result, _) = self
+            .rpc(device_id, "device.phone.ocr_status", json!({}), 8_000, None)
+            .await?;
+        serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid ocr_status response: {err}")))
+    }
+
+    async fn stream_start(
+        &self,
+        device_id: &str,
+        request: PhoneStreamStartRequest,
+    ) -> PhoneResult<PhoneStreamResult> {
+        let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
+        let (result, _) = self
+            .rpc(device_id, "device.phone.stream_start", params, 10_000, None)
+            .await?;
+        serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid stream_start response: {err}")))
+    }
+
+    async fn stream_stop(&self, device_id: &str) -> PhoneResult<PhoneStreamResult> {
+        let (result, _) = self
+            .rpc(
+                device_id,
+                "device.phone.stream_stop",
+                json!({}),
+                10_000,
+                None,
+            )
+            .await?;
+        serde_json::from_value(result)
+            .map_err(|err| PhoneError::internal(format!("invalid stream_stop response: {err}")))
     }
 
     async fn session_end(
@@ -775,6 +811,39 @@ impl PhoneRuntime {
             }
         }
         Ok(result)
+    }
+
+    /// Starts a live screen stream for a watched panel.
+    ///
+    /// Idempotent per device: a second call restarts the device-side stream
+    /// with the new parameters rather than opening a second one, so a reader
+    /// changing quality does not leak a stream.
+    pub async fn stream_start(
+        &self,
+        device_id: &str,
+        request: PhoneStreamStartRequest,
+    ) -> VibexResult<PhoneStreamResult> {
+        self.driver
+            .stream_start(device_id, request)
+            .await
+            .map_err(|err| VibexError::process("phone_stream_start_failed", err.message.clone()))
+    }
+
+    /// Stops a live screen stream.
+    ///
+    /// Called when the panel closes, hides, or the app tears down. A device
+    /// that already stopped is not an error: the goal — no frames in flight —
+    /// is already met.
+    pub async fn stream_stop(&self, device_id: &str) -> VibexResult<PhoneStreamResult> {
+        self.driver
+            .stream_stop(device_id)
+            .await
+            .map_err(|err| VibexError::process("phone_stream_stop_failed", err.message.clone()))
+    }
+
+    /// Subscribes to live frames from every paired device.
+    pub fn subscribe_frames(&self) -> tokio::sync::broadcast::Receiver<InboundPhoneFrame> {
+        self.gateway.subscribe_phone_frames()
     }
 
     pub async fn shutdown(&self) {

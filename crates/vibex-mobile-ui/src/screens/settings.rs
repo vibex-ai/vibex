@@ -78,6 +78,10 @@ pub struct PhoneControlUiState {
     pub blocked_app_count: u32,
     pub read_only_app_count: u32,
     pub app_policies: Vec<PhoneAppPolicyEntry>,
+    /// Whether this build can push a live screen stream at all.
+    pub stream_capable: bool,
+    /// Whether a live stream is open right now.
+    pub streaming: bool,
 }
 
 /// One app row on the phone-side app access policy page.
