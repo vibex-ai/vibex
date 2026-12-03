@@ -3,8 +3,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Entity, Global, QuitMode,
-    SystemNotificationResponse, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions, px, size,
+    SystemNotificationResponse, Window, WindowBounds, WindowDecorations, WindowOptions, px, size,
 };
 use gpui_component::Root;
 use image::ImageReader;
@@ -424,7 +423,7 @@ fn workbench_window_options(
         window_min_size: Some(size(px(MIN_WIDTH as f32), px(MIN_HEIGHT as f32))),
         window_decorations: Some(WindowDecorations::Client),
         #[cfg(target_os = "linux")]
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
         ..Default::default()
     })
 }

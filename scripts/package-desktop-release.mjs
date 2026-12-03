@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync
 } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -285,6 +288,43 @@ function digest(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
+// cargo-packager 0.11.8 downloads AppRun into `<cache-dir>/.cargo-packager/AppImage/`
+// and sets its permissions to 0764. Under umask 0022, copying it into AppDir yields
+// mode 0744, which newer continuous appimagetool builds reject because group/other
+// execute bits are missing (requires >= 0755). Pre-staging the binary with mode 0755
+// causes cargo-packager to skip its download+chmod step and preserve 0755 in AppDir.
+function ensureLinuxAppRun(arch) {
+  const xdgCache = process.env.XDG_CACHE_HOME;
+  const cacheRoot =
+    xdgCache && xdgCache.startsWith("/") ? xdgCache : join(homedir(), ".cache");
+  const toolsDir = join(cacheRoot, ".cargo-packager", "AppImage");
+  const appRunPath = join(toolsDir, `AppRun-${arch}`);
+  mkdirSync(toolsDir, { recursive: true });
+  if (!existsSync(appRunPath)) {
+    const url = `https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${arch}`;
+    const tempPath = `${appRunPath}.${process.pid}.tmp`;
+    try {
+      run("curl", ["-fsSL", "--retry", "3", "--retry-delay", "2", "-o", tempPath, url]);
+      const header = readFileSync(tempPath);
+      if (
+        header.length < 4 ||
+        header[0] !== 0x7f ||
+        header[1] !== 0x45 ||
+        header[2] !== 0x4c ||
+        header[3] !== 0x46
+      ) {
+        fail(`downloaded AppRun-${arch} is not a valid ELF executable`);
+      }
+      chmodSync(tempPath, 0o755);
+      renameSync(tempPath, appRunPath);
+    } catch (error) {
+      rmSync(tempPath, { force: true });
+      throw error;
+    }
+  }
+  chmodSync(appRunPath, 0o755);
+}
+
 function main() {
   const { platform, channel, version } = parseArguments();
   const arch = process.argv.includes("--arch")
@@ -307,6 +347,7 @@ function main() {
 
   if (platform === "linux" && arch === "x86_64") {
     run(process.execPath, ["scripts/prepare-pdfium-runtime.mjs"]);
+    ensureLinuxAppRun(arch);
   }
 
   const buildEnvironment = { ...process.env, VIBEX_CHANNEL: channel, NO_STRIP: "1" };

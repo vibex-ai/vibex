@@ -300,7 +300,7 @@ fn map_ssh_failure(failure: SshFailure) -> InstallError {
 }
 
 /// Writes the install script to a file, for local script tests.
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 fn write_script(dir: &Path) -> std::path::PathBuf {
     let path = crate::ssh_connection::test_support::unique_path(dir, "install.sh");
     crate::ssh_connection::test_support::write_executable(&path, INSTALL_SCRIPT);

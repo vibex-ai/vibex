@@ -265,9 +265,9 @@ fn launch_at_login_path(application_id: &str) -> VibexResult<PathBuf> {
                 "home directory is unavailable",
             )
         })?;
-        return Ok(home
+        Ok(home
             .join("Library/LaunchAgents")
-            .join(format!("{application_id}.plist")));
+            .join(format!("{application_id}.plist")))
     }
     #[cfg(target_os = "windows")]
     {
@@ -277,9 +277,9 @@ fn launch_at_login_path(application_id: &str) -> VibexResult<PathBuf> {
                 "application data directory is unavailable",
             )
         })?;
-        return Ok(app_data
+        Ok(app_data
             .join("Microsoft/Windows/Start Menu/Programs/Startup")
-            .join(format!("{application_id}.cmd")));
+            .join(format!("{application_id}.cmd")))
     }
 }
 
@@ -711,11 +711,11 @@ pub fn reveal_path_in_file_manager(path: &Path) -> VibexResult<()> {
         } else {
             command.args(["-R"]).arg(path);
         }
-        return spawn_open_command(
+        spawn_open_command(
             &mut command,
             "file_open_file_manager_failed",
             "failed to open path in the file manager",
-        );
+        )
     }
     #[cfg(target_os = "windows")]
     {
@@ -725,11 +725,11 @@ pub fn reveal_path_in_file_manager(path: &Path) -> VibexResult<()> {
         } else {
             command.arg(format!("/select,{}", path.display()));
         }
-        return spawn_open_command(
+        spawn_open_command(
             &mut command,
             "file_open_file_manager_failed",
             "failed to open path in the file manager",
-        );
+        )
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -751,19 +751,19 @@ pub fn open_path_with_default_app(path: &Path) -> VibexResult<()> {
     ensure_existing_absolute_path(path)?;
     #[cfg(target_os = "macos")]
     {
-        return spawn_open_command(
+        spawn_open_command(
             Command::new("open").arg(path),
             "file_open_default_app_failed",
             "failed to open path in the default app",
-        );
+        )
     }
     #[cfg(target_os = "windows")]
     {
-        return spawn_open_command(
+        spawn_open_command(
             Command::new("cmd").args(["/C", "start", ""]).arg(path),
             "file_open_default_app_failed",
             "failed to open path in the default app",
-        );
+        )
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -807,21 +807,21 @@ pub fn open_external_url(url: &str) -> VibexResult<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        return spawn_open_command(
+        spawn_open_command(
             Command::new("open").arg(url),
             "external_url_open_failed",
             "failed to open URL in the system browser",
-        );
+        )
     }
     #[cfg(target_os = "windows")]
     {
-        return spawn_open_command(
+        spawn_open_command(
             Command::new("rundll32.exe")
                 .args(["url.dll,FileProtocolHandler"])
                 .arg(url),
             "external_url_open_failed",
             "failed to open URL in the system browser",
-        );
+        )
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -864,21 +864,21 @@ pub fn open_native_terminal_for_path(path: &Path) -> VibexResult<()> {
     };
     #[cfg(target_os = "macos")]
     {
-        return spawn_open_command(
+        spawn_open_command(
             Command::new("open").args(["-a", "Terminal"]).arg(cwd),
             "file_open_native_terminal_failed",
             "failed to open the native terminal",
-        );
+        )
     }
     #[cfg(target_os = "windows")]
     {
-        return spawn_open_command(
+        spawn_open_command(
             Command::new("cmd")
                 .args(["/C", "start", "", "cmd", "/K", "cd", "/d"])
                 .arg(cwd),
             "file_open_native_terminal_failed",
             "failed to open the native terminal",
-        );
+        )
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {

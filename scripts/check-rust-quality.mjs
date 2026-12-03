@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -150,20 +150,29 @@ function checkFormatting() {
   }
   const output = `${emitted.stdout ?? ""}`;
   const unformatted = [];
-  // Each segment is "<absolute path>:\n<formatted source>".
-  const segments = output.split(/^(?=\/[^\n]*\.rs:\n)/mu);
+  let checked = 0;
+  // Each segment is "<absolute path>:\n\n<formatted source>" on Unix, or
+  // "\\?\D:\...\file.rs:\r?\n\r?\n<formatted source>" on Windows.
+  const segmentBoundary =
+    process.platform === "win32"
+      ? /^(?=(?:\\\\\?\\)?[A-Za-z]:[\\/][^\r\n]*\.rs:\r?\n)/mu
+      : /^(?=\/[^\n]*\.rs:\n)/mu;
+  const segments = output.split(segmentBoundary);
   for (const segment of segments) {
     const newline = segment.indexOf("\n");
     if (newline < 0) continue;
     const header = segment.slice(0, newline).trim();
     if (!header.endsWith(".rs:")) continue;
-    const file = header.slice(0, -1);
+    const file = header.slice(0, -1).replace(/^\\\\\?\\/u, "");
     // rustfmt writes the header, then a blank separator line, then the source.
-    const formatted = segment.slice(newline + 1).replace(/^\n/u, "");
-    const relative = file.startsWith(ROOT) ? file.slice(ROOT.length + 1) : file;
-    if (!readFileSync(join(ROOT, relative)).equals(Buffer.from(formatted))) {
-      unformatted.push(relative);
+    const formatted = segment.slice(newline + 1).replace(/^\r?\n/u, "");
+    checked += 1;
+    if (!readFileSync(file).equals(Buffer.from(formatted))) {
+      unformatted.push(relative(ROOT, file).split("\\").join("/"));
     }
+  }
+  if (checked === 0) {
+    fail("cargo fmt --emit stdout produced no recognizable Rust file segments");
   }
   if (unformatted.length > 0) {
     fail(

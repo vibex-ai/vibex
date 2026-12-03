@@ -46,9 +46,9 @@ use gpui::{
     Rgba, Role, ScrollAnchor, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Size, Stateful,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, StyledText,
     Subscription, SystemNotification, Task, TitlebarOptions, Unbind, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowId, WindowKind, WindowOptions, deferred, div, img, linear_color_stop, linear_gradient,
-    point, prelude::*, px, relative, rgb, size,
+    WindowBounds, WindowControlArea, WindowControls, WindowDecorations, WindowId, WindowKind,
+    WindowOptions, deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, px,
+    relative, rgb, size,
 };
 use gpui_base::{TextSelection, text::MarkdownExtensions};
 use gpui_component::{
@@ -111490,7 +111490,7 @@ pub fn open_workbench_window(cx: &mut App) -> Result<(), String> {
         window_min_size: Some(size(px(MIN_WIDTH as f32), px(MIN_HEIGHT as f32))),
         window_decorations: Some(WindowDecorations::Client),
         #[cfg(target_os = "linux")]
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
     let application_id = application_id.to_string();
