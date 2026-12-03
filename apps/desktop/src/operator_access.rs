@@ -2,15 +2,13 @@
 //!
 //! Manages the runtime's local/headless External Control surface. The page is
 //! organised around the one task it exists for — letting another app drive
-//! Vibex — so it reads as four short sections instead of a wall of fields:
+//! Vibex — so it reads as three short sections instead of a wall of fields:
 //!
-//! 1. **Get connected**: three steps that light up as they are done, with the
-//!    client snippet beside them.
-//! 2. **Access tokens**: create a token from a role, then scan the tokens that
+//! 1. **Access tokens**: create a token from a role, then scan the tokens that
 //!    exist; permissions and allowlists live behind the editor.
-//! 3. **Listener**: the on/off switch and address; security posture and
+//! 2. **Listener**: the on/off switch and address; security posture and
 //!    retention sit behind "Advanced".
-//! 4. **Recent activity**: what external clients called, collapsed to a list.
+//! 3. **Recent activity**: what external clients called, collapsed to a list.
 //!
 //! Everything goes through [`vibex_backend::ManagementBackend`] so the page
 //! works identically against a local and a remote runtime.
@@ -49,13 +47,6 @@ use crate::hint_layer::{self, hint_notification};
 use crate::locale;
 use crate::theme;
 
-/// The page column width below which "Get connected" stacks its steps above
-/// the snippet instead of placing them side by side.
-///
-/// Each half needs room for a readable step label and a snippet line; below
-/// this the two columns would each be too narrow to scan.
-const CONNECT_TWO_COLUMN_MIN_WIDTH: f32 = 640.0;
-
 /// One hint family for this page so newer feedback replaces older cards.
 struct OperatorAccessHint;
 
@@ -76,13 +67,6 @@ struct OperatorReloadSnapshot {
     status: OperatorStatusSnapshot,
     principals: Vec<OperatorPrincipal>,
     audit: Vec<OperatorAuditRecord>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConnectSnippetTab {
-    McpHttp,
-    HttpCurl,
-    McpStdio,
 }
 
 struct PrincipalEditDraft {
@@ -125,10 +109,6 @@ pub struct OperatorAccessView {
     edit_rate_limit_input: Entity<InputState>,
     edit_approval_default: OperatorApprovalDecision,
     pending_edit_sync: Option<PrincipalEditDraft>,
-    // Quick start / UX state
-    snippet_tab: ConnectSnippetTab,
-    /// Whether the user has copied a snippet this session.
-    snippet_copied: bool,
     // Viewable secrets (fetched on demand via reveal_operator_token_secret)
     revealed_secrets: HashMap<OperatorPrincipalId, String>,
     revealing_principal: Option<OperatorPrincipalId>,
@@ -264,8 +244,6 @@ impl OperatorAccessView {
             edit_rate_limit_input,
             edit_approval_default: OperatorApprovalDecision::Escalate,
             pending_edit_sync: None,
-            snippet_tab: ConnectSnippetTab::McpHttp,
-            snippet_copied: false,
             revealed_secrets: HashMap::new(),
             revealing_principal: None,
             status: None,
@@ -1181,20 +1159,12 @@ impl OperatorAccessView {
         "<VIBEX_OPERATOR_TOKEN>".to_string()
     }
 
-    fn build_connect_snippet(&self, tab: ConnectSnippetTab) -> String {
+    fn build_mcp_snippet(&self) -> String {
         let base = self.active_endpoint_base();
         let token = self.snippet_token_placeholder();
-        match tab {
-            ConnectSnippetTab::McpHttp => format!(
-                "{{\n  \"mcpServers\": {{\n    \"vibex\": {{\n      \"type\": \"streamable-http\",\n      \"url\": \"{base}/operator/mcp\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {token}\"\n      }}\n    }}\n  }}\n}}"
-            ),
-            ConnectSnippetTab::HttpCurl => format!(
-                "# 1) List available tools for this token\ncurl -H \"Authorization: Bearer {token}\" \\\n  {base}/operator/v1/tools\n\n# 2) List sessions\ncurl -X POST {base}/operator/v1/tools/vibex_list_sessions \\\n  -H \"Authorization: Bearer {token}\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{{}}'"
-            ),
-            ConnectSnippetTab::McpStdio => format!(
-                "VIBEX_OPERATOR_TOKEN=\"{token}\" \\\nvibex-server operator mcp-stdio --endpoint {base}"
-            ),
-        }
+        format!(
+            "{{\n  \"mcpServers\": {{\n    \"vibex\": {{\n      \"type\": \"streamable-http\",\n      \"url\": \"{base}/operator/mcp\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {token}\"\n      }}\n    }}\n  }}\n}}"
+        )
     }
 
     fn render_scope_matrix(
@@ -1344,7 +1314,7 @@ impl OperatorAccessView {
         let foreground = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let secret_copy = banner.secret.clone();
-        let mcp_json = self.build_connect_snippet(ConnectSnippetTab::McpHttp);
+        let mcp_json = self.build_mcp_snippet();
         v_flex()
             .w_full()
             .min_w_0()
@@ -1503,9 +1473,9 @@ impl OperatorAccessView {
                     )
                     .child(div().text_xs().whitespace_normal().text_color(muted).child(
                         locale::text(
-                            "Let other apps drive Vibex: create a token, turn on the listener, paste the snippet.",
-                            "让其他应用操作 Vibex：创建令牌、开启监听，粘贴配置即可。",
-                            "讓其他應用程式操作 Vibex：建立權杖、開啟監聽，貼上設定即可。",
+                            "Let other apps drive Vibex: create a token, then turn on the listener.",
+                            "让其他应用操作 Vibex：创建令牌，开启监听。",
+                            "讓其他應用程式操作 Vibex：建立權杖，開啟監聽。",
                         ),
                     )),
             )
@@ -1587,288 +1557,6 @@ impl OperatorAccessView {
                     .child(detail),
             )
             .into_any_element()
-    }
-
-    // -----------------------------------------------------------------
-    // Get connected: one primary path, with the client snippet beside it.
-    // -----------------------------------------------------------------
-
-    /// "Get connected": the three steps that actually have to happen, each
-    /// showing whether it is already true, next to the snippet the user copies.
-    ///
-    /// The steps are the page's navigation. A step that is not done yet is a
-    /// button that takes the user to the section that finishes it, instead of a
-    /// paragraph telling them to scroll somewhere and find a control.
-    fn render_connect_section(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
-        let is_dark = cx.theme().is_dark();
-
-        let is_running = self.status.as_ref().is_some_and(|s| s.running);
-        let has_token = self
-            .principals
-            .iter()
-            .any(|p| p.status == OperatorPrincipalStatus::Active);
-
-        let steps = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_1()
-            .child(self.render_connect_step(
-                "listener",
-                1,
-                is_running,
-                locale::text("Listener on", "启用监听", "啟用監聽"),
-                if is_running {
-                    locale::text("Reachable", "已可访问", "已可存取").to_string()
-                } else {
-                    locale::text("Not listening", "未监听", "未監聽").to_string()
-                },
-                cx,
-            ))
-            .child(self.render_connect_step(
-                "token",
-                2,
-                has_token,
-                locale::text("Access token", "访问令牌", "存取權杖"),
-                if has_token {
-                    locale::text("Issued", "已签发", "已簽發").to_string()
-                } else {
-                    locale::text("None yet", "尚未签发", "尚未簽發").to_string()
-                },
-                cx,
-            ))
-            .child(self.render_connect_step(
-                "client",
-                3,
-                self.snippet_copied,
-                locale::text("Paste into your client", "粘贴到客户端", "貼到用戶端"),
-                if self.snippet_copied {
-                    locale::text("Copied", "已复制", "已複製").to_string()
-                } else {
-                    locale::text("Copy the snippet", "复制连接配置", "複製連線設定").to_string()
-                },
-                cx,
-            ));
-
-        let snippet = self.render_snippet_card(cx);
-
-        // Steps and snippet share a row only when the page has room for both;
-        // below that they stack, steps first, because the steps are the task
-        // and the snippet is what finishing it produces.
-        let body = if stacked {
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_4()
-                .child(steps)
-                .child(snippet)
-                .into_any_element()
-        } else {
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_stretch()
-                .gap_4()
-                .child(div().flex_1().min_w_0().child(steps))
-                .child(div().flex_1().min_w_0().child(snippet))
-                .into_any_element()
-        };
-
-        card(
-            locale::text("Get connected", "接入步骤", "接入步驟"),
-            None,
-            body,
-            is_dark,
-            cx,
-        )
-    }
-
-    /// One numbered step: a badge, the step, and whether it is done.
-    ///
-    /// The steps are a checklist, not navigation. The controls that finish them
-    /// are the sections directly below, so a step never promises a jump the
-    /// page cannot make.
-    fn render_connect_step(
-        &self,
-        id: &'static str,
-        number: u8,
-        done: bool,
-        title: &'static str,
-        state: String,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let foreground = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().primary;
-        let success = cx.theme().success;
-
-        let badge_color = if done { success } else { muted };
-        let badge = div()
-            .flex_none()
-            .size(px(20.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(badge_color.opacity(0.16))
-            .text_xs()
-            .font_semibold()
-            .text_color(badge_color)
-            .child(if done {
-                "✓".to_string()
-            } else {
-                number.to_string()
-            });
-
-        let text = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap(px(1.0))
-            .child(
-                div()
-                    .text_xs()
-                    .font_medium()
-                    .text_color(if done { muted } else { foreground })
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(if done { muted } else { accent })
-                    .whitespace_normal()
-                    .child(state),
-            );
-
-        h_flex()
-            .id(SharedString::from(format!("operator-step-{id}")))
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_2()
-            .rounded(px(8.0))
-            .child(badge)
-            .child(text)
-            .into_any_element()
-    }
-
-    /// The connection snippet, with its target chosen as three short tabs.
-    fn render_snippet_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let foreground = cx.theme().foreground;
-
-        let tabs = [
-            (
-                ConnectSnippetTab::McpHttp,
-                "mcp-http",
-                locale::text("Claude / Cursor", "Claude / Cursor", "Claude / Cursor"),
-            ),
-            (
-                ConnectSnippetTab::HttpCurl,
-                "http-curl",
-                locale::text("REST / curl", "REST / curl", "REST / curl"),
-            ),
-            (
-                ConnectSnippetTab::McpStdio,
-                "mcp-stdio",
-                locale::text("CLI (stdio)", "命令行（stdio）", "命令列（stdio）"),
-            ),
-        ];
-
-        let snippet = self.build_connect_snippet(self.snippet_tab);
-        let snippet_copy = snippet.clone();
-        let has_real_token = self.has_revealable_token();
-
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_xs()
-                    .font_medium()
-                    .text_color(foreground)
-                    .child(locale::text("Connection snippet", "连接配置", "連線設定")),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(h_flex().flex_wrap().gap_1().children(tabs.into_iter().map(
-                        |(tab, id, label)| {
-                            Button::new(SharedString::from(format!("operator-snippet-{id}")))
-                                .xsmall()
-                                .outline()
-                                .selected(self.snippet_tab == tab)
-                                .label(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.snippet_tab = tab;
-                                    cx.notify();
-                                }))
-                        },
-                    )))
-                    .child(
-                        Button::new("operator-snippet-copy")
-                            .xsmall()
-                            .outline()
-                            .icon(IconName::Copy)
-                            .label(locale::text("Copy", "复制", "複製"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.snippet_copied = true;
-                                this.copy_with_feedback(
-                                    snippet_copy.clone(),
-                                    locale::text(
-                                        "Connection snippet copied.",
-                                        "已复制接入示例。",
-                                        "已複製接入範例。",
-                                    ),
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(border.opacity(0.6))
-                    .bg(cx.theme().background)
-                    .text_xs()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_color(foreground)
-                    .whitespace_normal()
-                    .child(snippet),
-            )
-            .when(!has_real_token, |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(locale::text(
-                            "This is a placeholder until a token exists.",
-                            "尚未创建令牌时，这里只是占位符。",
-                            "尚未建立權杖時，這裡只是佔位符。",
-                        )),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn has_revealable_token(&self) -> bool {
-        self.last_issued.is_some() || !self.revealed_secrets.is_empty()
     }
 
     // -----------------------------------------------------------------
@@ -3266,10 +2954,6 @@ impl Render for OperatorAccessView {
         self.present_hint(window, cx);
 
         let foreground = cx.theme().foreground;
-        // The page decides its own two-column threshold from the column it is
-        // actually drawn into, not from the window around the settings dialog.
-        let page_width = crate::app::settings_page_width(f32::from(window.viewport_size().width));
-        let stacked = page_width < CONNECT_TWO_COLUMN_MIN_WIDTH;
 
         v_flex()
             .id("operator-access-page")
@@ -3283,7 +2967,6 @@ impl Render for OperatorAccessView {
             .when_some(self.last_issued.as_ref(), |this, banner| {
                 this.child(self.render_secret_banner(banner, cx))
             })
-            .child(self.render_connect_section(stacked, cx))
             .child(self.render_tokens_section(cx))
             .child(self.render_listener_section(cx))
             .child(self.render_audit_section(cx))
