@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -34,6 +34,9 @@ use crate::mcp::{
     JsonRpcResponse, McpSessionRegistry, format_mcp_event_notification, handle_mcp_message,
 };
 use crate::service::{OperatorCallSurface, OperatorService};
+
+/// Maximum JSON request body accepted by Operator HTTP tool and MCP POST endpoints.
+pub const MAX_OPERATOR_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 struct OperatorHttpState {
@@ -113,6 +116,7 @@ fn build_operator_router_with_state(state: OperatorHttpState) -> Router {
                 .delete(handle_mcp_delete),
         )
         .fallback(handle_not_found)
+        .layer(DefaultBodyLimit::max(MAX_OPERATOR_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_http_request_guards,
@@ -450,6 +454,19 @@ async fn handle_http_tool_call(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    if body.len() > MAX_OPERATOR_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(OperatorHttpEnvelope::err(
+                "operator_body_too_large",
+                format!(
+                    "request body exceeds maximum allowed size of {MAX_OPERATOR_BODY_BYTES} bytes"
+                ),
+                None,
+            )),
+        )
+            .into_response();
+    }
     let args: serde_json::Value = if body.is_empty() {
         serde_json::json!({})
     } else {
@@ -618,6 +635,21 @@ async fn handle_mcp_post(
                 .into_response();
         }
     };
+
+    if body.len() > MAX_OPERATOR_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(JsonRpcResponse::err(
+                serde_json::Value::Null,
+                -32600,
+                format!(
+                    "request body exceeds maximum allowed size of {MAX_OPERATOR_BODY_BYTES} bytes"
+                ),
+                None,
+            )),
+        )
+            .into_response();
+    }
 
     let parsed: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,

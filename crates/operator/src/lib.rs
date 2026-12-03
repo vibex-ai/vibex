@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use vibex_core::{VibexError, VibexResult, unix_timestamp_ms};
 
-pub use http::{OperatorHttpServerHandle, build_operator_router, start_operator_http_server};
+pub use http::{
+    MAX_OPERATOR_BODY_BYTES, OperatorHttpServerHandle, build_operator_router,
+    start_operator_http_server,
+};
 pub use mcp::{
     JsonRpcErrorObject, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION, McpSessionRegistry,
     format_mcp_event_notification, handle_mcp_message, run_mcp_stdio_http_bridge,
@@ -2155,17 +2158,23 @@ mod tests {
         assert!(!missing_json.ok);
         assert_eq!(missing_json.error.unwrap().code, "operator_route_not_found");
 
-        // 1. Query-string token must be rejected with 400.
+        // 1. Query-string token must be rejected with 400 (middleware rejects
+        // the `token` query parameter key without inspecting its value).
         let query_tok_resp = client
             .post(format!(
-                "{base}/operator/v1/tools/vibex_list_sessions?token={}",
-                issued.secret
+                "{base}/operator/v1/tools/vibex_list_sessions?token=forbidden-query-param"
             ))
             .json(&serde_json::json!({}))
             .send()
             .await
             .unwrap();
         assert_eq!(query_tok_resp.status().as_u16(), 400);
+        let query_tok_json: OperatorHttpEnvelope = query_tok_resp.json().await.unwrap();
+        assert!(!query_tok_json.ok);
+        assert_eq!(
+            query_tok_json.error.unwrap().code,
+            "operator_query_token_forbidden"
+        );
 
         // 2. Browser Origin header must be rejected with 403 by default.
         let origin_resp = client
@@ -5565,6 +5574,67 @@ mod tests {
         assert!(actions.contains(&"scheduled_send_now"));
         assert!(actions.contains(&"scheduled_cancel"));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_and_mcp_reject_oversized_request_bodies() {
+        let (dir, db) = temp_db("body-limit");
+        let fake = FakeOperatorPort::sample();
+        let service = OperatorService::new(db, Arc::new(fake));
+        let enabled_cfg = service
+            .update_config(&OperatorConfig {
+                enabled: true,
+                listen_host: "127.0.0.1".to_string(),
+                listen_port: 0,
+                ..OperatorConfig::default()
+            })
+            .unwrap();
+        let server = start_operator_http_server(Arc::clone(&service), &enabled_cfg)
+            .await
+            .unwrap()
+            .expect("server starts when enabled");
+        let base = server.endpoint_base_url();
+        let issued = service
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Body Cap Tester".to_string(),
+                preset: OperatorPreset::Observer,
+                extra_scopes: Vec::new(),
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: Vec::new(),
+                agent_allowlist: Vec::new(),
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let oversized = vec![b'a'; MAX_OPERATOR_BODY_BYTES + 1];
+
+        let http_resp = client
+            .post(format!("{base}/operator/v1/tools/vibex_list_sessions"))
+            .bearer_auth(&issued.secret)
+            .header("Content-Type", "application/json")
+            .body(oversized.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http_resp.status().as_u16(), 413);
+
+        let mcp_resp = client
+            .post(format!("{base}/operator/mcp"))
+            .bearer_auth(&issued.secret)
+            .header("Content-Type", "application/json")
+            .body(oversized)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_resp.status().as_u16(), 413);
+
+        server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 }
