@@ -3081,20 +3081,20 @@ impl SessionRepository {
     /// Delegated child sessions stay addressable through their parent and are
     /// never listed on their own.
     pub fn list_archived(conn: &Connection, limit: usize) -> VibexResult<Vec<AgentSession>> {
-        let mut stmt = conn
-            .prepare(
+        Self::list_archived_page(conn, limit, 0).map(|page| page.sessions)
+    }
+
+    /// Lists one page of archived top-level conversations together with the
+    /// total archived count and whether more rows remain after this page.
+    pub fn list_archived_page(
+        conn: &Connection,
+        limit: usize,
+        offset: usize,
+    ) -> VibexResult<vibex_core::ArchivedSessionPage> {
+        let total_count = conn
+            .query_row(
                 "
-                SELECT session_id, title, project_id, workspace_id, workspace_root,
-                    workspace_mode, state,
-                    permission_mode, ask_on_risk, bypass_all_permissions,
-                    created_at_ms, updated_at_ms,
-                    COALESCE(
-                        (SELECT MAX(timestamp_ms)
-                         FROM agent_timeline_items
-                         WHERE agent_timeline_items.session_id = agent_sessions.session_id),
-                        created_at_ms
-                    ) AS last_message_at_ms,
-                    archived_at_ms, deleted_at_ms, current_agent_id, tools_json, transport
+                SELECT COUNT(*)
                 FROM agent_sessions
                 WHERE deleted_at_ms IS NULL
                     AND archived_at_ms IS NOT NULL
@@ -3103,33 +3103,73 @@ impl SessionRepository {
                         FROM session_ownership_edges
                         WHERE session_ownership_edges.child_session_id = agent_sessions.session_id
                     )
-                ORDER BY archived_at_ms DESC, session_id DESC
-                LIMIT ?1
                 ",
+                [],
+                |row| row.get::<_, i64>(0),
             )
             .map_err(storage_err(
                 "session_archive_list_failed",
-                "failed to list archived sessions",
-            ))?;
-        let rows = stmt
-            .query_map(
-                params![limit.min(vibex_core::MAX_ARCHIVED_SESSION_PAGE_SIZE) as i64],
-                map_agent_session,
-            )
-            .map_err(storage_err(
-                "session_archive_list_failed",
-                "failed to list archived sessions",
-            ))?;
+                "failed to count archived sessions",
+            ))?
+            .max(0) as usize;
 
+        let clamped_limit = limit.min(vibex_core::MAX_ARCHIVED_SESSION_PAGE_SIZE);
         let mut sessions = Vec::new();
-        for row in rows {
-            let session = row.map_err(storage_err(
-                "session_decode_failed",
-                "failed to decode session row",
-            ))?;
-            sessions.push(session);
+        if clamped_limit > 0 && offset < total_count {
+            let mut stmt = conn
+                .prepare(
+                    "
+                    SELECT session_id, title, project_id, workspace_id, workspace_root,
+                        workspace_mode, state,
+                        permission_mode, ask_on_risk, bypass_all_permissions,
+                        created_at_ms, updated_at_ms,
+                        COALESCE(
+                            (SELECT MAX(timestamp_ms)
+                             FROM agent_timeline_items
+                             WHERE agent_timeline_items.session_id = agent_sessions.session_id),
+                            created_at_ms
+                        ) AS last_message_at_ms,
+                        archived_at_ms, deleted_at_ms, current_agent_id, tools_json, transport
+                    FROM agent_sessions
+                    WHERE deleted_at_ms IS NULL
+                        AND archived_at_ms IS NOT NULL
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM session_ownership_edges
+                            WHERE session_ownership_edges.child_session_id = agent_sessions.session_id
+                        )
+                    ORDER BY archived_at_ms DESC, session_id DESC
+                    LIMIT ?1 OFFSET ?2
+                    ",
+                )
+                .map_err(storage_err(
+                    "session_archive_list_failed",
+                    "failed to list archived sessions",
+                ))?;
+            let rows = stmt
+                .query_map(
+                    params![clamped_limit as i64, offset as i64],
+                    map_agent_session,
+                )
+                .map_err(storage_err(
+                    "session_archive_list_failed",
+                    "failed to list archived sessions",
+                ))?;
+
+            for row in rows {
+                let session = row.map_err(storage_err(
+                    "session_decode_failed",
+                    "failed to decode session row",
+                ))?;
+                sessions.push(session);
+            }
         }
-        Ok(sessions)
+        let has_more = offset.saturating_add(sessions.len()) < total_count;
+        Ok(vibex_core::ArchivedSessionPage {
+            sessions,
+            total_count,
+            has_more,
+        })
     }
 
     /// Restores an archived session to the active list.
@@ -19661,6 +19701,19 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(SessionRepository::list_archived(&conn, 1).unwrap().len(), 1);
+        let page0 = SessionRepository::list_archived_page(&conn, 1, 0).unwrap();
+        assert_eq!(page0.total_count, 2);
+        assert_eq!(page0.sessions.len(), 1);
+        assert!(page0.has_more);
+        let page1 = SessionRepository::list_archived_page(&conn, 1, 1).unwrap();
+        assert_eq!(page1.total_count, 2);
+        assert_eq!(page1.sessions.len(), 1);
+        assert!(!page1.has_more);
+        assert_ne!(page0.sessions[0].id, page1.sessions[0].id);
+        let page2 = SessionRepository::list_archived_page(&conn, 1, 2).unwrap();
+        assert_eq!(page2.total_count, 2);
+        assert!(page2.sessions.is_empty());
+        assert!(!page2.has_more);
         assert!(
             SessionRepository::list_root_sessions(&conn, false)
                 .unwrap()

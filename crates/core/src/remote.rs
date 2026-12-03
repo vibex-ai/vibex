@@ -617,6 +617,10 @@ pub struct RemoteAgentSessionListResponse {
     pub sessions: Vec<AgentSessionSummary>,
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentArchivedSessionListRequest {
@@ -624,12 +628,19 @@ pub struct RemoteAgentArchivedSessionListRequest {
     /// Maximum top-level archived sessions to return, capped at 500.
     /// Zero returns an empty page.
     pub limit: u32,
+    /// Number of top-level archived sessions to skip for pagination.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub offset: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentArchivedSessionListResponse {
     pub sessions: Vec<AgentSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

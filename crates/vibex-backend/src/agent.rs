@@ -493,6 +493,27 @@ pub trait AgentBackend: BackendBound {
         })
     }
 
+    /// Lists one page of archived top-level sessions with total count metadata.
+    fn list_archived_sessions_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> BackendFuture<'_, vibex_core::ArchivedSessionPage> {
+        let fallback = self.list_archived_sessions(limit);
+        Box::pin(async move {
+            if offset > 0 {
+                return Ok(vibex_core::ArchivedSessionPage::default());
+            }
+            let sessions = fallback.await?;
+            let total_count = sessions.len();
+            Ok(vibex_core::ArchivedSessionPage {
+                sessions,
+                total_count,
+                has_more: false,
+            })
+        })
+    }
+
     fn delete_session(&self, request: MutationRequest<VibexSessionId>) -> BackendFuture<'_, ()>;
 
     fn list_runtime_options(&self) -> BackendFuture<'_, SessionRuntimeOptionCatalog>;

@@ -827,6 +827,23 @@ impl AgentBackend for NativeBackend {
         })
     }
 
+    fn list_archived_sessions_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> BackendFuture<'_, vibex_core::ArchivedSessionPage> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent()
+                .manager()
+                .list_archived_sessions_page(limit, offset)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn delete_session(&self, request: MutationRequest<VibexSessionId>) -> BackendFuture<'_, ()> {
         let runtime = self.runtime.clone();
         Box::pin(async move {

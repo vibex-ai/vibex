@@ -464,6 +464,15 @@ pub struct AgentSession {
     pub terminal: Option<Box<crate::terminal::TerminalSessionFacts>>,
 }
 
+/// One page of archived top-level sessions along with total count metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedSessionPage {
+    pub sessions: Vec<AgentSession>,
+    pub total_count: usize,
+    pub has_more: bool,
+}
+
 impl AgentSession {
     /// Whether the Agent owns its own interface inside a PTY.
     pub fn is_terminal(&self) -> bool {

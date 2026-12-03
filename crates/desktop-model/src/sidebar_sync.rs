@@ -521,6 +521,8 @@ impl SidebarOrganizationView {
                 .collect(),
             collapsed_folder_ids: snapshot.collapsed_folder_ids.iter().cloned().collect(),
             collapsed_group_ids: snapshot.collapsed_group_ids.iter().cloned().collect(),
+            archived_folders: BTreeMap::new(),
+            archived_groups: BTreeMap::new(),
         };
         for group in &snapshot.groups {
             if let Some(state) = organization.groups.get_mut(&group.id) {

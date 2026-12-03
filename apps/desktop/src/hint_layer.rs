@@ -113,6 +113,13 @@ pub fn init(cx: &mut App) {
     Root::register_plugin::<HintLayer>(cx, HintLayer::new);
 }
 
+/// An inline button rendered on a hint card (e.g. Undo / Open).
+#[derive(Clone)]
+struct HintAction {
+    label: SharedString,
+    on_click: Rc<HintClickHandler>,
+}
+
 /// A light hint or error result on the notification layer.
 ///
 /// Built by [`hint_notification`]: the tone and the message are the whole
@@ -128,6 +135,7 @@ pub struct Hint {
     copy_text: Option<SharedString>,
     autohide: bool,
     on_click: Option<Rc<HintClickHandler>>,
+    action: Option<HintAction>,
 }
 
 impl Hint {
@@ -141,6 +149,7 @@ impl Hint {
             copy_text: None,
             autohide: true,
             on_click: None,
+            action: None,
         }
     }
 
@@ -197,6 +206,21 @@ impl Hint {
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Rc::new(on_click));
+        self
+    }
+
+    /// Adds a single primary inline action button to the hint card (for example
+    /// "Undo" after archiving or "Open" after restoring). Clicking the button
+    /// dismisses the hint and invokes the callback.
+    pub fn action(
+        mut self,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.action = Some(HintAction {
+            label: label.into(),
+            on_click: Rc::new(on_click),
+        });
         self
     }
 }
@@ -581,10 +605,12 @@ fn hint_card(
         })
     };
     let dismiss_click = dismiss.clone();
-    let dismiss_middle = dismiss;
+    let dismiss_middle = dismiss.clone();
+    let dismiss_action = dismiss;
     let on_click = hint.on_click.clone();
+    let action = hint.action.clone();
 
-    Toast::new("hint")
+    let mut card = Toast::new("hint")
         .transition_status(status)
         .h_flex()
         .occlude()
@@ -608,69 +634,84 @@ fn hint_card(
                     .debug_selector(|| HINT_TEXT_DEBUG_KEY.to_string())
                     .child(hint.message.clone()),
             ),
-        )
-        .child(
-            // The one control a press may land on without dismissing the card.
-            // The kit's `Button` prevents focus on mouse down, so the caret
-            // stays in whatever the user was typing at.
-            Button::new(HINT_COPY_BUTTON_ID)
-                .ghost()
+        );
+    if let Some(action) = action {
+        let on_action = action.on_click.clone();
+        card = card.child(
+            Button::new("hint-action-button")
+                .outline()
                 .flex_none()
                 .small()
-                // The trailing inset the kit gave an action, so the copy
-                // button keeps the place it had on the card.
-                .mr_3p5()
-                .icon(IconName::Copy)
-                .debug_selector(|| HINT_COPY_DEBUG_KEY.to_string())
-                .accessibility_label(copy_label)
-                .tooltip(copy_label)
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_value.to_string()));
-                    // A copy is not a decision to close the hint: the press
-                    // stops at the button so the message stays on screen to
-                    // be read or copied again.
+                .label(action.label)
+                .on_click(move |event, window, cx| {
                     cx.stop_propagation();
+                    dismiss_action(window, cx);
+                    on_action(event, window, cx);
                 }),
-        )
-        .on_click(move |event: &ClickEvent, window, cx| {
-            dismiss_click(window, cx);
-            if let Some(on_click) = &on_click {
-                on_click(event, window, cx);
-            }
-        })
-        .on_aux_click(move |event: &ClickEvent, window, cx| {
-            if event.is_middle_click() {
-                dismiss_middle(window, cx);
-            }
-        })
-        .with_animation(
-            ElementId::NamedInteger("hint-slide".into(), closing as u64),
-            if closing {
-                HINT_EXIT.animation()
-            } else {
-                HINT_ENTER.animation()
-            },
-            move |this, delta| {
-                // A hint enters from the edge it is anchored to and leaves
-                // the same way. The shadow is ramped by the cube of the
-                // fade: gpui paints it *under* the card and has no group
-                // compositing, so a full-ink shadow would show through a
-                // card that is still translucent as a dark slab.
-                let opacity = if closing { 1. - delta } else { delta };
-                let offset = match placement {
-                    Anchor::TopLeft | Anchor::TopRight | Anchor::TopCenter => {
-                        (if closing { -delta } else { delta - 1. }) * HINT_SLIDE_DISTANCE
-                    }
-                    Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => {
-                        (if closing { delta } else { 1. - delta }) * HINT_SLIDE_DISTANCE
-                    }
-                    _ => px(0.),
-                };
-                this.top(offset)
-                    .opacity(opacity)
-                    .shadow(hint_shadow(opacity.powi(3)))
-            },
-        )
+        );
+    }
+    card.child(
+        // The one control a press may land on without dismissing the card.
+        // The kit's `Button` prevents focus on mouse down, so the caret
+        // stays in whatever the user was typing at.
+        Button::new(HINT_COPY_BUTTON_ID)
+            .ghost()
+            .flex_none()
+            .small()
+            // The trailing inset the kit gave an action, so the copy
+            // button keeps the place it had on the card.
+            .mr_3p5()
+            .icon(IconName::Copy)
+            .debug_selector(|| HINT_COPY_DEBUG_KEY.to_string())
+            .accessibility_label(copy_label)
+            .tooltip(copy_label)
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_value.to_string()));
+                // A copy is not a decision to close the hint: the press
+                // stops at the button so the message stays on screen to
+                // be read or copied again.
+                cx.stop_propagation();
+            }),
+    )
+    .on_click(move |event: &ClickEvent, window, cx| {
+        dismiss_click(window, cx);
+        if let Some(on_click) = &on_click {
+            on_click(event, window, cx);
+        }
+    })
+    .on_aux_click(move |event: &ClickEvent, window, cx| {
+        if event.is_middle_click() {
+            dismiss_middle(window, cx);
+        }
+    })
+    .with_animation(
+        ElementId::NamedInteger("hint-slide".into(), closing as u64),
+        if closing {
+            HINT_EXIT.animation()
+        } else {
+            HINT_ENTER.animation()
+        },
+        move |this, delta| {
+            // A hint enters from the edge it is anchored to and leaves
+            // the same way. The shadow is ramped by the cube of the
+            // fade: gpui paints it *under* the card and has no group
+            // compositing, so a full-ink shadow would show through a
+            // card that is still translucent as a dark slab.
+            let opacity = if closing { 1. - delta } else { delta };
+            let offset = match placement {
+                Anchor::TopLeft | Anchor::TopRight | Anchor::TopCenter => {
+                    (if closing { -delta } else { delta - 1. }) * HINT_SLIDE_DISTANCE
+                }
+                Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => {
+                    (if closing { delta } else { 1. - delta }) * HINT_SLIDE_DISTANCE
+                }
+                _ => px(0.),
+            };
+            this.top(offset)
+                .opacity(opacity)
+                .shadow(hint_shadow(opacity.powi(3)))
+        },
+    )
 }
 
 /// The card's elevation at `strength` of its full ink.

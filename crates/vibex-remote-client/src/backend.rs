@@ -1971,12 +1971,22 @@ impl AgentBackend for WebRemoteBackend {
     }
 
     fn list_archived_sessions(&self, limit: usize) -> BackendFuture<'_, Vec<AgentSession>> {
+        let page = self.list_archived_sessions_page(limit, 0);
+        Box::pin(async move { page.await.map(|page| page.sessions) })
+    }
+
+    fn list_archived_sessions_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> BackendFuture<'_, vibex_core::ArchivedSessionPage> {
         let this = self.clone();
         Box::pin(async move {
             let payload = RemoteAgentRequest::ListArchivedSessions(
                 vibex_core::RemoteAgentArchivedSessionListRequest {
                     auth: this.auth(),
                     limit: limit.min(vibex_core::MAX_ARCHIVED_SESSION_PAGE_SIZE) as u32,
+                    offset: offset.min(u32::MAX as usize) as u32,
                 },
             );
             let value = this
@@ -1988,8 +1998,18 @@ impl AgentBackend for WebRemoteBackend {
                     vibex_core::RemoteTimeoutClass::Standard,
                 )
                 .await?;
-            decode::<vibex_core::RemoteAgentArchivedSessionListResponse>(value)
-                .map(|response| response.sessions)
+            let response = decode::<vibex_core::RemoteAgentArchivedSessionListResponse>(value)?;
+            let total_count = response
+                .total_count
+                .map(|count| count as usize)
+                .unwrap_or_else(|| offset.saturating_add(response.sessions.len()));
+            let has_more =
+                response.has_more || offset.saturating_add(response.sessions.len()) < total_count;
+            Ok(vibex_core::ArchivedSessionPage {
+                sessions: response.sessions,
+                total_count,
+                has_more,
+            })
         })
     }
 

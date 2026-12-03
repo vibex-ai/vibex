@@ -67,6 +67,54 @@ pub enum SidebarOrganizationScope {
     Project(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedSidebarFolder {
+    pub folder: SidebarFolderUiState,
+    /// Parent folder id before archiving, used to restore into the original
+    /// parent when that parent is still active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_parent_folder_id: Option<String>,
+    /// Parent archived folder id when archived as part of an ancestor folder.
+    /// `None` means this folder is a root entry in the archived tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_parent_folder_id: Option<String>,
+    /// Sessions placed directly inside this folder (excluding child folders and
+    /// child groups) at archive time, preserving order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_session_ids: Vec<String>,
+    pub archived_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedSessionGroup {
+    pub group: SessionGroupUiState,
+    /// Parent folder id before archiving, used to restore into the original
+    /// parent when that parent is still active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_parent_folder_id: Option<String>,
+    /// Parent archived folder id when archived as part of an ancestor folder.
+    /// `None` means this group is a root entry in the archived tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_parent_folder_id: Option<String>,
+    pub archived_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArchivedContainerResult {
+    pub session_ids: Vec<String>,
+    pub archived_folder_ids: Vec<String>,
+    pub archived_group_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RestoredContainerResult {
+    pub session_ids: Vec<String>,
+    pub restored_folder_ids: Vec<String>,
+    pub restored_group_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarOrganizationState {
@@ -83,6 +131,10 @@ pub struct SidebarOrganizationState {
     pub collapsed_folder_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub collapsed_group_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archived_folders: BTreeMap<String, ArchivedSidebarFolder>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archived_groups: BTreeMap<String, ArchivedSessionGroup>,
 }
 
 impl SidebarOrganizationState {
@@ -155,6 +207,7 @@ impl SidebarOrganizationState {
             .retain(|id| self.folders.contains_key(id));
         self.collapsed_group_ids
             .retain(|id| self.groups.contains_key(id));
+        self.normalize_archived_containers();
     }
 
     pub fn reconcile(
@@ -2041,6 +2094,612 @@ impl SidebarOrganizationState {
             }
         }
     }
+
+    /// Archives a project-scoped folder together with every nested folder,
+    /// session group, and session inside its subtree.
+    ///
+    /// Root-level folders (those without `project_id`, which hold projects) are
+    /// not archived by this operation and return `None`.
+    pub fn archive_folder(
+        &mut self,
+        folder_id: &str,
+        archived_at_ms: i64,
+    ) -> Option<ArchivedContainerResult> {
+        let root_folder = self.folders.get(folder_id)?;
+        root_folder.project_id.as_ref()?;
+
+        let mut subtree_folder_ids = Vec::new();
+        let mut subtree_folder_set = BTreeSet::new();
+        let mut queue = std::collections::VecDeque::from([folder_id.to_string()]);
+        subtree_folder_set.insert(folder_id.to_string());
+        while let Some(current_id) = queue.pop_front() {
+            subtree_folder_ids.push(current_id.clone());
+            for placement in &self.placements {
+                let SidebarOrganizationItem::Folder(child_id) = &placement.item else {
+                    continue;
+                };
+                if placement.parent_folder_id.as_deref() == Some(current_id.as_str())
+                    && self.folders.contains_key(child_id)
+                    && subtree_folder_set.insert(child_id.clone())
+                {
+                    queue.push_back(child_id.clone());
+                }
+            }
+        }
+
+        let mut parent_by_folder = BTreeMap::<String, Option<String>>::new();
+        let mut direct_sessions_by_folder = BTreeMap::<String, Vec<String>>::new();
+        let mut subtree_group_entries = Vec::<(String, String)>::new();
+        for placement in &self.placements {
+            match &placement.item {
+                SidebarOrganizationItem::Folder(fid) if subtree_folder_set.contains(fid) => {
+                    parent_by_folder.insert(fid.clone(), placement.parent_folder_id.clone());
+                }
+                SidebarOrganizationItem::Session(sid) => {
+                    if let Some(parent_id) = placement.parent_folder_id.as_ref()
+                        && subtree_folder_set.contains(parent_id)
+                    {
+                        let entry = direct_sessions_by_folder
+                            .entry(parent_id.clone())
+                            .or_default();
+                        if !entry.contains(sid) {
+                            entry.push(sid.clone());
+                        }
+                    }
+                }
+                SidebarOrganizationItem::Group(gid) => {
+                    if let Some(parent_id) = placement.parent_folder_id.as_ref()
+                        && subtree_folder_set.contains(parent_id)
+                        && self.groups.contains_key(gid)
+                    {
+                        subtree_group_entries.push((gid.clone(), parent_id.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut all_session_ids = Vec::new();
+        let mut seen_sessions = BTreeSet::new();
+        let mut archived_folder_ids = Vec::new();
+        for fid in &subtree_folder_ids {
+            let Some(folder) = self.folders.remove(fid) else {
+                continue;
+            };
+            self.collapsed_folder_ids.remove(fid);
+            let original_parent = parent_by_folder.get(fid).cloned().flatten();
+            let archived_parent = if fid == folder_id {
+                None
+            } else {
+                original_parent
+                    .clone()
+                    .filter(|pid| subtree_folder_set.contains(pid))
+            };
+            let direct_session_ids = direct_sessions_by_folder.remove(fid).unwrap_or_default();
+            for sid in &direct_session_ids {
+                if seen_sessions.insert(sid.clone()) {
+                    all_session_ids.push(sid.clone());
+                }
+            }
+            self.archived_folders.insert(
+                fid.clone(),
+                ArchivedSidebarFolder {
+                    folder,
+                    original_parent_folder_id: original_parent,
+                    archived_parent_folder_id: archived_parent,
+                    direct_session_ids,
+                    archived_at_ms,
+                },
+            );
+            archived_folder_ids.push(fid.clone());
+        }
+
+        let mut archived_group_ids = Vec::new();
+        let mut archived_group_set = BTreeSet::new();
+        for (gid, parent_id) in subtree_group_entries {
+            if !archived_group_set.insert(gid.clone()) {
+                continue;
+            }
+            let Some(group) = self.groups.remove(&gid) else {
+                continue;
+            };
+            self.collapsed_group_ids.remove(&gid);
+            for sid in &group.member_session_ids {
+                if seen_sessions.insert(sid.clone()) {
+                    all_session_ids.push(sid.clone());
+                }
+            }
+            self.archived_groups.insert(
+                gid.clone(),
+                ArchivedSessionGroup {
+                    group,
+                    original_parent_folder_id: Some(parent_id.clone()),
+                    archived_parent_folder_id: Some(parent_id),
+                    archived_at_ms,
+                },
+            );
+            archived_group_ids.push(gid);
+        }
+
+        self.placements.retain(|placement| match &placement.item {
+            SidebarOrganizationItem::Folder(fid) => !subtree_folder_set.contains(fid),
+            SidebarOrganizationItem::Group(gid) => !archived_group_set.contains(gid),
+            SidebarOrganizationItem::Session(sid) => !seen_sessions.contains(sid),
+            SidebarOrganizationItem::Project(_) => true,
+        });
+
+        Some(ArchivedContainerResult {
+            session_ids: all_session_ids,
+            archived_folder_ids,
+            archived_group_ids,
+        })
+    }
+
+    /// Archives a session group together with all of its member sessions.
+    pub fn archive_group(
+        &mut self,
+        group_id: &str,
+        archived_at_ms: i64,
+    ) -> Option<ArchivedContainerResult> {
+        let group = self.groups.remove(group_id)?;
+        let original_parent_folder_id =
+            self.parent_of(&SidebarOrganizationItem::Group(group_id.to_string()));
+        self.collapsed_group_ids.remove(group_id);
+        let session_ids = group.member_session_ids.clone();
+        let session_set = session_ids.iter().cloned().collect::<BTreeSet<_>>();
+        self.placements.retain(|placement| match &placement.item {
+            SidebarOrganizationItem::Group(gid) => gid != group_id,
+            SidebarOrganizationItem::Session(sid) => !session_set.contains(sid),
+            _ => true,
+        });
+        self.archived_groups.insert(
+            group_id.to_string(),
+            ArchivedSessionGroup {
+                group,
+                original_parent_folder_id,
+                archived_parent_folder_id: None,
+                archived_at_ms,
+            },
+        );
+        Some(ArchivedContainerResult {
+            session_ids,
+            archived_folder_ids: Vec::new(),
+            archived_group_ids: vec![group_id.to_string()],
+        })
+    }
+
+    /// Restores an archived folder subtree (including nested folders, nested
+    /// groups, and direct session placements) back into the active organization.
+    pub fn restore_archived_folder(&mut self, folder_id: &str) -> Option<RestoredContainerResult> {
+        if !self.archived_folders.contains_key(folder_id) {
+            return None;
+        }
+        let subtree_folder_ids = self.archived_folder_descendant_folder_ids(folder_id);
+        let subtree_folder_set = subtree_folder_ids.iter().cloned().collect::<BTreeSet<_>>();
+        let subtree_group_ids = self.archived_folder_descendant_group_ids(folder_id);
+
+        let mut all_session_ids = Vec::new();
+        let mut seen_sessions = BTreeSet::new();
+        let mut restored_folder_ids = Vec::new();
+
+        for fid in &subtree_folder_ids {
+            let Some(archived) = self.archived_folders.remove(fid) else {
+                continue;
+            };
+            let parent_folder_id = if fid == folder_id {
+                archived.original_parent_folder_id.filter(|pid| {
+                    self.folders
+                        .get(pid)
+                        .is_some_and(|parent| parent.project_id == archived.folder.project_id)
+                })
+            } else {
+                archived
+                    .archived_parent_folder_id
+                    .filter(|pid| subtree_folder_set.contains(pid))
+            };
+            self.folders.insert(fid.clone(), archived.folder);
+            self.placements
+                .retain(|p| p.item != SidebarOrganizationItem::Folder(fid.clone()));
+            self.placements.push(SidebarOrganizationPlacement {
+                item: SidebarOrganizationItem::Folder(fid.clone()),
+                parent_folder_id,
+            });
+            for sid in archived.direct_session_ids {
+                if seen_sessions.insert(sid.clone()) {
+                    all_session_ids.push(sid.clone());
+                }
+                self.placements
+                    .retain(|p| p.item != SidebarOrganizationItem::Session(sid.clone()));
+                self.placements.push(SidebarOrganizationPlacement {
+                    item: SidebarOrganizationItem::Session(sid),
+                    parent_folder_id: Some(fid.clone()),
+                });
+            }
+            restored_folder_ids.push(fid.clone());
+        }
+
+        let mut restored_group_ids = Vec::new();
+        for gid in subtree_group_ids {
+            let Some(archived) = self.archived_groups.remove(&gid) else {
+                continue;
+            };
+            let parent_folder_id = archived
+                .archived_parent_folder_id
+                .filter(|pid| self.folders.contains_key(pid));
+            for sid in &archived.group.member_session_ids {
+                if seen_sessions.insert(sid.clone()) {
+                    all_session_ids.push(sid.clone());
+                }
+                self.placements
+                    .retain(|p| p.item != SidebarOrganizationItem::Session(sid.clone()));
+            }
+            self.groups.insert(gid.clone(), archived.group);
+            self.placements
+                .retain(|p| p.item != SidebarOrganizationItem::Group(gid.clone()));
+            self.placements.push(SidebarOrganizationPlacement {
+                item: SidebarOrganizationItem::Group(gid.clone()),
+                parent_folder_id,
+            });
+            restored_group_ids.push(gid);
+        }
+
+        self.repair_parents();
+        self.enforce_one_auto_archive_folder_per_project();
+        self.deduplicate_sibling_folder_names();
+        self.deduplicate_sibling_group_names();
+
+        Some(RestoredContainerResult {
+            session_ids: all_session_ids,
+            restored_folder_ids,
+            restored_group_ids,
+        })
+    }
+
+    /// Restores an archived session group back into the active organization.
+    pub fn restore_archived_group(&mut self, group_id: &str) -> Option<RestoredContainerResult> {
+        let archived = self.archived_groups.remove(group_id)?;
+        let parent_folder_id = archived.original_parent_folder_id.filter(|pid| {
+            self.folders.get(pid).is_some_and(|parent| {
+                parent.project_id.as_deref() == Some(&archived.group.project_id)
+            })
+        });
+        let session_ids = archived.group.member_session_ids.clone();
+        for sid in &session_ids {
+            self.placements
+                .retain(|p| p.item != SidebarOrganizationItem::Session(sid.clone()));
+        }
+        self.groups.insert(group_id.to_string(), archived.group);
+        self.placements
+            .retain(|p| p.item != SidebarOrganizationItem::Group(group_id.to_string()));
+        self.placements.push(SidebarOrganizationPlacement {
+            item: SidebarOrganizationItem::Group(group_id.to_string()),
+            parent_folder_id,
+        });
+        self.repair_parents();
+        self.deduplicate_sibling_group_names();
+        Some(RestoredContainerResult {
+            session_ids,
+            restored_folder_ids: Vec::new(),
+            restored_group_ids: vec![group_id.to_string()],
+        })
+    }
+
+    /// Permanently removes an archived folder subtree and returns all session
+    /// ids that belonged to it so the caller can delete them from storage.
+    pub fn delete_archived_folder(&mut self, folder_id: &str) -> Option<Vec<String>> {
+        if !self.archived_folders.contains_key(folder_id) {
+            return None;
+        }
+        let session_ids = self.archived_folder_descendant_session_ids(folder_id);
+        let folder_ids = self.archived_folder_descendant_folder_ids(folder_id);
+        let group_ids = self.archived_folder_descendant_group_ids(folder_id);
+        for fid in folder_ids {
+            self.archived_folders.remove(&fid);
+        }
+        for gid in group_ids {
+            self.archived_groups.remove(&gid);
+        }
+        Some(session_ids)
+    }
+
+    /// Permanently removes an archived session group and returns its member
+    /// session ids so the caller can delete them from storage.
+    pub fn delete_archived_group(&mut self, group_id: &str) -> Option<Vec<String>> {
+        let archived = self.archived_groups.remove(group_id)?;
+        Some(archived.group.member_session_ids)
+    }
+
+    /// Detaches a single session id from any archived folder or archived group
+    /// (e.g. when that session is restored or deleted individually). Empty
+    /// archived groups are removed automatically.
+    pub fn detach_archived_session(&mut self, session_id: &str) -> bool {
+        let mut changed = false;
+        for archived in self.archived_folders.values_mut() {
+            let before = archived.direct_session_ids.len();
+            archived.direct_session_ids.retain(|id| id != session_id);
+            if archived.direct_session_ids.len() != before {
+                changed = true;
+            }
+        }
+        let mut empty_groups = Vec::new();
+        for (group_id, archived) in &mut self.archived_groups {
+            let before = archived.group.member_session_ids.len();
+            archived
+                .group
+                .member_session_ids
+                .retain(|id| id != session_id);
+            if archived.group.member_session_ids.len() != before {
+                changed = true;
+                archived.group.normalize();
+                if archived.group.is_empty() {
+                    empty_groups.push(group_id.clone());
+                }
+            }
+        }
+        for group_id in empty_groups {
+            self.archived_groups.remove(&group_id);
+        }
+        changed
+    }
+
+    /// Returns `folder_id` followed by all descendant archived folder ids in
+    /// breadth-first order.
+    pub fn archived_folder_descendant_folder_ids(&self, folder_id: &str) -> Vec<String> {
+        if !self.archived_folders.contains_key(folder_id) {
+            return Vec::new();
+        }
+        let mut ordered = Vec::new();
+        let mut seen = BTreeSet::from([folder_id.to_string()]);
+        let mut queue = std::collections::VecDeque::from([folder_id.to_string()]);
+        while let Some(current) = queue.pop_front() {
+            ordered.push(current.clone());
+            for (candidate_id, archived) in &self.archived_folders {
+                if archived.archived_parent_folder_id.as_deref() == Some(current.as_str())
+                    && seen.insert(candidate_id.clone())
+                {
+                    queue.push_back(candidate_id.clone());
+                }
+            }
+        }
+        ordered
+    }
+
+    /// Returns all archived group ids nested inside `folder_id` or any of its
+    /// descendant archived folders.
+    pub fn archived_folder_descendant_group_ids(&self, folder_id: &str) -> Vec<String> {
+        let folder_ids = self
+            .archived_folder_descendant_folder_ids(folder_id)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if folder_ids.is_empty() {
+            return Vec::new();
+        }
+        self.archived_groups
+            .iter()
+            .filter_map(|(gid, archived)| {
+                archived
+                    .archived_parent_folder_id
+                    .as_ref()
+                    .filter(|pid| folder_ids.contains(*pid))
+                    .map(|_| gid.clone())
+            })
+            .collect()
+    }
+
+    /// Returns all session ids belonging to `folder_id` (direct sessions,
+    /// sessions in descendant archived folders, and members of archived groups
+    /// inside the subtree).
+    pub fn archived_folder_descendant_session_ids(&self, folder_id: &str) -> Vec<String> {
+        let folder_ids = self.archived_folder_descendant_folder_ids(folder_id);
+        let group_ids = self.archived_folder_descendant_group_ids(folder_id);
+        let mut sessions = Vec::new();
+        let mut seen = BTreeSet::new();
+        for fid in &folder_ids {
+            if let Some(archived) = self.archived_folders.get(fid) {
+                for sid in &archived.direct_session_ids {
+                    if seen.insert(sid.clone()) {
+                        sessions.push(sid.clone());
+                    }
+                }
+            }
+        }
+        for gid in &group_ids {
+            if let Some(archived) = self.archived_groups.get(gid) {
+                for sid in &archived.group.member_session_ids {
+                    if seen.insert(sid.clone()) {
+                        sessions.push(sid.clone());
+                    }
+                }
+            }
+        }
+        sessions
+    }
+
+    /// All session ids currently owned by any archived folder or archived group.
+    pub fn archived_container_session_ids(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        for archived in self.archived_folders.values() {
+            ids.extend(archived.direct_session_ids.iter().cloned());
+        }
+        for archived in self.archived_groups.values() {
+            ids.extend(archived.group.member_session_ids.iter().cloned());
+        }
+        ids
+    }
+
+    /// Root-level archived folder ids (not nested under another archived folder).
+    pub fn archived_root_folder_ids(&self) -> Vec<String> {
+        self.archived_folders
+            .iter()
+            .filter(|(_, archived)| archived.archived_parent_folder_id.is_none())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Root-level archived group ids (not nested under an archived folder).
+    pub fn archived_root_group_ids(&self) -> Vec<String> {
+        self.archived_groups
+            .iter()
+            .filter(|(_, archived)| archived.archived_parent_folder_id.is_none())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Direct child archived folder ids under `parent_folder_id`.
+    pub fn archived_child_folder_ids(&self, parent_folder_id: &str) -> Vec<String> {
+        self.archived_folders
+            .iter()
+            .filter(|(_, archived)| {
+                archived.archived_parent_folder_id.as_deref() == Some(parent_folder_id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Direct child archived group ids under `parent_folder_id`.
+    pub fn archived_child_group_ids(&self, parent_folder_id: &str) -> Vec<String> {
+        self.archived_groups
+            .iter()
+            .filter(|(_, archived)| {
+                archived.archived_parent_folder_id.as_deref() == Some(parent_folder_id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Returns `(descendant_subfolder_count, descendant_group_count, total_session_count)`
+    /// for an archived folder.
+    pub fn archived_folder_counts(&self, folder_id: &str) -> (usize, usize, usize) {
+        let subfolders = self
+            .archived_folder_descendant_folder_ids(folder_id)
+            .len()
+            .saturating_sub(1);
+        let groups = self.archived_folder_descendant_group_ids(folder_id).len();
+        let sessions = self.archived_folder_descendant_session_ids(folder_id).len();
+        (subfolders, groups, sessions)
+    }
+
+    fn normalize_archived_containers(&mut self) {
+        let mut archived_folders = BTreeMap::new();
+        for (id, mut entry) in std::mem::take(&mut self.archived_folders) {
+            if archived_folders.len() >= SIDEBAR_FOLDER_LIMIT {
+                break;
+            }
+            let Some(id) = bounded_text(&id, SIDEBAR_ITEM_ID_MAX_CHARS) else {
+                continue;
+            };
+            if self.folders.contains_key(&id) {
+                continue;
+            }
+            let Some(name) = bounded_text(&entry.folder.name, SIDEBAR_FOLDER_NAME_MAX_CHARS) else {
+                continue;
+            };
+            let Some(project_id) = entry
+                .folder
+                .project_id
+                .and_then(|pid| bounded_text(&pid, SIDEBAR_ITEM_ID_MAX_CHARS))
+            else {
+                continue;
+            };
+            let workspace_id = entry
+                .folder
+                .workspace_id
+                .and_then(|wid| bounded_text(&wid, SIDEBAR_ITEM_ID_MAX_CHARS));
+            let auto_archive_after_days = entry
+                .folder
+                .auto_archive_after_days
+                .filter(|days| (1..=SIDEBAR_AUTO_ARCHIVE_MAX_DAYS).contains(days));
+            let mut seen_sessions = BTreeSet::new();
+            let direct_session_ids = std::mem::take(&mut entry.direct_session_ids)
+                .into_iter()
+                .filter_map(|sid| bounded_text(&sid, SIDEBAR_ITEM_ID_MAX_CHARS))
+                .filter(|sid| seen_sessions.insert(sid.clone()))
+                .collect();
+            let original_parent_folder_id = entry
+                .original_parent_folder_id
+                .and_then(|pid| bounded_text(&pid, SIDEBAR_ITEM_ID_MAX_CHARS));
+            let archived_parent_folder_id = entry
+                .archived_parent_folder_id
+                .and_then(|pid| bounded_text(&pid, SIDEBAR_ITEM_ID_MAX_CHARS));
+            archived_folders.entry(id).or_insert(ArchivedSidebarFolder {
+                folder: SidebarFolderUiState {
+                    name,
+                    project_id: Some(project_id),
+                    workspace_id,
+                    auto_archive_after_days,
+                },
+                original_parent_folder_id,
+                archived_parent_folder_id,
+                direct_session_ids,
+                archived_at_ms: entry.archived_at_ms,
+            });
+        }
+
+        // Repair dangling or cyclic archived parent folder links.
+        let valid_archived_folder_ids = archived_folders.keys().cloned().collect::<BTreeSet<_>>();
+        let parent_snapshot = archived_folders
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.archived_parent_folder_id.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for (id, entry) in &mut archived_folders {
+            let mut valid = true;
+            if let Some(parent_id) = entry.archived_parent_folder_id.as_ref() {
+                if !valid_archived_folder_ids.contains(parent_id) || parent_id == id {
+                    valid = false;
+                } else {
+                    let mut cursor = Some(parent_id.clone());
+                    let mut visited = BTreeSet::from([id.clone()]);
+                    let mut depth = 0usize;
+                    while let Some(next_id) = cursor {
+                        depth += 1;
+                        if depth > SIDEBAR_FOLDER_DEPTH_LIMIT || !visited.insert(next_id.clone()) {
+                            valid = false;
+                            break;
+                        }
+                        cursor = parent_snapshot.get(&next_id).cloned().flatten();
+                    }
+                }
+            }
+            if !valid {
+                entry.archived_parent_folder_id = None;
+            }
+        }
+        self.archived_folders = archived_folders;
+
+        let mut archived_groups = BTreeMap::new();
+        for (id, mut entry) in std::mem::take(&mut self.archived_groups) {
+            if archived_groups.len() >= SIDEBAR_GROUP_LIMIT {
+                break;
+            }
+            let Some(id) = bounded_text(&id, SIDEBAR_ITEM_ID_MAX_CHARS) else {
+                continue;
+            };
+            if self.groups.contains_key(&id) {
+                continue;
+            }
+            entry.group.normalize();
+            if entry.group.project_id.is_empty()
+                || entry.group.workspace_id.is_empty()
+                || entry.group.is_empty()
+            {
+                continue;
+            }
+            let original_parent_folder_id = entry
+                .original_parent_folder_id
+                .and_then(|pid| bounded_text(&pid, SIDEBAR_ITEM_ID_MAX_CHARS));
+            let archived_parent_folder_id = entry
+                .archived_parent_folder_id
+                .and_then(|pid| bounded_text(&pid, SIDEBAR_ITEM_ID_MAX_CHARS))
+                .filter(|pid| self.archived_folders.contains_key(pid));
+            archived_groups.entry(id).or_insert(ArchivedSessionGroup {
+                group: entry.group,
+                original_parent_folder_id,
+                archived_parent_folder_id,
+                archived_at_ms: entry.archived_at_ms,
+            });
+        }
+        self.archived_groups = archived_groups;
+    }
 }
 
 fn normalize_placement(
@@ -2453,6 +3112,8 @@ mod tests {
             groups: BTreeMap::new(),
             collapsed_folder_ids: BTreeSet::new(),
             collapsed_group_ids: BTreeSet::new(),
+            archived_folders: BTreeMap::new(),
+            archived_groups: BTreeMap::new(),
         };
 
         state.normalize();
@@ -2981,6 +3642,8 @@ mod tests {
             groups: BTreeMap::new(),
             collapsed_folder_ids: BTreeSet::new(),
             collapsed_group_ids: BTreeSet::new(),
+            archived_folders: BTreeMap::new(),
+            archived_groups: BTreeMap::new(),
         };
 
         state.normalize();
@@ -3031,6 +3694,8 @@ mod tests {
             collapsed_folder_ids: BTreeSet::from(["a".into(), "missing".into()]),
             groups: BTreeMap::new(),
             collapsed_group_ids: BTreeSet::new(),
+            archived_folders: BTreeMap::new(),
+            archived_groups: BTreeMap::new(),
         };
 
         state.normalize();
@@ -3889,5 +4554,143 @@ mod tests {
             serde_json::from_str(&encoded).expect("state should deserialize");
         assert_eq!(decoded.groups, state.groups);
         assert_eq!(decoded.placements, state.placements);
+    }
+
+    #[test]
+    fn archiving_project_folder_archives_nested_folders_groups_and_sessions_and_restores_cleanly() {
+        let mut state = SidebarOrganizationState::default();
+        assert!(state.create_folder("root-only", "Root Only", None, None));
+        assert!(state.create_folder("outer", "Outer", Some("project-a".into()), None));
+        assert!(state.create_folder(
+            "inner",
+            "Inner",
+            Some("project-a".into()),
+            Some("outer".into()),
+        ));
+        state.placements.push(SidebarOrganizationPlacement {
+            item: SidebarOrganizationItem::Session("s-direct".into()),
+            parent_folder_id: Some("outer".into()),
+        });
+        state.placements.push(SidebarOrganizationPlacement {
+            item: SidebarOrganizationItem::Session("s-inner".into()),
+            parent_folder_id: Some("inner".into()),
+        });
+        assert!(state.create_group(
+            "group-1",
+            "Team",
+            "project-a",
+            "workspace-a",
+            &group_members(&["session-a", "session-b"]),
+            &group_workspaces(),
+            Some("inner".into()),
+        ));
+
+        // Root folders (containing projects) are not archived.
+        assert!(state.archive_folder("root-only", 1000).is_none());
+        assert!(state.folders.contains_key("root-only"));
+
+        let archived = state
+            .archive_folder("outer", 2000)
+            .expect("project folder should archive");
+        assert_eq!(archived.archived_folder_ids, vec!["outer", "inner"]);
+        assert_eq!(archived.archived_group_ids, vec!["group-1"]);
+        assert_eq!(
+            archived.session_ids,
+            vec!["s-direct", "s-inner", "session-a", "session-b"]
+        );
+        assert!(!state.folders.contains_key("outer"));
+        assert!(!state.folders.contains_key("inner"));
+        assert!(!state.groups.contains_key("group-1"));
+        assert_eq!(state.archived_root_folder_ids(), vec!["outer"]);
+        assert_eq!(state.archived_child_folder_ids("outer"), vec!["inner"]);
+        assert_eq!(state.archived_child_group_ids("inner"), vec!["group-1"]);
+        assert_eq!(state.archived_folder_counts("outer"), (1, 1, 4));
+
+        // Reconciling with empty active sessions must preserve archived containers.
+        state.reconcile(&["project-a".into()], &[]);
+        assert!(state.archived_folders.contains_key("outer"));
+        assert!(state.archived_folders.contains_key("inner"));
+        assert!(state.archived_groups.contains_key("group-1"));
+
+        // Round-trip through serde.
+        let encoded = serde_json::to_string(&state).unwrap();
+        let mut decoded: SidebarOrganizationState = serde_json::from_str(&encoded).unwrap();
+        decoded.normalize();
+        assert_eq!(decoded.archived_folders, state.archived_folders);
+        assert_eq!(decoded.archived_groups, state.archived_groups);
+
+        // Restoring puts folders, groups, and session placements back.
+        let restored = decoded
+            .restore_archived_folder("outer")
+            .expect("archived folder should restore");
+        assert_eq!(restored.restored_folder_ids, vec!["outer", "inner"]);
+        assert_eq!(restored.restored_group_ids, vec!["group-1"]);
+        assert_eq!(
+            restored.session_ids,
+            vec!["s-direct", "s-inner", "session-a", "session-b"]
+        );
+        assert!(decoded.archived_folders.is_empty());
+        assert!(decoded.archived_groups.is_empty());
+        assert_eq!(
+            decoded.parent_of(&SidebarOrganizationItem::Folder("inner".into())),
+            Some("outer".into())
+        );
+        assert_eq!(
+            decoded.parent_of(&SidebarOrganizationItem::Group("group-1".into())),
+            Some("inner".into())
+        );
+        assert_eq!(
+            decoded.parent_of(&SidebarOrganizationItem::Session("s-direct".into())),
+            Some("outer".into())
+        );
+        assert_eq!(
+            decoded.parent_of(&SidebarOrganizationItem::Session("s-inner".into())),
+            Some("inner".into())
+        );
+    }
+
+    #[test]
+    fn archiving_session_group_and_detaching_single_member_handles_cleanup_and_restore() {
+        let mut state = SidebarOrganizationState::default();
+        assert!(state.create_folder("holder", "Holder", Some("project-a".into()), None));
+        assert!(state.create_group(
+            "group-1",
+            "Review",
+            "project-a",
+            "workspace-a",
+            &group_members(&["session-a", "session-b"]),
+            &group_workspaces(),
+            Some("holder".into()),
+        ));
+
+        let archived = state
+            .archive_group("group-1", 3000)
+            .expect("group should archive");
+        assert_eq!(archived.session_ids, vec!["session-a", "session-b"]);
+        assert!(state.groups.is_empty());
+        assert_eq!(state.archived_root_group_ids(), vec!["group-1"]);
+
+        // Detaching one member keeps the group with the remaining member.
+        assert!(state.detach_archived_session("session-a"));
+        assert_eq!(
+            state.archived_groups["group-1"].group.member_session_ids,
+            vec!["session-b"]
+        );
+
+        // Restoring puts the group back into its active original parent folder.
+        let restored = state
+            .restore_archived_group("group-1")
+            .expect("group should restore");
+        assert_eq!(restored.session_ids, vec!["session-b"]);
+        assert!(state.archived_groups.is_empty());
+        assert_eq!(
+            state.parent_of(&SidebarOrganizationItem::Group("group-1".into())),
+            Some("holder".into())
+        );
+
+        // Archiving again and detaching the last member drops the empty archived group.
+        assert!(state.archive_group("group-1", 4000).is_some());
+        assert!(state.detach_archived_session("session-b"));
+        assert!(state.archived_groups.is_empty());
     }
 }

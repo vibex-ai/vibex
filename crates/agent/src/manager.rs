@@ -6605,6 +6605,16 @@ impl AgentManager {
         SessionRepository::list_archived(&conn, limit)
     }
 
+    /// Lists one page of archived top-level sessions with total count metadata.
+    pub async fn list_archived_sessions_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> VibexResult<vibex_core::ArchivedSessionPage> {
+        let conn = self.open_migrated()?;
+        SessionRepository::list_archived_page(&conn, limit, offset)
+    }
+
     pub async fn rename_session(
         self: &Arc<Self>,
         request: RenameAgentSessionRequest,

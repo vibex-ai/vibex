@@ -622,6 +622,68 @@ struct PersistenceNotification;
 
 struct SettingsOperationNotification;
 
+struct ArchiveUndoNotification;
+
+#[derive(Clone, Debug)]
+enum ArchiveUndoTarget {
+    Folder {
+        folder_id: String,
+        name: String,
+        session_count: usize,
+    },
+    Group {
+        group_id: String,
+        name: String,
+        session_count: usize,
+    },
+    Sessions {
+        session_ids: Vec<VibexSessionId>,
+        label: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ArchiveUndoNotice {
+    target: ArchiveUndoTarget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ArchivedTypeFilter {
+    #[default]
+    All,
+    Folders,
+    Groups,
+    Sessions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ArchivedSortOrder {
+    #[default]
+    Archived,
+    Active,
+    Created,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ArchivedSelectionKey {
+    Folder(String),
+    Group(String),
+    Session(String),
+}
+
+struct ArchivedSessionPreviewState {
+    session: AgentSession,
+    loading: bool,
+    loading_older: bool,
+    has_older: bool,
+    oldest_sequence: Option<i64>,
+    error: Option<String>,
+    items: Vec<TimelineItem>,
+    generation: u64,
+    scroll: ScrollHandle,
+    task: Option<Task<()>>,
+}
+
 /// Replace-by-id marker for the runtime manager's failure hint.
 ///
 /// One id for every failure the registry reports keeps the newest reason on
@@ -4579,6 +4641,26 @@ impl VibexWorkbench {
                     .autohide(true),
                 cx,
             );
+        });
+    }
+
+    fn present_archive_undo_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(notice) = self.archive_undo_notice.take() else {
+            return;
+        };
+        let message = archive_undo_notice_message(&notice.target);
+        let target = notice.target;
+        let workbench = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            let notification = hint_notification(NotificationType::Info, message)
+                .id::<ArchiveUndoNotification>()
+                .autohide(true)
+                .action(locale::text("Undo", "撤销", "復原"), move |_, _, cx| {
+                    let target = target.clone();
+                    let _ = workbench.update(cx, |this, cx| this.undo_archive_target(target, cx));
+                });
+            hint_layer::push(window, notification, cx);
         });
     }
 
@@ -12974,9 +13056,13 @@ pub struct VibexWorkbench {
     /// part of the ordinary overview load: the settings page asks for it when
     /// it is opened, and a successful archive or restore marks it stale.
     archived_sessions: Option<Vec<AgentSession>>,
+    archived_sessions_total_count: usize,
+    archived_sessions_has_more: bool,
     archived_sessions_loading: bool,
+    archived_sessions_loading_more: bool,
     archived_sessions_error: Option<String>,
     archived_sessions_generation: u64,
+    archive_undo_notice: Option<ArchiveUndoNotice>,
     /// Whether the next authoritative overview load should apply the
     /// auto-archive window.
     ///
@@ -15009,9 +15095,13 @@ impl VibexWorkbench {
             pending_session_archive_ids: BTreeSet::new(),
             pending_session_restore_ids: BTreeSet::new(),
             archived_sessions: None,
+            archived_sessions_total_count: 0,
+            archived_sessions_has_more: false,
             archived_sessions_loading: false,
+            archived_sessions_loading_more: false,
             archived_sessions_error: None,
             archived_sessions_generation: 0,
+            archive_undo_notice: None,
             auto_archive_pass_pending: true,
             auto_archive_last_pass: None,
             optimistically_removed_project_ids: BTreeSet::new(),
@@ -22206,8 +22296,12 @@ impl VibexWorkbench {
         self.pending_session_archive_ids.clear();
         self.pending_session_restore_ids.clear();
         self.archived_sessions = None;
+        self.archived_sessions_total_count = 0;
+        self.archived_sessions_has_more = false;
         self.archived_sessions_loading = false;
+        self.archived_sessions_loading_more = false;
         self.archived_sessions_error = None;
+        self.archive_undo_notice = None;
         self.pending_agent_turn_session_ids.clear();
         self.pending_agent_turn_revisions.clear();
         self.session_turn_generations.clear();
@@ -25532,6 +25626,7 @@ impl VibexWorkbench {
         );
         valid_session_ids.extend(self.composer_drafts.drafts.keys().cloned());
         valid_session_ids.extend(self.pending_agent_turn_session_ids.iter().cloned());
+        valid_session_ids.extend(self.pending_session_restore_ids.iter().cloned());
         valid_session_ids.extend(self.auto_continue_session_ids.iter().cloned());
         valid_session_ids.retain(|id| !self.session_hidden_from_sidebar(id));
         let mut seen = BTreeSet::new();
@@ -25657,8 +25752,44 @@ impl VibexWorkbench {
         // The tree stores placements, not a sort. Aligning them to a field
         // sort would turn a view choice into a manual arrangement, so
         // reconciliation always follows the manual band.
-        let ordered_session_projects =
+        let mut ordered_session_projects =
             self.ordered_sidebar_session_projects_by(SidebarSessionSort::Manual);
+        if !self.pending_session_restore_ids.is_empty() {
+            let present = ordered_session_projects
+                .iter()
+                .map(|(session_id, _)| session_id.as_str())
+                .collect::<BTreeSet<_>>();
+            let mut extra = Vec::new();
+            for restoring_id in &self.pending_session_restore_ids {
+                if present.contains(restoring_id.as_str()) {
+                    continue;
+                }
+                let project_id = self
+                    .archived_sessions
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|s| s.id.as_str() == restoring_id))
+                    .map(|s| s.project_id.as_str().to_string())
+                    .or_else(|| {
+                        self.ui_state
+                            .sidebar
+                            .organization
+                            .parent_of(&SidebarOrganizationItem::Session(restoring_id.clone()))
+                            .and_then(|folder_id| {
+                                self.ui_state
+                                    .sidebar
+                                    .organization
+                                    .folder(&folder_id)
+                                    .and_then(|folder| folder.project_id.clone())
+                            })
+                    });
+                if let Some(project_id) = project_id
+                    && valid_project_ids.contains(&project_id)
+                {
+                    extra.push((restoring_id.clone(), project_id));
+                }
+            }
+            ordered_session_projects.extend(extra);
+        }
         self.ui_state
             .sidebar
             .organization
@@ -51097,9 +51228,16 @@ impl VibexWorkbench {
     ) {
         self.agent_overview_generation = self.agent_overview_generation.wrapping_add(1);
         match removal {
-            SidebarSessionRemoval::Delete => self
-                .optimistically_removed_session_ids
-                .extend(session_ids.iter().cloned()),
+            SidebarSessionRemoval::Delete => {
+                self.optimistically_removed_session_ids
+                    .extend(session_ids.iter().cloned());
+                for session_id in session_ids {
+                    self.ui_state
+                        .sidebar
+                        .organization
+                        .detach_archived_session(session_id);
+                }
+            }
             SidebarSessionRemoval::Archive => self
                 .optimistically_archived_session_ids
                 .extend(session_ids.iter().cloned()),
@@ -51183,7 +51321,11 @@ impl VibexWorkbench {
         // The archived page is a list of its own: a row the reader deletes from
         // it is gone from every list at once, not only from the sidebar.
         if let Some(archived) = self.archived_sessions.as_mut() {
+            let before = archived.len();
             archived.retain(|session| !session_ids.contains(session.id.as_str()));
+            let removed = before.saturating_sub(archived.len());
+            self.archived_sessions_total_count =
+                self.archived_sessions_total_count.saturating_sub(removed);
         }
         if self
             .pending_session_search_jump
@@ -51953,6 +52095,19 @@ impl VibexWorkbench {
     /// page can put it back. The row is dropped optimistically and only
     /// restored when the mutation fails.
     fn archive_session(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
+        let label = self
+            .registered_session(session_id.as_str())
+            .map(|session| session.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| {
+                locale::text("Untitled session", "未命名会话", "未命名會話").to_string()
+            });
+        self.archive_undo_notice = Some(ArchiveUndoNotice {
+            target: ArchiveUndoTarget::Sessions {
+                session_ids: vec![session_id.clone()],
+                label,
+            },
+        });
         self.begin_session_archive(vec![session_id], cx);
     }
 
@@ -51970,6 +52125,24 @@ impl VibexWorkbench {
             .into_iter()
             .filter_map(|session_id| VibexSessionId::parse(&session_id).ok())
             .collect::<Vec<_>>();
+        if !session_ids.is_empty() {
+            let label = if session_ids.len() == 1 {
+                self.registered_session(session_ids[0].as_str())
+                    .map(|session| session.title.clone())
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        locale::text("Untitled session", "未命名会话", "未命名會話").to_string()
+                    })
+            } else {
+                String::new()
+            };
+            self.archive_undo_notice = Some(ArchiveUndoNotice {
+                target: ArchiveUndoTarget::Sessions {
+                    session_ids: session_ids.clone(),
+                    label,
+                },
+            });
+        }
         self.begin_session_archive(session_ids, cx);
     }
 
@@ -51982,6 +52155,145 @@ impl VibexWorkbench {
             .cloned()
             .collect::<Vec<_>>();
         self.archive_sessions(session_ids, cx);
+    }
+
+    /// Archives a project-scoped sidebar folder together with every nested
+    /// subfolder, session group, and session inside it.
+    fn archive_sidebar_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        let Some((folder_name, has_project_scope)) = self
+            .ui_state
+            .sidebar
+            .organization
+            .folder(folder_id)
+            .map(|folder| (folder.name.clone(), folder.project_id.is_some()))
+        else {
+            return;
+        };
+        if !has_project_scope {
+            return;
+        }
+        let Some(archived) = self
+            .ui_state
+            .sidebar
+            .organization
+            .archive_folder(folder_id, unix_timestamp_ms())
+        else {
+            return;
+        };
+        for group_id in &archived.archived_group_ids {
+            self.remove_user_session_group(group_id);
+        }
+        self.prune_stale_sidebar_rename_target();
+        self.clear_sidebar_context_menu_target(cx);
+        self.sidebar_batch_mode = false;
+        self.sidebar_state.clear_selection();
+        self.clear_sidebar_move_selection();
+        self.queue_ui_state();
+        self.publish_sidebar_invalidation();
+
+        let session_ids = archived
+            .session_ids
+            .into_iter()
+            .filter_map(|id| VibexSessionId::parse(&id).ok())
+            .collect::<Vec<_>>();
+        self.archive_undo_notice = Some(ArchiveUndoNotice {
+            target: ArchiveUndoTarget::Folder {
+                folder_id: folder_id.to_string(),
+                name: folder_name,
+                session_count: session_ids.len(),
+            },
+        });
+        if session_ids.is_empty() {
+            cx.notify();
+        } else {
+            self.begin_session_archive(session_ids, cx);
+        }
+    }
+
+    /// Archives a session group together with all of its member sessions.
+    fn archive_session_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        let Some(group_name) = self
+            .ui_state
+            .sidebar
+            .organization
+            .group(group_id)
+            .map(|group| group.name.clone())
+        else {
+            return;
+        };
+        let Some(archived) = self
+            .ui_state
+            .sidebar
+            .organization
+            .archive_group(group_id, unix_timestamp_ms())
+        else {
+            return;
+        };
+        self.remove_user_session_group(group_id);
+        self.prune_stale_sidebar_rename_target();
+        self.clear_sidebar_context_menu_target(cx);
+        self.sidebar_batch_mode = false;
+        self.sidebar_state.clear_selection();
+        self.clear_sidebar_move_selection();
+        self.queue_ui_state();
+        self.publish_sidebar_invalidation();
+
+        let session_ids = archived
+            .session_ids
+            .into_iter()
+            .filter_map(|id| VibexSessionId::parse(&id).ok())
+            .collect::<Vec<_>>();
+        self.archive_undo_notice = Some(ArchiveUndoNotice {
+            target: ArchiveUndoTarget::Group {
+                group_id: group_id.to_string(),
+                name: group_name,
+                session_count: session_ids.len(),
+            },
+        });
+        if session_ids.is_empty() {
+            cx.notify();
+        } else {
+            self.begin_session_archive(session_ids, cx);
+        }
+    }
+
+    fn prune_stale_sidebar_rename_target(&mut self) {
+        let rename_target_is_stale =
+            self.sidebar_rename_target
+                .as_ref()
+                .is_some_and(|target| match target {
+                    SidebarRenameTarget::Session(_) => false,
+                    SidebarRenameTarget::Folder(target_id) => !self
+                        .ui_state
+                        .sidebar
+                        .organization
+                        .folders
+                        .contains_key(target_id),
+                    SidebarRenameTarget::Group(target_id) => !self
+                        .ui_state
+                        .sidebar
+                        .organization
+                        .groups
+                        .contains_key(target_id),
+                });
+        if rename_target_is_stale {
+            self.sidebar_rename_target = None;
+            self.sidebar_rename_error = None;
+        }
+    }
+
+    fn undo_archive_target(&mut self, target: ArchiveUndoTarget, cx: &mut Context<Self>) {
+        match target {
+            ArchiveUndoTarget::Folder { folder_id, .. } => {
+                self.restore_archived_folder(&folder_id, cx);
+            }
+            ArchiveUndoTarget::Group { group_id, .. } => {
+                self.restore_archived_group(&group_id, false, cx);
+            }
+            ArchiveUndoTarget::Sessions { session_ids, .. } => {
+                self.unarchive_sessions(session_ids, None, cx);
+            }
+        }
     }
 
     /// Archives the named sessions and drops their rows optimistically.
@@ -52098,42 +52410,127 @@ impl VibexWorkbench {
     /// answers instead of being patched by the client.
     fn unarchive_session(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
         if self
-            .pending_session_restore_ids
-            .contains(session_id.as_str())
+            .ui_state
+            .sidebar
+            .organization
+            .detach_archived_session(session_id.as_str())
         {
+            self.queue_ui_state();
+        }
+        self.unarchive_sessions(vec![session_id], None, cx);
+    }
+
+    /// Restores an archived session and immediately selects it in the workbench.
+    fn unarchive_session_and_open(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
+        if self
+            .ui_state
+            .sidebar
+            .organization
+            .detach_archived_session(session_id.as_str())
+        {
+            self.queue_ui_state();
+        }
+        self.unarchive_sessions(vec![session_id.clone()], Some(session_id), cx);
+    }
+
+    /// Restores a batch of archived sessions, optionally opening one of them
+    /// once the restore settles.
+    fn unarchive_sessions(
+        &mut self,
+        session_ids: Vec<VibexSessionId>,
+        open_session: Option<VibexSessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut seen = BTreeSet::new();
+        let session_ids = session_ids
+            .into_iter()
+            .filter(|session_id| {
+                seen.insert(session_id.as_str().to_string())
+                    && !self
+                        .pending_session_restore_ids
+                        .contains(session_id.as_str())
+            })
+            .collect::<Vec<_>>();
+        if session_ids.is_empty() {
+            cx.notify();
             return;
         }
         let Some(backend) = self.backend.clone() else {
+            cx.notify();
             return;
         };
+        let restore_set = session_ids
+            .iter()
+            .map(|id| id.as_str().to_string())
+            .collect::<BTreeSet<_>>();
+        self.optimistically_archived_session_ids
+            .retain(|id| !restore_set.contains(id));
         self.pending_session_restore_ids
-            .insert(session_id.as_str().to_string());
+            .extend(restore_set.iter().cloned());
         cx.notify();
-        let restore_id = session_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .agent()
-                .unarchive_session(MutationRequest::new(session_id))
-                .await
-                .map_err(remote_error_into_vibex)
+            let mut restored = Vec::with_capacity(session_ids.len());
+            let mut first_error = None;
+            for session_id in session_ids {
+                match backend
+                    .agent()
+                    .unarchive_session(MutationRequest::new(session_id))
+                    .await
+                {
+                    Ok(session) => restored.push(session),
+                    Err(error) if first_error.is_none() => {
+                        first_error = Some(remote_error_into_vibex(error));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if restored.is_empty()
+                && let Some(error) = first_error
+            {
+                return Err(error);
+            }
+            Ok::<(Vec<AgentSession>, Option<vibex_core::VibexError>), vibex_core::VibexError>((
+                restored,
+                first_error,
+            ))
         });
         cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    this.pending_session_restore_ids
+                        .retain(|id| !restore_set.contains(id));
                     match outcome {
-                        Ok(Ok(session)) => {
-                            this.pending_session_restore_ids.remove(session.id.as_str());
+                        Ok(Ok((restored_sessions, partial_error))) => {
+                            if let Some(error) = partial_error {
+                                this.agent_error =
+                                    Some(format!("{}: {}", error.code, error.message));
+                            }
+                            if !restored_sessions.is_empty() {
+                                for session in restored_sessions {
+                                    if !this
+                                        .sessions
+                                        .iter()
+                                        .any(|existing| existing.id == session.id)
+                                    {
+                                        this.sessions.push(session);
+                                    }
+                                }
+                                this.reconcile_sidebar_state();
+                                this.publish_sidebar_invalidation();
+                            }
                             this.archived_sessions = None;
                             this.load_archived_sessions(cx);
                             this.load_agent_overview(cx);
+                            if let Some(target_session_id) = open_session {
+                                this.new_session_open = false;
+                                this.select_session(target_session_id, cx);
+                            }
                         }
                         Ok(Err(error)) => {
-                            this.pending_session_restore_ids.remove(restore_id.as_str());
                             this.agent_error = Some(format!("{}: {}", error.code, error.message));
                         }
                         Err(error) => {
-                            this.pending_session_restore_ids.remove(restore_id.as_str());
                             this.agent_error = Some(format!("session mutation failed: {error}"));
                         }
                     }
@@ -52144,7 +52541,226 @@ impl VibexWorkbench {
         .detach();
     }
 
-    /// Loads the archived-session page from the runtime.
+    /// Restores an archived folder together with its nested folders, session
+    /// groups, and sessions back to the sidebar.
+    fn restore_archived_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        let Some(restored) = self
+            .ui_state
+            .sidebar
+            .organization
+            .restore_archived_folder(folder_id)
+        else {
+            return;
+        };
+        for group_id in &restored.restored_group_ids {
+            self.sync_user_session_group(group_id);
+        }
+        self.queue_ui_state();
+        self.publish_sidebar_invalidation();
+        let session_ids = restored
+            .session_ids
+            .into_iter()
+            .filter_map(|id| VibexSessionId::parse(&id).ok())
+            .collect::<Vec<_>>();
+        if session_ids.is_empty() {
+            cx.notify();
+        } else {
+            self.unarchive_sessions(session_ids, None, cx);
+        }
+    }
+
+    /// Restores an archived session group and all of its member sessions,
+    /// optionally opening the group in the workbench.
+    fn restore_archived_group(&mut self, group_id: &str, open_after: bool, cx: &mut Context<Self>) {
+        let Some(restored) = self
+            .ui_state
+            .sidebar
+            .organization
+            .restore_archived_group(group_id)
+        else {
+            return;
+        };
+        self.sync_user_session_group(group_id);
+        self.queue_ui_state();
+        self.publish_sidebar_invalidation();
+        let session_ids = restored
+            .session_ids
+            .into_iter()
+            .filter_map(|id| VibexSessionId::parse(&id).ok())
+            .collect::<Vec<_>>();
+        let open_session = if open_after {
+            session_ids.first().cloned()
+        } else {
+            None
+        };
+        if session_ids.is_empty() {
+            cx.notify();
+        } else {
+            self.unarchive_sessions(session_ids, open_session, cx);
+        }
+    }
+
+    /// Permanently deletes an archived folder and every session contained inside it.
+    fn delete_archived_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        let Some(session_ids) = self
+            .ui_state
+            .sidebar
+            .organization
+            .delete_archived_folder(folder_id)
+        else {
+            return;
+        };
+        self.queue_ui_state();
+        if session_ids.is_empty() {
+            cx.notify();
+        } else {
+            self.delete_sessions(session_ids, cx);
+        }
+    }
+
+    /// Permanently deletes an archived session group and all of its member sessions.
+    fn delete_archived_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        let Some(session_ids) = self
+            .ui_state
+            .sidebar
+            .organization
+            .delete_archived_group(group_id)
+        else {
+            return;
+        };
+        self.queue_ui_state();
+        if session_ids.is_empty() {
+            cx.notify();
+        } else {
+            self.delete_sessions(session_ids, cx);
+        }
+    }
+
+    /// Restores a mixed multi-selection of archived folders, groups, and sessions.
+    fn restore_archived_selection(
+        &mut self,
+        items: Vec<ArchivedSelectionKey>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut session_ids = Vec::new();
+        let mut restored_groups = Vec::new();
+        let mut org_changed = false;
+        for item in &items {
+            if let ArchivedSelectionKey::Folder(folder_id) = item
+                && let Some(restored) = self
+                    .ui_state
+                    .sidebar
+                    .organization
+                    .restore_archived_folder(folder_id)
+            {
+                org_changed = true;
+                restored_groups.extend(restored.restored_group_ids);
+                session_ids.extend(restored.session_ids);
+            }
+        }
+        for item in &items {
+            if let ArchivedSelectionKey::Group(group_id) = item
+                && let Some(restored) = self
+                    .ui_state
+                    .sidebar
+                    .organization
+                    .restore_archived_group(group_id)
+            {
+                org_changed = true;
+                restored_groups.extend(restored.restored_group_ids);
+                session_ids.extend(restored.session_ids);
+            }
+        }
+        for item in &items {
+            if let ArchivedSelectionKey::Session(session_id) = item {
+                if self
+                    .ui_state
+                    .sidebar
+                    .organization
+                    .detach_archived_session(session_id)
+                {
+                    org_changed = true;
+                }
+                session_ids.push(session_id.clone());
+            }
+        }
+        for group_id in &restored_groups {
+            self.sync_user_session_group(group_id);
+        }
+        if org_changed {
+            self.queue_ui_state();
+            self.publish_sidebar_invalidation();
+        }
+        let parsed = session_ids
+            .into_iter()
+            .filter_map(|id| VibexSessionId::parse(&id).ok())
+            .collect::<Vec<_>>();
+        if parsed.is_empty() {
+            cx.notify();
+        } else {
+            self.unarchive_sessions(parsed, None, cx);
+        }
+    }
+
+    /// Permanently deletes a mixed multi-selection of archived folders, groups,
+    /// and sessions.
+    fn delete_archived_selection(
+        &mut self,
+        items: Vec<ArchivedSelectionKey>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut session_ids = Vec::new();
+        let mut org_changed = false;
+        for item in &items {
+            if let ArchivedSelectionKey::Folder(folder_id) = item
+                && let Some(ids) = self
+                    .ui_state
+                    .sidebar
+                    .organization
+                    .delete_archived_folder(folder_id)
+            {
+                org_changed = true;
+                session_ids.extend(ids);
+            }
+        }
+        for item in &items {
+            if let ArchivedSelectionKey::Group(group_id) = item
+                && let Some(ids) = self
+                    .ui_state
+                    .sidebar
+                    .organization
+                    .delete_archived_group(group_id)
+            {
+                org_changed = true;
+                session_ids.extend(ids);
+            }
+        }
+        for item in &items {
+            if let ArchivedSelectionKey::Session(session_id) = item {
+                if self
+                    .ui_state
+                    .sidebar
+                    .organization
+                    .detach_archived_session(session_id)
+                {
+                    org_changed = true;
+                }
+                session_ids.push(session_id.clone());
+            }
+        }
+        if org_changed {
+            self.queue_ui_state();
+        }
+        let mut seen = BTreeSet::new();
+        session_ids.retain(|id| seen.insert(id.clone()));
+        if session_ids.is_empty() {
+            cx.notify();
+        } else {
+            self.delete_sessions(session_ids, cx);
+        }
+    }
+
+    /// Loads the first page of archived sessions from the runtime.
     fn load_archived_sessions(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -52152,12 +52768,13 @@ impl VibexWorkbench {
         self.archived_sessions_generation = self.archived_sessions_generation.wrapping_add(1);
         let generation = self.archived_sessions_generation;
         self.archived_sessions_loading = true;
+        self.archived_sessions_loading_more = false;
         self.archived_sessions_error = None;
         cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .agent()
-                .list_archived_sessions(ARCHIVED_SESSION_PAGE_LIMIT)
+                .list_archived_sessions_page(ARCHIVED_SESSION_PAGE_LIMIT, 0)
                 .await
         });
         cx.spawn(
@@ -52169,12 +52786,79 @@ impl VibexWorkbench {
                     }
                     this.archived_sessions_loading = false;
                     match outcome {
-                        Ok(Ok(sessions)) => {
+                        Ok(Ok(page)) => {
                             // This page is as stale-able as the sidebar list: a
                             // read issued before a deletion still carries the
                             // row, and a deleted session must not come back
                             // through the archived surface either.
-                            this.archived_sessions = Some(this.filter_hidden_sessions(sessions));
+                            let filtered = this.filter_hidden_sessions(page.sessions);
+                            this.archived_sessions_total_count =
+                                page.total_count.max(filtered.len());
+                            this.archived_sessions_has_more = page.has_more;
+                            this.archived_sessions = Some(filtered);
+                            this.archived_sessions_error = None;
+                        }
+                        Ok(Err(error)) => {
+                            this.archived_sessions_error =
+                                Some(format!("{}: {}", error.code, error.message));
+                        }
+                        Err(error) => {
+                            this.archived_sessions_error =
+                                Some(format!("archived sessions failed: {error}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    /// Appends the next page of archived sessions after the currently loaded rows.
+    fn load_more_archived_sessions(&mut self, cx: &mut Context<Self>) {
+        if self.archived_sessions_loading
+            || self.archived_sessions_loading_more
+            || !self.archived_sessions_has_more
+        {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let offset = self.archived_sessions.as_ref().map_or(0, Vec::len);
+        let generation = self.archived_sessions_generation;
+        self.archived_sessions_loading_more = true;
+        self.archived_sessions_error = None;
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .list_archived_sessions_page(ARCHIVED_SESSION_PAGE_LIMIT, offset)
+                .await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.archived_sessions_generation != generation {
+                        return;
+                    }
+                    this.archived_sessions_loading_more = false;
+                    match outcome {
+                        Ok(Ok(page)) => {
+                            let filtered = this.filter_hidden_sessions(page.sessions);
+                            let list = this.archived_sessions.get_or_insert_with(Vec::new);
+                            let mut existing = list
+                                .iter()
+                                .map(|session| session.id.as_str().to_string())
+                                .collect::<BTreeSet<_>>();
+                            for session in filtered {
+                                if existing.insert(session.id.as_str().to_string()) {
+                                    list.push(session);
+                                }
+                            }
+                            this.archived_sessions_total_count = page.total_count.max(list.len());
+                            this.archived_sessions_has_more = page.has_more;
                             this.archived_sessions_error = None;
                         }
                         Ok(Err(error)) => {
@@ -52236,9 +52920,7 @@ impl VibexWorkbench {
             return false;
         }
         let archived = candidates.len();
-        for session_id in candidates {
-            self.archive_session(session_id, cx);
-        }
+        self.begin_session_archive(candidates, cx);
         // Remembered for the page a reader is most likely to be looking at: a
         // window that was just narrowed retires its whole backlog at once, and
         // a bare list of fresh rows does not say the window is what moved them.
@@ -52291,13 +52973,37 @@ impl VibexWorkbench {
     /// go together and the page is refreshed once. Firing them individually
     /// used to leave the page depending on every request winning its own race.
     fn delete_all_archived_sessions(&mut self, cx: &mut Context<Self>) {
-        let Some(sessions) = self.archived_sessions.clone() else {
-            return;
-        };
-        let session_ids = sessions
+        let mut session_id_set = self
+            .archived_sessions
+            .as_ref()
             .into_iter()
+            .flatten()
             .map(|session| session.id.to_string())
-            .collect::<Vec<_>>();
+            .collect::<BTreeSet<_>>();
+        session_id_set.extend(
+            self.ui_state
+                .sidebar
+                .organization
+                .archived_container_session_ids(),
+        );
+        let cleared_containers = !self
+            .ui_state
+            .sidebar
+            .organization
+            .archived_folders
+            .is_empty()
+            || !self
+                .ui_state
+                .sidebar
+                .organization
+                .archived_groups
+                .is_empty();
+        if cleared_containers {
+            self.ui_state.sidebar.organization.archived_folders.clear();
+            self.ui_state.sidebar.organization.archived_groups.clear();
+            self.queue_ui_state();
+        }
+        let session_ids = session_id_set.into_iter().collect::<Vec<_>>();
         self.delete_sessions(session_ids, cx);
     }
 
@@ -57337,12 +58043,8 @@ impl VibexWorkbench {
                 AgentBuiltinTool::Browser => {
                     locale::text("Browser tools", "浏览器工具", "瀏覽器工具")
                 }
-                AgentBuiltinTool::Computer => {
-                    locale::text("Computer use", "电脑操作", "電腦操作")
-                }
-                AgentBuiltinTool::Phone => {
-                    locale::text("Phone control", "手机控制", "手機控制")
-                }
+                AgentBuiltinTool::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
+                AgentBuiltinTool::Phone => locale::text("Phone control", "手机控制", "手機控制"),
             })
             .collect();
         let summary = if enabled_names.is_empty() {
@@ -59391,6 +60093,7 @@ impl VibexWorkbench {
         let new_folder_entity = entity.clone();
         let rename_entity = entity.clone();
         let archive_entity = entity.clone();
+        let archive_now_entity = entity.clone();
         let clone_entity = entity.clone();
         let has_clone_targets = entity
             .upgrade()
@@ -59400,6 +60103,7 @@ impl VibexWorkbench {
         let child_parent_id = folder_id.clone();
         let rename_folder_id = folder_id.clone();
         let archive_folder_id = folder_id.clone();
+        let archive_now_folder_id = folder_id.clone();
         let clone_folder_id = folder_id.clone();
         let delete_folder_id = folder_id;
         let project_id_for_child = project_id.clone();
@@ -59511,6 +60215,17 @@ impl VibexWorkbench {
                         )
                     });
                 }),
+            )
+        })
+        .when(has_project_scope, |menu| {
+            menu.item(
+                PopupMenuItem::new(locale::text("Archive Folder", "归档文件夹", "封存資料夾"))
+                    .icon(sidebar_icon("icons/vibex/package.svg"))
+                    .on_click(move |_, _, cx| {
+                        let _ = archive_now_entity.update(cx, |this, cx| {
+                            this.archive_sidebar_folder(&archive_now_folder_id, cx)
+                        });
+                    }),
             )
         })
         .item(
@@ -62209,6 +62924,8 @@ impl VibexWorkbench {
             .unwrap_or(false);
         let dissolve_entity = entity.clone();
         let dissolve_id = group_id.clone();
+        let archive_entity = entity.clone();
+        let archive_id = group_id.clone();
         let delete_entity = entity.clone();
         let delete_id = group_id.clone();
         menu = menu
@@ -62277,6 +62994,18 @@ impl VibexWorkbench {
                 .on_click(move |_, _, cx| {
                     let _ = dissolve_entity
                         .update(cx, |this, cx| this.dissolve_session_group(&dissolve_id, cx));
+                }),
+            )
+            .item(
+                PopupMenuItem::new(locale::text(
+                    "Archive group and its sessions",
+                    "归档会话组及其会话",
+                    "封存會話組及其會話",
+                ))
+                .icon(sidebar_icon("icons/vibex/package.svg"))
+                .on_click(move |_, _, cx| {
+                    let _ = archive_entity
+                        .update(cx, |this, cx| this.archive_session_group(&archive_id, cx));
                 }),
             )
             .item(
@@ -74070,7 +74799,8 @@ impl VibexWorkbench {
                                             let device_id = release_device_id.clone();
                                             let entity = entity.clone();
                                             let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                                                let _ = phone.release_device(&device_id, false).await;
+                                                let _ =
+                                                    phone.release_device(&device_id, false).await;
                                             });
                                             cx.spawn(async move |cx| {
                                                 let _ = runner.await;
@@ -74083,11 +74813,7 @@ impl VibexWorkbench {
                                     Button::new("active-phone-stop")
                                         .xsmall()
                                         .danger()
-                                        .label(locale::text(
-                                            "Stop control",
-                                            "急停控制",
-                                            "急停控制",
-                                        ))
+                                        .label(locale::text("Stop control", "急停控制", "急停控制"))
                                         .on_click(move |_, _, cx| {
                                             let phone = Arc::clone(&stop_phone);
                                             let device_id = stop_device_id.clone();
@@ -94864,6 +95590,170 @@ fn archived_session_count_label(count: usize) -> String {
     }
 }
 
+fn archive_undo_notice_message(target: &ArchiveUndoTarget) -> String {
+    match target {
+        ArchiveUndoTarget::Folder {
+            name,
+            session_count,
+            ..
+        } => {
+            if *session_count == 0 {
+                format!(
+                    "{} \"{name}\"",
+                    locale::text("Archived folder", "已归档文件夹", "已封存資料夾")
+                )
+            } else {
+                format!(
+                    "{} \"{name}\" ({})",
+                    locale::text("Archived folder", "已归档文件夹", "已封存資料夾"),
+                    archived_session_count_label(*session_count),
+                )
+            }
+        }
+        ArchiveUndoTarget::Group {
+            name,
+            session_count,
+            ..
+        } => format!(
+            "{} \"{name}\" ({})",
+            locale::text("Archived group", "已归档会话组", "已封存會話組"),
+            archived_session_count_label(*session_count),
+        ),
+        ArchiveUndoTarget::Sessions { session_ids, label } => {
+            if session_ids.len() == 1 && !label.trim().is_empty() {
+                format!(
+                    "{} \"{label}\"",
+                    locale::text("Archived session", "已归档会话", "已封存會話")
+                )
+            } else {
+                format!(
+                    "{} {}",
+                    locale::text("Archived", "已归档", "已封存"),
+                    archived_session_count_label(session_ids.len()),
+                )
+            }
+        }
+    }
+}
+
+fn archived_session_loaded_count_label(loaded: usize, total: usize) -> String {
+    if total > loaded {
+        format!(
+            "{} / {}",
+            archived_session_count_label(loaded),
+            archived_session_count_label(total),
+        )
+    } else {
+        archived_session_count_label(total.max(loaded))
+    }
+}
+
+fn archived_type_filter_label(filter: ArchivedTypeFilter) -> &'static str {
+    match filter {
+        ArchivedTypeFilter::All => locale::text("All", "全部", "全部"),
+        ArchivedTypeFilter::Folders => locale::text("Folders", "文件夹", "資料夾"),
+        ArchivedTypeFilter::Groups => locale::text("Groups", "会话组", "會話組"),
+        ArchivedTypeFilter::Sessions => locale::text("Sessions", "独立会话", "獨立會話"),
+    }
+}
+
+fn archived_sort_order_label(sort: ArchivedSortOrder) -> &'static str {
+    match sort {
+        ArchivedSortOrder::Archived => {
+            locale::text("Recently archived", "按归档时间", "按封存時間")
+        }
+        ArchivedSortOrder::Active => locale::text("Recently active", "按最后活跃", "按最後活躍"),
+        ArchivedSortOrder::Created => locale::text("Recently created", "按创建时间", "按建立時間"),
+    }
+}
+
+fn archived_container_summary_label(
+    folder_count: usize,
+    group_count: usize,
+    session_count: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if folder_count > 0 {
+        parts.push(match folder_count {
+            1 => locale::text("1 subfolder", "1 个子文件夹", "1 個子資料夾").to_string(),
+            n => format!(
+                "{n} {}",
+                locale::text("subfolders", "个子文件夹", "個子資料夾")
+            ),
+        });
+    }
+    if group_count > 0 {
+        parts.push(match group_count {
+            1 => locale::text("1 group", "1 个会话组", "1 個會話組").to_string(),
+            n => format!("{n} {}", locale::text("groups", "个会话组", "個會話組")),
+        });
+    }
+    parts.push(archived_session_count_label(session_count));
+    parts.join(" · ")
+}
+
+fn archived_session_sort_key(session: &AgentSession, sort: ArchivedSortOrder) -> i64 {
+    match sort {
+        ArchivedSortOrder::Archived => session.archived_at_ms.unwrap_or(session.updated_at_ms),
+        ArchivedSortOrder::Active => session.last_message_at_ms.max(session.updated_at_ms),
+        ArchivedSortOrder::Created => session.created_at_ms,
+    }
+}
+
+fn archived_query_matches(haystack: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    haystack.to_lowercase().contains(query)
+}
+
+fn archived_session_matches_query(session: &AgentSession, project_name: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    archived_query_matches(&session.title, query)
+        || archived_query_matches(&session.workspace_root, query)
+        || archived_query_matches(project_name, query)
+        || archived_query_matches(session.agent_id.as_str(), query)
+}
+
+fn archived_folder_matches_query(
+    folder: &vibex_desktop_model::ArchivedSidebarFolder,
+    project_name: &str,
+    query: &str,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    archived_query_matches(&folder.folder.name, query)
+        || archived_query_matches(project_name, query)
+}
+
+fn archived_group_matches_query(
+    group: &vibex_desktop_model::ArchivedSessionGroup,
+    project_name: &str,
+    query: &str,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    archived_query_matches(&group.group.name, query) || archived_query_matches(project_name, query)
+}
+
+fn archived_timeline_row_role_label(kind: TimelineRowKind) -> &'static str {
+    match kind {
+        TimelineRowKind::UserMessage => locale::text("You", "用户", "使用者"),
+        TimelineRowKind::AgentMessage => locale::text("Assistant", "助手", "助手"),
+        TimelineRowKind::Reasoning => locale::text("Thinking", "思考", "思考"),
+        TimelineRowKind::Plan => locale::text("Plan", "计划", "計劃"),
+        TimelineRowKind::ToolCall => locale::text("Tool", "工具", "工具"),
+        TimelineRowKind::Command => locale::text("Command", "命令", "命令"),
+        TimelineRowKind::FileOperation => locale::text("File", "文件", "檔案"),
+        TimelineRowKind::Error => locale::text("Error", "错误", "錯誤"),
+        _ => locale::text("Activity", "活动", "活動"),
+    }
+}
+
 fn sidebar_auto_archive_days_label(days: u8, locale: locale::ResolvedLocale) -> String {
     match locale {
         locale::ResolvedLocale::En => {
@@ -100487,6 +101377,14 @@ struct FoundationSettings {
     /// to know whether it can scroll at all: when it can, its wheel handler
     /// keeps the page from scrolling underneath it.
     about_notes_scroll: ScrollHandle,
+    archived_search_input: Entity<InputState>,
+    archived_auto_settings_expanded: bool,
+    archived_type_filter: ArchivedTypeFilter,
+    archived_project_filter: Option<String>,
+    archived_sort: ArchivedSortOrder,
+    archived_expanded_containers: BTreeSet<String>,
+    archived_selected_items: BTreeSet<ArchivedSelectionKey>,
+    archived_preview: Option<ArchivedSessionPreviewState>,
 }
 
 /// Localized release-notes source currently shown on the About page.
@@ -100940,6 +101838,22 @@ impl FoundationSettings {
                 },
             )
             .detach();
+            let archived_search_input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(locale::text(
+                    "Search archived folders, groups, sessions…",
+                    "搜索已归档的文件夹、会话组、会话…",
+                    "搜尋已封存的資料夾、會話組、會話…",
+                ))
+            });
+            cx.subscribe(
+                &archived_search_input,
+                |_: &mut FoundationSettings, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            )
+            .detach();
             let im_channels_view =
                 cx.new(|cx| crate::im_channels::ImChannelsView::new(workbench.clone(), window, cx));
             let operator_access_view = cx.new(|cx| {
@@ -101026,6 +101940,14 @@ impl FoundationSettings {
                 operator_access_view,
                 about_notes: None,
                 about_notes_scroll: ScrollHandle::new(),
+                archived_search_input,
+                archived_auto_settings_expanded: false,
+                archived_type_filter: ArchivedTypeFilter::All,
+                archived_project_filter: None,
+                archived_sort: ArchivedSortOrder::Archived,
+                archived_expanded_containers: BTreeSet::new(),
+                archived_selected_items: BTreeSet::new(),
+                archived_preview: None,
             }
         })
     }
@@ -108187,110 +109109,458 @@ impl FoundationSettings {
     }
 
     fn render_archived_page(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
-        let auto_archive_after_days = self
-            .workbench
-            .read_with(cx, |this, _| this.ui_state.session.auto_archive_after_days)
-            .ok()
-            .flatten();
-        // The window's own report: whether the last pass retired anything and
-        // how close the oldest live session is to the deadline. An empty list
-        // is otherwise the same picture whether the pass runs or not.
-        let auto_archive_status = self
-            .workbench
-            .read_with(cx, |this, _| this.auto_archive_status(unix_timestamp_ms()))
-            .ok()
-            .flatten();
-        let archived = self
-            .workbench
-            .read_with(cx, |this, _| this.archived_sessions.clone())
-            .ok()
-            .flatten();
-        let loading = self
-            .workbench
-            .read_with(cx, |this, _| this.archived_sessions_loading)
-            .unwrap_or(false);
-        let error = self
-            .workbench
-            .read_with(cx, |this, _| this.archived_sessions_error.clone())
-            .ok()
-            .flatten();
+        let is_dark = cx.theme().is_dark();
+        let border = theme::semantic_color("border", is_dark);
+        let muted = theme::semantic_color("muted", is_dark);
+        let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
 
-        let auto_archive_options = [None, Some(7u8), Some(14), Some(30), Some(90)]
+        let snapshot = self
+            .workbench
+            .read_with(cx, |this, _| {
+                let project_names = this
+                    .workspaces
+                    .iter()
+                    .map(|(project, _)| (project.id.as_str().to_string(), project.name.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                (
+                    this.ui_state.session.auto_archive_after_days,
+                    this.auto_archive_status(unix_timestamp_ms()),
+                    this.archived_sessions.clone(),
+                    this.archived_sessions_total_count,
+                    this.archived_sessions_has_more,
+                    this.archived_sessions_loading,
+                    this.archived_sessions_loading_more,
+                    this.archived_sessions_error.clone(),
+                    this.ui_state.sidebar.organization.clone(),
+                    project_names,
+                    this.pending_session_restore_ids.clone(),
+                )
+            })
+            .ok();
+
+        let (
+            auto_archive_after_days,
+            auto_archive_status,
+            archived,
+            total_count,
+            has_more,
+            loading,
+            loading_more,
+            error,
+            org,
+            project_names,
+            pending_restore_ids,
+        ) = snapshot.unwrap_or_else(|| {
+            (
+                None,
+                None,
+                None,
+                0,
+                false,
+                false,
+                false,
+                None,
+                SidebarOrganizationState::default(),
+                BTreeMap::new(),
+                BTreeSet::new(),
+            )
+        });
+
+        // 1. Collapsible compact Auto-Archive bar at the top
+        let auto_summary = if let Some(status) = &auto_archive_status {
+            format!(
+                "{} · {}",
+                auto_archive_window_label(auto_archive_after_days),
+                auto_archive_status_label(status)
+            )
+        } else {
+            auto_archive_window_label(auto_archive_after_days).to_string()
+        };
+        let auto_expanded = self.archived_auto_settings_expanded;
+        let auto_compact_header = div()
+            .id("archived-auto-policy-toggle")
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .py(px(10.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.archived_auto_settings_expanded = !this.archived_auto_settings_expanded;
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(if auto_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(14.0))
+                        .text_color(muted_foreground),
+                    )
+                    .child(div().text_sm().font_medium().child(locale::text(
+                        "Auto-archive idle sessions",
+                        "自动归档空闲会话",
+                        "自動封存閒置會話",
+                    )))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(muted_foreground)
+                            .truncate()
+                            .child(auto_summary),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(muted_foreground)
+                    .child(if auto_expanded {
+                        locale::text("Hide", "收起", "收合")
+                    } else {
+                        locale::text("Configure", "配置", "設定")
+                    }),
+            )
+            .into_any_element();
+
+        let mut auto_group_rows = vec![auto_compact_header];
+        if auto_expanded {
+            let auto_archive_options = [None, Some(7u8), Some(14), Some(30), Some(90)]
+                .into_iter()
+                .map(|days| {
+                    settings_segmented_option(
+                        auto_archive_window_label(days),
+                        auto_archive_after_days == days,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_auto_archive_after_days(days, cx)
+                        }),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let auto_archive_description = v_flex()
+                .gap_1()
+                .child(div().child(locale::text(
+                    "Archive a session once it has been idle for this long. The check runs at launch and hourly, and a shorter window archives the sessions already past it. Pinned sessions and sessions with a running turn are never archived.",
+                    "会话空闲超过这个时间后自动归档。启动时与每小时各检查一次；把窗口调短会同时归档已经超过该时长的会话。置顶会话和正在运行的会话不会被归档。",
+                    "會話閒置超過這個時間後自動封存。啟動時與每小時各檢查一次；把視窗調短會同時封存已經超過該時長的會話。置頂會話與正在執行的會話不會被封存。",
+                )))
+                .when_some(auto_archive_status, |this, status| {
+                    this.child(
+                        div()
+                            .debug_selector(|| "auto-archive-status".to_string())
+                            .child(auto_archive_status_label(&status)),
+                    )
+                });
+            auto_group_rows.push(setting_row(
+                locale::text("Inactivity window", "空闲时长", "閒置時長"),
+                auto_archive_description,
+                settings_segmented_control("auto-archive-window", auto_archive_options),
+                stacked,
+                cx,
+            ));
+        }
+
+        // 2. Build lookup indexes & project filter options
+        let sessions_slice = archived.as_deref().unwrap_or(&[]);
+        let session_by_id = sessions_slice
+            .iter()
+            .map(|session| (session.id.as_str().to_string(), session))
+            .collect::<BTreeMap<_, _>>();
+        let container_session_ids = org.archived_container_session_ids();
+
+        let mut project_options = BTreeMap::<String, String>::new();
+        for session in sessions_slice {
+            let pid = session.project_id.as_str().to_string();
+            let label = project_names
+                .get(&pid)
+                .cloned()
+                .unwrap_or_else(|| pid.clone());
+            project_options.entry(pid).or_insert(label);
+        }
+        for archived_folder in org.archived_folders.values() {
+            if let Some(pid) = archived_folder.folder.project_id.as_ref() {
+                let label = project_names
+                    .get(pid)
+                    .cloned()
+                    .unwrap_or_else(|| pid.clone());
+                project_options.entry(pid.clone()).or_insert(label);
+            }
+        }
+        for archived_group in org.archived_groups.values() {
+            let pid = &archived_group.group.project_id;
+            let label = project_names
+                .get(pid)
+                .cloned()
+                .unwrap_or_else(|| pid.clone());
+            project_options.entry(pid.clone()).or_insert(label);
+        }
+
+        let query = self
+            .archived_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let active_project = self.archived_project_filter.clone();
+        let active_type = self.archived_type_filter;
+        let active_sort = self.archived_sort;
+
+        // 3. Filter and sort root archived folders, root archived groups, and standalone sessions
+        let mut root_folder_ids = org
+            .archived_root_folder_ids()
             .into_iter()
-            .map(|days| {
-                settings_segmented_option(
-                    auto_archive_window_label(days),
-                    auto_archive_after_days == days,
-                    cx.listener(move |this, _, _, cx| this.set_auto_archive_after_days(days, cx)),
+            .filter(|folder_id| {
+                matches!(
+                    active_type,
+                    ArchivedTypeFilter::All | ArchivedTypeFilter::Folders
+                ) && self.archived_folder_matches_filters(
+                    folder_id,
+                    &org,
+                    &session_by_id,
+                    &project_names,
+                    active_project.as_deref(),
+                    &query,
                 )
             })
             .collect::<Vec<_>>();
-        let auto_archive_description = v_flex()
-            .gap_1()
-            .child(div().child(locale::text(
-                "Archive a session once it has been idle for this long. The check runs at launch and hourly, and a shorter window archives the sessions already past it. Pinned sessions and sessions with a running turn are never archived.",
-                "会话空闲超过这个时间后自动归档。启动时与每小时各检查一次；把窗口调短会同时归档已经超过该时长的会话。置顶会话和正在运行的会话不会被归档。",
-                "會話閒置超過這個時間後自動封存。啟動時與每小時各檢查一次；把視窗調短會同時封存已經超過該時長的會話。置頂會話與正在執行的會話不會被封存。",
-            )))
-            .when_some(auto_archive_status, |this, status| {
-                this.child(
-                    div()
-                        .debug_selector(|| "auto-archive-status".to_string())
-                        .child(auto_archive_status_label(&status)),
-                )
-            });
-        let auto_archive_row = setting_row(
-            locale::text(
-                "Auto-archive idle sessions",
-                "自动归档空闲会话",
-                "自動封存閒置會話",
-            ),
-            auto_archive_description,
-            settings_segmented_control("auto-archive-window", auto_archive_options),
-            stacked,
-            cx,
-        );
+        root_folder_ids.sort_by(|a, b| {
+            let ka = self.archived_folder_sort_key(a, &org, &session_by_id, active_sort);
+            let kb = self.archived_folder_sort_key(b, &org, &session_by_id, active_sort);
+            kb.cmp(&ka).then_with(|| a.cmp(b))
+        });
 
-        let mut list_rows = Vec::new();
-        if let Some(error) = error {
-            list_rows.push(archived_page_note(error, cx));
-        }
-        match &archived {
-            Some(sessions) if sessions.is_empty() => list_rows.push(archived_page_note(
-                locale::text(
-                    "No archived sessions. Archiving a session keeps its timeline and moves it here.",
-                    "还没有已归档的会话。归档会保留会话的时间线，并把它移到这里。",
-                    "還沒有已封存的會話。封存會保留會話的時間軸，並把它移到這裡。",
+        let mut root_group_ids = org
+            .archived_root_group_ids()
+            .into_iter()
+            .filter(|group_id| {
+                matches!(
+                    active_type,
+                    ArchivedTypeFilter::All | ArchivedTypeFilter::Groups
+                ) && self.archived_group_matches_filters(
+                    group_id,
+                    &org,
+                    &session_by_id,
+                    &project_names,
+                    active_project.as_deref(),
+                    &query,
                 )
-                .to_string(),
-                cx,
-            )),
-            Some(sessions) => {
-                for session in sessions {
-                    list_rows.push(self.archived_session_row(session, cx));
+            })
+            .collect::<Vec<_>>();
+        root_group_ids.sort_by(|a, b| {
+            let ka = self.archived_group_sort_key(a, &org, &session_by_id, active_sort);
+            let kb = self.archived_group_sort_key(b, &org, &session_by_id, active_sort);
+            kb.cmp(&ka).then_with(|| a.cmp(b))
+        });
+
+        let mut standalone_sessions = if matches!(
+            active_type,
+            ArchivedTypeFilter::All | ArchivedTypeFilter::Sessions
+        ) {
+            sessions_slice
+                .iter()
+                .filter(|session| !container_session_ids.contains(session.id.as_str()))
+                .filter(|session| {
+                    active_project
+                        .as_deref()
+                        .is_none_or(|pid| session.project_id.as_str() == pid)
+                })
+                .filter(|session| {
+                    let project_name = project_names
+                        .get(session.project_id.as_str())
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    archived_session_matches_query(session, project_name, &query)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        standalone_sessions.sort_by(|a, b| {
+            archived_session_sort_key(b, active_sort)
+                .cmp(&archived_session_sort_key(a, active_sort))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+
+        // Visible top-level keys for "Select all visible"
+        let mut visible_keys = Vec::new();
+        for folder_id in &root_folder_ids {
+            visible_keys.push(ArchivedSelectionKey::Folder(folder_id.clone()));
+        }
+        for group_id in &root_group_ids {
+            visible_keys.push(ArchivedSelectionKey::Group(group_id.clone()));
+        }
+        for session in &standalone_sessions {
+            visible_keys.push(ArchivedSelectionKey::Session(
+                session.id.as_str().to_string(),
+            ));
+        }
+        let all_visible_selected = !visible_keys.is_empty()
+            && visible_keys
+                .iter()
+                .all(|key| self.archived_selected_items.contains(key));
+
+        // 4. Search, Filter & Sort toolbar
+        let type_chips = [
+            ArchivedTypeFilter::All,
+            ArchivedTypeFilter::Folders,
+            ArchivedTypeFilter::Groups,
+            ArchivedTypeFilter::Sessions,
+        ]
+        .into_iter()
+        .map(|filter| {
+            let active = active_type == filter;
+            Button::new(SharedString::from(format!("archived-type-{filter:?}")))
+                .xsmall()
+                .when(active, |button| button.primary())
+                .when(!active, |button| button.outline())
+                .label(archived_type_filter_label(filter))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.archived_type_filter = filter;
+                    cx.notify();
+                }))
+                .into_any_element()
+        })
+        .collect::<Vec<_>>();
+
+        let project_label = active_project
+            .as_ref()
+            .and_then(|pid| project_options.get(pid))
+            .cloned()
+            .unwrap_or_else(|| locale::text("All projects", "全部项目", "全部專案").to_string());
+        let project_menu_entity = cx.weak_entity();
+        let project_menu_options = project_options.clone();
+        let project_menu_active = active_project.clone();
+        let project_filter_btn = Button::new("archived-project-filter")
+            .small()
+            .outline()
+            .label(project_label)
+            .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
+            .dropdown_menu(move |mut menu, _, _| {
+                let all_entity = project_menu_entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale::text("All projects", "全部项目", "全部專案"))
+                        .checked(project_menu_active.is_none())
+                        .on_click(move |_, _, cx| {
+                            let _ = all_entity.update(cx, |this, cx| {
+                                this.archived_project_filter = None;
+                                cx.notify();
+                            });
+                        }),
+                );
+                if !project_menu_options.is_empty() {
+                    menu = menu.separator();
+                    for (pid, pname) in &project_menu_options {
+                        let entity = project_menu_entity.clone();
+                        let target_pid = pid.clone();
+                        let checked = project_menu_active.as_deref() == Some(pid.as_str());
+                        menu =
+                            menu.item(PopupMenuItem::new(pname.clone()).checked(checked).on_click(
+                                move |_, _, cx| {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.archived_project_filter = Some(target_pid.clone());
+                                        cx.notify();
+                                    });
+                                },
+                            ));
+                    }
                 }
-            }
-            None if loading => list_rows.push(archived_page_note(
-                locale::text(
-                    "Loading archived sessions…",
-                    "正在加载已归档会话…",
-                    "正在載入已封存會話…",
-                )
-                .to_string(),
-                cx,
-            )),
-            None => list_rows.push(archived_page_note(
-                locale::text(
-                    "Archived sessions could not be loaded. Refresh to try again.",
-                    "无法加载已归档会话，请刷新重试。",
-                    "無法載入已封存會話，請重新整理後再試。",
-                )
-                .to_string(),
-                cx,
-            )),
-        }
+                menu
+            });
 
-        let count = archived.as_ref().map_or(0, Vec::len);
+        let sort_menu_entity = cx.weak_entity();
+        let sort_btn = Button::new("archived-sort-order")
+            .small()
+            .outline()
+            .label(archived_sort_order_label(active_sort))
+            .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
+            .dropdown_menu(move |mut menu, _, _| {
+                for option in [
+                    ArchivedSortOrder::Archived,
+                    ArchivedSortOrder::Active,
+                    ArchivedSortOrder::Created,
+                ] {
+                    let entity = sort_menu_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(archived_sort_order_label(option))
+                            .checked(active_sort == option)
+                            .on_click(move |_, _, cx| {
+                                let _ = entity.update(cx, |this, cx| {
+                                    this.archived_sort = option;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+
+        let toolbar = v_flex()
+            .w_full()
+            .gap_2()
+            .pb(px(10.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.archived_search_input)
+                                .small()
+                                .h(px(30.0))
+                                .w_full()
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .small()
+                                        .text_color(muted_foreground),
+                                ),
+                        ),
+                    )
+                    .child(project_filter_btn)
+                    .child(sort_btn),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .children(type_chips),
+            );
+
+        // 5. Header + Batch Action Bar
+        let loaded_count = sessions_slice.len();
+        let has_any_archived =
+            loaded_count > 0 || !org.archived_folders.is_empty() || !org.archived_groups.is_empty();
+        let selected_count = self.archived_selected_items.len();
+
+        let select_all_keys = visible_keys.clone();
+        let select_all_checkbox = Checkbox::new("archived-select-all")
+            .small()
+            .checked(all_visible_selected)
+            .disabled(visible_keys.is_empty())
+            .on_click(cx.listener(move |this, checked, _, cx| {
+                if *checked {
+                    for key in &select_all_keys {
+                        this.archived_selected_items.insert(key.clone());
+                    }
+                } else {
+                    for key in &select_all_keys {
+                        this.archived_selected_items.remove(key);
+                    }
+                }
+                cx.notify();
+            }));
+
         let refresh_entity = cx.weak_entity();
         let refresh = Button::new("refresh-archived-sessions")
             .small()
@@ -108304,19 +109574,37 @@ impl FoundationSettings {
                     cx.notify();
                 });
             });
+
+        let mut summary_parts = Vec::new();
+        if !org.archived_folders.is_empty() {
+            summary_parts.push(match org.archived_folders.len() {
+                1 => locale::text("1 folder", "1 个文件夹", "1 個資料夾").to_string(),
+                n => format!("{n} {}", locale::text("folders", "个文件夹", "個資料夾")),
+            });
+        }
+        if !org.archived_groups.is_empty() {
+            summary_parts.push(match org.archived_groups.len() {
+                1 => locale::text("1 group", "1 个会话组", "1 個會話組").to_string(),
+                n => format!("{n} {}", locale::text("groups", "个会话组", "個會話組")),
+            });
+        }
+        summary_parts.push(archived_session_loaded_count_label(
+            loaded_count,
+            total_count,
+        ));
+        let summary_text = summary_parts.join(" · ");
+
         let mut header_children = vec![
+            select_all_checkbox.into_any_element(),
             div()
                 .text_xs()
-                .text_color(theme::semantic_color(
-                    "muted-foreground",
-                    cx.theme().is_dark(),
-                ))
-                .child(archived_session_count_label(count))
+                .text_color(muted_foreground)
+                .child(summary_text)
                 .into_any_element(),
             div().flex_1().into_any_element(),
             refresh.into_any_element(),
         ];
-        if count > 0 {
+        if has_any_archived {
             let delete_entity = cx.weak_entity();
             header_children.push(
                 Button::new("delete-all-archived-sessions")
@@ -108330,29 +109618,197 @@ impl FoundationSettings {
                     .into_any_element(),
             );
         }
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .gap_2()
-            .pb(px(8.0))
-            .children(header_children)
-            .into_any_element();
+
+        let mut leading_block = v_flex().w_full().child(toolbar).child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .pb(px(8.0))
+                .children(header_children),
+        );
+
+        if selected_count > 0 {
+            let batch_bar = h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .mb_2()
+                .rounded(px(8.0))
+                .bg(muted)
+                .border_1()
+                .border_color(border)
+                .child(div().text_xs().font_medium().child(format!(
+                    "{} {selected_count}",
+                    locale::text("Selected:", "已选：", "已選：")
+                )))
+                .child(div().flex_1())
+                .child(
+                    Button::new("archived-batch-restore")
+                        .xsmall()
+                        .primary()
+                        .label(locale::text("Restore selected", "批量恢复", "批次復原"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.restore_selected_archived_items(cx);
+                        })),
+                )
+                .child(
+                    Button::new("archived-batch-delete")
+                        .xsmall()
+                        .danger()
+                        .label(locale::text("Delete selected", "批量删除", "批次刪除"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_delete_selected_archived_items(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("archived-batch-clear")
+                        .xsmall()
+                        .ghost()
+                        .label(locale::text("Clear", "取消选择", "取消選取"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.archived_selected_items.clear();
+                            cx.notify();
+                        })),
+                );
+            leading_block = leading_block.child(batch_bar);
+        }
+
+        // 6. Render archived tree + standalone rows
+        let mut list_rows = Vec::new();
+        if let Some(error) = error {
+            list_rows.push(archived_page_note(error, cx));
+        }
+
+        let force_expand = !query.is_empty();
+        for folder_id in &root_folder_ids {
+            self.render_archived_folder_tree(
+                folder_id,
+                0,
+                &org,
+                &session_by_id,
+                &project_names,
+                &pending_restore_ids,
+                active_sort,
+                &query,
+                force_expand,
+                &mut list_rows,
+                cx,
+            );
+        }
+        for group_id in &root_group_ids {
+            self.render_archived_group_tree(
+                group_id,
+                0,
+                &org,
+                &session_by_id,
+                &project_names,
+                &pending_restore_ids,
+                active_sort,
+                &query,
+                force_expand,
+                &mut list_rows,
+                cx,
+            );
+        }
+        for session in &standalone_sessions {
+            list_rows.push(self.archived_session_row(
+                session,
+                0,
+                &project_names,
+                &pending_restore_ids,
+                cx,
+            ));
+        }
+
+        if list_rows.is_empty() {
+            let empty_text = if archived.is_none() && loading {
+                locale::text(
+                    "Loading archived sessions…",
+                    "正在加载已归档会话…",
+                    "正在載入已封存會話…",
+                )
+                .to_string()
+            } else if archived.is_none() && !has_any_archived {
+                locale::text(
+                    "Archived sessions could not be loaded. Refresh to try again.",
+                    "无法加载已归档会话，请刷新重试。",
+                    "無法載入已封存會話，請重新整理後再試。",
+                )
+                .to_string()
+            } else if has_any_archived {
+                locale::text(
+                    "No archived items match the current search or filters.",
+                    "没有符合当前搜索或筛选条件的已归档项。",
+                    "沒有符合目前搜尋或篩選條件的已封存項目。",
+                )
+                .to_string()
+            } else {
+                locale::text(
+                    "No archived folders, groups, or sessions. Archiving keeps timelines intact and moves items here.",
+                    "还没有已归档的文件夹、会话组或会话。归档会保留完整时间线，并把项目移到这里。",
+                    "還沒有已封存的資料夾、會話組或會話。封存會保留完整時間軸，並把項目移到這裡。",
+                )
+                .to_string()
+            };
+            list_rows.push(archived_page_note(empty_text, cx));
+        }
+
+        // 7. Pagination footer ("Load more")
+        if has_more {
+            let remaining = total_count.saturating_sub(loaded_count);
+            let load_more_label = if loading_more {
+                locale::text("Loading more…", "正在加载更多…", "正在載入更多…").to_string()
+            } else if remaining > 0 {
+                format!(
+                    "{} ({remaining})",
+                    locale::text("Load more", "加载更多", "載入更多")
+                )
+            } else {
+                locale::text("Load more", "加载更多", "載入更多").to_string()
+            };
+            let load_more_entity = cx.weak_entity();
+            list_rows.push(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .py_3()
+                    .child(
+                        Button::new("archived-load-more")
+                            .small()
+                            .outline()
+                            .disabled(loading_more)
+                            .label(load_more_label)
+                            .on_click(move |_, _, cx| {
+                                let _ = load_more_entity.update(cx, |this, cx| {
+                                    let _ = this.workbench.update(cx, |wb, cx| {
+                                        wb.load_more_archived_sessions(cx);
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         settings_page(
             locale::text("Archived sessions", "已归档会话", "已封存會話"),
             locale::text(
-                "Archived sessions keep their full timeline and stay out of the sidebar. Restore one to bring it back, or delete it permanently.",
-                "已归档会话保留完整时间线，并从侧栏移出。可以恢复它，或永久删除。",
-                "已封存會話保留完整時間軸，並從側欄移出。可以復原它，或永久刪除。",
+                "Archived folders, session groups, and sessions keep their full timelines and stay out of the sidebar. Preview, restore, or delete them permanently.",
+                "已归档的文件夹、会话组和会话均保留完整时间线，并从侧栏移出。可以预览、恢复或永久删除。",
+                "已封存的資料夾、會話組與會話皆保留完整時間軸，並從側欄移出。可以預覽、復原或永久刪除。",
             ),
             vec![
                 SettingsGroup::new(
                     locale::text("Automatic archiving", "自动归档", "自動封存"),
-                    vec![auto_archive_row],
+                    auto_group_rows,
                 ),
                 SettingsGroup::with_leading(
                     locale::text("Archived", "已归档", "已封存"),
-                    header,
+                    leading_block.into_any_element(),
                     list_rows,
                 ),
             ],
@@ -108360,59 +109816,849 @@ impl FoundationSettings {
         )
     }
 
-    /// One archived session: what it was, when it left, and the two actions
-    /// that decide its fate.
-    fn archived_session_row(&self, session: &AgentSession, cx: &mut Context<Self>) -> AnyElement {
+    fn archived_folder_matches_filters(
+        &self,
+        folder_id: &str,
+        org: &SidebarOrganizationState,
+        session_by_id: &BTreeMap<String, &AgentSession>,
+        project_names: &BTreeMap<String, String>,
+        project_filter: Option<&str>,
+        query: &str,
+    ) -> bool {
+        let Some(archived_folder) = org.archived_folders.get(folder_id) else {
+            return false;
+        };
+        if let Some(pid) = project_filter
+            && archived_folder.folder.project_id.as_deref() != Some(pid)
+        {
+            return false;
+        }
+        if query.is_empty() {
+            return true;
+        }
+        let project_name = archived_folder
+            .folder
+            .project_id
+            .as_deref()
+            .and_then(|pid| project_names.get(pid))
+            .map(String::as_str)
+            .unwrap_or("");
+        if archived_folder_matches_query(archived_folder, project_name, query) {
+            return true;
+        }
+        for session_id in &archived_folder.direct_session_ids {
+            if let Some(session) = session_by_id.get(session_id)
+                && archived_session_matches_query(session, project_name, query)
+            {
+                return true;
+            }
+        }
+        for child_folder_id in org.archived_child_folder_ids(folder_id) {
+            if self.archived_folder_matches_filters(
+                &child_folder_id,
+                org,
+                session_by_id,
+                project_names,
+                project_filter,
+                query,
+            ) {
+                return true;
+            }
+        }
+        for child_group_id in org.archived_child_group_ids(folder_id) {
+            if self.archived_group_matches_filters(
+                &child_group_id,
+                org,
+                session_by_id,
+                project_names,
+                project_filter,
+                query,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn archived_group_matches_filters(
+        &self,
+        group_id: &str,
+        org: &SidebarOrganizationState,
+        session_by_id: &BTreeMap<String, &AgentSession>,
+        project_names: &BTreeMap<String, String>,
+        project_filter: Option<&str>,
+        query: &str,
+    ) -> bool {
+        let Some(archived_group) = org.archived_groups.get(group_id) else {
+            return false;
+        };
+        if let Some(pid) = project_filter
+            && archived_group.group.project_id != pid
+        {
+            return false;
+        }
+        if query.is_empty() {
+            return true;
+        }
+        let project_name = project_names
+            .get(&archived_group.group.project_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        if archived_group_matches_query(archived_group, project_name, query) {
+            return true;
+        }
+        archived_group
+            .group
+            .member_session_ids
+            .iter()
+            .any(|session_id| {
+                session_by_id.get(session_id).is_some_and(|session| {
+                    archived_session_matches_query(session, project_name, query)
+                })
+            })
+    }
+
+    fn archived_folder_sort_key(
+        &self,
+        folder_id: &str,
+        org: &SidebarOrganizationState,
+        session_by_id: &BTreeMap<String, &AgentSession>,
+        sort: ArchivedSortOrder,
+    ) -> i64 {
+        let base = org
+            .archived_folders
+            .get(folder_id)
+            .map_or(0, |folder| folder.archived_at_ms);
+        if sort == ArchivedSortOrder::Archived {
+            return base;
+        }
+        org.archived_folder_descendant_session_ids(folder_id)
+            .into_iter()
+            .filter_map(|sid| session_by_id.get(&sid))
+            .map(|session| archived_session_sort_key(session, sort))
+            .max()
+            .unwrap_or(base)
+    }
+
+    fn archived_group_sort_key(
+        &self,
+        group_id: &str,
+        org: &SidebarOrganizationState,
+        session_by_id: &BTreeMap<String, &AgentSession>,
+        sort: ArchivedSortOrder,
+    ) -> i64 {
+        let Some(archived_group) = org.archived_groups.get(group_id) else {
+            return 0;
+        };
+        if sort == ArchivedSortOrder::Archived {
+            return archived_group.archived_at_ms;
+        }
+        archived_group
+            .group
+            .member_session_ids
+            .iter()
+            .filter_map(|sid| session_by_id.get(sid))
+            .map(|session| archived_session_sort_key(session, sort))
+            .max()
+            .unwrap_or(archived_group.archived_at_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_archived_folder_tree(
+        &self,
+        folder_id: &str,
+        depth: usize,
+        org: &SidebarOrganizationState,
+        session_by_id: &BTreeMap<String, &AgentSession>,
+        project_names: &BTreeMap<String, String>,
+        pending_restore_ids: &BTreeSet<String>,
+        sort: ArchivedSortOrder,
+        query: &str,
+        force_expand: bool,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(archived_folder) = org.archived_folders.get(folder_id) else {
+            return;
+        };
         let is_dark = cx.theme().is_dark();
         let border = theme::semantic_color("border", is_dark);
         let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
-        let restore_pending = self
-            .workbench
-            .read_with(cx, |this, _| {
-                this.pending_session_restore_ids
-                    .contains(session.id.as_str())
+
+        let expand_key = format!("folder:{folder_id}");
+        let expanded = force_expand || self.archived_expanded_containers.contains(&expand_key);
+        let selection_key = ArchivedSelectionKey::Folder(folder_id.to_string());
+        let selected = self.archived_selected_items.contains(&selection_key);
+
+        let (subfolder_count, group_count, session_count) = org.archived_folder_counts(folder_id);
+        let project_label = archived_folder
+            .folder
+            .project_id
+            .as_deref()
+            .and_then(|pid| project_names.get(pid))
+            .cloned()
+            .unwrap_or_default();
+        let mut meta_parts = Vec::new();
+        if !project_label.is_empty() {
+            meta_parts.push(project_label.clone());
+        }
+        meta_parts.push(archived_container_summary_label(
+            subfolder_count,
+            group_count,
+            session_count,
+        ));
+        meta_parts.push(relative_time_label(archived_folder.archived_at_ms));
+        let meta = meta_parts.join(" · ");
+
+        let descendant_sessions = org.archived_folder_descendant_session_ids(folder_id);
+        let restore_pending = descendant_sessions
+            .iter()
+            .any(|sid| pending_restore_ids.contains(sid));
+
+        let indent = px((depth as f32) * 20.0);
+        let toggle_key = expand_key.clone();
+        let select_key_for_click = selection_key.clone();
+        let restore_folder_id = folder_id.to_string();
+        let delete_folder_id = folder_id.to_string();
+        let delete_folder_name = archived_folder.folder.name.clone();
+
+        out.push(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pl(indent)
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Checkbox::new(SharedString::from(format!(
+                                "select-archived-folder-{folder_id}"
+                            )))
+                            .small()
+                            .checked(selected)
+                            .on_click(cx.listener(
+                                move |this, checked, _, cx| {
+                                    if *checked {
+                                        this.archived_selected_items
+                                            .insert(select_key_for_click.clone());
+                                    } else {
+                                        this.archived_selected_items.remove(&select_key_for_click);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "toggle-archived-folder-{folder_id}"
+                                )))
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.archived_expanded_containers.remove(&toggle_key) {
+                                        this.archived_expanded_containers
+                                            .insert(toggle_key.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(px(14.0))
+                                    .text_color(muted_foreground),
+                                )
+                                .child(
+                                    sidebar_icon("icons/vibex/folder.svg")
+                                        .size(px(15.0))
+                                        .text_color(muted_foreground),
+                                )
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .truncate()
+                                                .child(archived_folder.folder.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted_foreground)
+                                                .truncate()
+                                                .child(meta),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_2()
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "restore-archived-folder-{folder_id}"
+                            )))
+                            .small()
+                            .outline()
+                            .disabled(restore_pending)
+                            .label(locale::text("Restore folder", "恢复文件夹", "復原資料夾"))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.restore_archived_folder(restore_folder_id.clone(), cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "delete-archived-folder-{folder_id}"
+                            )))
+                            .small()
+                            .danger()
+                            .disabled(restore_pending)
+                            .label(locale::text("Delete", "删除", "刪除"))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.confirm_delete_archived_folder(
+                                        delete_folder_id.clone(),
+                                        delete_folder_name.clone(),
+                                        session_count,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                )
+                .into_any_element(),
+        );
+
+        if !expanded {
+            return;
+        }
+
+        let folder_matches_self =
+            archived_folder_matches_query(archived_folder, &project_label, query);
+        let child_query = if folder_matches_self { "" } else { query };
+
+        let mut child_folder_ids = org
+            .archived_child_folder_ids(folder_id)
+            .into_iter()
+            .filter(|cid| {
+                self.archived_folder_matches_filters(
+                    cid,
+                    org,
+                    session_by_id,
+                    project_names,
+                    None,
+                    child_query,
+                )
             })
-            .unwrap_or(false);
+            .collect::<Vec<_>>();
+        child_folder_ids.sort_by(|a, b| {
+            let ka = self.archived_folder_sort_key(a, org, session_by_id, sort);
+            let kb = self.archived_folder_sort_key(b, org, session_by_id, sort);
+            kb.cmp(&ka).then_with(|| a.cmp(b))
+        });
+        for child_folder_id in child_folder_ids {
+            self.render_archived_folder_tree(
+                &child_folder_id,
+                depth + 1,
+                org,
+                session_by_id,
+                project_names,
+                pending_restore_ids,
+                sort,
+                child_query,
+                force_expand,
+                out,
+                cx,
+            );
+        }
+
+        let mut child_group_ids = org
+            .archived_child_group_ids(folder_id)
+            .into_iter()
+            .filter(|gid| {
+                self.archived_group_matches_filters(
+                    gid,
+                    org,
+                    session_by_id,
+                    project_names,
+                    None,
+                    child_query,
+                )
+            })
+            .collect::<Vec<_>>();
+        child_group_ids.sort_by(|a, b| {
+            let ka = self.archived_group_sort_key(a, org, session_by_id, sort);
+            let kb = self.archived_group_sort_key(b, org, session_by_id, sort);
+            kb.cmp(&ka).then_with(|| a.cmp(b))
+        });
+        for child_group_id in child_group_ids {
+            self.render_archived_group_tree(
+                &child_group_id,
+                depth + 1,
+                org,
+                session_by_id,
+                project_names,
+                pending_restore_ids,
+                sort,
+                child_query,
+                force_expand,
+                out,
+                cx,
+            );
+        }
+
+        let mut direct_sessions = archived_folder
+            .direct_session_ids
+            .iter()
+            .filter_map(|sid| session_by_id.get(sid).copied())
+            .filter(|session| archived_session_matches_query(session, &project_label, child_query))
+            .collect::<Vec<_>>();
+        direct_sessions.sort_by(|a, b| {
+            archived_session_sort_key(b, sort)
+                .cmp(&archived_session_sort_key(a, sort))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        for session in direct_sessions {
+            out.push(self.archived_session_row(
+                session,
+                depth + 1,
+                project_names,
+                pending_restore_ids,
+                cx,
+            ));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_archived_group_tree(
+        &self,
+        group_id: &str,
+        depth: usize,
+        org: &SidebarOrganizationState,
+        session_by_id: &BTreeMap<String, &AgentSession>,
+        project_names: &BTreeMap<String, String>,
+        pending_restore_ids: &BTreeSet<String>,
+        sort: ArchivedSortOrder,
+        query: &str,
+        force_expand: bool,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(archived_group) = org.archived_groups.get(group_id) else {
+            return;
+        };
+        let is_dark = cx.theme().is_dark();
+        let border = theme::semantic_color("border", is_dark);
+        let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
+
+        let expand_key = format!("group:{group_id}");
+        let expanded = force_expand || self.archived_expanded_containers.contains(&expand_key);
+        let selection_key = ArchivedSelectionKey::Group(group_id.to_string());
+        let selected = self.archived_selected_items.contains(&selection_key);
+
+        let member_count = archived_group.group.member_session_ids.len();
+        let project_label = project_names
+            .get(&archived_group.group.project_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut meta_parts = Vec::new();
+        if !project_label.is_empty() {
+            meta_parts.push(project_label.clone());
+        }
+        meta_parts.push(archived_session_count_label(member_count));
+        meta_parts.push(relative_time_label(archived_group.archived_at_ms));
+        let meta = meta_parts.join(" · ");
+
+        let restore_pending = archived_group
+            .group
+            .member_session_ids
+            .iter()
+            .any(|sid| pending_restore_ids.contains(sid));
+
+        let indent = px((depth as f32) * 20.0);
+        let toggle_key = expand_key.clone();
+        let select_key_for_click = selection_key.clone();
+        let restore_open_group_id = group_id.to_string();
+        let restore_group_id = group_id.to_string();
+        let delete_group_id = group_id.to_string();
+        let delete_group_name = archived_group.group.name.clone();
+
+        out.push(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pl(indent)
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Checkbox::new(SharedString::from(format!(
+                                "select-archived-group-{group_id}"
+                            )))
+                            .small()
+                            .checked(selected)
+                            .on_click(cx.listener(
+                                move |this, checked, _, cx| {
+                                    if *checked {
+                                        this.archived_selected_items
+                                            .insert(select_key_for_click.clone());
+                                    } else {
+                                        this.archived_selected_items.remove(&select_key_for_click);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "toggle-archived-group-{group_id}"
+                                )))
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.archived_expanded_containers.remove(&toggle_key) {
+                                        this.archived_expanded_containers
+                                            .insert(toggle_key.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(px(14.0))
+                                    .text_color(muted_foreground),
+                                )
+                                .child(
+                                    sidebar_icon("icons/vibex/layers.svg")
+                                        .size(px(15.0))
+                                        .text_color(muted_foreground),
+                                )
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .truncate()
+                                                .child(archived_group.group.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted_foreground)
+                                                .truncate()
+                                                .child(meta),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_2()
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "restore-open-archived-group-{group_id}"
+                            )))
+                            .small()
+                            .primary()
+                            .disabled(restore_pending)
+                            .label(locale::text("Restore & open", "恢复并打开", "復原並開啟"))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.restore_archived_group(
+                                        restore_open_group_id.clone(),
+                                        true,
+                                        Some(window),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "restore-archived-group-{group_id}"
+                            )))
+                            .small()
+                            .outline()
+                            .disabled(restore_pending)
+                            .label(locale::text("Restore", "恢复", "復原"))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.restore_archived_group(
+                                        restore_group_id.clone(),
+                                        false,
+                                        None,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "delete-archived-group-{group_id}"
+                            )))
+                            .small()
+                            .danger()
+                            .disabled(restore_pending)
+                            .label(locale::text("Delete", "删除", "刪除"))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.confirm_delete_archived_group(
+                                        delete_group_id.clone(),
+                                        delete_group_name.clone(),
+                                        member_count,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        ),
+                )
+                .into_any_element(),
+        );
+
+        if !expanded {
+            return;
+        }
+
+        let group_matches_self =
+            archived_group_matches_query(archived_group, &project_label, query);
+        let child_query = if group_matches_self { "" } else { query };
+        let mut member_sessions = archived_group
+            .group
+            .member_session_ids
+            .iter()
+            .filter_map(|sid| session_by_id.get(sid).copied())
+            .filter(|session| archived_session_matches_query(session, &project_label, child_query))
+            .collect::<Vec<_>>();
+        member_sessions.sort_by(|a, b| {
+            archived_session_sort_key(b, sort)
+                .cmp(&archived_session_sort_key(a, sort))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        for session in member_sessions {
+            out.push(self.archived_session_row(
+                session,
+                depth + 1,
+                project_names,
+                pending_restore_ids,
+                cx,
+            ));
+        }
+    }
+
+    /// One archived session: checkbox, clickable title/metadata for read-only
+    /// timeline preview, and Restore & Open / Restore / Delete actions.
+    fn archived_session_row(
+        &self,
+        session: &AgentSession,
+        depth: usize,
+        project_names: &BTreeMap<String, String>,
+        pending_restore_ids: &BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let border = theme::semantic_color("border", is_dark);
+        let muted = theme::semantic_color("muted", is_dark);
+        let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
+        let restore_pending = pending_restore_ids.contains(session.id.as_str());
+        let selection_key = ArchivedSelectionKey::Session(session.id.as_str().to_string());
+        let selected = self.archived_selected_items.contains(&selection_key);
+
+        let preview_session = session.clone();
+        let restore_open_id = session.id.clone();
         let restore_id = session.id.clone();
         let delete_id = session.id.clone();
+        let select_key_for_click = selection_key.clone();
+
         let title = if session.title.trim().is_empty() {
             locale::text("Untitled session", "未命名会话", "未命名會話").to_string()
         } else {
             session.title.clone()
         };
+        let project_label = project_names
+            .get(session.project_id.as_str())
+            .cloned()
+            .unwrap_or_else(|| session.workspace_root.clone());
+        let archived_time =
+            relative_time_label(session.archived_at_ms.unwrap_or(session.updated_at_ms));
+        let active_time =
+            relative_time_label(session.last_message_at_ms.max(session.created_at_ms));
         let meta = format!(
-            "{} · {}",
-            session.workspace_root,
-            relative_time_label(session.archived_at_ms.unwrap_or(session.updated_at_ms))
+            "{project_label} · {} {archived_time} · {} {active_time}",
+            locale::text("Archived", "归档于", "封存於"),
+            locale::text("Active", "活跃于", "活躍於"),
         );
+
+        let badge_label = if session.is_terminal() {
+            locale::text("Terminal", "终端", "終端機").to_string()
+        } else {
+            session.agent_id.as_str().to_string()
+        };
+        let indent = px((depth as f32) * 20.0);
+
         div()
             .w_full()
             .min_w_0()
             .flex()
             .items_center()
             .justify_between()
-            .gap_4()
-            .py(px(12.0))
+            .gap_3()
+            .pl(indent)
+            .py(px(10.0))
             .border_b_1()
             .border_color(border)
             .child(
-                v_flex()
+                h_flex()
                     .min_w_0()
                     .flex_1()
-                    .gap_1()
-                    .child(div().text_sm().font_medium().truncate().child(title))
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Checkbox::new(SharedString::from(format!(
+                            "select-archived-session-{}",
+                            session.id.as_str()
+                        )))
+                        .small()
+                        .checked(selected)
+                        .on_click(cx.listener(
+                            move |this, checked, _, cx| {
+                                if *checked {
+                                    this.archived_selected_items
+                                        .insert(select_key_for_click.clone());
+                                } else {
+                                    this.archived_selected_items.remove(&select_key_for_click);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(muted_foreground)
-                            .truncate()
-                            .child(meta),
+                            .id(SharedString::from(format!(
+                                "preview-archived-{}",
+                                session.id.as_str()
+                            )))
+                            .min_w_0()
+                            .flex_1()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_archived_session_preview(
+                                    preview_session.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .w_full()
+                                    .gap(px(2.0))
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(muted)
+                                                    .text_xs()
+                                                    .text_color(muted_foreground)
+                                                    .child(badge_label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_foreground)
+                                            .truncate()
+                                            .child(meta),
+                                    ),
+                            ),
                     ),
             )
             .child(
                 h_flex()
                     .flex_none()
                     .gap_2()
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "restore-open-archived-{}",
+                            session.id.as_str()
+                        )))
+                        .small()
+                        .primary()
+                        .disabled(restore_pending)
+                        .label(locale::text("Restore & open", "恢复并打开", "復原並開啟"))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.restore_archived_session_and_open(
+                                    restore_open_id.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
                     .child(
                         Button::new(SharedString::from(format!(
                             "restore-archived-{}",
@@ -108452,10 +110698,88 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    fn close_settings_and_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.archived_preview = None;
+        let _ = self.workbench.update(cx, |wb, cx| {
+            wb.settings_open = false;
+            wb.settings_snapshot = None;
+            cx.notify();
+        });
+        window.close_all_dialogs(cx);
+    }
+
     fn restore_archived_session(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
+        self.archived_selected_items
+            .remove(&ArchivedSelectionKey::Session(
+                session_id.as_str().to_string(),
+            ));
+        if self
+            .archived_preview
+            .as_ref()
+            .is_some_and(|preview| preview.session.id == session_id)
+        {
+            self.archived_preview = None;
+        }
         let _ = self
             .workbench
             .update(cx, |this, cx| this.unarchive_session(session_id, cx));
+        cx.notify();
+    }
+
+    fn restore_archived_session_and_open(
+        &mut self,
+        session_id: VibexSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.archived_selected_items
+            .remove(&ArchivedSelectionKey::Session(
+                session_id.as_str().to_string(),
+            ));
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.unarchive_session_and_open(session_id, cx)
+        });
+        self.close_settings_and_dialogs(window, cx);
+        cx.notify();
+    }
+
+    fn restore_archived_folder(&mut self, folder_id: String, cx: &mut Context<Self>) {
+        self.archived_selected_items
+            .remove(&ArchivedSelectionKey::Folder(folder_id.clone()));
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.restore_archived_folder(&folder_id, cx);
+        });
+        cx.notify();
+    }
+
+    fn restore_archived_group(
+        &mut self,
+        group_id: String,
+        open_after: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.archived_selected_items
+            .remove(&ArchivedSelectionKey::Group(group_id.clone()));
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.restore_archived_group(&group_id, open_after, cx);
+        });
+        if open_after && let Some(window) = window {
+            self.close_settings_and_dialogs(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn restore_selected_archived_items(&mut self, cx: &mut Context<Self>) {
+        if self.archived_selected_items.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut self.archived_selected_items)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.restore_archived_selection(items, cx);
+        });
         cx.notify();
     }
 
@@ -108498,6 +110822,17 @@ impl FoundationSettings {
                 )
                 .on_ok(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| {
+                        this.archived_selected_items
+                            .remove(&ArchivedSelectionKey::Session(
+                                session_id.as_str().to_string(),
+                            ));
+                        if this
+                            .archived_preview
+                            .as_ref()
+                            .is_some_and(|preview| preview.session.id == session_id)
+                        {
+                            this.archived_preview = None;
+                        }
                         let _ = this
                             .workbench
                             .update(cx, |this, cx| this.delete_session(session_id.clone(), cx));
@@ -108508,14 +110843,189 @@ impl FoundationSettings {
         });
     }
 
-    fn confirm_delete_all_archived(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self
+    fn confirm_delete_archived_folder(
+        &mut self,
+        folder_id: String,
+        folder_name: String,
+        session_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (locale, strings) = self
             .workbench
-            .read_with(cx, |this, _| {
-                this.archived_sessions.as_ref().map_or(0, Vec::len)
-            })
-            .unwrap_or(0);
-        if count == 0 {
+            .read_with(cx, |this, _| (this.resolved_locale(), this.strings()))
+            .unwrap_or((
+                locale::ResolvedLocale::En,
+                locale::strings(locale::ResolvedLocale::En),
+            ));
+        let title = match locale {
+            locale::ResolvedLocale::ZhCn => format!("永久删除归档文件夹“{folder_name}”？"),
+            locale::ResolvedLocale::ZhTw => format!("永久刪除封存資料夾「{folder_name}」？"),
+            _ => format!("Delete archived folder \"{folder_name}\"?"),
+        };
+        let description = match locale {
+            locale::ResolvedLocale::ZhCn => {
+                if session_count == 0 {
+                    "该归档文件夹及其子容器将被永久删除，且无法撤销。".to_string()
+                } else {
+                    format!(
+                        "该归档文件夹及其包含的 {session_count} 个会话和子容器将被永久删除，且无法撤销。"
+                    )
+                }
+            }
+            locale::ResolvedLocale::ZhTw => {
+                if session_count == 0 {
+                    "此封存資料夾及其子容器將被永久刪除，且無法復原。".to_string()
+                } else {
+                    format!(
+                        "此封存資料夾及其包含的 {session_count} 個會話與子容器將被永久刪除，且無法復原。"
+                    )
+                }
+            }
+            _ => {
+                if session_count == 0 {
+                    "This archived folder and any nested containers will be permanently deleted. This cannot be undone.".to_string()
+                } else if session_count == 1 {
+                    "This archived folder and its 1 archived session will be permanently deleted. This cannot be undone.".to_string()
+                } else {
+                    format!(
+                        "This archived folder and its {session_count} archived sessions will be permanently deleted. This cannot be undone."
+                    )
+                }
+            }
+        };
+        let entity = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            let folder_id = folder_id.clone();
+            dialog
+                .title(title.clone())
+                .child(description.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("cancel-delete-archived-folder")
+                                    .outline()
+                                    .label(strings.sidebar_cancel),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("confirm-delete-archived-folder")
+                                    .danger()
+                                    .label(strings.sidebar_delete),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.archived_selected_items
+                            .remove(&ArchivedSelectionKey::Folder(folder_id.clone()));
+                        let _ = this.workbench.update(cx, |wb, cx| {
+                            wb.delete_archived_folder(&folder_id, cx);
+                        });
+                        cx.notify();
+                    });
+                    true
+                })
+        });
+    }
+
+    fn confirm_delete_archived_group(
+        &mut self,
+        group_id: String,
+        group_name: String,
+        session_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (locale, strings) = self
+            .workbench
+            .read_with(cx, |this, _| (this.resolved_locale(), this.strings()))
+            .unwrap_or((
+                locale::ResolvedLocale::En,
+                locale::strings(locale::ResolvedLocale::En),
+            ));
+        let title = match locale {
+            locale::ResolvedLocale::ZhCn => format!("永久删除归档会话组“{group_name}”？"),
+            locale::ResolvedLocale::ZhTw => format!("永久刪除封存會話組「{group_name}」？"),
+            _ => format!("Delete archived session group \"{group_name}\"?"),
+        };
+        let description = match locale {
+            locale::ResolvedLocale::ZhCn => {
+                if session_count == 0 {
+                    "该归档会话组将被永久删除，且无法撤销。".to_string()
+                } else {
+                    format!("该归档会话组及其中的 {session_count} 个会话将被永久删除，且无法撤销。")
+                }
+            }
+            locale::ResolvedLocale::ZhTw => {
+                if session_count == 0 {
+                    "此封存會話組將被永久刪除，且無法復原。".to_string()
+                } else {
+                    format!("此封存會話組及其中的 {session_count} 個會話將被永久刪除，且無法復原。")
+                }
+            }
+            _ => {
+                if session_count == 0 {
+                    "This archived session group will be permanently deleted. This cannot be undone."
+                        .to_string()
+                } else if session_count == 1 {
+                    "This archived session group and its 1 session will be permanently deleted. This cannot be undone."
+                        .to_string()
+                } else {
+                    format!(
+                        "This archived session group and its {session_count} sessions will be permanently deleted. This cannot be undone."
+                    )
+                }
+            }
+        };
+        let entity = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            let group_id = group_id.clone();
+            dialog
+                .title(title.clone())
+                .child(description.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("cancel-delete-archived-group")
+                                    .outline()
+                                    .label(strings.sidebar_cancel),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("confirm-delete-archived-group")
+                                    .danger()
+                                    .label(strings.sidebar_delete),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.archived_selected_items
+                            .remove(&ArchivedSelectionKey::Group(group_id.clone()));
+                        let _ = this.workbench.update(cx, |wb, cx| {
+                            wb.delete_archived_group(&group_id, cx);
+                        });
+                        cx.notify();
+                    });
+                    true
+                })
+        });
+    }
+
+    fn confirm_delete_selected_archived_items(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_count = self.archived_selected_items.len();
+        if selected_count == 0 {
             return;
         }
         let (locale, strings) = self
@@ -108525,12 +111035,115 @@ impl FoundationSettings {
                 locale::ResolvedLocale::En,
                 locale::strings(locale::ResolvedLocale::En),
             ));
+        let title = match locale {
+            locale::ResolvedLocale::ZhCn => format!("永久删除已选中的 {selected_count} 项归档？"),
+            locale::ResolvedLocale::ZhTw => format!("永久刪除已選取的 {selected_count} 項封存？"),
+            _ => {
+                if selected_count == 1 {
+                    "Delete 1 selected archived item?".to_string()
+                } else {
+                    format!("Delete {selected_count} selected archived items?")
+                }
+            }
+        };
+        let description = match locale {
+            locale::ResolvedLocale::ZhCn => {
+                "选中的归档会话、会话组和文件夹（含其中的全部会话）将被永久删除，且无法撤销。"
+                    .to_string()
+            }
+            locale::ResolvedLocale::ZhTw => {
+                "選取的封存會話、會話組與資料夾（含其中的全部會話）將被永久刪除，且無法復原。"
+                    .to_string()
+            }
+            _ => "Selected archived sessions, groups, and folders (including all sessions inside them) will be permanently deleted. This cannot be undone.".to_string(),
+        };
         let entity = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, _| {
             let entity = entity.clone();
             dialog
-                .title(sidebar_delete_sessions_title(locale, count))
-                .child(sidebar_delete_sessions_description(locale, count))
+                .title(title.clone())
+                .child(description.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("cancel-delete-selected-archived")
+                                    .outline()
+                                    .label(strings.sidebar_cancel),
+                            ),
+                        )
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("confirm-delete-selected-archived")
+                                    .danger()
+                                    .label(strings.sidebar_delete),
+                            ),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        let items = std::mem::take(&mut this.archived_selected_items)
+                            .into_iter()
+                            .collect::<Vec<_>>();
+                        this.archived_preview = None;
+                        let _ = this.workbench.update(cx, |wb, cx| {
+                            wb.delete_archived_selection(items, cx);
+                        });
+                        cx.notify();
+                    });
+                    true
+                })
+        });
+    }
+
+    fn confirm_delete_all_archived(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (session_count, container_count) = self
+            .workbench
+            .read_with(cx, |this, _| {
+                let sessions = this.archived_sessions.as_ref().map_or(0, Vec::len);
+                let org = &this.ui_state.sidebar.organization;
+                let containers = org.archived_folders.len() + org.archived_groups.len();
+                (sessions, containers)
+            })
+            .unwrap_or((0, 0));
+        if session_count == 0 && container_count == 0 {
+            return;
+        }
+        let (locale, strings) = self
+            .workbench
+            .read_with(cx, |this, _| (this.resolved_locale(), this.strings()))
+            .unwrap_or((
+                locale::ResolvedLocale::En,
+                locale::strings(locale::ResolvedLocale::En),
+            ));
+        let title = if session_count > 0 {
+            sidebar_delete_sessions_title(locale, session_count)
+        } else {
+            match locale {
+                locale::ResolvedLocale::ZhCn => "永久删除全部已归档容器？".to_string(),
+                locale::ResolvedLocale::ZhTw => "永久刪除全部已封存容器？".to_string(),
+                _ => "Delete all archived containers?".to_string(),
+            }
+        };
+        let description = if session_count > 0 {
+            sidebar_delete_sessions_description(locale, session_count)
+        } else {
+            match locale {
+                locale::ResolvedLocale::ZhCn => {
+                    "全部已归档的空文件夹和空会话组将被永久删除，且无法撤销。".to_string()
+                }
+                locale::ResolvedLocale::ZhTw => {
+                    "全部已封存的空資料夾與空會話組將被永久刪除，且無法復原。".to_string()
+                }
+                _ => "All archived folders and session groups will be permanently deleted. This cannot be undone.".to_string(),
+            }
+        };
+        let entity = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let entity = entity.clone();
+            dialog
+                .title(title.clone())
+                .child(description.clone())
                 .footer(
                     DialogFooter::new()
                         .child(
@@ -108550,6 +111163,8 @@ impl FoundationSettings {
                 )
                 .on_ok(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| {
+                        this.archived_selected_items.clear();
+                        this.archived_preview = None;
                         let _ = this
                             .workbench
                             .update(cx, |this, cx| this.delete_all_archived_sessions(cx));
@@ -108558,6 +111173,625 @@ impl FoundationSettings {
                     true
                 })
         });
+    }
+
+    fn open_archived_session_preview(
+        &mut self,
+        session: AgentSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_generation = self
+            .archived_preview
+            .as_ref()
+            .map_or(1, |preview| preview.generation.saturating_add(1));
+        let backend = self
+            .workbench
+            .read_with(cx, |wb, _| wb.backend.clone())
+            .ok()
+            .flatten();
+        let project_label = self
+            .workbench
+            .read_with(cx, |wb, _| {
+                wb.workspaces
+                    .iter()
+                    .find(|(project, _)| project.id == session.project_id)
+                    .map(|(project, _)| project.name.clone())
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| session.workspace_root.clone());
+
+        let mut preview_state = ArchivedSessionPreviewState {
+            session: session.clone(),
+            loading: backend.is_some(),
+            loading_older: false,
+            has_older: false,
+            oldest_sequence: None,
+            error: backend.is_none().then(|| {
+                locale::text(
+                    "Backend is not connected.",
+                    "后端尚未连接。",
+                    "後端尚未連線。",
+                )
+                .to_string()
+            }),
+            items: Vec::new(),
+            generation: next_generation,
+            scroll: ScrollHandle::new(),
+            task: None,
+        };
+
+        if let Some(backend) = backend {
+            let session_id = session.id.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .agent()
+                    .fetch_timeline(FetchTimelineRequest {
+                        session_id,
+                        after_sequence: None,
+                        before_sequence: None,
+                        limit: 120,
+                        max_turns: None,
+                        max_bytes: Some(AGENT_TIMELINE_WINDOW_BYTES),
+                    })
+                    .await
+                    .map_err(|err| remote_error_into_vibex(err).message)
+            });
+            preview_state.task = Some(cx.spawn(async move |entity, cx| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    let Some(preview) = this.archived_preview.as_mut() else {
+                        return;
+                    };
+                    if preview.generation != next_generation {
+                        return;
+                    }
+                    preview.loading = false;
+                    preview.task = None;
+                    match outcome {
+                        Ok(Ok(page)) => {
+                            preview.has_older = page.has_older;
+                            preview.oldest_sequence = page
+                                .start_sequence
+                                .or_else(|| page.items.first().map(|item| item.sequence));
+                            preview.items = page.items;
+                            preview.error = None;
+                        }
+                        Ok(Err(message)) => {
+                            preview.error = Some(message);
+                        }
+                        Err(err) => {
+                            preview.error = Some(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
+        }
+
+        self.archived_preview = Some(preview_state);
+        cx.notify();
+
+        let entity = cx.weak_entity();
+        let session_id = session.id.clone();
+        let viewport = window.viewport_size();
+        let dialog_width = (f32::from(viewport.width) - 64.0).clamp(480.0, 780.0);
+        let dialog_height = (f32::from(viewport.height) - 80.0).clamp(420.0, 680.0);
+        let dialog_margin_top = ((f32::from(viewport.height) - dialog_height) / 2.0).max(16.0);
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let is_dark = cx.theme().is_dark();
+            let border = theme::semantic_color("border", is_dark);
+            let muted = theme::semantic_color("muted", is_dark);
+            let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
+            let popover = theme::semantic_color("popover", is_dark);
+            let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
+            let destructive = theme::semantic_color("destructive", is_dark);
+            let primary = theme::semantic_color("primary", is_dark);
+
+            let preview_snapshot = entity
+                .read_with(cx, |settings, _| {
+                    settings.archived_preview.as_ref().map(|preview| {
+                        (
+                            preview.session.clone(),
+                            preview.loading,
+                            preview.loading_older,
+                            preview.has_older,
+                            preview.error.clone(),
+                            preview.items.clone(),
+                            preview.scroll.clone(),
+                        )
+                    })
+                })
+                .ok()
+                .flatten();
+
+            let (title_text, meta_text, badge_label, body_element) = if let Some((
+                preview_session,
+                loading,
+                loading_older,
+                has_older,
+                error,
+                items,
+                scroll_handle,
+            )) = preview_snapshot
+            {
+                let title = if preview_session.title.trim().is_empty() {
+                    locale::text("Untitled session", "未命名会话", "未命名會話").to_string()
+                } else {
+                    preview_session.title.clone()
+                };
+                let archived_time = relative_time_label(
+                    preview_session
+                        .archived_at_ms
+                        .unwrap_or(preview_session.updated_at_ms),
+                );
+                let active_time = relative_time_label(
+                    preview_session
+                        .last_message_at_ms
+                        .max(preview_session.created_at_ms),
+                );
+                let meta = format!(
+                    "{project_label} · {} {archived_time} · {} {active_time}",
+                    locale::text("Archived", "归档于", "封存於"),
+                    locale::text("Active", "活跃于", "活躍於"),
+                );
+                let badge = if preview_session.is_terminal() {
+                    locale::text("Terminal", "终端", "終端機").to_string()
+                } else {
+                    preview_session.agent_id.as_str().to_string()
+                };
+
+                let body: AnyElement = if loading {
+                    div()
+                        .w_full()
+                        .py_8()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(muted_foreground)
+                        .child(locale::text(
+                            "Loading archived conversation...",
+                            "正在加载已归档对话...",
+                            "正在載入已封存對話...",
+                        ))
+                        .into_any_element()
+                } else if let Some(error_text) = error {
+                    div()
+                        .w_full()
+                        .p_4()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(destructive.opacity(0.4))
+                        .bg(destructive.opacity(0.08))
+                        .text_sm()
+                        .text_color(destructive)
+                        .child(error_text)
+                        .into_any_element()
+                } else {
+                    let turns =
+                        timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+                    if turns.is_empty() {
+                        div()
+                            .w_full()
+                            .py_8()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(muted_foreground)
+                            .child(locale::text(
+                                "No messages recorded in this archived session.",
+                                "该已归档会话暂无对话消息。",
+                                "此已封存會話暫無對話訊息。",
+                            ))
+                            .into_any_element()
+                    } else {
+                        let entity_for_older = entity.clone();
+                        let mut rows: Vec<AnyElement> = Vec::new();
+                        if has_older {
+                            rows.push(
+                                h_flex()
+                                    .w_full()
+                                    .justify_center()
+                                    .pb_2()
+                                    .child(
+                                        Button::new("archived-preview-load-older")
+                                            .small()
+                                            .outline()
+                                            .disabled(loading_older)
+                                            .label(if loading_older {
+                                                locale::text("Loading...", "加载中...", "載入中...")
+                                            } else {
+                                                locale::text(
+                                                    "Load earlier messages",
+                                                    "加载更早的消息",
+                                                    "載入更早的訊息",
+                                                )
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = entity_for_older.update(cx, |this, cx| {
+                                                    this.load_older_archived_preview_items(cx);
+                                                });
+                                            }),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+
+                        for turn in turns {
+                            let mut turn_rows: Vec<&vibex_desktop_model::TimelineRow> = Vec::new();
+                            if let Some(user_row) = turn.user_row.as_ref() {
+                                turn_rows.push(user_row);
+                            }
+                            for process_row in &turn.process_rows {
+                                turn_rows.push(process_row);
+                            }
+                            if let Some(conclusion_row) = turn.conclusion_row.as_ref() {
+                                turn_rows.push(conclusion_row);
+                            }
+                            for row in turn_rows {
+                                let role_label = archived_timeline_row_role_label(row.kind);
+                                let is_user = row.kind == TimelineRowKind::UserMessage;
+                                let is_error = row.failed || row.kind == TimelineRowKind::Error;
+                                let is_process = !is_user
+                                    && row.kind != TimelineRowKind::AgentMessage
+                                    && !is_error;
+                                let card_bg = if is_user {
+                                    primary.opacity(0.08)
+                                } else if is_error {
+                                    destructive.opacity(0.08)
+                                } else if is_process {
+                                    muted.opacity(0.45)
+                                } else {
+                                    popover
+                                };
+                                let card_border = if is_user {
+                                    primary.opacity(0.28)
+                                } else if is_error {
+                                    destructive.opacity(0.4)
+                                } else {
+                                    border
+                                };
+                                let time_str = (row.timestamp_ms > 0)
+                                    .then(|| relative_time_label(row.timestamp_ms));
+                                let content_text = if !row.body.trim().is_empty() {
+                                    row.body.clone()
+                                } else {
+                                    row.title.clone()
+                                };
+                                let title_header = if !row.title.trim().is_empty()
+                                    && !row.body.trim().is_empty()
+                                    && row.title.trim() != row.body.trim()
+                                {
+                                    Some(row.title.clone())
+                                } else {
+                                    None
+                                };
+
+                                rows.push(
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .p_3()
+                                        .rounded(px(8.0))
+                                        .border_1()
+                                        .border_color(card_border)
+                                        .bg(card_bg)
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .min_w_0()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(if is_error {
+                                                                    destructive
+                                                                } else if is_user {
+                                                                    primary
+                                                                } else {
+                                                                    muted_foreground
+                                                                })
+                                                                .child(role_label),
+                                                        )
+                                                        .when_some(title_header, |row, heading| {
+                                                            row.child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .text_xs()
+                                                                    .text_color(muted_foreground)
+                                                                    .truncate()
+                                                                    .child(heading),
+                                                            )
+                                                        }),
+                                                )
+                                                .when_some(time_str, |row, ts| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_xs()
+                                                            .text_color(muted_foreground)
+                                                            .child(ts),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!content_text.is_empty(), |card| {
+                                            card.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_sm()
+                                                    .text_color(popover_foreground)
+                                                    .whitespace_normal()
+                                                    .child(content_text),
+                                            )
+                                        })
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+
+                        div()
+                            .id("archived-preview-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll_handle)
+                            .pr_2()
+                            .child(v_flex().w_full().min_w_0().gap_2().children(rows))
+                            .into_any_element()
+                    }
+                };
+                (title, meta, badge, body)
+            } else {
+                (
+                    locale::text("Archived session", "已归档会话", "已封存會話").to_string(),
+                    String::new(),
+                    String::new(),
+                    div().into_any_element(),
+                )
+            };
+
+            let entity_on_close = entity.clone();
+            let entity_for_delete = entity.clone();
+            let entity_for_restore = entity.clone();
+            let entity_for_restore_open = entity.clone();
+            let delete_session_id = session_id.clone();
+            let restore_session_id = session_id.clone();
+            let restore_open_session_id = session_id.clone();
+
+            dialog
+                .w(px(dialog_width))
+                .max_w(px(dialog_width))
+                .h(px(dialog_height))
+                .margin_top(px(dialog_margin_top))
+                .rounded(px(12.0))
+                .bg(popover)
+                .text_color(popover_foreground)
+                .border_color(border)
+                .overlay(true)
+                .overlay_closable(true)
+                .on_close(move |_, _, cx| {
+                    let _ = entity_on_close.update(cx, |this, cx| {
+                        if this
+                            .archived_preview
+                            .as_ref()
+                            .is_some_and(|preview| preview.generation == next_generation)
+                        {
+                            this.archived_preview = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .title(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_base()
+                                .font_semibold()
+                                .truncate()
+                                .child(title_text),
+                        )
+                        .when(!badge_label.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(muted)
+                                    .text_xs()
+                                    .text_color(muted_foreground)
+                                    .child(badge_label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(border)
+                                .text_xs()
+                                .text_color(muted_foreground)
+                                .child(locale::text("Read-only", "只读预览", "唯讀預覽")),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .gap_3()
+                        .when(!meta_text.is_empty(), |container| {
+                            container.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_foreground)
+                                    .truncate()
+                                    .child(meta_text),
+                            )
+                        })
+                        .child(body_element),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            DialogClose::new().child(
+                                Button::new("close-archived-preview")
+                                    .outline()
+                                    .label(locale::text("Close", "关闭", "關閉")),
+                            ),
+                        )
+                        .child(
+                            Button::new("delete-archived-preview")
+                                .danger()
+                                .label(locale::text("Delete", "删除", "刪除"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = entity_for_delete.update(cx, |this, cx| {
+                                        this.confirm_delete_archived_session(
+                                            delete_session_id.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("restore-archived-preview")
+                                .outline()
+                                .label(locale::text("Restore", "恢复", "復原"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = entity_for_restore.update(cx, |this, cx| {
+                                        this.restore_archived_session(
+                                            restore_session_id.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("restore-open-archived-preview")
+                                .primary()
+                                .label(locale::text("Restore & open", "恢复并打开", "復原並開啟"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = entity_for_restore_open.update(cx, |this, cx| {
+                                        this.restore_archived_session_and_open(
+                                            restore_open_session_id.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn load_older_archived_preview_items(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.archived_preview.as_mut() else {
+            return;
+        };
+        if preview.loading || preview.loading_older || !preview.has_older {
+            return;
+        }
+        let Some(before_sequence) = preview.oldest_sequence else {
+            return;
+        };
+        let Some(backend) = self
+            .workbench
+            .read_with(cx, |wb, _| wb.backend.clone())
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+
+        preview.loading_older = true;
+        let generation = preview.generation;
+        let session_id = preview.session.id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .fetch_timeline(FetchTimelineRequest {
+                    session_id,
+                    after_sequence: None,
+                    before_sequence: Some(before_sequence),
+                    limit: 120,
+                    max_turns: None,
+                    max_bytes: Some(AGENT_TIMELINE_WINDOW_BYTES),
+                })
+                .await
+                .map_err(|err| remote_error_into_vibex(err).message)
+        });
+        preview.task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                let Some(preview) = this.archived_preview.as_mut() else {
+                    return;
+                };
+                if preview.generation != generation {
+                    return;
+                }
+                preview.loading_older = false;
+                preview.task = None;
+                match outcome {
+                    Ok(Ok(page)) => {
+                        preview.has_older = page.has_older;
+                        if let Some(start_seq) = page
+                            .start_sequence
+                            .or_else(|| page.items.first().map(|item| item.sequence))
+                        {
+                            preview.oldest_sequence = Some(match preview.oldest_sequence {
+                                Some(current) => current.min(start_seq),
+                                None => start_seq,
+                            });
+                        }
+                        let mut existing_seqs = preview
+                            .items
+                            .iter()
+                            .map(|item| item.sequence)
+                            .collect::<BTreeSet<_>>();
+                        let mut combined = page
+                            .items
+                            .into_iter()
+                            .filter(|item| existing_seqs.insert(item.sequence))
+                            .collect::<Vec<_>>();
+                        combined.append(&mut preview.items);
+                        combined.sort_by_key(|item| item.sequence);
+                        preview.items = combined;
+                    }
+                    Ok(Err(message)) => {
+                        preview.error = Some(message);
+                    }
+                    Err(err) => {
+                        preview.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn render_workbench_page(
@@ -111368,6 +114602,7 @@ impl Render for VibexWorkbench {
         motion::schedule_height_morph_frames(window);
         self.present_persistence_note(window, cx);
         self.present_settings_operation_notice(window, cx);
+        self.present_archive_undo_notice(window, cx);
         self.present_runtime_registry_error(window, cx);
         self.present_runtime_note_error(window, cx);
         self.present_agent_failure_hints(window, cx);
@@ -150070,5 +153305,138 @@ mod route_picker_tests {
                 "{label} should clear new_session_agent_tabs_revealed so the next frame re-reveals the selected tab"
             );
         }
+    }
+
+    #[test]
+    fn archived_folder_and_group_context_menu_and_page_contracts() {
+        let source = include_str!("app.rs");
+
+        let folder_menu = source
+            .split_once("    fn build_sidebar_folder_menu(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn build_sidebar_group_menu("))
+            .map(|(body, _)| body)
+            .expect("build_sidebar_folder_menu should remain inspectable");
+        assert!(folder_menu.contains("\"Archive Folder\""));
+        assert!(folder_menu.contains("archive_sidebar_folder("));
+        assert!(folder_menu.contains(".when(has_project_scope,"));
+
+        let group_menu = source
+            .split_once("    fn build_sidebar_group_menu(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_folder("))
+            .map(|(body, _)| body)
+            .expect("build_sidebar_group_menu should remain inspectable");
+        assert!(group_menu.contains("\"Archive group and its sessions\""));
+        assert!(group_menu.contains("archive_session_group("));
+
+        let undo_toast = source
+            .split_once("    fn present_archive_undo_notice(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn present_"))
+            .or_else(|| {
+                source
+                    .split_once("    fn present_archive_undo_notice(")
+                    .and_then(|(_, tail)| tail.split_once("\n\n"))
+            })
+            .map(|(body, _)| body)
+            .expect("present_archive_undo_notice should remain inspectable");
+        assert!(undo_toast.contains("hint_notification("));
+        assert!(undo_toast.contains("hint_layer::push("));
+        assert!(undo_toast.contains(".action("));
+        assert!(undo_toast.contains("undo_archive_target("));
+
+        let archived_page = source
+            .split_once("\n    fn render_archived_page(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_workbench_page("))
+            .map(|(body, _)| body)
+            .expect("render_archived_page through archived handlers should remain inspectable");
+        assert!(archived_page.contains("archived-project-filter"));
+        assert!(archived_page.contains("archived-sort-order"));
+        assert!(archived_page.contains("archived-batch-restore"));
+        assert!(archived_page.contains("archived-batch-delete"));
+        assert!(archived_page.contains("archived-load-more"));
+        assert!(archived_page.contains("load_more_archived_sessions("));
+        assert!(archived_page.contains("render_archived_folder_tree("));
+        assert!(archived_page.contains("render_archived_group_tree("));
+        assert!(archived_page.contains("open_archived_session_preview("));
+        assert!(archived_page.contains("archived-preview-scroll"));
+    }
+
+    #[test]
+    fn archived_helpers_format_counts_and_filter_queries() {
+        let folder_msg = archive_undo_notice_message(&ArchiveUndoTarget::Folder {
+            folder_id: "folder-1".into(),
+            name: "Sprint 4".into(),
+            session_count: 3,
+        });
+        assert!(folder_msg.contains("Sprint 4"));
+        assert!(folder_msg.contains("3"));
+
+        let group_msg = archive_undo_notice_message(&ArchiveUndoTarget::Group {
+            group_id: "group-1".into(),
+            name: "Review".into(),
+            session_count: 2,
+        });
+        assert!(group_msg.contains("Review"));
+        assert!(group_msg.contains("2"));
+
+        let single_session_msg = archive_undo_notice_message(&ArchiveUndoTarget::Sessions {
+            session_ids: vec![VibexSessionId::parse("session_archive_helper_1").unwrap()],
+            label: "Fix parser".into(),
+        });
+        assert!(single_session_msg.contains("Fix parser"));
+
+        let loaded_partial = archived_session_loaded_count_label(50, 240);
+        assert!(loaded_partial.contains("50") && loaded_partial.contains("240"));
+        let loaded_all = archived_session_loaded_count_label(12, 12);
+        assert!(loaded_all.contains("12") && !loaded_all.contains('/'));
+
+        let summary = archived_container_summary_label(2, 1, 5);
+        assert!(summary.contains("2") && summary.contains("1") && summary.contains("5"));
+
+        let session = AgentSession {
+            id: VibexSessionId::parse("session_archive_filter_probe").unwrap(),
+            title: "Refactor OAuth flow".into(),
+            project_id: ProjectId::new(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: "/tmp/vibex-archive-filter-probe".into(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_message_at_ms: 250,
+            archived_at_ms: Some(300),
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        assert_eq!(
+            archived_session_sort_key(&session, ArchivedSortOrder::Archived),
+            300
+        );
+        assert_eq!(
+            archived_session_sort_key(&session, ArchivedSortOrder::Active),
+            250
+        );
+        assert_eq!(
+            archived_session_sort_key(&session, ArchivedSortOrder::Created),
+            100
+        );
+        assert!(archived_session_matches_query(
+            &session, "Core API", "oauth"
+        ));
+        assert!(archived_session_matches_query(
+            &session, "Core API", "core api"
+        ));
+        assert!(archived_session_matches_query(
+            &session, "Core API", "codex"
+        ));
+        assert!(!archived_session_matches_query(
+            &session,
+            "Core API",
+            "unrelated"
+        ));
     }
 }
