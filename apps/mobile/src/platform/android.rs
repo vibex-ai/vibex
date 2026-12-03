@@ -313,7 +313,7 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeOnPhoneStreamState(
     streaming: jni::sys::jboolean,
 ) {
     env.with_env(|_| -> jni::errors::Result<()> {
-        crate::phone_control::set_streaming(streaming != 0);
+        crate::phone_control::set_streaming(streaming);
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>()

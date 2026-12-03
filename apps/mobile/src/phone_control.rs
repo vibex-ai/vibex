@@ -66,10 +66,16 @@ pub fn snapshot() -> PhoneControlUiState {
             update_cached_from_json(&json);
         }
     }
-    state_slot()
+    let mut snapshot = state_slot()
         .lock()
         .map(|guard| guard.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // The Kotlin side owns the stream lifecycle, so the flag it reports is the
+    // authority for both fields; the cached state can lag a stop that happened
+    // while no one was looking.
+    snapshot.streaming = is_streaming();
+    snapshot.stream_capable = vscreen_stream_supported();
+    snapshot
 }
 
 /// Invokes a local Android settings / overlay / emergency-stop action immediately
@@ -287,6 +293,10 @@ fn emit_readiness_with_stream(streaming: bool) {
 /// The stream capability is advertised from this flag rather than from the
 /// build alone: a panel that was closed must stop claiming the device can
 /// stream, or the PC would open a stream the phone is not going to feed.
+///
+/// The UI state carries both facts so the phone-side settings page can show
+/// whether a stream is open right now, and [is_streaming] answers the same
+/// question without taking the state lock.
 pub fn set_streaming(streaming: bool) {
     STREAMING.store(streaming, Ordering::Relaxed);
     let stream_capable = vscreen_stream_supported();
