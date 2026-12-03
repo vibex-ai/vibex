@@ -636,6 +636,91 @@ impl PhoneRuntime {
             .unwrap_or_default()
     }
 
+    /// Writes one observed frame to disk and returns the path the timeline reads.
+    ///
+    /// Frames live under `<home>/phone-frames/<session>/` and are pruned to the
+    /// newest [`PHONE_FRAME_RETENTION`] per session, so a long session cannot
+    /// grow the tree without bound.
+    pub async fn record_frame(
+        &self,
+        session: &PhoneMcpSession,
+        device_id: &str,
+        snapshot_id: &str,
+        frame: &vibex_phone::PhoneScreenshotFrame,
+        width: u32,
+        height: u32,
+    ) -> Option<String> {
+        if frame.bytes.is_empty() {
+            return None;
+        }
+        let extension = match frame.mime_type.as_str() {
+            "image/png" => "png",
+            _ => "jpg",
+        };
+        let session_dir = self
+            .home_dir
+            .join(PHONE_FRAMES_DIR)
+            .join(sanitize_frame_segment(&session.agent_session_id));
+        if tokio::fs::create_dir_all(&session_dir).await.is_err() {
+            return None;
+        }
+        let stem = format!(
+            "{}-{}-{}x{}",
+            unix_timestamp_ms(),
+            sanitize_frame_segment(snapshot_id),
+            width,
+            height
+        );
+        let path = session_dir.join(format!("{stem}.{extension}"));
+        if tokio::fs::write(&path, &frame.bytes).await.is_err() {
+            return None;
+        }
+        prune_frames(&session_dir).await;
+        let _ = device_id;
+        Some(path.display().to_string())
+    }
+
+    /// The newest frame this runtime recorded for a session, as
+    /// `(reference, width, height)`, so an action row can show what it touched.
+    pub async fn last_frame(&self, agent_session_id: &str) -> Option<(String, u32, u32)> {
+        let session_dir = self
+            .home_dir
+            .join(PHONE_FRAMES_DIR)
+            .join(sanitize_frame_segment(agent_session_id));
+        let mut entries = tokio::fs::read_dir(&session_dir).await.ok()?;
+        // The newest stem wins; names start with a fixed-width timestamp, so a
+        // plain string comparison orders them the way they were written.
+        let mut newest: Option<(String, String, u32, u32)> = None;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // `<timestamp>-<snapshot>-<width>x<height>.<ext>`
+            let Some((stem, _)) = name.rsplit_once('.') else {
+                continue;
+            };
+            let Some((_, size)) = stem.rsplit_once('-') else {
+                continue;
+            };
+            let Some((width, height)) = size.split_once('x') else {
+                continue;
+            };
+            let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
+                continue;
+            };
+            if newest
+                .as_ref()
+                .is_none_or(|(previous, _, _, _)| stem > previous.as_str())
+            {
+                newest = Some((
+                    stem.to_string(),
+                    entry.path().display().to_string(),
+                    width,
+                    height,
+                ));
+            }
+        }
+        newest.map(|(_, path, width, height)| (path, width, height))
+    }
+
     /// Releases an active phone lease from Desktop UI (parks or closes display).
     pub async fn release_device(&self, device_id: &str, close_display: bool) -> VibexResult<()> {
         self.policy.release_lease(device_id, None);
@@ -838,6 +923,27 @@ impl PhoneMcpHost for PhoneRuntimeHost {
         }
     }
 
+    async fn last_frame(&self, device_id: &str) -> Option<(String, u32, u32)> {
+        // Frames are keyed by the session that owns the device, so two devices
+        // in flight never show each other's screen.
+        let owner = self.runtime.policy.active_owner(device_id)?;
+        self.runtime.last_frame(&owner).await
+    }
+
+    async fn record_frame(
+        &self,
+        session: &PhoneMcpSession,
+        device_id: &str,
+        snapshot_id: &str,
+        frame: &vibex_phone::PhoneScreenshotFrame,
+        width: u32,
+        height: u32,
+    ) -> Option<String> {
+        self.runtime
+            .record_frame(session, device_id, snapshot_id, frame, width, height)
+            .await
+    }
+
     async fn report_event(&self, _session: &PhoneMcpSession, kind: &str, payload: Value) {
         let device_id = payload
             .get("device_id")
@@ -899,6 +1005,45 @@ impl PhoneMcpHost for PhoneRuntimeHost {
     }
 }
 
+/// Directory under the Vibex home that holds observed phone frames.
+const PHONE_FRAMES_DIR: &str = "phone-frames";
+
+/// How many frames one Agent session keeps on disk.
+const PHONE_FRAME_RETENTION: usize = 40;
+
+/// Keeps a session or snapshot id from escaping its directory.
+fn sanitize_frame_segment(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Drops the oldest frames once a session holds more than the retention limit.
+async fn prune_frames(session_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(session_dir).await else {
+        return;
+    };
+    let mut paths = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        paths.push(entry.path());
+    }
+    if paths.len() <= PHONE_FRAME_RETENTION {
+        return;
+    }
+    paths.sort();
+    let overflow = paths.len() - PHONE_FRAME_RETENTION;
+    for path in paths.into_iter().take(overflow) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
 fn load_allowlist(home_dir: &Path) -> HashSet<String> {
     let path = home_dir.join(PHONE_ALLOWLIST_FILE);
     std::fs::read_to_string(&path)
@@ -933,4 +1078,37 @@ fn save_allowlist(home_dir: &Path, ids: &[String]) -> VibexResult<()> {
             format!("failed to write phone allowlist: {err}"),
         )
     })
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_id_cannot_escape_its_frame_directory() {
+        assert_eq!(sanitize_frame_segment("../../etc"), "______etc");
+        assert_eq!(sanitize_frame_segment("sess-1_a"), "sess-1_a");
+        assert_eq!(sanitize_frame_segment("sess/../x"), "sess____x");
+    }
+
+    #[tokio::test]
+    async fn pruning_keeps_only_the_newest_frames() {
+        let dir = std::env::temp_dir().join(format!("vibex-frames-{}", RequestId::new().as_str()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        for index in 0..PHONE_FRAME_RETENTION + 5 {
+            let path = dir.join(format!("{index:013}-snap-720x1600.jpg"));
+            tokio::fs::write(&path, b"x").await.unwrap();
+        }
+        prune_frames(&dir).await;
+        let mut names = Vec::new();
+        let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        assert_eq!(names.len(), PHONE_FRAME_RETENTION);
+        // The oldest five went first.
+        assert!(names[0].starts_with("0000000000005"));
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
 }

@@ -203,6 +203,9 @@ struct DeviceLease {
     last_nodes: HashMap<u32, PhoneRect>,
     /// Packages approved for the duration of this agent session.
     approved_packages: HashSet<String>,
+    /// Upright logical size of the last observed frame, so an action's
+    /// coordinates can be placed on that frame in a UI.
+    display_size: Option<(u32, u32)>,
     updated_at_ms: i64,
 }
 
@@ -345,6 +348,7 @@ impl PhonePolicy {
                 foreground_app_label: None,
                 last_nodes: HashMap::new(),
                 approved_packages: HashSet::new(),
+                display_size: None,
                 updated_at_ms: now,
             },
         );
@@ -407,6 +411,35 @@ impl PhonePolicy {
             lease.last_nodes = nodes.iter().map(|n| (n.id, n.bounds)).collect();
             lease.updated_at_ms = unix_timestamp_ms();
         }
+    }
+
+    /// Records the upright frame size an observation reported.
+    pub fn update_display_size(
+        &self,
+        device_id: &str,
+        agent_session_id: &str,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut guard = self.leases.lock().unwrap();
+        if let Some(lease) = guard.get_mut(device_id)
+            && lease.agent_session_id == agent_session_id
+        {
+            lease.display_size = Some((width, height));
+        }
+    }
+
+    /// Upright size of the frame the last observation produced.
+    pub fn display_size(&self, device_id: &str, agent_session_id: &str) -> Option<(u32, u32)> {
+        self.leases
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .filter(|lease| lease.agent_session_id == agent_session_id)
+            .and_then(|lease| lease.display_size)
     }
 
     pub fn update_control_state_from_event(

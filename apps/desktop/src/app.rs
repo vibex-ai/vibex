@@ -33,6 +33,8 @@ mod timeline_group_body;
 mod timeline_image;
 #[path = "timeline_loading.rs"]
 mod timeline_loading;
+#[path = "timeline_phone.rs"]
+mod timeline_phone;
 #[path = "timeline_tool_detail.rs"]
 mod timeline_tool_detail;
 use gpui::{
@@ -79245,6 +79247,27 @@ impl VibexWorkbench {
         // the row body they belong to.
         let detail_chars_per_line = chars_per_line.saturating_sub(8).max(24);
         let payload = self.timeline_row_latest_item(row).map(|item| &item.payload);
+        if row.kind == TimelineRowKind::ToolCall
+            && let Some(frame) = self.timeline_phone_frame(row)
+        {
+            let expanded = self
+                .timeline_command_expansion
+                .get(&row.id)
+                .copied()
+                .unwrap_or(true);
+            return if expanded {
+                let available_width =
+                    (self.estimated_timeline_content_width() - 2.0 * rem_size).max(0.0);
+                activity_row_height
+                    + timeline_image::estimated_preview_body_height(
+                        Some((frame.width, frame.height)),
+                        available_width,
+                        rem_size,
+                    )
+            } else {
+                activity_row_height
+            };
+        }
         if matches!(
             row.kind,
             TimelineRowKind::FileOperation | TimelineRowKind::ToolCall
@@ -81874,6 +81897,104 @@ impl VibexWorkbench {
         )
     }
 
+    /// The phone frame a row carries, if it is a `phone_observe`/`phone_act`
+    /// result whose picture still exists on disk.
+    fn timeline_phone_frame(&self, row: &TimelineRow) -> Option<timeline_phone::PhoneFrame> {
+        if row.failed {
+            return None;
+        }
+        let item = self.timeline_row_latest_item(row)?;
+        let vibex_core::TimelinePayload::ToolCall(tool) = &item.payload else {
+            return None;
+        };
+        timeline_phone::frame_for_tool(tool).filter(timeline_phone::PhoneFrame::is_readable)
+    }
+
+    fn render_phone_frame_entry(
+        &mut self,
+        row: &TimelineRow,
+        frame: &timeline_phone::PhoneFrame,
+        continues: Option<bool>,
+        turn_live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let projection = self.tool_card_projection_cached(row);
+        let label = timeline_phone::gesture_label(frame);
+        let running = timeline_activity::is_running(row, turn_live);
+        let expanded = self
+            .timeline_command_expansion
+            .get(&row.id)
+            .copied()
+            .unwrap_or(true);
+        let progress = self.timeline_disclosure_progress(&row.id, expanded, window, cx);
+        let toggle_id = row.id.clone();
+        let turn_id = row.turn_id.clone();
+        let target = timeline_activity::target(&projection.activity).to_string();
+        let accessibility_label = if target.trim().is_empty() {
+            label.clone()
+        } else {
+            format!("{label} ({target})")
+        };
+        let header = timeline_activity::header(
+            format!("activity:{}", row.id),
+            &projection.activity,
+            running,
+            Some((expanded, progress)),
+            Some(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .child(accessibility_label)
+                    .into_any_element(),
+            ),
+            None,
+            self.live_label_frame_gate.animating(),
+            cx,
+        )
+        .tab_stop(true)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), !expanded);
+            cx.notify();
+        }));
+        let detail = if progress > 0.0 {
+            let rem_size = f32::from(window.rem_size());
+            let available_width =
+                (self.estimated_timeline_content_width() - 2.0 * rem_size).max(0.0);
+            let card = timeline_phone::frame_card(
+                &row.id,
+                frame,
+                available_width,
+                rem_size,
+                cx.weak_entity(),
+                cx,
+            );
+            Some(timeline_disclosure_body(
+                format!("activity-detail:{}", row.id),
+                progress,
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pb_2()
+                    .child(card)
+                    .into_any_element(),
+            ))
+        } else {
+            None
+        };
+        timeline_activity::row_with_detail_rail(
+            &row.id,
+            ProcessActivityIcon::Generic,
+            row.failed,
+            continues,
+            detail.is_some().then_some(progress),
+            header.into_any_element(),
+            detail,
+            cx,
+        )
+    }
+
     fn render_process_activity_entry(
         &mut self,
         row: &TimelineRow,
@@ -81883,6 +82004,9 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let projection = self.tool_card_projection_cached(row);
+        if let Some(frame) = self.timeline_phone_frame(row) {
+            return self.render_phone_frame_entry(row, &frame, continues, turn_live, window, cx);
+        }
         if let Some(image_path) = self.timeline_viewed_image_path(row, &projection.activity) {
             return self.render_viewed_image_activity_entry(
                 row,
@@ -82165,6 +82289,9 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let projection = self.tool_card_projection_cached(row);
+        if let Some(frame) = self.timeline_phone_frame(row) {
+            return self.render_phone_frame_entry(row, &frame, continues, turn_live, window, cx);
+        }
         if let Some(image_path) = self.timeline_viewed_image_path(row, &projection.activity) {
             return self.render_viewed_image_activity_entry(
                 row,

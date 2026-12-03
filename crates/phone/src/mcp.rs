@@ -74,6 +74,26 @@ pub trait PhoneMcpHost: Send + Sync + 'static {
 
     /// Optional callback for timeline / UI observation & step notifications.
     async fn report_event(&self, _session: &PhoneMcpSession, _kind: &str, _payload: Value) {}
+
+    /// Persists one observed frame so a client can render it beside the step
+    /// that produced it. Returns a stable reference (a local path or a URL)
+    /// that the timeline marker carries back to the UI.
+    async fn record_frame(
+        &self,
+        _session: &PhoneMcpSession,
+        _device_id: &str,
+        _snapshot_id: &str,
+        _frame: &crate::types::PhoneScreenshotFrame,
+        _width: u32,
+        _height: u32,
+    ) -> Option<String> {
+        None
+    }
+
+    /// The frame the Agent last observed on `device_id`, if the runtime kept it.
+    async fn last_frame(&self, _device_id: &str) -> Option<(String, u32, u32)> {
+        None
+    }
 }
 
 /// Transport-neutral JSON-RPC MCP handler for `vibex-phone`.
@@ -423,6 +443,12 @@ impl PhoneMcpHandler {
             obs.foreground_package.clone(),
             &obs.nodes,
         );
+        self.policy.update_display_size(
+            &device.device_id,
+            &session.agent_session_id,
+            obs.width,
+            obs.height,
+        );
         self.policy
             .reset_loop_guard(&session.agent_session_id, &device.device_id);
 
@@ -438,7 +464,29 @@ impl PhoneMcpHandler {
             "device={} ({}) snapshot={} epoch={}\n{}",
             device.display_name, device.device_id, obs.snapshot_id, obs.epoch, fenced
         );
-        let mut content = vec![json!({ "type": "text", "text": summary_text })];
+        let mut text = summary_text;
+        if let Some(frame) = &obs.screenshot
+            && let Some(host) = self.host.as_ref()
+            && let Some(reference) = host
+                .record_frame(
+                    session,
+                    &device.device_id,
+                    &obs.snapshot_id,
+                    frame,
+                    obs.width,
+                    obs.height,
+                )
+                .await
+        {
+            // A single machine-readable line the timeline reads to draw the
+            // frame. It leads the text so a bounded output summary keeps it;
+            // the rest stays the Agent's own observation.
+            text = format!(
+                "[phone-frame] ref={} width={} height={}\n{}",
+                reference, obs.width, obs.height, text
+            );
+        }
+        let mut content = vec![json!({ "type": "text", "text": text })];
         if let Some(frame) = &obs.screenshot {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.bytes);
             content.push(json!({
@@ -606,13 +654,22 @@ impl PhoneMcpHandler {
                     )
                     .await;
                 }
-                Ok(text_tool_result(
-                    serde_json::to_string_pretty(&json!({
-                        "device_id": device.device_id,
-                        "result": outcome,
-                    }))
-                    .unwrap_or_else(|_| "{}".to_string()),
-                ))
+                let mut text = serde_json::to_string_pretty(&json!({
+                    "device_id": device.device_id,
+                    "result": outcome,
+                }))
+                .unwrap_or_else(|_| "{}".to_string());
+                // An action is only legible against the frame it ran on, so the
+                // row carries both the frame and the point it touched.
+                if let Some(host) = self.host.as_ref()
+                    && let Some((reference, width, height)) =
+                        host.last_frame(&device.device_id).await
+                    && let Some(marker) =
+                        act_marker(action, &params_value, &reference, width, height)
+                {
+                    text = format!("{marker}\n{text}");
+                }
+                Ok(text_tool_result(text))
             }
             Err(err) => {
                 // Do not trip LoopGuard on user-initiated or policy-enforced pauses.
@@ -810,6 +867,40 @@ fn ensure_device_controllable(device: PhoneDeviceInfo) -> PhoneResult<PhoneDevic
     Ok(device)
 }
 
+/// The gesture an action drove, as the line a timeline places on its frame.
+fn act_marker(
+    action: PhoneActionKind,
+    params: &Value,
+    reference: &str,
+    width: u32,
+    height: u32,
+) -> Option<String> {
+    let number = |key: &str| params.get(key).and_then(Value::as_i64);
+    let head = format!("[phone-frame] ref={reference} width={width} height={height}");
+    let marker = match action {
+        PhoneActionKind::Tap | PhoneActionKind::LongPress => format!(
+            "{head} kind={} x={} y={}",
+            action.as_str(),
+            number("x")?,
+            number("y")?
+        ),
+        PhoneActionKind::Swipe | PhoneActionKind::Scroll => format!(
+            "{head} kind={} x={} y={} x2={} y2={}",
+            action.as_str(),
+            number("x")?,
+            number("y")?,
+            number("x2")?,
+            number("y2")?
+        ),
+        PhoneActionKind::Key => format!(
+            "{head} kind=key key={}",
+            params.get("key").and_then(Value::as_str).unwrap_or("")
+        ),
+        PhoneActionKind::TypeText | PhoneActionKind::Wait => return None,
+    };
+    Some(marker)
+}
+
 fn validate_act_params(action: PhoneActionKind, params: &Value) -> PhoneResult<()> {
     match action {
         PhoneActionKind::Tap | PhoneActionKind::LongPress => {
@@ -912,6 +1003,44 @@ mod tests {
         ) -> PhonePermissionDecision {
             self.prompts.fetch_add(1, Ordering::SeqCst);
             self.decision
+        }
+    }
+
+    /// A host that keeps the frame it is handed, so the marker can be asserted.
+    #[derive(Default)]
+    struct FrameHost {
+        frames: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PhoneMcpHost for FrameHost {
+        async fn resolve_token(&self, _token: &str) -> Option<PhoneMcpSession> {
+            None
+        }
+
+        async fn request_permission(
+            &self,
+            _session: &PhoneMcpSession,
+            _request: &PhoneApprovalRequest,
+        ) -> PhonePermissionDecision {
+            PhonePermissionDecision::AllowForSession
+        }
+
+        async fn record_frame(
+            &self,
+            _session: &PhoneMcpSession,
+            _device_id: &str,
+            _snapshot_id: &str,
+            _frame: &crate::types::PhoneScreenshotFrame,
+            _width: u32,
+            _height: u32,
+        ) -> Option<String> {
+            self.frames.fetch_add(1, Ordering::SeqCst);
+            Some("/tmp/vibex-frame.jpg".to_string())
+        }
+
+        async fn last_frame(&self, _device_id: &str) -> Option<(String, u32, u32)> {
+            Some(("/tmp/vibex-frame.jpg".to_string(), 1080, 2400))
         }
     }
 
@@ -1250,6 +1379,73 @@ mod tests {
                 .unwrap()
                 .contains("LOOP_GUARD_TRIPPED")
         );
+    }
+
+    #[tokio::test]
+    async fn observe_and_act_lead_their_results_with_a_frame_marker() {
+        let driver = Arc::new(MockPhoneDriver::with_default_device("dev-5", "Pixel 8"));
+        let policy = Arc::new(PhonePolicy::new());
+        let host = Arc::new(FrameHost::default());
+        let handler = PhoneMcpHandler::new(driver.clone(), policy.clone()).with_host(host.clone());
+        let s1 = session("agent-frame");
+
+        let launched = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_launch_app",
+                        "arguments": { "package_name": "com.example.notes" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(launched["result"]["isError"], false);
+
+        let observed = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "phone_observe", "arguments": {} }
+                }),
+            )
+            .await
+            .unwrap();
+        let observed_text = observed["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            observed_text
+                .starts_with("[phone-frame] ref=/tmp/vibex-frame.jpg width=1080 height=2400")
+        );
+        assert_eq!(host.frames.load(Ordering::SeqCst), 1);
+
+        // The tap row carries the frame and the point it touched, so a timeline
+        // can draw the gesture on the picture.
+        let acted = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_act",
+                        "arguments": { "action": "tap", "x": 120, "y": 240 }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let acted_text = acted["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(acted_text.starts_with(
+            "[phone-frame] ref=/tmp/vibex-frame.jpg width=1080 height=2400 kind=tap x=120 y=240"
+        ));
     }
 
     #[tokio::test]
