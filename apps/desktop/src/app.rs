@@ -640,7 +640,6 @@ enum ArchiveUndoTarget {
     },
     Sessions {
         session_ids: Vec<VibexSessionId>,
-        label: String,
     },
 }
 
@@ -52334,17 +52333,9 @@ impl VibexWorkbench {
     /// page can put it back. The row is dropped optimistically and only
     /// restored when the mutation fails.
     fn archive_session(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
-        let label = self
-            .registered_session(session_id.as_str())
-            .map(|session| session.title.clone())
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| {
-                locale::text("Untitled session", "未命名会话", "未命名會話").to_string()
-            });
         self.archive_undo_notice = Some(ArchiveUndoNotice {
             target: ArchiveUndoTarget::Sessions {
                 session_ids: vec![session_id.clone()],
-                label,
             },
         });
         self.begin_session_archive(vec![session_id], cx);
@@ -52365,20 +52356,9 @@ impl VibexWorkbench {
             .filter_map(|session_id| VibexSessionId::parse(&session_id).ok())
             .collect::<Vec<_>>();
         if !session_ids.is_empty() {
-            let label = if session_ids.len() == 1 {
-                self.registered_session(session_ids[0].as_str())
-                    .map(|session| session.title.clone())
-                    .filter(|title| !title.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        locale::text("Untitled session", "未命名会话", "未命名會話").to_string()
-                    })
-            } else {
-                String::new()
-            };
             self.archive_undo_notice = Some(ArchiveUndoNotice {
                 target: ArchiveUndoTarget::Sessions {
                     session_ids: session_ids.clone(),
-                    label,
                 },
             });
         }
@@ -96009,20 +95989,14 @@ fn archive_undo_notice_message(target: &ArchiveUndoTarget) -> String {
             locale::text("Archived group", "已归档会话组", "已封存會話組"),
             archived_session_count_label(*session_count),
         ),
-        ArchiveUndoTarget::Sessions { session_ids, label } => {
-            if session_ids.len() == 1 && !label.trim().is_empty() {
-                format!(
-                    "{} \"{label}\"",
-                    locale::text("Archived session", "已归档会话", "已封存會話")
-                )
-            } else {
-                format!(
-                    "{} {}",
-                    locale::text("Archived", "已归档", "已封存"),
-                    archived_session_count_label(session_ids.len()),
-                )
-            }
-        }
+        // A session's notice names the count, never its title: the title is
+        // the content the reader just put away, and quoting it in a toast that
+        // outlives the click re-surfaces exactly what they hid.
+        ArchiveUndoTarget::Sessions { session_ids } => format!(
+            "{} {}",
+            locale::text("Archived", "已归档", "已封存"),
+            archived_session_count_label(session_ids.len()),
+        ),
     }
 }
 
@@ -154034,11 +154008,18 @@ mod route_picker_tests {
         assert!(group_msg.contains("Review"));
         assert!(group_msg.contains("2"));
 
+        // The notice names the count and never the session's title: a toast
+        // that quotes what was just archived keeps showing the content the
+        // reader chose to put away.
         let single_session_msg = archive_undo_notice_message(&ArchiveUndoTarget::Sessions {
             session_ids: vec![VibexSessionId::parse("session_archive_helper_1").unwrap()],
-            label: "Fix parser".into(),
         });
-        assert!(single_session_msg.contains("Fix parser"));
+        assert!(
+            !single_session_msg.contains("Fix parser"),
+            "an archived session's title must not appear in its notice: {single_session_msg}"
+        );
+        assert!(single_session_msg.contains('1'));
+        assert!(single_session_msg.contains('会') || single_session_msg.contains("session"));
 
         let loaded_partial = archived_session_loaded_count_label(50, 240);
         assert!(loaded_partial.contains("50") && loaded_partial.contains("240"));
