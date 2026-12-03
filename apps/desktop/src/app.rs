@@ -1773,6 +1773,10 @@ struct PendingAgentTurnRevision {
     /// arm from an active turn that may be interrupted without writing another
     /// timeline timestamp.
     started_from_settled: bool,
+    /// Whether this dispatch replaced an interrupted turn whose backend unwind
+    /// may still emit a trailing `Idle`/`Error` snapshot before the new turn
+    /// is admitted as `Running`.
+    awaits_running_admission: bool,
 }
 
 impl PendingAgentTurnRevision {
@@ -1784,6 +1788,30 @@ impl PendingAgentTurnRevision {
                 session.state,
                 AgentSessionState::Running | AgentSessionState::NeedsInput
             ),
+            awaits_running_admission: false,
+        }
+    }
+
+    fn awaiting_running_admission(mut self) -> Self {
+        self.awaits_running_admission = true;
+        self
+    }
+
+    /// Advances the pending revision once the authority admits the dispatched
+    /// turn as `Running`/`NeedsInput`, clearing the post-interrupt admission
+    /// fence so that turn's own settle can release the pending flag.
+    fn observe_snapshot(&mut self, session: &AgentSession) {
+        if self.awaits_running_admission
+            && matches!(
+                session.state,
+                AgentSessionState::Running | AgentSessionState::NeedsInput
+            )
+            && session.updated_at_ms >= self.updated_at_ms
+        {
+            self.awaits_running_admission = false;
+            self.started_from_settled = false;
+            self.updated_at_ms = session.updated_at_ms;
+            self.last_message_at_ms = self.last_message_at_ms.max(session.last_message_at_ms);
         }
     }
 }
@@ -1800,7 +1828,7 @@ fn pending_agent_turn_settled_by_snapshot(
         // authority admitted: the dispatch it was armed for is still ahead.
         AgentSessionState::Initializing => false,
         AgentSessionState::Idle => armed.is_none_or(|anchor| {
-            if session.updated_at_ms <= anchor.updated_at_ms {
+            if anchor.awaits_running_admission || session.updated_at_ms <= anchor.updated_at_ms {
                 return false;
             }
             if anchor.started_from_settled
@@ -1812,7 +1840,10 @@ fn pending_agent_turn_settled_by_snapshot(
                 true
             }
         }),
-        AgentSessionState::Error | AgentSessionState::Closed | AgentSessionState::Archived => {
+        AgentSessionState::Error => armed.is_none_or(|anchor| {
+            !anchor.awaits_running_admission && session.updated_at_ms > anchor.updated_at_ms
+        }),
+        AgentSessionState::Closed | AgentSessionState::Archived => {
             armed.is_none_or(|anchor| session.updated_at_ms > anchor.updated_at_ms)
         }
     }
@@ -13383,6 +13414,10 @@ pub struct VibexWorkbench {
     /// is what the revision records. Without it a snapshot read before the
     /// dispatch could be mistaken for the dispatch's own settle.
     pending_agent_turn_revisions: BTreeMap<String, PendingAgentTurnRevision>,
+    /// Monotonic per-session turn dispatch generation used to fence async
+    /// completion callbacks so a superseded turn or interrupt cannot clear a
+    /// newer turn's optimistic pending flag or overwrite its snapshot.
+    session_turn_generations: BTreeMap<String, u64>,
     /// When each session's live turn last produced anything at all.
     ///
     /// A turn is never cut for taking long, so the only thing left to watch is
@@ -15150,6 +15185,7 @@ impl VibexWorkbench {
             fork_session_pending: false,
             pending_agent_turn_session_ids: BTreeSet::new(),
             pending_agent_turn_revisions: BTreeMap::new(),
+            session_turn_generations: BTreeMap::new(),
             turn_stall_watches: BTreeMap::new(),
             unread_agent_completion_session_ids: BTreeSet::new(),
             unread_completion_watermarks: BTreeMap::new(),
@@ -22174,6 +22210,7 @@ impl VibexWorkbench {
         self.archived_sessions_error = None;
         self.pending_agent_turn_session_ids.clear();
         self.pending_agent_turn_revisions.clear();
+        self.session_turn_generations.clear();
         self.unread_agent_completion_session_ids.clear();
         self.unread_completion_watermarks.clear();
         self.pending_user_request_ids.clear();
@@ -25916,6 +25953,7 @@ impl VibexWorkbench {
                     updated_at_ms: 0,
                     last_message_at_ms: 0,
                     started_from_settled: true,
+                    awaits_running_admission: false,
                 },
                 PendingAgentTurnRevision::from_session,
             );
@@ -25954,6 +25992,31 @@ impl VibexWorkbench {
         }
     }
 
+    fn session_turn_generation(&self, session_id: &VibexSessionId) -> u64 {
+        self.session_turn_generations
+            .get(session_id.as_str())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn begin_session_turn_generation(&mut self, session_id: &VibexSessionId) -> u64 {
+        let entry = self
+            .session_turn_generations
+            .entry(session_id.as_str().to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    fn mark_pending_turn_awaits_running_admission(&mut self, session_id: &VibexSessionId) {
+        if let Some(revision) = self
+            .pending_agent_turn_revisions
+            .get_mut(session_id.as_str())
+        {
+            *revision = revision.awaiting_running_admission();
+        }
+    }
+
     /// Settles the optimistic local dispatch against an authoritative snapshot.
     ///
     /// A locally dispatched turn paints its row as running before the authority
@@ -25977,6 +26040,9 @@ impl VibexWorkbench {
         let key = session.id.as_str();
         if !self.pending_agent_turn_session_ids.contains(key) {
             return false;
+        }
+        if let Some(revision) = self.pending_agent_turn_revisions.get_mut(key) {
+            revision.observe_snapshot(session);
         }
         let answered = pending_agent_turn_settled_by_snapshot(
             self.pending_agent_turn_revisions.get(key).copied(),
@@ -26675,12 +26741,17 @@ impl VibexWorkbench {
         // `Error` session continues, an `Idle` one, which has no turn to
         // continue, does not.
         let settled_status = cached_status.and_then(|status| status.ended_normally);
+        let steering_dispatch_pending = self
+            .composer_queue_steering_dispatches
+            .contains_key(session_id.as_str());
         if self.auto_continue_enabled(session_id)
             && matches!(
                 session_state,
                 AgentSessionState::Idle | AgentSessionState::Error
             )
             && settled_status.is_none()
+            && !self.session_turn_pending(session_id)
+            && !steering_dispatch_pending
             && self.probe_auto_continue_turn_status(session_id.clone(), session_updated_at_ms, cx)
         {
             self.cancel_auto_continue_countdown(session_id);
@@ -26696,20 +26767,21 @@ impl VibexWorkbench {
             // the revision the turn settles into.
             self.auto_continue_handled_turns.remove(session_id.as_str());
         }
-        let should_start = auto_continue_should_start(
-            self.auto_continue_enabled(session_id),
-            session_state,
-            settled_status,
-            self.session_turn_pending(session_id),
-            self.auto_continue_paused_turn_session_ids
-                .contains(session_id.as_str()),
-            self.auto_continue_handled_turns
-                .get(session_id.as_str())
-                .copied(),
-            session_updated_at_ms,
-            self.auto_continue_paused_session_ids
-                .contains(session_id.as_str()),
-        );
+        let should_start = !steering_dispatch_pending
+            && auto_continue_should_start(
+                self.auto_continue_enabled(session_id),
+                session_state,
+                settled_status,
+                self.session_turn_pending(session_id),
+                self.auto_continue_paused_turn_session_ids
+                    .contains(session_id.as_str()),
+                self.auto_continue_handled_turns
+                    .get(session_id.as_str())
+                    .copied(),
+                session_updated_at_ms,
+                self.auto_continue_paused_session_ids
+                    .contains(session_id.as_str()),
+            );
         if !should_start {
             self.cancel_auto_continue_countdown(session_id);
             return;
@@ -32999,6 +33071,8 @@ impl VibexWorkbench {
             self.agent_error = None;
         }
         self.set_session_turn_pending(&session_id, true);
+        let turn_generation = self.begin_session_turn_generation(&session_id);
+        self.mark_pending_turn_awaits_running_admission(&session_id);
         cx.notify();
         let continued_session_id = session_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -33037,6 +33111,10 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let joined = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.session_turn_generation(&continued_session_id) != turn_generation {
+                        cx.notify();
+                        return;
+                    }
                     let (outcome, session) = match joined {
                         Ok(pair) => pair,
                         Err(error) => {
@@ -40528,6 +40606,10 @@ impl VibexWorkbench {
             attachments: attachments.clone(),
         });
         self.set_session_turn_pending(&session_id, true);
+        let turn_generation = self.begin_session_turn_generation(&session_id);
+        if delivery == UserMessageDelivery::Resend {
+            self.mark_pending_turn_awaits_running_admission(&session_id);
+        }
         if self.auto_continue_enabled(&session_id) {
             self.resume_auto_continue(&session_id, cx);
         }
@@ -40577,16 +40659,29 @@ impl VibexWorkbench {
                     return;
                 }
                 let completed = matches!(&outcome, Ok((Ok(_), _)));
-                if let Ok((_, Some(session))) = &outcome {
-                    this.upsert_session_snapshot(session.clone());
-                    this.reconcile_sidebar_state();
-                    this.publish_sidebar_invalidation();
-                }
+                let turn_is_current =
+                    this.session_turn_generation(&submitted_session_id) == turn_generation;
                 if completed {
                     this.composer_submission_locators
                         .retain(|locator| locator.message_idempotency_key != submit_key);
                     this.composer_submission_states
                         .retain(|state| state.message_idempotency_key != submit_key);
+                }
+                // A remote submission that never landed cannot produce the
+                // completion the pre-send queue is waiting on, so it releases the
+                // fence instead of stranding every message behind it.
+                if !completed {
+                    this.release_composer_queue_fence(message_id);
+                }
+                if !turn_is_current {
+                    let _ = window;
+                    cx.notify();
+                    return;
+                }
+                if let Ok((_, Some(session))) = &outcome {
+                    this.upsert_session_snapshot(session.clone());
+                    this.reconcile_sidebar_state();
+                    this.publish_sidebar_invalidation();
                 }
                 this.set_session_turn_pending(&submitted_session_id, false);
                 this.sync_auto_continue_for_session(&submitted_session_id, cx);
@@ -40611,12 +40706,6 @@ impl VibexWorkbench {
                             this.agent_error = Some(format!("Agent action failed: {error}"));
                         }
                     }
-                }
-                // A remote submission that never landed cannot produce the
-                // completion the pre-send queue is waiting on, so it releases the
-                // fence instead of stranding every message behind it.
-                if !completed {
-                    this.release_composer_queue_fence(message_id);
                 }
                 let _ = window;
                 cx.notify();
@@ -40759,6 +40848,10 @@ impl VibexWorkbench {
             attachments: attachments.clone(),
         });
         self.set_session_turn_pending(&session_id, true);
+        let turn_generation = self.begin_session_turn_generation(&session_id);
+        if behavior == ComposerQueueDispatchBehavior::AfterInterrupt {
+            self.mark_pending_turn_awaits_running_admission(&session_id);
+        }
         // The new user turn reactivates the session, so a pause that the user
         // installed while stopping or pausing auto-continue is lifted again —
         // unless the auto-continue preference itself was turned off.
@@ -40859,16 +40952,33 @@ impl VibexWorkbench {
                     return;
                 }
                 let completed = matches!(&outcome, Ok((Ok(_), _)));
-                if let Ok((_, Some(session))) = &outcome {
-                    this.upsert_session_snapshot(session.clone());
-                    this.reconcile_sidebar_state();
-                    this.publish_sidebar_invalidation();
-                }
+                let turn_is_current =
+                    this.session_turn_generation(&submitted_session_id) == turn_generation;
                 if completed {
                     this.composer_submission_locators
                         .retain(|locator| locator.message_idempotency_key != submit_key);
                     this.composer_submission_states
                         .retain(|state| state.message_idempotency_key != submit_key);
+                }
+                // A submission that never landed, or a command that runs no
+                // conversational turn of its own, cannot produce the completion
+                // the pre-send queue is waiting on. Releasing the fence here
+                // keeps one failed send from stranding every message behind it.
+                if !completed || is_command {
+                    this.release_composer_queue_fence(message_id);
+                }
+                // A superseded turn (for example an interrupted predecessor
+                // finishing its backend unwind after send-now already handed
+                // over the replacement message) must not clear the newer turn's
+                // pending flag, overwrite its snapshot, or re-trigger auto-continue.
+                if !turn_is_current {
+                    cx.notify();
+                    return;
+                }
+                if let Ok((_, Some(session))) = &outcome {
+                    this.upsert_session_snapshot(session.clone());
+                    this.reconcile_sidebar_state();
+                    this.publish_sidebar_invalidation();
                 }
                 this.set_session_turn_pending(&submitted_session_id, false);
                 this.sync_auto_continue_for_session(&submitted_session_id, cx);
@@ -40918,13 +41028,6 @@ impl VibexWorkbench {
                 let interrupted = this
                     .composer_queue_interrupted_session_ids
                     .remove(submitted_session_id.as_str());
-                // A submission that never landed, or a command that runs no
-                // conversational turn of its own, cannot produce the completion
-                // the pre-send queue is waiting on. Releasing the fence here
-                // keeps one failed send from stranding every message behind it.
-                if !completed || is_command {
-                    this.release_composer_queue_fence(message_id);
-                }
                 if completed || interrupted {
                     this.maybe_dispatch_next_composer_queue_message(
                         Some(&submitted_session_id),
@@ -40963,6 +41066,13 @@ impl VibexWorkbench {
         session_id: &VibexSessionId,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.session_turn_pending(session_id)
+            || self
+                .composer_queue_steering_dispatches
+                .contains_key(session_id.as_str())
+        {
+            return false;
+        }
         let Some(session_updated_at_ms) = self
             .registered_session(session_id.as_str())
             .map(|session| session.updated_at_ms)
@@ -41935,6 +42045,10 @@ impl VibexWorkbench {
                     state.status,
                     MessageSubmissionStatus::Failed | MessageSubmissionStatus::Cancelled
                 )
+                && !self
+                    .composer_submission_locators
+                    .iter()
+                    .any(|locator| locator.session_id == state.session_id)
             {
                 unadmitted_session_ids.insert(state.session_id.as_str().to_string());
             }
@@ -45722,6 +45836,7 @@ impl VibexWorkbench {
         self.agent_action_pending = true;
         self.agent_error = None;
         let generation = self.session_generation;
+        let turn_generation = self.session_turn_generation(&session_id);
         let interrupted_session_id = session_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -45736,7 +45851,9 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx| {
                 let outcome = runner.await;
                 let _ = entity.update_in(cx, |this, window, cx| {
-                    if let Ok(Ok(session)) = &outcome {
+                    let turn_is_current =
+                        this.session_turn_generation(&interrupted_session_id) == turn_generation;
+                    if turn_is_current && let Ok(Ok(session)) = &outcome {
                         if let Some(session) = session {
                             this.upsert_session_snapshot(session.clone());
                         }
@@ -45748,7 +45865,8 @@ impl VibexWorkbench {
                         this.sync_auto_continue_for_session(&interrupted_session_id, cx);
                     }
                     this.agent_action_pending = false;
-                    if this.session_generation != generation
+                    if !turn_is_current
+                        || this.session_generation != generation
                         || this.selected_session_id.as_ref() != Some(&interrupted_session_id)
                     {
                         cx.notify();
@@ -45951,6 +46069,7 @@ impl VibexWorkbench {
         self.notification_suppressed_session_ids
             .remove(session_id.as_str());
         self.set_session_turn_pending(&session_id, true);
+        let turn_generation = self.begin_session_turn_generation(&session_id);
         // An explicit manual continuation is also a user reactivation.
         if self.auto_continue_enabled(&session_id) {
             self.resume_auto_continue(&session_id, cx);
@@ -45977,6 +46096,10 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.session_turn_generation(&continued_session_id) != turn_generation {
+                        cx.notify();
+                        return;
+                    }
                     if let Ok((_, Some(session))) = &outcome {
                         this.upsert_session_snapshot(session.clone());
                         this.reconcile_sidebar_state();
@@ -46441,6 +46564,7 @@ impl VibexWorkbench {
             attachments: attachments.clone(),
         });
         self.set_session_turn_pending(&source_session_id, true);
+        let turn_generation = self.begin_session_turn_generation(&source_session_id);
         self.agent_error = None;
         if let Some(turn_id) = editing_turn_id {
             self.invalidate_timeline_turn_measurement(&turn_id);
@@ -46498,9 +46622,14 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
-                    this.set_session_turn_pending(&selected_source_session_id, false);
                     this.pending_user_message_edit = None;
                     this.rebuild_timeline_sizes();
+                    if this.session_turn_generation(&selected_source_session_id) != turn_generation
+                    {
+                        cx.notify();
+                        return;
+                    }
+                    this.set_session_turn_pending(&selected_source_session_id, false);
                     match outcome {
                         Ok((result, session)) => {
                             if let Err(error) = result {
@@ -46728,6 +46857,7 @@ impl VibexWorkbench {
             self.pending_initial_turn_interrupts
                 .insert(session_id.as_str().to_string(), initial_turn_interrupt);
             self.set_session_turn_pending(&session_id, true);
+            self.begin_session_turn_generation(&session_id);
         }
         self.select_session_with_history(session_id, false, cx);
         if let Some(message) = optimistic_message {
@@ -48744,6 +48874,7 @@ impl VibexWorkbench {
                 refreshed_session,
             ))
         });
+        let mut initial_turn_generation = self.session_turn_generation(&pending_session_id);
         cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
             let mut created_session_id = None;
             let mut turn_generation = None;
@@ -48803,9 +48934,13 @@ impl VibexWorkbench {
                                 .pending_initial_turn_interrupts
                                 .get(session_id.as_str())
                                 .is_some_and(|interrupt| *interrupt.borrow());
-                            if has_initial_message && !initial_turn_interrupted {
-                                this.set_session_turn_pending(&session_id, true);
-                            }
+                            let session_turn_generation =
+                                if has_initial_message && !initial_turn_interrupted {
+                                    this.set_session_turn_pending(&session_id, true);
+                                    this.begin_session_turn_generation(&session_id)
+                                } else {
+                                    this.session_turn_generation(&session_id)
+                                };
                             this.reconcile_sidebar_state();
                             this.publish_sidebar_invalidation();
                             let created_session_id = session_id.clone();
@@ -48848,11 +48983,13 @@ impl VibexWorkbench {
                             }
                             this.refresh_workspace_contexts(cx);
                             cx.notify();
-                            Some((created_session_id, turn_generation))
+                            Some((created_session_id, turn_generation, session_turn_generation))
                         });
-                        if let Ok(Some((session_id, generation))) = update {
+                        if let Ok(Some((session_id, generation, session_turn_generation))) = update
+                        {
                             created_session_id = Some(session_id);
                             turn_generation = generation;
+                            initial_turn_generation = session_turn_generation;
                         }
                     }
                     NewSessionCreateSignal::InitialTurnInterruptSettled(session_id) => {
@@ -48861,7 +48998,10 @@ impl VibexWorkbench {
                             this.pending_initial_turn_interrupts
                                 .remove(session_id.as_str());
                             this.release_initial_turn_interrupt_lock(true);
-                            this.set_session_turn_pending(&session_id, false);
+                            if this.session_turn_generation(&session_id) == initial_turn_generation
+                            {
+                                this.set_session_turn_pending(&session_id, false);
+                            }
                             cx.notify();
                         });
                     }
@@ -48875,7 +49015,9 @@ impl VibexWorkbench {
                     .remove(cleanup_session_id.as_str())
                     .is_some_and(|interrupt| *interrupt.borrow());
                 this.release_initial_turn_interrupt_lock(initial_turn_interrupted);
-                if has_initial_message && !initial_turn_interrupt_settled {
+                let turn_is_current =
+                    this.session_turn_generation(cleanup_session_id) == initial_turn_generation;
+                if has_initial_message && !initial_turn_interrupt_settled && turn_is_current {
                     let session_id = cleanup_session_id;
                     this.set_session_turn_pending(session_id, false);
                 }
@@ -48889,6 +49031,13 @@ impl VibexWorkbench {
                         initial_message_error,
                         refreshed_session,
                     ))) => {
+                        if !turn_is_current {
+                            this.reconcile_sidebar_state();
+                            this.publish_sidebar_invalidation();
+                            this.refresh_workspace_contexts(cx);
+                            cx.notify();
+                            return;
+                        }
                         let initial_message_completed =
                             initial_message_sent && initial_message_error.is_none();
                         let initial_turn_failed =
@@ -51016,6 +51165,8 @@ impl VibexWorkbench {
         self.pending_agent_turn_session_ids
             .retain(|session_id| !session_ids.contains(session_id));
         self.pending_agent_turn_revisions
+            .retain(|session_id, _| !session_ids.contains(session_id));
+        self.session_turn_generations
             .retain(|session_id, _| !session_ids.contains(session_id));
         self.unread_agent_completion_session_ids
             .retain(|session_id| !session_ids.contains(session_id));
@@ -85040,11 +85191,16 @@ impl VibexWorkbench {
         let auto_continue_turn_status = self.view_session().and_then(|session| {
             self.cached_auto_continue_turn_status(&session.id, session.updated_at_ms)
         });
-        let continuation_available = auto_continue_turn_status.is_some_and(|status| {
-            session_state.is_some_and(|state| {
-                agent_session_turn_requires_continuation(state, status.ended_normally)
-            })
+        let steering_dispatch_pending = self.view_session_id.as_ref().is_some_and(|session_id| {
+            self.composer_queue_steering_dispatches
+                .contains_key(session_id.as_str())
         });
+        let continuation_available = !steering_dispatch_pending
+            && auto_continue_turn_status.is_some_and(|status| {
+                session_state.is_some_and(|state| {
+                    agent_session_turn_requires_continuation(state, status.ended_normally)
+                })
+            });
         let auto_continue_enabled = self
             .view_session_id
             .as_ref()
@@ -130105,6 +130261,163 @@ mod tests {
             armed_from_active,
             &interrupted_idle
         ));
+    }
+
+    #[test]
+    fn pending_agent_turn_after_interrupt_waits_for_new_running_admission() {
+        let make_session =
+            |state: AgentSessionState, updated_at_ms: i64, last_message_at_ms: i64| AgentSession {
+                id: VibexSessionId::parse("session_send_now_1").unwrap(),
+                title: "Send now".to_string(),
+                project_id: ProjectId::parse("project_1").unwrap(),
+                workspace_id: WorkspaceId::parse("workspace_1").unwrap(),
+                workspace_root: "/tmp/ws".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("antigravity").unwrap(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+                tools: SessionToolSettings::default(),
+                state,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 1_000,
+                updated_at_ms,
+                last_message_at_ms,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+            };
+
+        // Turn 1 was interrupted (`Idle` at T_interrupt = 2_000) while its backend
+        // unwind is still appending trailing events. Send-now dispatches Turn 2
+        // against that `Idle` snapshot and waits for Turn 2 to be admitted.
+        let interrupt_idle = make_session(AgentSessionState::Idle, 2_000, 1_900);
+        let mut armed =
+            PendingAgentTurnRevision::from_session(&interrupt_idle).awaiting_running_admission();
+
+        // Turn 1's late unwind writes a trailing cancel notice + `Idle`/`Error`
+        // with both timestamps bumped past the interrupt snapshot.
+        let predecessor_unwind_idle = make_session(AgentSessionState::Idle, 2_400, 2_350);
+        armed.observe_snapshot(&predecessor_unwind_idle);
+        assert!(!pending_agent_turn_settled_by_snapshot(
+            Some(armed),
+            &predecessor_unwind_idle
+        ));
+        let predecessor_unwind_error = make_session(AgentSessionState::Error, 2_450, 2_350);
+        armed.observe_snapshot(&predecessor_unwind_error);
+        assert!(!pending_agent_turn_settled_by_snapshot(
+            Some(armed),
+            &predecessor_unwind_error
+        ));
+
+        // A stale `Running` snapshot from before the interrupt must not unlock
+        // the post-interrupt admission fence.
+        let stale_running = make_session(AgentSessionState::Running, 1_950, 1_900);
+        armed.observe_snapshot(&stale_running);
+        assert!(armed.awaits_running_admission);
+        assert!(!pending_agent_turn_settled_by_snapshot(
+            Some(armed),
+            &predecessor_unwind_idle
+        ));
+
+        // Once Turn 2 is admitted as `Running`, the fence clears and Turn 2's
+        // own subsequent `Idle` (or `Error`) settles the pending flag.
+        let replacement_running = make_session(AgentSessionState::Running, 2_600, 2_550);
+        armed.observe_snapshot(&replacement_running);
+        assert!(!armed.awaits_running_admission);
+        assert!(!pending_agent_turn_settled_by_snapshot(
+            Some(armed),
+            &replacement_running
+        ));
+        let replacement_settled_idle = make_session(AgentSessionState::Idle, 3_000, 2_550);
+        assert!(pending_agent_turn_settled_by_snapshot(
+            Some(armed),
+            &replacement_settled_idle
+        ));
+        let replacement_settled_error = make_session(AgentSessionState::Error, 3_000, 2_550);
+        assert!(pending_agent_turn_settled_by_snapshot(
+            Some(armed),
+            &replacement_settled_error
+        ));
+
+        // Archiving or closing the session still settles even before admission.
+        let fresh_armed =
+            PendingAgentTurnRevision::from_session(&interrupt_idle).awaiting_running_admission();
+        let closed = make_session(AgentSessionState::Closed, 2_500, 1_900);
+        assert!(pending_agent_turn_settled_by_snapshot(
+            Some(fresh_armed),
+            &closed
+        ));
+    }
+
+    #[test]
+    fn send_now_after_interrupt_suppresses_auto_continue_bar_flash() {
+        let source = include_str!("app.rs");
+
+        let dispatch = source
+            .split_once("    fn dispatch_admitted_composer_message(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn probe_composer_queue_turn_status("))
+            .map(|(body, _)| body)
+            .expect("admitted composer dispatch should remain inspectable");
+        assert!(
+            dispatch
+                .contains("let turn_generation = self.begin_session_turn_generation(&session_id);")
+        );
+        assert!(dispatch.contains("behavior == ComposerQueueDispatchBehavior::AfterInterrupt"));
+        assert!(dispatch.contains("self.mark_pending_turn_awaits_running_admission(&session_id);"));
+        let generation_guard = dispatch
+            .find("if !turn_is_current {")
+            .expect("admitted composer dispatch should fence superseded completions");
+        let clear_pending = dispatch
+            .find("this.set_session_turn_pending(&submitted_session_id, false);")
+            .expect("admitted composer dispatch should clear pending for current turns");
+        assert!(generation_guard < clear_pending);
+
+        let remote_dispatch = source
+            .split_once("    fn dispatch_composer_message_remote(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn agent_session_is_active("))
+            .map(|(body, _)| body)
+            .expect("remote composer dispatch should remain inspectable");
+        assert!(remote_dispatch.contains("delivery == UserMessageDelivery::Resend"));
+        assert!(
+            remote_dispatch
+                .contains("self.mark_pending_turn_awaits_running_admission(&session_id);")
+        );
+        assert!(remote_dispatch.contains("if !turn_is_current {"));
+
+        let interrupt = source
+            .split_once("    fn interrupt_session_with_queue_behavior(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Sends a queued message"))
+            .map(|(body, _)| body)
+            .expect("interrupt handler should remain inspectable");
+        assert!(
+            interrupt.contains("let turn_generation = self.session_turn_generation(&session_id);")
+        );
+        assert!(interrupt.contains("if turn_is_current"));
+
+        let sync = source
+            .split_once("    fn sync_auto_continue_for_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn start_auto_continue_countdown("))
+            .map(|(body, _)| body)
+            .expect("auto-continue sync should remain inspectable");
+        assert!(sync.contains("!self.session_turn_pending(session_id)"));
+        assert!(sync.contains("!steering_dispatch_pending"));
+
+        let queue_probe = source
+            .split_once("    fn probe_composer_queue_turn_status(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn maybe_dispatch_next_composer_queue_message(")
+            })
+            .map(|(body, _)| body)
+            .expect("composer queue turn probe should remain inspectable");
+        assert!(queue_probe.contains("self.session_turn_pending(session_id)"));
+        assert!(queue_probe.contains("composer_queue_steering_dispatches"));
+
+        let composer = source
+            .split_once("    fn render_composer(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_failure("))
+            .map(|(body, _)| body)
+            .expect("composer renderer should remain inspectable");
+        assert!(composer.contains("let steering_dispatch_pending ="));
+        assert!(composer.contains("let continuation_available = !steering_dispatch_pending"));
     }
 
     #[test]
