@@ -16080,7 +16080,7 @@ impl VibexWorkbench {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("decline-rc-import")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Not now", "暂不导入", "暫不匯入")),
                         ))
                         .child(DialogAction::new().child(
@@ -18394,7 +18394,7 @@ impl VibexWorkbench {
                                 .child(
                                     Button::new("runtime-edit-home-scan")
                                         .xsmall()
-                                        .outline()
+                                        .secondary()
                                         .label(if scanning {
                                             locale::text("Scanning…", "正在检测…", "正在偵測…")
                                         } else {
@@ -18413,7 +18413,7 @@ impl VibexWorkbench {
                                 .child(
                                     Button::new("runtime-edit-home-clear")
                                         .xsmall()
-                                        .outline()
+                                        .secondary()
                                         .label(locale::text(
                                             "Independent data",
                                             "使用独立数据",
@@ -18787,7 +18787,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("runtime-edit-cancel")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
@@ -22959,8 +22959,6 @@ impl VibexWorkbench {
                 .h(px(28.0))
                 .px_2()
                 .rounded_full()
-                .border_1()
-                .border_color(accent.opacity(0.30))
                 .tooltip(tooltip)
                 .child(
                     h_flex()
@@ -23216,7 +23214,7 @@ impl VibexWorkbench {
                     Button::new("runtime-manager-add")
                         .w_full()
                         .small()
-                        .outline()
+                        .secondary()
                         // The component's own icon + label pair, so the mark is
                         // sized by the button's frame and the label doubles as
                         // the accessible name.
@@ -23777,7 +23775,7 @@ impl VibexWorkbench {
             Button::new("runtime-detail-connect")
                 .w_full()
                 .small()
-                .outline()
+                .secondary()
                 .label(locale::text("Switch to Local", "切换到本机", "切換到本機"))
                 .disabled(switching)
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -23788,7 +23786,7 @@ impl VibexWorkbench {
                 .w_full()
                 .small()
                 .when(!is_active, |button| button.primary())
-                .when(is_active, |button| button.outline())
+                .when(is_active, |button| button.secondary())
                 .label(if is_active {
                     locale::text("In use", "正在使用", "正在使用")
                 } else {
@@ -23819,7 +23817,7 @@ impl VibexWorkbench {
                 Button::new("runtime-detail-update")
                     .w_full()
                     .small()
-                    .outline()
+                    .secondary()
                     .label(locale::text("Update runtime", "更新运行时", "更新執行階段"))
                     .disabled(switching || ssh_busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -23840,7 +23838,7 @@ impl VibexWorkbench {
                 Button::new("runtime-detail-update-vibex")
                     .w_full()
                     .small()
-                    .outline()
+                    .secondary()
                     .label(locale::text("Update Vibex", "更新 Vibex", "更新 Vibex"))
                     .disabled(switching)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -23959,7 +23957,7 @@ impl VibexWorkbench {
                         .child(
                             Button::new("runtime-rename-cancel")
                                 .xsmall()
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.runtime_rename_active = false;
@@ -24359,7 +24357,7 @@ impl VibexWorkbench {
                     .child(
                         Button::new("runtime-upgrade-cancel")
                             .xsmall()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Cancel", "取消", "取消"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.runtime_upgrade_pending = None;
@@ -24445,7 +24443,7 @@ impl VibexWorkbench {
                     .child(
                         Button::new("runtime-uninstall-cancel")
                             .xsmall()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Cancel", "取消", "取消"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.runtime_uninstall_pending = None;
@@ -24515,7 +24513,7 @@ impl VibexWorkbench {
                     .child(
                         Button::new("runtime-remove-cancel")
                             .xsmall()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Cancel", "取消", "取消"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.runtime_remove_pending = None;
@@ -32366,7 +32364,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-group-delete")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -45574,7 +45572,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-terminal-rename")
-                                    .outline()
+                                    .secondary()
                                     .label(cancel_label),
                             ),
                         )
@@ -48362,7 +48360,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-runtime-feature")
-                                    .outline()
+                                    .secondary()
                                     .label(cancel_label),
                             ),
                         )
@@ -51070,7 +51068,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-delete-sidebar-folder")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -51407,7 +51405,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-delete-session")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -51492,7 +51490,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-batch-delete")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -51741,7 +51739,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-delete-project")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -51842,7 +51840,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-sidebar-worktree-rename")
-                                    .outline()
+                                    .secondary()
                                     .label(cancel),
                             ),
                         )
@@ -52042,7 +52040,7 @@ impl VibexWorkbench {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-sidebar-worktree-delete")
-                                    .outline()
+                                    .secondary()
                                     .label(cancel),
                             ),
                         )
@@ -58194,7 +58192,7 @@ impl VibexWorkbench {
                 .into(),
                 Button::new("update-panel-installer")
                     .small()
-                    .outline()
+                    .secondary()
                     .disabled(true)
                     .label(locale::text(
                         "Installer open",
@@ -58223,7 +58221,7 @@ impl VibexWorkbench {
                     reason.clone().into(),
                     Button::new("update-panel-release")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Open release", "打开发行版", "開啟發行版"))
                         .on_click(move |_, _, _| {
                             let _ = open_external_url(&notes_url);
@@ -58248,14 +58246,14 @@ impl VibexWorkbench {
                 let control = if verification_unavailable {
                     Button::new("update-panel-unavailable")
                         .small()
-                        .outline()
+                        .secondary()
                         .disabled(true)
                         .label(locale::text("Unavailable", "不可用", "不可用"))
                         .into_any_element()
                 } else {
                     Button::new("update-panel-retry")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Retry", "重试", "重試"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if retry_download {
@@ -62161,6 +62159,7 @@ impl VibexWorkbench {
                 .child(
                     Button::new(format!("session-group-retry-{session_id}"))
                         .small()
+                        .secondary()
                         .label(locale::text(
                             "Reload conversation",
                             "重新加载会话",
@@ -63972,7 +63971,7 @@ impl VibexWorkbench {
         let upload_project_id = project_id.clone();
         let upload_button = Button::new(format!("sidebar-project-logo-upload-{project_id}"))
             .small()
-            .outline()
+            .secondary()
             .compact()
             .flex_1()
             .icon(Icon::default().path("icons/vibex/upload.svg"))
@@ -67410,7 +67409,7 @@ impl VibexWorkbench {
                         this.child(
                             Button::new("runtime-auth-verify")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Verify", "验证", "驗證"))
                                 .loading(pending)
                                 .disabled(pending)
@@ -67422,7 +67421,7 @@ impl VibexWorkbench {
                     .child(
                         Button::new("runtime-auth-manage")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Manage login", "管理登录", "管理登入"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_agent_auth_management(manage_agent_id.clone(), cx)
@@ -69111,13 +69110,10 @@ impl VibexWorkbench {
             vec![
                 Button::new("new-session-add-agent")
                     .small()
-                    .ghost()
+                    .secondary()
                     .h(px(36.0))
                     .px_3()
                     .rounded(px(18.0))
-                    .border_1()
-                    .border_color(cx.theme().border.opacity(0.60))
-                    .bg(cx.theme().background)
                     .icon(IconName::Plus)
                     .label(strings.new_session_add_agent)
                     .on_click(
@@ -72643,7 +72639,7 @@ impl VibexWorkbench {
                         this.child(
                             Button::new("retry-runtime-selection")
                                 .xsmall()
-                                .outline()
+                                .secondary()
                                 .label(strings.retry)
                                 .disabled(self.active_runtime_controls_pending())
                                 .on_click(
@@ -75155,6 +75151,7 @@ impl VibexWorkbench {
                         .child(
                             Button::new("active-phone-preview")
                                 .xsmall()
+                                .secondary()
                                 .label(locale::text("Live view", "实时画面", "即時畫面"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_phone_panel(preview_device_id.clone(), cx);
@@ -75163,6 +75160,7 @@ impl VibexWorkbench {
                         .child(
                             Button::new("active-phone-release")
                                 .xsmall()
+                                .secondary()
                                 .label(locale::text("Release", "释放手机", "釋放手機"))
                                 .on_click(move |_, _, cx| {
                                     let phone = Arc::clone(&release_phone);
@@ -83838,7 +83836,7 @@ impl VibexWorkbench {
                     button = if selected {
                         button.primary().icon(IconName::Check)
                     } else {
-                        button.outline()
+                        button.secondary()
                     };
                     choices.push(
                         v_flex()
@@ -83923,7 +83921,7 @@ impl VibexWorkbench {
                     button = if selected {
                         button.primary().icon(IconName::Check)
                     } else {
-                        button.outline()
+                        button.secondary()
                     };
                     choices.push(
                         v_flex()
@@ -84058,7 +84056,7 @@ impl VibexWorkbench {
                     .child(
                         Button::new(format!("desktop-elicitation-decline:{request_id}"))
                             .small()
-                            .outline()
+                            .secondary()
                             .icon(IconName::Close)
                             .label(locale::text("Decline", "拒绝", "拒絕"))
                             .disabled(self.agent_action_pending)
@@ -85885,13 +85883,11 @@ impl VibexWorkbench {
                     .child(
                         Button::new("toggle-composer-queue-send-mode")
                             .xsmall()
-                            .ghost()
+                            .secondary()
                             .compact()
                             .h(px(28.0))
                             .px_2()
                             .rounded(px(7.0))
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.72))
                             .label(mode_label)
                             .child(
                                 Icon::new(IconName::ChevronsUpDown)
@@ -88158,6 +88154,7 @@ impl VibexWorkbench {
                 this.child(
                     Button::new("session-terminal-restart")
                         .small()
+                        .secondary()
                         .loading(restarting)
                         .disabled(restarting)
                         .icon(IconName::Play)
@@ -102784,7 +102781,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-storage-cleanup")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
@@ -102830,7 +102827,7 @@ impl FoundationSettings {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("cancel-rc-import")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .child(DialogAction::new().child(
@@ -103023,7 +103020,7 @@ impl FoundationSettings {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("cancel-browser-import")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .child(DialogAction::new().child(
@@ -103158,7 +103155,7 @@ impl FoundationSettings {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("cancel-browser-clear")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .child(DialogAction::new().child(
@@ -104465,7 +104462,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-shell")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
@@ -104569,7 +104566,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-shortcut")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
@@ -104989,7 +104986,7 @@ impl FoundationSettings {
         let proxy_test_running = self.proxy_test_task.is_some();
         let proxy_test_control = Button::new("network-proxy-test")
             .small()
-            .outline()
+            .secondary()
             .h(px(28.0))
             .label(if proxy_test_running {
                 strings.network_proxy_testing
@@ -105247,7 +105244,7 @@ impl FoundationSettings {
             .child(
                 Button::new("background-image-choose")
                     .small()
-                    .outline()
+                    .secondary()
                     .compact()
                     .icon(Icon::default().path("icons/vibex/upload.svg"))
                     .label(if background_image.is_configured() {
@@ -105763,7 +105760,7 @@ impl FoundationSettings {
             .unwrap_or((false, false));
         let agent_jump = Button::new("open-agent-management")
             .small()
-            .outline()
+            .secondary()
             .label(locale::text(
                 "Open Management Center",
                 "打开管理中心",
@@ -105941,7 +105938,7 @@ impl FoundationSettings {
                             ),
                             Button::new("clear-auto-continue-preferences")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .disabled(!auto_continue_preferences)
                                 .label(locale::text("Clear", "清除", "清除"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -106006,7 +106003,7 @@ impl FoundationSettings {
                             ),
                             Button::new("clear-runtime-preferences")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .disabled(!runtime_preferences)
                                 .label(locale::text("Clear", "清除", "清除"))
                                 .on_click(
@@ -106041,7 +106038,7 @@ impl FoundationSettings {
                         ),
                         Button::new("open-archived-sessions")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Manage", "管理", "管理"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let _ = this.workbench.update(cx, |this, cx| {
@@ -106147,7 +106144,7 @@ impl FoundationSettings {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("connections-remove-cancel")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .child(DialogAction::new().child(
@@ -106211,7 +106208,7 @@ impl FoundationSettings {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("connections-wsl-remove-cancel")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .child(DialogAction::new().child(
@@ -106620,7 +106617,7 @@ impl FoundationSettings {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("connections-uninstall-cancel")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .child(DialogAction::new().child(
@@ -106948,7 +106945,7 @@ impl FoundationSettings {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("connections-add-cancel")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .child(DialogAction::new().child(
@@ -107032,7 +107029,7 @@ impl FoundationSettings {
                     .child(
                         Button::new("connections-bootstrap-generate")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text(
                                 "Generate command",
                                 "生成命令",
@@ -107092,13 +107089,13 @@ impl FoundationSettings {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("connections-bootstrap-close")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Done", "完成", "完成")),
                         ))
                         .child({
                             let entity = entity.clone();
                             Button::new("connections-bootstrap-recheck")
-                                .outline()
+                                .secondary()
                                 .label(locale::text(
                                     "Recheck SSH",
                                     "重新检测 SSH",
@@ -107208,7 +107205,7 @@ impl FoundationSettings {
                         .child(
                             Button::new("connections-wsl-retry")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Retry", "重试", "重試"))
                                 .on_click({
                                     let retry = entity_for_footer.clone();
@@ -107347,7 +107344,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("connections-wsl-cancel")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
@@ -107567,7 +107564,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("connections-pairing-cancel")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
@@ -107719,7 +107716,7 @@ impl FoundationSettings {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("connections-pairing-remove-cancel")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .child(DialogAction::new().child(
@@ -107841,7 +107838,7 @@ impl FoundationSettings {
                 .footer(
                     DialogFooter::new().child(
                         Button::new("connections-progress-close")
-                            .outline()
+                            .secondary()
                             .label(locale::text("Close", "关闭", "關閉"))
                             .on_click(move |_, window, cx| {
                                 // Closing is not cancelling: the run keeps
@@ -107906,7 +107903,7 @@ impl FoundationSettings {
             let dismiss = entity.clone();
             let mut footer = DialogFooter::new().child(
                 Button::new("connections-wsl-progress-close")
-                    .outline()
+                    .secondary()
                     .label(locale::text("Close", "关闭", "關閉"))
                     .on_click(move |_, window, cx| {
                         // Closing is not cancelling: the deployment keeps
@@ -108370,7 +108367,7 @@ impl FoundationSettings {
                 actions.push(
                     Button::new("connections-provisioning-cancel")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Cancel provisioning", "取消配置", "取消設定"))
                         .on_click({
                             let settings = settings.clone();
@@ -108392,7 +108389,7 @@ impl FoundationSettings {
                 actions.push(
                     Button::new("connections-provisioning-retry")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Retry", "重试", "重試"))
                         .on_click({
                             let settings = settings.clone();
@@ -108429,7 +108426,7 @@ impl FoundationSettings {
         // the same scroll position.
         let pairing_button = Button::new("connections-pair")
             .small()
-            .outline()
+            .secondary()
             .icon(IconName::Globe)
             .label(locale::text(
                 "Connect with pairing link",
@@ -108441,7 +108438,7 @@ impl FoundationSettings {
             }));
         let add_button = Button::new("connections-add")
             .small()
-            .outline()
+            .secondary()
             .icon(IconName::Plus)
             .label(locale::text(
                 "Add SSH connection",
@@ -108454,14 +108451,14 @@ impl FoundationSettings {
 
         let bootstrap_button = Button::new("connections-bootstrap")
             .small()
-            .outline()
+            .secondary()
             .label(locale::text("Bootstrap SSH", "初始化 SSH", "初始化 SSH"))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_connections_bootstrap_dialog(window, cx);
             }));
         let wsl_button = Button::new("connections-add-wsl")
             .small()
-            .outline()
+            .secondary()
             .icon(IconName::Plus)
             .label(locale::text(
                 "Add WSL runtime",
@@ -108513,7 +108510,7 @@ impl FoundationSettings {
                     div().text_xs().whitespace_normal().child(summary),
                     Button::new("connections-progress-open")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Show progress", "查看进度", "檢視進度"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_connections_progress_dialog(window, cx);
@@ -108556,7 +108553,7 @@ impl FoundationSettings {
                         div().text_xs().whitespace_normal().child(summary),
                         Button::new("connections-resume-unprovisioned")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Resume setup", "继续配置", "繼續設定"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.resume_unprovisioned_connections(cx);
@@ -108593,7 +108590,7 @@ impl FoundationSettings {
                     )),
                     Button::new("connections-wsl-progress-open")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Show progress", "查看进度", "檢視進度"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_connections_wsl_progress_dialog(window, cx);
@@ -108665,7 +108662,7 @@ impl FoundationSettings {
         let muted = theme::semantic_color("muted-foreground", is_dark);
         let add = Button::new("connections-empty-add")
             .small()
-            .outline()
+            .secondary()
             .icon(IconName::Plus)
             .label(locale::text(
                 "Add SSH connection",
@@ -108710,7 +108707,7 @@ impl FoundationSettings {
                     .child(
                         Button::new("connections-empty-pair")
                             .small()
-                            .outline()
+                            .secondary()
                             .icon(IconName::Globe)
                             .label(locale::text(
                                 "Connect with pairing link",
@@ -108725,7 +108722,7 @@ impl FoundationSettings {
                     .child(
                         Button::new("connections-empty-add-wsl")
                             .small()
-                            .outline()
+                            .secondary()
                             .icon(IconName::Plus)
                             .label(locale::text(
                                 "Add WSL runtime",
@@ -109073,7 +109070,7 @@ impl FoundationSettings {
             row.id
         )))
         .small()
-        .outline()
+        .secondary()
         .label(primary_label)
         .tooltip(Self::connection_primary_hint(row))
         .on_click(move |_, window, cx| {
@@ -109948,7 +109945,7 @@ impl FoundationSettings {
             Button::new(SharedString::from(format!("archived-type-{filter:?}")))
                 .xsmall()
                 .when(active, |button| button.primary())
-                .when(!active, |button| button.outline())
+                .when(!active, |button| button.secondary())
                 .label(archived_type_filter_label(filter))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.archived_type_filter = filter;
@@ -109968,7 +109965,7 @@ impl FoundationSettings {
         let project_menu_active = active_project.clone();
         let project_filter_btn = Button::new("archived-project-filter")
             .small()
-            .outline()
+            .secondary()
             .label(project_label)
             .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
             .dropdown_menu(move |mut menu, _, _| {
@@ -110006,7 +110003,7 @@ impl FoundationSettings {
         let sort_menu_entity = cx.weak_entity();
         let sort_btn = Button::new("archived-sort-order")
             .small()
-            .outline()
+            .secondary()
             .label(archived_sort_order_label(active_sort))
             .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
             .dropdown_menu(move |mut menu, _, _| {
@@ -110090,7 +110087,7 @@ impl FoundationSettings {
         let refresh_entity = cx.weak_entity();
         let refresh = Button::new("refresh-archived-sessions")
             .small()
-            .outline()
+            .secondary()
             .label(locale::text("Refresh", "刷新", "重新整理"))
             .on_click(move |_, _, cx| {
                 let _ = refresh_entity.update(cx, |this, cx| {
@@ -110307,7 +110304,7 @@ impl FoundationSettings {
                     .child(
                         Button::new("archived-load-more")
                             .small()
-                            .outline()
+                            .secondary()
                             .disabled(loading_more)
                             .label(load_more_label)
                             .on_click(move |_, _, cx| {
@@ -110651,7 +110648,7 @@ impl FoundationSettings {
                                 "restore-archived-folder-{folder_id}"
                             )))
                             .small()
-                            .outline()
+                            .secondary()
                             .disabled(restore_pending)
                             .label(locale::text("Restore folder", "恢复文件夹", "復原資料夾"))
                             .on_click(cx.listener(
@@ -110960,7 +110957,7 @@ impl FoundationSettings {
                                 "restore-archived-group-{group_id}"
                             )))
                             .small()
-                            .outline()
+                            .secondary()
                             .disabled(restore_pending)
                             .label(locale::text("Restore", "恢复", "復原"))
                             .on_click(cx.listener(
@@ -111212,7 +111209,7 @@ impl FoundationSettings {
                             session.id.as_str()
                         )))
                         .small()
-                        .outline()
+                        .secondary()
                         .disabled(restore_pending)
                         .label(locale::text("Restore", "恢复", "復原"))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -111355,7 +111352,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-delete-archived")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -111453,7 +111450,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-delete-archived-folder")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -111540,7 +111537,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-delete-archived-group")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -111615,7 +111612,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-delete-selected-archived")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -111696,7 +111693,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-delete-all-archived")
-                                    .outline()
+                                    .secondary()
                                     .label(strings.sidebar_cancel),
                             ),
                         )
@@ -111947,7 +111944,7 @@ impl FoundationSettings {
                                     .child(
                                         Button::new("archived-preview-load-older")
                                             .small()
-                                            .outline()
+                                            .secondary()
                                             .disabled(loading_older)
                                             .label(if loading_older {
                                                 locale::text("Loading...", "加载中...", "載入中...")
@@ -112204,7 +112201,7 @@ impl FoundationSettings {
                         .child(
                             DialogClose::new().child(
                                 Button::new("close-archived-preview")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Close", "关闭", "關閉")),
                             ),
                         )
@@ -112225,7 +112222,7 @@ impl FoundationSettings {
                         )
                         .child(
                             Button::new("restore-archived-preview")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Restore", "恢复", "復原"))
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
@@ -112492,7 +112489,7 @@ impl FoundationSettings {
         );
         let clear_overrides = Button::new("clear-project-location-overrides")
             .small()
-            .outline()
+            .secondary()
             .disabled(overrides == 0)
             .label(format!(
                 "{} ({overrides})",
@@ -112671,7 +112668,7 @@ impl FoundationSettings {
                         ),
                         Button::new("reset-layout")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Reset layout", "重置布局", "重設版面"))
                             .on_click(cx.listener(|this, _, _, cx| this.reset_layout(cx))),
                         stacked,
@@ -112817,7 +112814,7 @@ impl FoundationSettings {
                             ),
                             Button::new("custom-shell")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Choose path", "选择路径", "選擇路徑"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_custom_shell_dialog(window, cx)
@@ -112954,7 +112951,7 @@ impl FoundationSettings {
                         .child(
                             Button::new("computer-detect-driver")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Check again", "重新检测", "重新偵測"))
                                 .disabled(status.busy || !local)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -113622,7 +113619,7 @@ impl FoundationSettings {
             ),
             Button::new("browser-import-login-state")
                 .small()
-                .outline()
+                .secondary()
                 .icon(Icon::default().path("icons/vibex/import.svg"))
                 .label(locale::text("Choose profile…", "选择配置…", "選擇設定檔…"))
                 .disabled(degraded || import_busy || clear_busy)
@@ -113642,7 +113639,6 @@ impl FoundationSettings {
             ),
             Button::new("browser-clear-data")
                 .small()
-                .outline()
                 .danger()
                 .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                 .label(locale::text("Clear", "清除", "清除"))
@@ -113782,7 +113778,7 @@ impl FoundationSettings {
             ),
             Button::new("reset-all-shortcuts")
                 .small()
-                .outline()
+                .secondary()
                 .disabled(overrides.is_empty())
                 .label(locale::text("Reset all", "全部重置", "全部重設"))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -113889,7 +113885,6 @@ impl FoundationSettings {
                             ),
                             Button::new("clear-sessions-and-attachments")
                                 .small()
-                                .outline()
                                 .danger()
                                 .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                                 .label(locale::text("Clear", "清理", "清理"))
@@ -113913,7 +113908,6 @@ impl FoundationSettings {
                             ),
                             Button::new("clear-terminal-data")
                                 .small()
-                                .outline()
                                 .danger()
                                 .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                                 .label(locale::text("Clear", "清理", "清理"))
@@ -113937,7 +113931,7 @@ impl FoundationSettings {
                             ),
                             Button::new("open-data-directory")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .disabled(open_home.is_none())
                                 .label(locale::text("Open", "打开", "開啟"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -113963,7 +113957,7 @@ impl FoundationSettings {
                             ),
                             Button::new("import-rc-data")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Import", "导入", "匯入"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.confirm_rc_import(window, cx)
@@ -113985,7 +113979,6 @@ impl FoundationSettings {
                             ),
                             Button::new("clear-diagnostic-data")
                                 .small()
-                                .outline()
                                 .danger()
                                 .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                                 .label(locale::text("Clear", "清理", "清理"))
@@ -114009,7 +114002,7 @@ impl FoundationSettings {
                             ),
                             Button::new("open-usage-settings")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Open Usage", "打开用量统计", "開啟用量統計"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let _ = this
@@ -114028,7 +114021,7 @@ impl FoundationSettings {
                             ),
                             Button::new("open-recovery-settings")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(locale::text(
                                     "Open Management Center",
                                     "打开管理中心",
@@ -114055,7 +114048,7 @@ impl FoundationSettings {
                         ),
                         Button::new("data-reset-layout")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Reset", "重置", "重設"))
                             .on_click(cx.listener(|this, _, _, cx| this.reset_layout(cx))),
                         stacked,
@@ -114103,7 +114096,7 @@ impl FoundationSettings {
                 .to_string(),
                 Button::new("check-for-updates")
                     .small()
-                    .outline()
+                    .secondary()
                     .label(locale::text("Check now", "立即检查", "立即檢查"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this
@@ -114122,7 +114115,7 @@ impl FoundationSettings {
                 .to_string(),
                 Button::new("checking-for-updates")
                     .small()
-                    .outline()
+                    .secondary()
                     .loading(true)
                     .disabled(true)
                     .label(locale::text("Checking", "检查中", "檢查中"))
@@ -114139,7 +114132,7 @@ impl FoundationSettings {
                     format!("Vibex {} · {size}", release.version),
                     Button::new("download-update")
                         .small()
-                        .outline()
+                        .secondary()
                         .icon(IconName::ArrowDown)
                         .label(locale::text("Download", "下载更新", "下載更新"))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -114168,7 +114161,7 @@ impl FoundationSettings {
                     ),
                     Button::new("downloading-update")
                         .small()
-                        .outline()
+                        .secondary()
                         .loading(true)
                         .disabled(true)
                         .label(locale::text("Downloading", "下载中", "下載中"))
@@ -114185,7 +114178,7 @@ impl FoundationSettings {
                 .to_string(),
                 Button::new("verifying-update")
                     .small()
-                    .outline()
+                    .secondary()
                     .loading(true)
                     .disabled(true)
                     .label(locale::text("Verifying", "验证中", "驗證中"))
@@ -114204,7 +114197,7 @@ impl FoundationSettings {
                 ),
                 Button::new("install-update")
                     .small()
-                    .outline()
+                    .secondary()
                     .label(locale::text("Install update", "安装更新", "安裝更新"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this
@@ -114223,7 +114216,7 @@ impl FoundationSettings {
                 .to_string(),
                 Button::new("update-installer-open")
                     .small()
-                    .outline()
+                    .secondary()
                     .disabled(true)
                     .label(locale::text("Installer opened", "安装器已打开", "安裝器已開啟"))
                     .into_any_element(),
@@ -114241,7 +114234,7 @@ impl FoundationSettings {
                 ),
                 Button::new("restart-after-update")
                     .small()
-                    .outline()
+                    .secondary()
                     .label(locale::text("Restart now", "立即重启", "立即重新啟動"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this
@@ -114257,7 +114250,7 @@ impl FoundationSettings {
                     reason.clone(),
                     Button::new("open-update-release")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Open release", "打开发行版", "開啟發行版"))
                         .on_click(move |_, _, _| {
                             let _ = open_external_url(&notes_url);
@@ -114287,7 +114280,7 @@ impl FoundationSettings {
                     },
                     Button::new("retry-update")
                         .small()
-                        .outline()
+                        .secondary()
                         .disabled(verification_unavailable)
                         .label(if verification_unavailable {
                             locale::text("Unavailable", "当前构建不可用", "目前建置不可用")
@@ -114348,7 +114341,7 @@ impl FoundationSettings {
                         ),
                         Button::new("open-releases")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Open", "打开", "開啟"))
                             .on_click(|_, _, _| {
                                 let _ =
@@ -114400,7 +114393,7 @@ impl FoundationSettings {
                             ),
                             Button::new("copy-environment-summary")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .icon(IconName::Copy)
                                 .label(locale::text("Copy", "复制", "複製"))
                                 .on_click(move |_, _, cx| {
@@ -114421,7 +114414,7 @@ impl FoundationSettings {
                             "AGPL-3.0-or-later",
                             Button::new("open-license")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Open", "打开", "開啟"))
                                 .on_click(|_, _, _| {
                                     let _ = open_external_url(
@@ -114440,7 +114433,7 @@ impl FoundationSettings {
                             ),
                             Button::new("open-source")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label("GitHub")
                                 .on_click(|_, _, _| {
                                     let _ = open_external_url("https://github.com/vibex-ai/vibex");

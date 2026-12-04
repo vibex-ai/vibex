@@ -262,6 +262,7 @@ impl ManagementCenter {
                     "取消",
                     "取消",
                 ))
+                .cancel_variant(ButtonVariant::Secondary)
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| {

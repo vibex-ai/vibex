@@ -232,7 +232,7 @@ impl ManagementCenter {
         let center = cx.weak_entity();
         Button::new(id)
             .small()
-            .outline()
+            .secondary()
             .icon(Icon::default().path("icons/vibex/clock.svg"))
             .label(active.label())
             .dropdown_caret(true)

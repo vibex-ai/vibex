@@ -13,7 +13,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, ColorName, Disableable as _, Icon, IconName, Sizable as _, Size,
     StyledExt as _, Theme, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonVariant, ButtonVariants as _},
     dialog::{DialogAction, DialogButtonProps, DialogClose, DialogFooter},
     empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle},
     h_flex,
@@ -1422,13 +1422,14 @@ impl RemoteAccessPairing {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-device-rename")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
                         .child(
                             DialogAction::new().child(
                                 Button::new("confirm-device-rename")
+                                    .primary()
                                     .label(locale::text("Save", "保存", "儲存")),
                             ),
                         ),
@@ -1514,7 +1515,7 @@ impl RemoteAccessPairing {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-device-delete")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
@@ -1584,13 +1585,14 @@ impl RemoteAccessPairing {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-device-restore")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
                         .child(
                             DialogAction::new().child(
                                 Button::new("confirm-device-restore")
+                                    .primary()
                                     .label(locale::text("Restore", "恢复", "恢復")),
                             ),
                         ),
@@ -1645,7 +1647,7 @@ impl RemoteAccessPairing {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-device-revoke")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
@@ -2501,6 +2503,7 @@ impl RemoteAccessPairing {
                     DialogButtonProps::default()
                         .ok_text(locale::text("Disable", "停用", "停用"))
                         .cancel_text(locale::text("Cancel", "取消", "取消"))
+                        .cancel_variant(ButtonVariant::Secondary)
                         .show_cancel(true),
                 )
                 .on_ok(move |_, _, cx| {
@@ -2551,6 +2554,7 @@ impl RemoteAccessPairing {
                     DialogButtonProps::default()
                         .ok_text(locale::text("Publish", "发布", "發布"))
                         .cancel_text(locale::text("Cancel", "取消", "取消"))
+                        .cancel_variant(ButtonVariant::Secondary)
                         .show_cancel(true),
                 )
                 .on_ok(move |_, _, cx| {
@@ -2677,7 +2681,7 @@ impl RemoteAccessPairing {
             .child(
                 Button::new("resume-active-pairing")
                     .small()
-                    .outline()
+                    .secondary()
                     .label(locale::text("Resume", "继续配对", "繼續配對"))
                     .disabled(self.state.pending.is_some())
                     .on_click(move |_, _, cx| {
@@ -3071,6 +3075,7 @@ impl RemoteAccessPairing {
                         "restore-device-{restore_device_id}"
                     )))
                     .small()
+                    .secondary()
                     .label(locale::text("Restore", "恢复", "恢復"))
                     .loading(restoring)
                     .disabled(pending)
@@ -3522,7 +3527,7 @@ impl RemoteAccessPairing {
                     .child(
                         Button::new("confirm-tailscale-port")
                             .small()
-                            .outline()
+                            .secondary()
                             .icon(IconName::CircleCheck)
                             .label(locale::text("Review", "确认", "確認"))
                             .disabled(pending || port == 0)
@@ -3566,7 +3571,7 @@ impl RemoteAccessPairing {
                     .child(
                         Button::new("repair-remote-method")
                             .small()
-                            .outline()
+                            .secondary()
                             .icon(IconName::Redo2)
                             .label(recovery_label(recovery))
                             .disabled(pending)
@@ -3590,7 +3595,7 @@ impl RemoteAccessPairing {
                     method.wire_name()
                 )))
                 .small()
-                .outline()
+                .secondary()
                 .icon(IconName::Pause)
                 .label(locale::text("Disable", "停用", "停用"))
                 .disabled(pending)
@@ -3842,7 +3847,7 @@ impl RemoteAccessPairing {
                 EmptyContent::new().child(
                     Button::new("pairing-ended-back")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Back", "返回", "返回"))
                         .on_click(move |_, _, cx| {
                             let _ = entity.update(cx, |this, cx| {
@@ -4090,7 +4095,7 @@ impl RemoteAccessPairing {
                     )
                     .child(
                         Button::new("regenerate-pairing-offer")
-                            .outline()
+                            .secondary()
                             .icon(IconName::Redo2)
                             .label(locale::text("Regenerate", "重新生成", "重新產生"))
                             .loading(matches!(
@@ -4106,7 +4111,7 @@ impl RemoteAccessPairing {
                     )
                     .child(
                         Button::new("cancel-pairing-offer")
-                            .outline()
+                            .secondary()
                             .icon(IconName::Close)
                             .label(locale::text("Cancel", "取消", "取消"))
                             .loading(matches!(
@@ -4240,7 +4245,7 @@ impl RemoteAccessPairing {
                                     "cancel-lan-pairing"
                                 })
                                 .small()
-                                .outline()
+                                .secondary()
                                 .icon(IconName::Pause)
                                 .label(locale::text("Stop", "停止", "停止"))
                                 .loading(matches!(
@@ -4448,7 +4453,7 @@ impl RemoteAccessPairing {
                                         request.request_id.as_str()
                                     ))
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .icon(IconName::Close)
                                     .label(locale::text("Reject", "拒绝", "拒絕"))
                                     .disabled(pending)

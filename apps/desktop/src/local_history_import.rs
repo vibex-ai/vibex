@@ -1494,7 +1494,7 @@ impl Render for LocalHistoryImportDialog {
                     .child(
                         Button::new("local-history-retry")
                             .small()
-                            .outline()
+                            .secondary()
                             .icon(IconName::LoaderCircle)
                             .label(strings.retry)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1571,7 +1571,7 @@ impl Render for LocalHistoryImportDialog {
                             .child(
                                 Button::new("local-history-continue")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .label(strings.continue_import)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.import_result = None;

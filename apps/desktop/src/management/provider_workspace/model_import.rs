@@ -315,7 +315,7 @@ impl ManagementCenter {
                 .child(
                     gpui_component::dialog::DialogClose::new().child(
                         Button::new("management-provider-model-import-cancel")
-                            .outline()
+                            .secondary()
                             .label(management_locale_text("Cancel", "取消", "取消")),
                     ),
                 )
@@ -682,7 +682,7 @@ impl ManagementCenter {
                             h_flex().w_full().justify_end().child(
                                 Button::new("management-provider-model-import-retry")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
                                     .label(management_locale_text("Retry", "重试", "重試"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -788,7 +788,7 @@ impl ManagementCenter {
         };
         let fetch = Button::new("management-provider-model-import-refetch")
             .xsmall()
-            .outline()
+            .secondary()
             .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
             .label(management_fetch_models_label())
             .loading(fetching)

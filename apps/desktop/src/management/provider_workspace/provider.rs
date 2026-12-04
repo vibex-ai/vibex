@@ -328,7 +328,7 @@ impl ManagementCenter {
             .child(
                 Button::new("management-shared-provider-test")
                     .small()
-                    .outline()
+                    .secondary()
                     .icon(Icon::default().path("icons/vibex/zap.svg"))
                     .label(management_locale_text("Test", "测试连接", "測試連線"))
                     .loading(testing)
@@ -1190,7 +1190,7 @@ impl ManagementCenter {
         let filter_center = cx.weak_entity();
         let filter = Button::new("management-provider-models-filter")
             .small()
-            .outline()
+            .secondary()
             .label(active_filter.label())
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
@@ -1282,7 +1282,7 @@ impl ManagementCenter {
         );
         let fetch = Button::new("management-provider-models-fetch")
             .small()
-            .outline()
+            .secondary()
             .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
             .label(management_fetch_models_label())
             .loading(fetching)
@@ -1816,7 +1816,7 @@ impl ManagementCenter {
                             profile.id.as_str()
                         )))
                         .xsmall()
-                        .outline()
+                        .secondary()
                         .icon(Icon::default().path("icons/vibex/settings.svg"))
                         .label(management_locale_text(
                             "Edit request body",
@@ -1888,7 +1888,7 @@ impl ManagementCenter {
             .child(
                 Button::new("management-provider-extra-body-add")
                     .xsmall()
-                    .outline()
+                    .secondary()
                     .icon(IconName::Plus)
                     .label(management_locale_text(
                         "Add field",

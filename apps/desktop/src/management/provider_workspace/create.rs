@@ -324,7 +324,7 @@ impl ManagementCenter {
                     management_locale_text("Region", "区域", "區域"),
                     None,
                     Button::new("management-provider-create-region")
-                        .outline()
+                        .secondary()
                         .w_full()
                         .label(label)
                         .dropdown_caret(true)

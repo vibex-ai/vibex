@@ -265,6 +265,7 @@ pub fn open_destructive_confirmation(
                     .ok_text(confirm_label.clone())
                     .ok_variant(ButtonVariant::Danger)
                     .cancel_text("Cancel")
+                    .cancel_variant(ButtonVariant::Secondary)
                     .show_cancel(true),
             )
             .keyboard(true)

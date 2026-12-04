@@ -545,7 +545,7 @@ impl ImChannelsView {
                     DialogFooter::new()
                         .child(DialogClose::new().child(
                             Button::new("im-channel-delete-cancel")
-                                .outline()
+                                .secondary()
                                 .label(locale::text("Cancel", "取消", "取消")),
                         ))
                         .child(DialogAction::new().child(
@@ -1064,6 +1064,7 @@ impl Render for ImChannelsView {
                         this.child(
                             Button::new("im-channels-add")
                                 .small()
+                                .secondary()
                                 .label(locale::text(
                                     "Add Telegram bot",
                                     "添加 Telegram 机器人",
@@ -1088,6 +1089,7 @@ impl Render for ImChannelsView {
                     ),
                     Button::new("im-channels-add-empty")
                         .small()
+                        .secondary()
                         .label(locale::text(
                             "Add Telegram bot",
                             "添加 Telegram 机器人",
@@ -1549,7 +1551,7 @@ impl ImChannelsView {
                     .child(
                         Button::new("im-channel-test")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Test", "测试", "測試"))
                             .disabled(self.busy)
                             .on_click(cx.listener({
@@ -1645,7 +1647,7 @@ impl ImChannelsView {
                 .child(
                     Button::new("im-channel-pair")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Generate code", "生成配对码", "產生配對碼"))
                         .disabled(self.busy)
                         .on_click(cx.listener({
@@ -1841,7 +1843,7 @@ impl ImChannelsView {
                             session.id.as_str()
                         )))
                         .small()
-                        .outline()
+                        .secondary()
                         .label(locale::text("Use as default", "设为默认", "設為預設"))
                         .disabled(self.busy)
                         .on_click(cx.listener({

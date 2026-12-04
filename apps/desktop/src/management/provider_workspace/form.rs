@@ -560,7 +560,7 @@ impl ManagementCenter {
                         )))
                         .child(
                             Button::new("management-provider-form-fetch-models")
-                                .outline()
+                                .secondary()
                                 .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
                                 .label(management_fetch_models_label())
                                 .loading(matches!(

@@ -929,7 +929,7 @@ impl ManagementCenter {
                 .child(
                     Button::new("model-adopt-all")
                         .xsmall()
-                        .outline()
+                        .secondary()
                         .label(management_locale_text(
                             "Apply all suggestions",
                             "采用全部建议",

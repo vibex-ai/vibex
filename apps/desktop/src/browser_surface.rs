@@ -2827,6 +2827,7 @@ impl BrowserSurface {
                     .child(
                         Button::new("browser-dialog-accept")
                             .label(locale::text("Accept", "确定", "確定"))
+                            .primary()
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| this.resolve_dialog(true, cx))),
                     ),
@@ -2903,6 +2904,7 @@ impl BrowserSurface {
                                                 "选择文件",
                                                 "選擇檔案",
                                             ))
+                                            .primary()
                                             .small()
                                             .on_click(cx.listener(
                                                 move |_, _, _, cx| {

@@ -579,7 +579,7 @@ impl ManagementCenter {
                                 key.credential_id.as_str()
                             )))
                             .small()
-                            .outline()
+                            .secondary()
                             .label(management_locale_text("Retry", "重试", "重試"))
                             .tooltip(management_locale_text(
                                 "Try this Key again after fixing the account or endpoint",
@@ -610,7 +610,7 @@ impl ManagementCenter {
                                 key.credential_id.as_str()
                             )))
                             .small()
-                            .outline()
+                            .secondary()
                             .label(management_locale_text("Replace…", "更换…", "更換…"))
                             .disabled(pending)
                             .on_click(cx.listener({
@@ -986,7 +986,7 @@ impl ManagementCenter {
             .clone();
         let center = cx.weak_entity();
         let window_menu = Button::new("management-gateway-token-window")
-            .outline()
+            .secondary()
             .label(gateway_token_window_label(window_choice))
             .dropdown_caret(true)
             .disabled(pending)

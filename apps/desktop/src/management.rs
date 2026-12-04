@@ -5967,7 +5967,7 @@ impl ManagementCenter {
                         .child(
                             gpui_component::dialog::DialogClose::new().child(
                                 Button::new("cancel-management-navigation")
-                                    .outline()
+                                    .secondary()
                                     .label(management_locale_text(
                                         "Keep editing",
                                         "继续编辑",
@@ -9915,7 +9915,7 @@ impl ManagementCenter {
                 .footer(
                     gpui_component::dialog::DialogFooter::new()
                         .child(gpui_component::dialog::DialogClose::new().child(
-                            Button::new("cancel-managed-delete").outline().label(
+                            Button::new("cancel-managed-delete").secondary().label(
                                 management_locale_text_for(active_locale, "Cancel", "取消", "取消"),
                             ),
                         ))
@@ -14150,7 +14150,7 @@ impl ManagementCenter {
                         .child(
                             gpui_component::dialog::DialogClose::new().child(
                                 Button::new("cancel-graph-switch")
-                                    .outline()
+                                    .secondary()
                                     .label(management_locale_text_for(
                                         active_locale,
                                         "Keep editing",
@@ -14608,7 +14608,7 @@ impl ManagementCenter {
                 .footer(
                     gpui_component::dialog::DialogFooter::new()
                         .child(gpui_component::dialog::DialogClose::new().child(
-                            Button::new("cancel-automation-archive").outline().label(
+                            Button::new("cancel-automation-archive").secondary().label(
                                 management_locale_text_for(active_locale, "Cancel", "取消", "取消"),
                             ),
                         ))
@@ -14837,7 +14837,7 @@ impl ManagementCenter {
             let footer = gpui_component::dialog::DialogFooter::new()
                 .child(gpui_component::dialog::DialogClose::new().child(
                     Button::new("management-native-import-cancel")
-                        .outline()
+                        .secondary()
                         .label(management_locale_text("Cancel", "取消", "取消")),
                 ))
                 .child(
@@ -16535,6 +16535,7 @@ impl ManagementCenter {
                     "取消",
                     "取消",
                 ))
+                .cancel_variant(ButtonVariant::Secondary)
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| {
@@ -16691,7 +16692,7 @@ impl ManagementCenter {
                         gpui_component::dialog::DialogFooter::new()
                             .child(gpui_component::dialog::DialogClose::new().child(
                                 Button::new("cancel-unbind-default-source")
-                                    .outline()
+                                    .secondary()
                                     .label(management_locale_text("Cancel", "取消", "取消")),
                             ))
                             .child(gpui_component::dialog::DialogAction::new().child(
@@ -17135,6 +17136,7 @@ impl ManagementCenter {
                     "取消",
                     "取消",
                 ))
+                .cancel_variant(ButtonVariant::Secondary)
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| {
@@ -17976,7 +17978,7 @@ impl ManagementCenter {
                         profile.id.as_str()
                     )))
                     .xsmall()
-                    .outline()
+                    .secondary()
                     .label(if pending && active {
                         management_locale_text("Probing...", "测速中...", "測速中...")
                     } else if probes.is_empty() {
@@ -18041,7 +18043,7 @@ impl ManagementCenter {
                         profile.id.as_str()
                     )))
                     .xsmall()
-                    .outline()
+                    .secondary()
                     .icon(Icon::default().path("icons/vibex/settings.svg"))
                     .label(management_locale_text(
                         "Edit advanced overrides",
@@ -19324,6 +19326,7 @@ impl ManagementCenter {
                 .confirm()
                 .ok_text(management_locale_text("Turn off", "关闭", "關閉"))
                 .cancel_text(management_locale_text("Cancel", "取消", "取消"))
+                .cancel_variant(ButtonVariant::Secondary)
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| {
@@ -19803,6 +19806,7 @@ impl ManagementCenter {
                 .confirm()
                 .ok_text(management_locale_text("Remove limit", "移除上限", "移除上限"))
                 .cancel_text(management_locale_text("Cancel", "取消", "取消"))
+                .cancel_variant(ButtonVariant::Secondary)
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| {
@@ -19900,7 +19904,7 @@ impl ManagementCenter {
                 "management-gateway-add-key-{profile_key}"
             )))
             .small()
-            .outline()
+            .secondary()
             .icon(IconName::Plus)
             .label(management_locale_text("Add Key", "添加 Key", "新增 Key"))
             .on_click(cx.listener({
@@ -19990,6 +19994,7 @@ impl ManagementCenter {
                 .confirm()
                 .ok_text(management_locale_text("Clear", "清除", "清除"))
                 .cancel_text(management_locale_text("Cancel", "取消", "取消"))
+                .cancel_variant(ButtonVariant::Secondary)
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
                     let _ = entity.update(cx, |this, cx| {
@@ -21036,6 +21041,7 @@ impl ManagementCenter {
                 .confirm()
                 .ok_text(management_locale_text("Remove", "移除", "移除"))
                 .cancel_text(management_locale_text("Cancel", "取消", "取消"))
+                .cancel_variant(ButtonVariant::Secondary)
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let _ = entity.update(cx, |this, cx| {
@@ -21317,7 +21323,7 @@ impl ManagementCenter {
                                 "management-gateway-limit-save-{credential_id}"
                             )))
                             .xsmall()
-                            .outline()
+                            .secondary()
                             .label(management_locale_text("Save", "保存", "儲存"))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
@@ -21583,7 +21589,7 @@ impl ManagementCenter {
                                             "management-agent-probe-{probe_id}"
                                         )))
                                         .small()
-                                        .outline()
+                                        .secondary()
                                         .h(px(34.0))
                                         .px_3()
                                         .icon(IconName::ExternalLink)
@@ -21661,7 +21667,7 @@ impl ManagementCenter {
                     row.child(button_with_aria_label(
                         Button::new(SharedString::from(format!("management-agent-add-{add_id}")))
                             .small()
-                            .outline()
+                            .secondary()
                             .size(px(MANAGEMENT_PROVIDER_ROW_ACTION_SIZE))
                             .icon(IconName::Plus)
                             .tooltip(management_add_label())
@@ -22302,7 +22308,7 @@ impl ManagementCenter {
             let action = filtered.then(|| {
                 Button::new("management-mcp-market-clear-filter")
                     .small()
-                    .outline()
+                    .secondary()
                     .label(management_locale_text(
                         "Clear filter",
                         "清除筛选",
@@ -22409,7 +22415,7 @@ impl ManagementCenter {
                     "management-mcp-market-install-{install_id}"
                 )))
                 .small()
-                .outline()
+                .secondary()
                 .label(if installed {
                     management_locale_text("Reinstall", "重新安装", "重新安裝")
                 } else {
@@ -22977,7 +22983,7 @@ impl ManagementCenter {
                     "management-skill-market-install-{install_id}"
                 )))
                 .small()
-                .outline()
+                .secondary()
                 .label(if installed {
                     management_locale_text("Reinstall", "重新安装", "重新安裝")
                 } else {
@@ -23061,7 +23067,7 @@ impl ManagementCenter {
                     .child(
                         Button::new("management-skill-market-load-more")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(management_locale_text("Load more", "加载更多", "載入更多"))
                             .loading(loading_more)
                             .disabled(pending || loading_more)
@@ -23461,7 +23467,7 @@ impl ManagementCenter {
                             "management-import-candidate-{id}"
                         )))
                         .small()
-                        .outline()
+                        .secondary()
                         .label(management_locale_text("Import", "导入", "匯入"))
                         .loading(importing)
                         .disabled(pending || !importable)
@@ -23506,7 +23512,7 @@ impl ManagementCenter {
                     .child(
                         Button::new("management-import-rescan")
                             .small()
-                            .outline()
+                            .secondary()
                             .icon(IconName::Search)
                             .label(if discovering {
                                 management_locale_text("Detecting...", "正在探测...", "正在探測...")
@@ -23809,7 +23815,7 @@ impl ManagementCenter {
                 .child(
                     Button::new("provider-candidates-fetch")
                         .xsmall()
-                        .outline()
+                        .secondary()
                         // A refresh glyph, not the search glyph: this asks the
                         // endpoint for its list instead of filtering one.
                         .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
@@ -24983,7 +24989,7 @@ impl ManagementCenter {
                         row.child(
                             Button::new("provider-profile-test")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .icon(IconName::Network)
                                 .label(if testing {
                                     management_locale_text("Testing...", "测试中...", "測試中...")
@@ -25009,7 +25015,7 @@ impl ManagementCenter {
                         row.child(
                             Button::new("provider-profile-test-draft")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .icon(IconName::Network)
                                 .label(if draft_testing {
                                     management_locale_text("Testing...", "测试中...", "測試中...")
@@ -26783,7 +26789,7 @@ impl ManagementCenter {
                     .child(
                         Button::new("provider-preset-region")
                             .xsmall()
-                            .outline()
+                            .secondary()
                             .label(current_label)
                             .dropdown_menu(move |menu, _, _| {
                                 let mut menu = menu;
@@ -26910,7 +26916,7 @@ impl ManagementCenter {
                 .child(
                     Button::new("provider-headers-add-common")
                         .xsmall()
-                        .outline()
+                        .secondary()
                         .icon(IconName::Plus)
                         .label(management_locale_text(
                             "Add common header",
@@ -26947,7 +26953,7 @@ impl ManagementCenter {
                 .child(
                     Button::new("provider-headers-import-toggle")
                         .xsmall()
-                        .outline()
+                        .secondary()
                         .label(if self.profile_headers_import_open {
                             management_locale_text("Cancel import", "取消导入", "取消匯入")
                         } else {
@@ -26962,7 +26968,7 @@ impl ManagementCenter {
                 .child(
                     Button::new("provider-headers-copy")
                         .xsmall()
-                        .outline()
+                        .secondary()
                         .icon(IconName::Copy)
                         .label(management_locale_text(
                             "Copy headers JSON",
@@ -27027,7 +27033,7 @@ impl ManagementCenter {
         content = content.child(
             Button::new("provider-headers-add")
                 .xsmall()
-                .outline()
+                .secondary()
                 .icon(IconName::Plus)
                 .label(management_locale_text(
                     "Add header",
@@ -27107,7 +27113,7 @@ impl ManagementCenter {
                 "provider-header-{index}-variable"
             )))
             .xsmall()
-            .outline()
+            .secondary()
             .label(match variable {
                 Some(variable) => provider_header_variable_label(variable),
                 None => management_locale_text("Value", "值", "值"),
@@ -27350,7 +27356,7 @@ impl ManagementCenter {
                         .child(management_detail_icon_action(
                             Button::new("agent-auth-refresh")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
                                 .loading(self.agent_auth_loading)
                                 .disabled(pending || self.agent_auth_loading || !auth_available)
@@ -27367,7 +27373,7 @@ impl ManagementCenter {
                             actions.child(management_detail_icon_action(
                                 Button::new("agent-auth-verify")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .icon(Icon::default().path("icons/vibex/file-key.svg"))
                                     .loading(verify_loading)
                                     .disabled(pending)
@@ -27381,7 +27387,7 @@ impl ManagementCenter {
                             actions.child(management_detail_icon_action(
                                 Button::new("agent-auth-refresh-models")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .icon(Icon::default().path("icons/vibex/brain.svg"))
                                     .loading(models_loading)
                                     .disabled(pending)
@@ -27399,7 +27405,7 @@ impl ManagementCenter {
                             actions.child(management_detail_icon_action(
                                 Button::new("agent-auth-reauthenticate")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .icon(Icon::default().path("icons/vibex/pencil.svg"))
                                     .disabled(pending)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -27412,7 +27418,7 @@ impl ManagementCenter {
                             actions.child(management_detail_icon_action(
                                 Button::new("agent-auth-reauthenticate-cancel")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .icon(IconName::Close)
                                     .disabled(pending)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -27493,7 +27499,7 @@ impl ManagementCenter {
                             .child(
                                 Button::new("agent-auth-logout-cancel")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .label(management_locale_text("Cancel", "取消", "取消"))
                                     .disabled(logout_loading)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -27957,7 +27963,7 @@ impl ManagementCenter {
                                                 "agent-auth-clear-{key}"
                                             )))
                                             .small()
-                                            .outline()
+                                            .secondary()
                                             .icon(if clearing {
                                                 Icon::new(IconName::Undo2)
                                             } else {
@@ -28121,7 +28127,7 @@ impl ManagementCenter {
                         .child(
                             Button::new("agent-auth-browser-handoff-copy")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .icon(IconName::Copy)
                                 .label(management_locale_text(
                                     "Copy sign-in link",
@@ -28171,7 +28177,7 @@ impl ManagementCenter {
                             .child(
                                 Button::new("agent-auth-browser-handoff-submit-callback")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .disabled(submitting)
                                     .label(if submitting {
                                         management_locale_text(
@@ -28496,7 +28502,7 @@ impl ManagementCenter {
             actions = actions.child(management_detail_icon_action(
                 Button::new(SharedString::from(format!("management-agent-check-{id}")))
                     .small()
-                    .outline()
+                    .secondary()
                     .icon(IconName::Search)
                     .loading(checking)
                     .disabled(pending)
@@ -28528,7 +28534,7 @@ impl ManagementCenter {
                     "management-agent-rollback-{id}"
                 )))
                 .small()
-                .outline()
+                .secondary()
                 .icon(IconName::Undo2)
                 .loading(rolling_back)
                 .disabled(pending)
@@ -30207,6 +30213,7 @@ impl ManagementCenter {
                     "取消",
                     "取消",
                 ))
+                .cancel_variant(ButtonVariant::Secondary)
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let entity = entity.clone();
@@ -31187,7 +31194,7 @@ impl ManagementCenter {
         let template_center = cx.weak_entity();
         let template_menu = Button::new("management-model-group-template")
             .small()
-            .outline()
+            .secondary()
             .icon(Icon::default().path("icons/vibex/list-checks.svg"))
             .label(management_locale_text("Templates", "模板", "範本"))
             .tooltip(management_locale_text(
@@ -31217,7 +31224,7 @@ impl ManagementCenter {
             let suggestions = suggestions.clone();
             Button::new("management-model-group-suggestions")
                 .small()
-                .outline()
+                .secondary()
                 .icon(Icon::default().path("icons/vibex/sparkles.svg"))
                 .label(management_locale_text("Suggested", "建议", "建議"))
                 .tooltip(management_locale_text(
@@ -32663,7 +32670,7 @@ impl ManagementCenter {
                             .child(
                                 Button::new(SharedString::from(format!("mcp-edit-{edit_id}")))
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .label(management_edit_label())
                                     .disabled(pending)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -32675,7 +32682,7 @@ impl ManagementCenter {
                                     "mcp-validate-{validate_id}"
                                 )))
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(management_validate_label())
                                 .loading(validating)
                                 .disabled(pending)
@@ -32913,7 +32920,7 @@ impl ManagementCenter {
                                         "skill-edit-{edit_id}"
                                     )))
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .label(management_edit_label())
                                     .disabled(pending)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -32925,7 +32932,7 @@ impl ManagementCenter {
                                         "skill-validate-{validate_id}"
                                     )))
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .label(management_validate_label())
                                     .loading(validating)
                                     .disabled(pending)
@@ -33087,7 +33094,7 @@ impl ManagementCenter {
                 .child(
                     Button::new(SharedString::from(format!("prompt-status-{id}")))
                         .small()
-                        .outline()
+                        .secondary()
                         .label(match status_toggle {
                             vibex_core::PromptStatus::Enabled => {
                                 management_locale_text("Enable", "启用", "啟用")
@@ -34111,7 +34118,7 @@ impl ManagementCenter {
             .child(
                 Button::new("native-export-rollback-current")
                     .small()
-                    .outline()
+                    .secondary()
                     .label(management_locale_text("Rollback", "回滚", "回復"))
                     .disabled(pending || rollback_export_id.is_none())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -34196,7 +34203,7 @@ impl ManagementCenter {
                             "native-export-history-rollback-{rollback_id}"
                         )))
                         .small()
-                        .outline()
+                        .secondary()
                         .label(management_locale_text(
                             "Rollback record",
                             "回滚记录",
@@ -34296,7 +34303,7 @@ impl ManagementCenter {
                                 agent_id.as_str()
                             )))
                             .xsmall()
-                            .outline()
+                            .secondary()
                             .label(management_locale_text(
                                 "Clear saved default",
                                 "清除已保存默认",
@@ -34621,7 +34628,7 @@ impl ManagementCenter {
                             actions.child(
                                 Button::new("scheduled-new")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .icon(IconName::Plus)
                                     .label(management_locale_text(
                                         "New task",
@@ -35043,7 +35050,7 @@ impl ManagementCenter {
                         let run_id = id.clone();
                         Button::new(SharedString::from(format!("scheduled-run-{run_id}")))
                             .small()
-                            .outline()
+                            .secondary()
                             .label(management_locale_text("Run", "运行", "執行"))
                             .disabled(any_pending)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -35164,7 +35171,7 @@ impl ManagementCenter {
                 .footer(
                     gpui_component::dialog::DialogFooter::new()
                         .child(gpui_component::dialog::DialogClose::new().child(
-                            Button::new("cancel-scheduled-delete").outline().label(
+                            Button::new("cancel-scheduled-delete").secondary().label(
                                 management_locale_text_for(active_locale, "Cancel", "取消", "取消"),
                             ),
                         ))
@@ -35328,7 +35335,7 @@ impl ManagementCenter {
                 actions = actions.child(
                     Button::new(SharedString::from(format!("automation-resume-{resume_id}")))
                         .small()
-                        .outline()
+                        .secondary()
                         .label(management_locale_text("Resume", "恢复", "繼續"))
                         .disabled(pending)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -35483,7 +35490,7 @@ impl ManagementCenter {
                 .child(
                     Button::new("automation-add-node-empty")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(management_locale_text(
                             "Add first node",
                             "添加首个节点",
@@ -35618,14 +35625,14 @@ impl ManagementCenter {
                         .child(
                             Button::new("automation-add-node")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(management_locale_text("Add node", "添加节点", "新增節點"))
                                 .on_click(cx.listener(|this, _, _, cx| this.add_graph_node(cx))),
                         )
                         .child(
                             Button::new("automation-connect-nodes")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(management_locale_text(
                                     "Connect selected",
                                     "连接所选节点",
@@ -35709,7 +35716,7 @@ impl ManagementCenter {
                         .child(
                             Button::new("automation-lifecycle")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(if paused {
                                     management_locale_text("Resume", "恢复", "繼續")
                                 } else {
@@ -36032,7 +36039,7 @@ impl ManagementCenter {
                 .footer(
                     gpui_component::dialog::DialogFooter::new()
                         .child(gpui_component::dialog::DialogClose::new().child(
-                            Button::new("cancel-backup-restore").outline().label(
+                            Button::new("cancel-backup-restore").secondary().label(
                                 management_locale_text_for(active_locale, "Cancel", "取消", "取消"),
                             ),
                         ))
@@ -36148,7 +36155,7 @@ impl ManagementCenter {
                 .child(
                     Button::new("diagnostics-retry")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(management_locale_text(
                             "Retry export",
                             "重试导出",
@@ -36160,7 +36167,7 @@ impl ManagementCenter {
                 .child(
                     Button::new("backup-create")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(management_locale_text(
                             "Create backup",
                             "创建备份",
@@ -36204,7 +36211,7 @@ impl ManagementCenter {
                 .child(
                     Button::new("backup-inspect")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(management_locale_text(
                             "Inspect backup",
                             "检查备份",
@@ -39380,7 +39387,7 @@ fn management_option_menu(
     let on_select = Rc::new(on_select);
     Button::new(id)
         .small()
-        .outline()
+        .secondary()
         .label(label)
         .dropdown_caret(true)
         .disabled(disabled)
@@ -41447,7 +41454,7 @@ fn management_market_toolbar(
                         // the glyph, so the search says it is working in the same
                         // place the user pressed.
                         .small()
-                        .outline()
+                        .secondary()
                         .h(MANAGEMENT_SIDEBAR_CONTROL_HEIGHT)
                         .px_4()
                         .icon(IconName::Search)
@@ -42148,7 +42155,7 @@ fn management_sidebar_action(
     button_with_aria_label(
         Button::new(id)
             .small()
-            .outline()
+            .secondary()
             .h(MANAGEMENT_SIDEBAR_CONTROL_HEIGHT)
             .px_3()
             // The glyph is drawn as content rather than through `icon()`: the
@@ -42183,6 +42190,7 @@ fn management_market_entry_button(
         // The same control band as the New and Import commands above it and the
         // search field below: one height, one type scale.
         .small()
+        .secondary()
         .w_full()
         .h(MANAGEMENT_SIDEBAR_CONTROL_HEIGHT)
         .px_3()
@@ -42201,12 +42209,7 @@ fn management_market_entry_button(
                 )
                 .child(div().text_sm().child(label)),
         )
-        .when(open, |button| {
-            button
-                .border_1()
-                .border_color(cx.theme().primary.opacity(0.45))
-                .bg(cx.theme().primary.opacity(0.12))
-        })
+        .when(open, |button| button.bg(cx.theme().primary.opacity(0.12)))
         .on_click(on_click)
         .into_any_element()
 }

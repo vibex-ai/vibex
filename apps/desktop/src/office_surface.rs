@@ -4,8 +4,11 @@ use gpui::{
     AnyElement, Context, IntoElement, Render, WeakEntity, Window, div, prelude::*, px, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, button::Button, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    scroll::ScrollableElement as _,
+    v_flex,
 };
 use vibex_content::{
     OfficeDocumentController, OfficeDocumentModel, OfficeFileKind, OfficePresentationDocument,
@@ -341,6 +344,7 @@ impl Render for OfficeSurface {
                             .child(
                                 Button::new("office-retry")
                                     .label("Retry")
+                                    .secondary()
                                     .small()
                                     .disabled(!can_retry)
                                     .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
@@ -348,6 +352,7 @@ impl Render for OfficeSurface {
                             .child(
                                 Button::new("office-system-open")
                                     .label("Open in system")
+                                    .secondary()
                                     .small()
                                     .disabled(!can_open)
                                     .on_click(
@@ -357,6 +362,7 @@ impl Render for OfficeSurface {
                             .child(
                                 Button::new("office-close")
                                     .label("Close")
+                                    .secondary()
                                     .small()
                                     .disabled(!can_open)
                                     .on_click(

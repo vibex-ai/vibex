@@ -572,9 +572,8 @@ impl UsageView {
                     .child(button_with_aria_label(
                         Button::new("usage-toolbar-refresh")
                             .small()
-                            .outline()
+                            .secondary()
                             .compact()
-                            .border_color(cx.theme().border)
                             .icon(IconName::Redo2)
                             .disabled(self.loading && self.quotas_loading)
                             .tooltip(locale::text(
@@ -767,13 +766,9 @@ impl UsageView {
         let entity = cx.weak_entity();
         Button::new(SharedString::from(format!("usage-filter-{kind:?}")))
             .small()
-            .outline()
+            .secondary()
             .selected(selected_count > 0)
             .debug_selector(move || format!("usage-filter-{kind:?}"))
-            // The page runs its controls a step quieter than the component's
-            // outline default: the shared hairline keeps the toolbar's buttons
-            // in the same family as the range slider's shell.
-            .border_color(cx.theme().border)
             // The trigger is a labeled menu, so it takes the component's own
             // icon slot and caret instead of ad-hoc children: both scale with
             // the control size and follow its hover, pressed, and selected
@@ -1074,7 +1069,7 @@ impl UsageView {
                             .child(
                                 ButtonGroup::new("usage-trend-view-toggle")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .child(
                                         usage_outline_option(
                                             "usage-trend-view-bars",
@@ -1149,7 +1144,7 @@ impl UsageView {
     fn render_model_metric_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
         ButtonGroup::new("usage-model-metric")
             .small()
-            .outline()
+            .secondary()
             .child(
                 usage_outline_option(
                     "usage-model-metric-requests",
@@ -1179,7 +1174,7 @@ impl UsageView {
     fn render_heatmap_metric_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
         ButtonGroup::new("usage-heatmap-metric")
             .small()
-            .outline()
+            .secondary()
             .child(
                 usage_outline_option(
                     "usage-heatmap-metric-tokens",
@@ -1271,7 +1266,7 @@ impl UsageView {
                     .child(
                         ButtonGroup::new("usage-quota-scope-toggle")
                             .small()
-                            .outline()
+                            .secondary()
                             .child(
                                 usage_outline_option(
                                     "usage-quota-scope-active",
@@ -1307,8 +1302,7 @@ impl UsageView {
                     .child(
                         Button::new("usage-quota-refresh")
                             .small()
-                            .outline()
-                            .border_color(cx.theme().border)
+                            .secondary()
                             .icon(IconName::Redo2)
                             .label(if self.quotas_loading {
                                 locale::text("Checking...", "查询中...", "查詢中...")
@@ -1366,8 +1360,7 @@ impl UsageView {
                 .child(
                     Button::new("usage-quota-retry-cta")
                         .small()
-                        .outline()
-                        .border_color(cx.theme().border)
+                        .secondary()
                         .label(locale::text("Retry", "重试", "重試"))
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_quotas(true, cx))),
                 )
@@ -1412,8 +1405,7 @@ impl UsageView {
                 .child(
                     Button::new("usage-quota-show-all-cta")
                         .small()
-                        .outline()
-                        .border_color(cx.theme().border)
+                        .secondary()
                         .label(locale::text("Show all 16", "查看全部 16 个", "檢視全部 16 個"))
                         .on_click(cx.listener(|this, _, _, cx| this.set_quotas_show_all(true, cx))),
                 )
@@ -1482,7 +1474,7 @@ impl UsageView {
 
         let tab_selector = ButtonGroup::new("usage-ranked-tab-toggle")
             .xsmall()
-            .outline()
+            .secondary()
             .child(
                 usage_outline_option(
                     "usage-ranked-tab-models",
@@ -2281,16 +2273,9 @@ impl UsageRangeSlots {
     }
 }
 
-/// One option of a page-local outline [`ButtonGroup`].
-///
-/// The component draws an outline button's border with `input`, a step
-/// brighter than the hairline the usage page runs its controls at; every
-/// option takes the shared `border` token instead so the page holds one
-/// border weight.
-fn usage_outline_option(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button {
-    Button::new(id)
-        .selected(selected)
-        .border_color(cx.theme().border)
+/// One option of a page-local [`ButtonGroup`].
+fn usage_outline_option(id: impl Into<ElementId>, selected: bool, _cx: &App) -> Button {
+    Button::new(id).selected(selected)
 }
 
 /// Position of `range` in the slider's segment order.

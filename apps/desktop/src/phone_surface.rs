@@ -472,6 +472,7 @@ impl PhoneSurface {
                     .child(
                         gpui_component::button::Button::new("phone-surface-detail")
                             .xsmall()
+                            .secondary()
                             .label(detail_label)
                             .on_click(move |_, _, cx| {
                                 let _ = entity_for_detail.update(cx, |surface, cx| {
@@ -497,6 +498,7 @@ impl PhoneSurface {
                     .child(
                         gpui_component::button::Button::new("phone-surface-close")
                             .xsmall()
+                            .secondary()
                             .label("×")
                             .on_click(move |_, _, cx| {
                                 let _ = entity_for_close.update(cx, |surface, cx| {

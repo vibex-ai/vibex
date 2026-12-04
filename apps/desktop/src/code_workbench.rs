@@ -10381,7 +10381,7 @@ impl CodeWorkbench {
                                             Button::new(format!(
                                                 "preview-empty-new-terminal:{pane_id}"
                                             ))
-                                            .outline()
+                                            .secondary()
                                             .icon(IconName::SquareTerminal)
                                             .label(locale::text(
                                                 "New terminal",
@@ -10406,7 +10406,7 @@ impl CodeWorkbench {
                                             Button::new(format!(
                                                 "preview-empty-new-browser:{pane_id}"
                                             ))
-                                            .outline()
+                                            .secondary()
                                             .icon(IconName::Globe)
                                             .label(locale::text(
                                                 "New browser",
@@ -11942,6 +11942,7 @@ impl CodeWorkbench {
                         .child(
                             Button::new("editor-find-replace-one")
                                 .small()
+                                .secondary()
                                 .label(locale::text("Replace", "替换", "取代"))
                                 .disabled(!has_matches)
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -12158,7 +12159,7 @@ impl CodeWorkbench {
                                 let open_path = link_path.clone();
                                 Button::new(format!("open-markdown-link:{path}:{link_path}"))
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .icon(IconName::File)
                                     .label(link_path)
                                     .tooltip(locale::text(
@@ -14537,7 +14538,7 @@ impl CodeRightRail {
                             DialogClose::new()
                                 .child(
                                     Button::new("cancel-file-delete")
-                                        .outline()
+                                        .secondary()
                                         .label(locale::text("Cancel", "取消", "取消")),
                                 ),
                         )
@@ -14581,7 +14582,7 @@ impl CodeRightRail {
                         .child(
                             DialogClose::new().child(
                                 Button::new("cancel-git-action")
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Cancel", "取消", "取消")),
                             ),
                         )
@@ -16307,7 +16308,7 @@ impl CodeRightRail {
                     Some(WorktreeLifecyclePrimaryAction::ReviewChanges) => Some(
                         Button::new("worktree-review-changes")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Review changes", "检查改动", "檢查變更"))
                             .disabled(pending)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -16355,7 +16356,7 @@ impl CodeRightRail {
                     Some(WorktreeLifecyclePrimaryAction::ReviewQueuedMerge) => Some(
                         Button::new("worktree-review-queued-merge")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Review merge", "检查合并", "檢查合併"))
                             .disabled(pending)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -16615,7 +16616,7 @@ impl CodeRightRail {
                                 this.child(
                                     Button::new("worktree-agent-assistance")
                                         .small()
-                                        .outline()
+                                        .secondary()
                                         .icon(IconName::Bot)
                                         .label(locale::text(
                                             "Ask Agent",
@@ -16633,7 +16634,7 @@ impl CodeRightRail {
                             .child(
                                 Button::new("worktree-open-terminal")
                                     .small()
-                                    .outline()
+                                    .secondary()
                                     .label(locale::text("Open terminal", "打开终端", "開啟終端機"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_workspace_integrated_terminal(window, cx)
@@ -16800,7 +16801,7 @@ impl CodeRightRail {
                     .child(
                         Button::new("cancel-worktree-lifecycle-action")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(locale::text("Cancel", "取消", "取消"))
                             .disabled(pending)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -16969,7 +16970,7 @@ impl CodeRightRail {
                         .child(
                             Button::new(format!("use-target-conflict-{path}"))
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(target_label)
                                 .disabled(pending)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -16985,7 +16986,7 @@ impl CodeRightRail {
                         .child(
                             Button::new(format!("use-source-conflict-{path}"))
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label(source_label)
                                 .disabled(pending)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -17682,7 +17683,7 @@ impl CodeRightRail {
                             .gap_2()
                             .child(
                                 Button::new("rollback-selected")
-                                    .outline()
+                                    .secondary()
                                     .h(px(36.0))
                                     .px_4()
                                     .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
@@ -17746,7 +17747,7 @@ impl CodeRightRail {
                                                 })
                                             })),
                                     )
-                                    .outline()
+                                    .secondary()
                                     .with_size(Size::Size(px(36.0)))
                                     .disabled(action_pending || selected_count == 0)
                                     .dropdown_menu_with_anchor(

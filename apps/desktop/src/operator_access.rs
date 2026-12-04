@@ -1358,7 +1358,7 @@ impl OperatorAccessView {
                             .child(
                                 Button::new("operator-secret-copy")
                                     .xsmall()
-                                    .outline()
+                                    .secondary()
                                     .icon(IconName::Copy)
                                     .label(locale::text("Copy token", "复制令牌", "複製權杖"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1376,7 +1376,7 @@ impl OperatorAccessView {
                             .child(
                                 Button::new("operator-secret-copy-mcp")
                                     .xsmall()
-                                    .outline()
+                                    .secondary()
                                     .icon(IconName::Copy)
                                     .label(locale::text(
                                         "Copy MCP JSON",
@@ -1792,7 +1792,7 @@ impl OperatorAccessView {
                     preset_key(preset)
                 )))
                 .small()
-                .outline()
+                .secondary()
                 .selected(selected)
                 .tooltip(preset_description(preset))
                 .label(preset_label(preset))
@@ -1836,7 +1836,7 @@ impl OperatorAccessView {
                         decision_key(decision)
                     )))
                     .xsmall()
-                    .outline()
+                    .secondary()
                     .selected(current == decision)
                     .label(decision_label(decision))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2438,7 +2438,7 @@ impl OperatorAccessView {
                         decision_key(decision)
                     )))
                     .xsmall()
-                    .outline()
+                    .secondary()
                     .selected(current == decision)
                     .label(decision_label(decision))
                     .on_click(cx.listener(move |this, _, _, cx| {

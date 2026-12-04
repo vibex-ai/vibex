@@ -297,6 +297,7 @@ impl ManagementCenter {
         let center = cx.weak_entity();
         let add = Button::new("management-provider-page-add")
             .small()
+            .secondary()
             .icon(IconName::Plus)
             .label(management_locale_text("New", "新建", "新建"))
             .dropdown_caret(true)

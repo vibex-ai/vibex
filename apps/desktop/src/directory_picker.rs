@@ -1005,7 +1005,7 @@ impl DirectoryPickerDialog {
                     .child(
                         Button::new("directory-picker-cancel")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(strings.cancel)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
@@ -1336,7 +1336,7 @@ impl gpui::Render for DirectoryPickerDialog {
                 .child(
                     Button::new("directory-picker-retry")
                         .small()
-                        .outline()
+                        .secondary()
                         .label(strings.retry)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             let target = this.retry_target.clone();
@@ -1378,7 +1378,7 @@ impl gpui::Render for DirectoryPickerDialog {
                     content.child(
                         Button::new("directory-picker-go-path")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(strings.open_path)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 if this.open_query_path(window, cx) {
@@ -1619,7 +1619,7 @@ impl gpui::Render for DirectoryPickerDialog {
                     .child(
                         Button::new("directory-picker-up")
                             .small()
-                            .outline()
+                            .secondary()
                             .icon(IconName::ArrowUp)
                             .tooltip(SharedString::from(strings.go_up))
                             .disabled(loading || !can_go_up)

@@ -775,6 +775,7 @@ impl PdfSurface {
                     .child(
                         Button::new("pdf-choose")
                             .small()
+                            .secondary()
                             .icon(IconName::File)
                             .label("Open PDF")
                             .disabled(busy)
@@ -783,7 +784,7 @@ impl PdfSurface {
                     .child(
                         Button::new("pdf-system-open")
                             .small()
-                            .outline()
+                            .secondary()
                             .icon(IconName::ExternalLink)
                             .label("System open")
                             .disabled(!has_document)
@@ -839,7 +840,7 @@ impl PdfSurface {
                     .child(
                         Button::new("pdf-fit-width")
                             .small()
-                            .outline()
+                            .secondary()
                             .label(zoom_mode.label())
                             .selected(zoom_mode == PdfZoomMode::FitWidth)
                             .disabled(page_count == 0)
@@ -1025,7 +1026,7 @@ impl PdfSurface {
                         .child(
                             Button::new("pdf-error-system-open")
                                 .small()
-                                .outline()
+                                .secondary()
                                 .label("System open")
                                 .disabled(self.document_path.is_none())
                                 .on_click(cx.listener(|this, _, _, cx| this.open_in_system(cx))),

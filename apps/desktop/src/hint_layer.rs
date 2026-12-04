@@ -639,7 +639,7 @@ fn hint_card(
         let on_action = action.on_click.clone();
         card = card.child(
             Button::new("hint-action-button")
-                .outline()
+                .secondary()
                 .flex_none()
                 .small()
                 .label(action.label)

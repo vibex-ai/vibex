@@ -2082,7 +2082,7 @@ impl ManagementCenter {
                 actions.child(
                     Button::new("management-route-live")
                         .xsmall()
-                        .outline()
+                        .secondary()
                         .label(management_locale_text(
                             "Back to live",
                             "回到实时",
@@ -2194,7 +2194,7 @@ impl ManagementCenter {
         let range_center = cx.weak_entity();
         let range_menu = Button::new("management-gateway-request-range")
             .small()
-            .outline()
+            .secondary()
             .label(request_range.label(today))
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
@@ -2237,7 +2237,7 @@ impl ManagementCenter {
         let center = cx.weak_entity();
         let filter = Button::new("management-gateway-request-filter")
             .small()
-            .outline()
+            .secondary()
             .label(active.label())
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
@@ -2326,7 +2326,7 @@ impl ManagementCenter {
             (self.gateway_requests_has_more || self.gateway_requests_loading).then(|| {
                 Button::new("management-gateway-request-load-older")
                     .small()
-                    .outline()
+                    .secondary()
                     .label(if self.gateway_requests_loading {
                         management_locale_text("Loading…", "加载中…", "載入中…")
                     } else {
