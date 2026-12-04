@@ -5374,10 +5374,9 @@ fn phone_vscreen_pill(info: &PhoneDeviceInfo) -> Option<(&'static str, ColorName
             locale::text("User takeover", "用户接管中", "用戶接管中"),
             ColorName::Green,
         )),
-        PhoneControlState::UserStopped => Some((
-            locale::text("Stopped", "已急停", "已急停"),
-            ColorName::Red,
-        )),
+        PhoneControlState::UserStopped => {
+            Some((locale::text("Stopped", "已急停", "已急停"), ColorName::Red))
+        }
         PhoneControlState::Idle | PhoneControlState::Unknown => {
             if info.ready {
                 Some((
