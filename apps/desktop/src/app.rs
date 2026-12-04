@@ -75029,12 +75029,16 @@ impl VibexWorkbench {
         )
     }
 
-    /// Compact control strip shown above the composer ONLY while this session
-    /// holds an active virtual-screen lease on a paired Android phone.
+    /// Compact control strip docked flush above the composer input ONLY while
+    /// this session holds an active virtual-screen lease on a paired Android phone.
+    ///
+    /// It wears the queued-message panel's shell — inset to the flat span above
+    /// the composer's rounded corners, top corners rounded when standalone,
+    /// bottom edge open — so it meets the input box on the same seam.
     fn render_active_phone_control_strip(
         &self,
         session_id: Option<&VibexSessionId>,
-        content_max_width: Option<f32>,
+        attached_below_extension: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let session_id = session_id?;
@@ -75078,6 +75082,7 @@ impl VibexWorkbench {
             Some(app) => format!("{device_name} · {app} · {state_label}"),
             None => format!("{device_name} · {state_label}"),
         };
+        let stopped = lease.control_state == vibex_phone::PhoneControlState::UserStopped;
         let accent = match lease.control_state {
             vibex_phone::PhoneControlState::UserTakeover => cx.theme().success,
             vibex_phone::PhoneControlState::AiThinking => cx.theme().warning,
@@ -75098,19 +75103,26 @@ impl VibexWorkbench {
             h_flex()
                 .id("active-phone-control-strip")
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex_wrap()
                 .flex_none()
-                .when_some(content_max_width, |this, max_width| {
-                    this.max_w(px(max_width))
-                })
-                .min_h(px(40.0))
+                .min_h(px(COMPOSER_GOAL_BAR_HEIGHT))
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .rounded_lg()
+                .when(!attached_below_extension, |this| {
+                    this.rounded_tl(px(COMPOSER_SURFACE_RADIUS))
+                        .rounded_tr(px(COMPOSER_SURFACE_RADIUS))
+                })
                 .border_1()
-                .border_color(accent.opacity(0.45))
-                .bg(accent.opacity(0.08))
+                .border_b_0()
+                .border_color(if stopped && !attached_below_extension {
+                    cx.theme().danger.opacity(0.38)
+                } else {
+                    cx.theme().border
+                })
+                .bg(composer_queue_surface_background(cx.theme().is_dark()))
                 .px_3()
                 .py_1p5()
                 .child(
@@ -86652,11 +86664,6 @@ impl VibexWorkbench {
             .unwrap_or(self.last_visibility.layout.viewport_width as f32);
         let compact_runtime_controls = composer_runtime_controls_are_compact(composer_width);
         let content_max_width = session_content_max_width(self.ui_state.session.content_width);
-        let phone_control_strip = self.render_active_phone_control_strip(
-            self.view_session_id.as_ref(),
-            content_max_width,
-            cx,
-        );
         // The composer shares the content spine with the timeline above it.
         let content_insets = self.session_content_insets();
         let is_dark = cx.theme().is_dark();
@@ -86688,6 +86695,11 @@ impl VibexWorkbench {
         } else {
             self.render_composer_goal(cx)
         };
+        let phone_control_strip = self.render_active_phone_control_strip(
+            self.view_session_id.as_ref(),
+            composer_queue.is_some() || composer_goal.is_some(),
+            cx,
+        );
         // The reward of a won encounter rides this composer for as long as its
         // turn runs, on a lane the session page floats over the timeline rather
         // than on a row of the composer: the reserved strip used to shorten the
@@ -86723,8 +86735,10 @@ impl VibexWorkbench {
         // row it replaces used to read from the composer's own box.
         let companion_inset = content_insets.horizontal;
         let composer_is_expanded = self.composer_expanded;
-        let composer_extension_visible =
-            composer_queue.is_some() || composer_goal.is_some() || turn_stall_notice.is_some();
+        let composer_extension_visible = composer_queue.is_some()
+            || composer_goal.is_some()
+            || phone_control_strip.is_some()
+            || turn_stall_notice.is_some();
         // Which of the two densities this frame draws.
         //
         // It is a property of the content, not of the window or the split, so it
@@ -87192,7 +87206,6 @@ impl VibexWorkbench {
                         }),
                 )
             })
-            .when_some(phone_control_strip, |this, strip| this.child(strip))
             .when_some(self.render_submission_statuses(cx), |this, statuses| {
                 this.child(
                     div()
@@ -87297,6 +87310,15 @@ impl VibexWorkbench {
                                 .min_w_0()
                                 .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
                                 .child(goal),
+                        )
+                    })
+                    .when_some(phone_control_strip, |this, strip| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                .child(strip),
                         )
                     })
                     .child(
@@ -133659,22 +133681,52 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_failure("))
             .map(|(body, _)| body)
             .expect("composer renderer should remain inspectable");
+        let strip = source
+            .split_once("    fn render_active_phone_control_strip(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn timeline_disclosure_progress("))
+            .map(|(body, _)| body)
+            .expect("phone control strip renderer should remain inspectable");
 
         assert!(
             !workbench.contains("render_active_phone_control_strip"),
-            "phone control strip should live above the composer, not above the timeline"
+            "phone control strip should live docked above the composer input, not above the timeline"
         );
-        let continuation_pos = composer
-            .find(".when(continuation_available")
-            .expect("composer should keep the continuation banner");
-        let phone_pos = composer
-            .find(".when_some(phone_control_strip")
-            .expect("composer should render the active phone control strip");
         let generation_pos = composer
             .find(".when_some(generation_status")
-            .expect("composer should render generation status above the input");
-        assert!(continuation_pos < phone_pos);
-        assert!(phone_pos < generation_pos);
+            .expect("composer should render generation status above the extension tray");
+        let queue_pos = composer
+            .find(".when_some(composer_queue, |this, queue|")
+            .expect("composer should render the queued-message tray");
+        let goal_pos = composer
+            .find(".when_some(composer_goal, |this, goal|")
+            .expect("composer should render the active goal tray");
+        let phone_pos = composer
+            .find(".when_some(phone_control_strip, |this, strip|")
+            .expect("composer should render the active phone control strip");
+        let surface_pos = composer
+            .find(".h(px(composer_surface_height_now))")
+            .expect("composer input surface should follow its docked extension tray");
+        assert!(generation_pos < queue_pos);
+        assert!(queue_pos < goal_pos);
+        assert!(goal_pos < phone_pos);
+        assert!(phone_pos < surface_pos);
+        assert!(
+            composer.contains("|| phone_control_strip.is_some()"),
+            "phone control strip should enable the composer seam shadow like the queue tray"
+        );
+        let phone_mount = &composer[phone_pos..surface_pos];
+        assert!(
+            phone_mount.contains(".px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))"),
+            "phone control strip should share the queue tray's horizontal inset"
+        );
+        assert!(
+            !phone_mount.contains(".pb_2()"),
+            "phone control strip should dock flush against the composer input without a bottom gap"
+        );
+        assert!(strip.contains(".rounded_tl(px(COMPOSER_SURFACE_RADIUS))"));
+        assert!(strip.contains(".rounded_tr(px(COMPOSER_SURFACE_RADIUS))"));
+        assert!(strip.contains(".border_b_0()"));
+        assert!(strip.contains(".bg(composer_queue_surface_background("));
     }
 
     #[test]
