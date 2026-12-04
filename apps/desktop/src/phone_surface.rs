@@ -255,9 +255,9 @@ impl PhoneSurface {
                         surface.phase = SurfacePhase::Unsupported;
                         surface.message = Some(
                             locale::text(
-                                "Live phone preview is disabled over Relay. Switch to LAN or allow Relay live preview in Settings › Phone.",
-                                "当前已禁止通过 Relay 传输手机实时画面。请切换局域网连接或在 设置 › 手机 中开启 Relay 实时画面。",
-                                "目前已禁止透過 Relay 傳輸手機即時畫面。請切換區域網路連線或在 設定 › 手機 中開啟 Relay 即時畫面。",
+                                "Live phone preview is disabled over Relay. Switch to LAN or allow Relay live preview in Settings › Phone control.",
+                                "当前已禁止通过 Relay 传输手机实时画面。请切换局域网连接或在 设置 › 手机控制 中开启 Relay 实时画面。",
+                                "目前已禁止透過 Relay 傳輸手機即時畫面。請切換區域網路連線或在 設定 › 手機控制 中開啟 Relay 即時畫面。",
                             )
                             .into(),
                         );

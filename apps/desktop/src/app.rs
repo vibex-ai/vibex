@@ -1740,13 +1740,18 @@ const SETTINGS_ROW_LABEL_MIN_WIDTH: f32 = 220.0;
 const AUTOSAVE_DELAY_STEP_MS: i64 = 250;
 const SETTINGS_VERTICAL_TABS_MIN_WIDTH: f32 = 768.0;
 const SETTINGS_NAVIGATION_WIDTH: f32 = 256.0;
-const SETTINGS_NAVIGATION_ROW_HEIGHT: f32 = 34.0;
-const SETTINGS_NAVIGATION_SECTION_GAP: f32 = 4.0;
-/// The icon the IM channels settings row draws.
-///
-/// It is not in the component icon set's curated list, so it is addressed as an
-/// asset path: an unregistered path renders nothing at all, which is exactly
-/// how that row lost its glyph once.
+const SETTINGS_NAVIGATION_SEARCH_HEIGHT: f32 = 36.0;
+const SETTINGS_NAVIGATION_ROW_HEIGHT: f32 = 32.0;
+const SETTINGS_NAVIGATION_SECTION_GAP: f32 = 2.0;
+const SETTINGS_NAVIGATION_GROUP_GAP: f32 = 14.0;
+/// Bundled asset paths for settings navigation rows whose glyphs live outside
+/// `gpui-kit-assets`'s default curated icon subset. Naming an unbundled
+/// `gpui_kit_assets::IconName` compiles cleanly yet resolves to `None` at
+/// runtime and draws an empty box, so these rows load explicitly bundled SVGs.
+const SHORTCUTS_SETTINGS_ICON: &str = "icons/vibex/keyboard.svg";
+const ARCHIVED_SETTINGS_ICON: &str = "icons/vibex/archive.svg";
+const COMPUTER_SETTINGS_ICON: &str = "icons/vibex/monitor.svg";
+const PHONE_SETTINGS_ICON: &str = "icons/vibex/smartphone.svg";
 const IM_CHANNELS_SETTINGS_ICON: &str = "icons/vibex/chat-circle.svg";
 const SETTINGS_SEARCH_RESULT_LIMIT: usize = 32;
 const SETTINGS_SEARCH_RESULT_MAX_HEIGHT: f32 = 480.0;
@@ -15880,9 +15885,9 @@ impl VibexWorkbench {
         if !self.ui_state.phone.live_preview_enabled {
             if let Some(handle) = self.window_handle {
                 let message = locale::text(
-                    "Live phone preview is off. Turn it on in Settings › Phone.",
-                    "手机实时画面已关闭。可在 设置 › 手机 中开启。",
-                    "手機即時畫面已關閉。可在 設定 › 手機 中開啟。",
+                    "Live phone preview is off. Turn it on in Settings › Phone control.",
+                    "手机实时画面已关闭。可在 设置 › 手机控制 中开启。",
+                    "手機即時畫面已關閉。可在 設定 › 手機控制 中開啟。",
                 );
                 let _ = handle.update(cx, |_, window, cx| {
                     hint_layer::push(
@@ -100837,7 +100842,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Terminal => locale::text("Terminal", "终端", "終端機"),
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
-        SettingsSection::Phone => locale::text("Phone", "手机", "手機"),
+        SettingsSection::Phone => locale::text("Phone control", "手机控制", "手機控制"),
         SettingsSection::Shortcuts => locale::text("Shortcuts", "快捷键", "快速鍵"),
         SettingsSection::Data => locale::text("Data & Diagnostics", "数据与诊断", "資料與診斷"),
         SettingsSection::Developer => locale::text("Developer", "开发者", "開發者"),
@@ -102098,7 +102103,8 @@ impl FoundationSettings {
                         this.preview_settings_search_selection(0, locale::current_strings(), cx);
                         cx.notify();
                     }
-                    InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    InputEvent::PressEnter { .. } => {}
                 },
             )
             .detach();
@@ -104602,12 +104608,15 @@ impl FoundationSettings {
         &self,
         wide: bool,
         strings: &'static Strings,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = cx.theme().is_dark();
+        let background = theme::semantic_color("background", is_dark);
         let foreground = theme::semantic_color("foreground", is_dark);
         let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
         let border = theme::semantic_color("border", is_dark);
+        let ring = theme::semantic_color("ring", is_dark);
         let sidebar_accent = theme::semantic_color("sidebar-accent", is_dark);
         // The IM channel surface is a beta: its entry only exists once the
         // Developer page's switch is on, and the search lists answer to the
@@ -104616,7 +104625,7 @@ impl FoundationSettings {
         // Groups own their members, so a section can only change groups by
         // moving between these lists. Ordering by a `split_off` index instead
         // let a section drift into a group whose label did not describe it.
-        let sections: [(&str, &[(SettingsSection, IconName)]); 3] = [
+        let sections: [(&str, &[(SettingsSection, IconName)]); 5] = [
             (
                 locale::text("BASICS", "通用", "通用"),
                 &[
@@ -104629,15 +104638,25 @@ impl FoundationSettings {
                 locale::text("WORKSPACE", "工作区", "工作區"),
                 &[
                     (SettingsSection::Workbench, IconName::LayoutDashboard),
-                    (SettingsSection::Connections, IconName::Network),
-                    (SettingsSection::OperatorAccess, IconName::ExternalLink),
-                    (SettingsSection::Channels, IconName::Bot),
                     (SettingsSection::Session, IconName::Bot),
                     (SettingsSection::Archived, IconName::Inbox),
+                ],
+            ),
+            (
+                locale::text("TOOLS & CONTROL", "工具与控制", "工具與控制"),
+                &[
                     (SettingsSection::Terminal, IconName::SquareTerminal),
                     (SettingsSection::Browser, IconName::Globe),
                     (SettingsSection::Computer, IconName::Bot),
                     (SettingsSection::Phone, IconName::Globe),
+                ],
+            ),
+            (
+                locale::text("CONNECTIONS", "连接", "連線"),
+                &[
+                    (SettingsSection::Connections, IconName::Network),
+                    (SettingsSection::OperatorAccess, IconName::ExternalLink),
+                    (SettingsSection::Channels, IconName::Bot),
                 ],
             ),
             (
@@ -104661,29 +104680,46 @@ impl FoundationSettings {
                         let section = *section;
                         let label = settings_section_label(section);
                         let active = self.active_section == section;
-                        // The channels entry is a chat, not the generic Bot
-                        // glyph the Agent entries use.
-                        let icon = if section == SettingsSection::Channels {
-                            Icon::default().path(IM_CHANNELS_SETTINGS_ICON)
-                        } else {
-                            Icon::new(icon.clone())
+                        // Resolve bundled SVG assets for rows whose glyphs live
+                        // outside gpui-kit-assets's default icon subset.
+                        let icon = match section {
+                            SettingsSection::Shortcuts => {
+                                Icon::default().path(SHORTCUTS_SETTINGS_ICON)
+                            }
+                            SettingsSection::Archived => {
+                                Icon::default().path(ARCHIVED_SETTINGS_ICON)
+                            }
+                            SettingsSection::Computer => {
+                                Icon::default().path(COMPUTER_SETTINGS_ICON)
+                            }
+                            SettingsSection::Phone => Icon::default().path(PHONE_SETTINGS_ICON),
+                            SettingsSection::Channels => {
+                                Icon::default().path(IM_CHANNELS_SETTINGS_ICON)
+                            }
+                            _ => Icon::new(icon.clone()),
                         }
-                        .size(px(16.0))
+                        .size(px(15.0))
                         .mr(px(2.0))
                         .text_color(if active {
                             foreground
                         } else {
-                            muted_foreground
+                            muted_foreground.opacity(0.85)
                         });
                         Button::new(SharedString::from(format!("settings-{section:?}")))
                             .small()
                             .ghost()
                             .h(px(SETTINGS_NAVIGATION_ROW_HEIGHT))
-                            .px_3()
-                            .rounded(px(6.0))
+                            .px_2p5()
+                            .rounded(px(7.0))
                             .selected(active)
                             .text_color(if active { foreground } else { muted_foreground })
-                            .when(active, |this| this.bg(sidebar_accent.opacity(0.34)))
+                            .when(active, |this| {
+                                this.font_medium().bg(sidebar_accent.opacity(if is_dark {
+                                    0.56
+                                } else {
+                                    0.95
+                                }))
+                            })
                             .when(wide, |this| this.w_full())
                             .when(!wide, |this| this.min_w(px(112.0)).flex_1())
                             .icon(icon)
@@ -104700,23 +104736,57 @@ impl FoundationSettings {
                 (label, buttons)
             })
             .collect::<Vec<_>>();
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        let search_surface = if search_focused {
+            background.opacity(if is_dark { 0.88 } else { 1.0 })
+        } else {
+            background.opacity(if is_dark { 0.56 } else { 0.88 })
+        };
+        let search_border = if search_focused {
+            ring.opacity(if is_dark { 0.78 } else { 0.72 })
+        } else {
+            border.opacity(if is_dark { 0.90 } else { 1.0 })
+        };
         let search = div()
             .w_full()
             // The field keeps its height when the column runs out of room: the
             // group list below is the only part that gives way.
             .flex_none()
-            .mt_1()
-            .mb_1()
+            .when(wide, |this| this.px_3().pt_3().pb_2())
             .capture_key_down(cx.listener(Self::on_settings_search_key_down))
             .child(
-                Input::new(&self.search)
-                    .small()
-                    .h(px(40.0))
+                // Single-line `Input::h` is ignored by gpui-component, so the
+                // outer frame owns the height and the borderless `Input` fills
+                // it cleanly with centered icon, text, caret, and clear button.
+                h_flex()
+                    .id("settings-navigation-search")
+                    .debug_selector(|| "settings-navigation-search".to_string())
                     .w_full()
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .small()
-                            .text_color(muted_foreground),
+                    .h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))
+                    .items_center()
+                    .rounded(px(8.0))
+                    .bg(search_surface)
+                    .border_1()
+                    .border_color(search_border)
+                    .when(!search_focused, |this| {
+                        this.hover(|style| style.border_color(foreground.opacity(0.22)))
+                    })
+                    .child(
+                        Input::new(&self.search)
+                            .appearance(false)
+                            .cleanable(true)
+                            .w_full()
+                            .h_full()
+                            .px_2p5()
+                            .py_0()
+                            .gap_2()
+                            .prefix(Icon::new(IconName::Search).size(px(14.0)).text_color(
+                                if search_focused {
+                                    foreground.opacity(0.80)
+                                } else {
+                                    muted_foreground.opacity(0.75)
+                                },
+                            )),
                     ),
             );
         let search_results = self.render_search_results(strings, cx);
@@ -104726,6 +104796,9 @@ impl FoundationSettings {
             return v_flex()
                 .w_full()
                 .gap_2()
+                .pl_3()
+                .pt_3()
+                .pb_2()
                 // The dialog's top-right corner holds the close button and,
                 // while there are changes to undo, the undo action. Reserve
                 // that strip so the search field cannot run underneath them.
@@ -104746,51 +104819,65 @@ impl FoundationSettings {
 
         let group_label = |label| {
             div()
-                .px_2()
+                .px_2p5()
                 .pb_1()
                 .text_xs()
                 .font_medium()
-                .text_color(muted_foreground.opacity(0.72))
+                .text_color(muted_foreground.opacity(0.68))
                 .child(label)
         };
-        let navigation_groups =
-            v_flex()
-                .gap_2()
-                .children(groups.into_iter().map(|(label, buttons)| {
-                    v_flex()
-                        .gap(px(SETTINGS_NAVIGATION_SECTION_GAP))
-                        .child(group_label(label))
-                        .children(buttons)
-                }));
+        let navigation_groups = v_flex()
+            .debug_selector(|| "settings-navigation-groups-list".to_string())
+            .w_full()
+            .gap(px(SETTINGS_NAVIGATION_GROUP_GAP))
+            .children(groups.into_iter().map(|(label, buttons)| {
+                v_flex()
+                    .w_full()
+                    .gap(px(SETTINGS_NAVIGATION_SECTION_GAP))
+                    .child(group_label(label))
+                    .children(buttons)
+            }));
 
         v_flex()
             .w(px(SETTINGS_NAVIGATION_WIDTH))
             .h_full()
             .flex_none()
             .overflow_hidden()
-            .gap_2()
-            .px_4()
-            .pt_3()
             .border_r_1()
             .border_color(border.opacity(0.72))
             .bg(theme::semantic_color("sidebar", is_dark))
             .rounded_tl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
             .rounded_bl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
             .child(search)
-            .when_some(search_results, |this, results| this.child(results))
+            .when_some(search_results, |this, results| {
+                this.child(
+                    div()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .pl_3()
+                        .pb_2()
+                        .child(results),
+                )
+            })
             .when(!has_search_results, |this| {
                 // The dialog takes its height from the viewport, so a short
                 // window leaves more groups than the column can show. The
                 // search field stays put and the groups scroll beneath it; the
                 // column itself keeps clipping to the dialog's rounded edge, so
                 // the offset can only reveal rows, never paint outside the
-                // sidebar plate.
+                // sidebar plate. `pl_3()` + `scroll_gutter()` gives the rows
+                // the exact 12px leading/trailing spine of the search field
+                // while pinning the scrollbar flush to the sidebar divider.
                 this.child(
                     v_flex()
                         .id("settings-navigation-groups")
                         .debug_selector(|| "settings-navigation-groups".to_string())
+                        .w_full()
                         .flex_1()
                         .min_h_0()
+                        .pl_3()
+                        .pb_3()
                         .track_scroll(&self.navigation_scroll)
                         .overflow_y_scroll()
                         .pinned_scrollbar(&self.navigation_scroll, ScrollbarAxis::Vertical)
@@ -113391,7 +113478,7 @@ impl FoundationSettings {
         );
 
         settings_page(
-            locale::text("Phone", "手机", "手機"),
+            locale::text("Phone control", "手机控制", "手機控制"),
             locale::text(
                 "An Agent can drive a paired Android phone on an isolated virtual screen, leaving \
                  your main screen alone. The live preview is how you watch that happen.",
@@ -114762,7 +114849,7 @@ impl Render for FoundationSettings {
             .borrow_mut()
             .take();
         let has_changes = self.has_changes(cx);
-        let navigation = self.render_navigation(vertical_tabs, strings, cx);
+        let navigation = self.render_navigation(vertical_tabs, strings, window, cx);
         // The IM channel section is a beta behind the Developer page's switch,
         // so its entry is gone from the navigation while the switch is off. A
         // frame that still has it active — an undone settings change restoring
@@ -142480,6 +142567,74 @@ mod tests {
         );
     }
 
+    /// The settings sidebar search field holds its real height and shares the
+    /// exact leading and trailing edges with the scrollable nav groups below.
+    ///
+    /// Single-line `gpui_component::input::Input::h` is ignored in favor of its
+    /// size preset (`small()` -> 24px), which left the search box crushed next
+    /// to 32px rows, while double-nesting padding inside `px_4()` +
+    /// `scroll_gutter()` indented the rows narrower than the search bar.
+    #[gpui::test]
+    fn settings_navigation_search_matches_target_height_and_aligns_with_groups(
+        cx: &mut TestAppContext,
+    ) {
+        struct NavigationLayoutProbe {
+            _workbench: Entity<VibexWorkbench>,
+            settings: Entity<FoundationSettings>,
+        }
+
+        impl Render for NavigationLayoutProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                v_flex()
+                    .w(px(962.0))
+                    .h(px(640.0))
+                    .overflow_hidden()
+                    .child(self.settings.clone())
+            }
+        }
+
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_probe, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            let settings = workbench.read(cx).settings_view.clone();
+            NavigationLayoutProbe {
+                _workbench: workbench,
+                settings,
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let search_bounds = cx
+            .debug_bounds("settings-navigation-search")
+            .expect("the settings navigation search frame should be laid out");
+        let groups_bounds = cx
+            .debug_bounds("settings-navigation-groups-list")
+            .expect("the settings navigation groups list should be laid out");
+
+        assert_eq!(
+            search_bounds.size.height,
+            px(SETTINGS_NAVIGATION_SEARCH_HEIGHT),
+            "the search frame must render at its target height instead of collapsing to the small Input preset"
+        );
+        assert_eq!(
+            search_bounds.left(),
+            groups_bounds.left(),
+            "the search field and navigation groups must share the same leading edge"
+        );
+        assert_eq!(
+            search_bounds.right(),
+            groups_bounds.right(),
+            "the search field and navigation groups must share the same trailing edge"
+        );
+    }
+
     /// The add flows are dialogs over the page, not sections inside it.
     ///
     /// Each of them used to mount as a new settings group above the list, so
@@ -144803,8 +144958,10 @@ mod tests {
     #[test]
     fn settings_navigation_keeps_grouped_large_targets() {
         assert_eq!(SETTINGS_NAVIGATION_WIDTH, 256.0);
-        assert_eq!(SETTINGS_NAVIGATION_ROW_HEIGHT, 34.0);
-        assert_eq!(SETTINGS_NAVIGATION_SECTION_GAP, 4.0);
+        assert_eq!(SETTINGS_NAVIGATION_SEARCH_HEIGHT, 36.0);
+        assert_eq!(SETTINGS_NAVIGATION_ROW_HEIGHT, 32.0);
+        assert_eq!(SETTINGS_NAVIGATION_SECTION_GAP, 2.0);
+        assert_eq!(SETTINGS_NAVIGATION_GROUP_GAP, 14.0);
         assert_eq!(SETTINGS_ROW_INLINE_MIN_PAGE_WIDTH, 588.0);
 
         let source = include_str!("app.rs");
@@ -144828,17 +144985,27 @@ mod tests {
         assert!(!navigation.contains("split_off("));
         assert!(navigation.contains("locale::text(\"BASICS\", \"通用\", \"通用\")"));
         assert!(navigation.contains("locale::text(\"WORKSPACE\", \"工作区\", \"工作區\")"));
+        assert!(
+            navigation
+                .contains("locale::text(\"TOOLS & CONTROL\", \"工具与控制\", \"工具與控制\")")
+        );
+        assert!(navigation.contains("locale::text(\"CONNECTIONS\", \"连接\", \"連線\")"));
         assert!(navigation.contains("locale::text(\"SYSTEM\", \"系统\", \"系統\")"));
-        // Basics, then the workspace surfaces, then system and about.
+        // Basics, workspace, tools, connections, then system and about.
         let order = [
             "SettingsSection::General",
             "SettingsSection::Appearance",
             "SettingsSection::Shortcuts",
             "SettingsSection::Workbench",
             "SettingsSection::Session",
+            "SettingsSection::Archived",
             "SettingsSection::Terminal",
             "SettingsSection::Browser",
             "SettingsSection::Computer",
+            "SettingsSection::Phone",
+            "SettingsSection::Connections",
+            "SettingsSection::OperatorAccess",
+            "SettingsSection::Channels",
             "SettingsSection::Data",
             "SettingsSection::Developer",
             "SettingsSection::About",
@@ -144850,24 +145017,30 @@ mod tests {
                 .unwrap_or_else(|| panic!("{section} should follow the previous group member"));
             cursor += offset + section.len();
         }
-        assert!(navigation.contains(".px_2()"));
-        assert!(navigation.contains(".text_color(muted_foreground.opacity(0.72))"));
+        assert!(navigation.contains(".px_2p5()"));
+        assert!(navigation.contains(".text_color(muted_foreground.opacity(0.68))"));
+        assert!(navigation.contains(".gap(px(SETTINGS_NAVIGATION_GROUP_GAP))"));
         assert!(navigation.contains(".gap(px(SETTINGS_NAVIGATION_SECTION_GAP))"));
-        assert!(navigation.contains(".mt_1()"));
-        assert!(navigation.contains(".mb_1()"));
         // The field must not be squeezed when the groups run out of room; it
-        // gives the extra height to the list below it instead.
+        // gives the extra height to the list below it instead, and owns its
+        // real frame height around a borderless cleanable Input.
         let search_field = navigation
             .split_once("let search = div()")
             .and_then(|(_, tail)| tail.split_once("let search_results"))
             .map(|(body, _)| body)
             .expect("the search field should remain inspectable");
         assert!(search_field.contains(".flex_none()"));
-        assert!(search_field.contains(".h(px(40.0))"));
+        assert!(search_field.contains(".h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))"));
+        assert!(search_field.contains(".appearance(false)"));
+        assert!(search_field.contains(".cleanable(true)"));
         assert!(navigation.contains("let label = settings_section_label(section)"));
-        // The channels row is the one entry that does not draw the glyph from
-        // the component icon set.
-        assert!(navigation.contains("let icon = if section == SettingsSection::Channels"));
+        // Sections with dedicated Vibex/Lucide glyphs resolve explicitly
+        // bundled asset paths rather than unbundled gpui_kit_assets variants.
+        assert!(!navigation.contains("gpui_kit_assets::IconName::"));
+        assert!(navigation.contains("Icon::default().path(SHORTCUTS_SETTINGS_ICON)"));
+        assert!(navigation.contains("Icon::default().path(ARCHIVED_SETTINGS_ICON)"));
+        assert!(navigation.contains("Icon::default().path(COMPUTER_SETTINGS_ICON)"));
+        assert!(navigation.contains("Icon::default().path(PHONE_SETTINGS_ICON)"));
         assert!(navigation.contains("Icon::default().path(IM_CHANNELS_SETTINGS_ICON)"));
         assert!(navigation.contains("Icon::new(icon.clone())"));
         assert!(navigation.contains(".mr(px(2.0))"));
@@ -147416,6 +147589,77 @@ mod tests {
                 .is_some(),
             "{IM_CHANNELS_SETTINGS_ICON} is not in the asset bundle"
         );
+    }
+
+    /// Every settings navigation icon — both custom Vibex SVG paths and
+    /// component `IconName` variants — must resolve in `VibexAssets`.
+    /// `gpui-kit-assets` exposes enum variants outside its default bundle,
+    /// which compile cleanly yet silently render empty frames at runtime.
+    #[test]
+    fn every_settings_navigation_icon_is_bundled() {
+        use gpui::AssetSource as _;
+        use gpui_component::IconNamed as _;
+
+        let assets = crate::assets::VibexAssets;
+        let search_icon = IconName::Search.path();
+        assert!(
+            assets
+                .load(search_icon.as_ref())
+                .expect("asset lookup should not fail")
+                .is_some(),
+            "settings search icon {search_icon} is not in the asset bundle"
+        );
+
+        let sections = [
+            SettingsSection::General,
+            SettingsSection::Appearance,
+            SettingsSection::Shortcuts,
+            SettingsSection::Workbench,
+            SettingsSection::Session,
+            SettingsSection::Archived,
+            SettingsSection::Terminal,
+            SettingsSection::Browser,
+            SettingsSection::Computer,
+            SettingsSection::Phone,
+            SettingsSection::Connections,
+            SettingsSection::OperatorAccess,
+            SettingsSection::Channels,
+            SettingsSection::Data,
+            SettingsSection::Developer,
+            SettingsSection::About,
+        ];
+        for section in sections {
+            let path: SharedString = match section {
+                SettingsSection::General => IconName::Settings2.path(),
+                SettingsSection::Appearance => IconName::Palette.path(),
+                SettingsSection::Shortcuts => SHORTCUTS_SETTINGS_ICON.into(),
+                SettingsSection::Workbench => IconName::LayoutDashboard.path(),
+                SettingsSection::Session => IconName::Bot.path(),
+                SettingsSection::Archived => ARCHIVED_SETTINGS_ICON.into(),
+                SettingsSection::Terminal => IconName::SquareTerminal.path(),
+                SettingsSection::Browser => IconName::Globe.path(),
+                SettingsSection::Computer => COMPUTER_SETTINGS_ICON.into(),
+                SettingsSection::Phone => PHONE_SETTINGS_ICON.into(),
+                SettingsSection::Connections => IconName::Network.path(),
+                SettingsSection::OperatorAccess => IconName::ExternalLink.path(),
+                SettingsSection::Channels => IM_CHANNELS_SETTINGS_ICON.into(),
+                SettingsSection::Data => IconName::HardDrive.path(),
+                SettingsSection::Developer => IconName::Cpu.path(),
+                SettingsSection::About => IconName::Info.path(),
+            };
+            let bytes = assets
+                .load(path.as_ref())
+                .expect("asset lookup should not fail")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "settings navigation section {section:?} asks for {path}, which is not in the asset bundle"
+                    )
+                });
+            assert!(
+                !bytes.is_empty(),
+                "settings navigation section {section:?} icon {path} should not be empty"
+            );
+        }
     }
 
     /// `Popover` toggles its panel from a mouse-down handler that also stops

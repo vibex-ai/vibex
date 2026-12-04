@@ -835,6 +835,22 @@ const VIBEX_ASSETS: &[(&str, &[u8])] = &[
             "/assets/icons/chat-circle.svg"
         )),
     ),
+    // Settings navigation icons outside the gpui-kit-assets default subset.
+    // Lucide `keyboard` and `archive` (ISC), matching the bundled icon set.
+    (
+        "icons/vibex/keyboard.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/keyboard.svg"
+        )),
+    ),
+    (
+        "icons/vibex/archive.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/archive.svg"
+        )),
+    ),
 ];
 
 macro_rules! bundled_icon_asset {
