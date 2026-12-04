@@ -110,10 +110,11 @@ object WirelessAdbCoordinator {
             }
 
             // 2. Discover local _adb-tls-connect._tcp.
-            val endpoint = latestConnectEndpoint.get()
+            var usedCachedEndpoint = false
+            var endpoint = latestConnectEndpoint.get()?.also { usedCachedEndpoint = true }
                 ?: AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 4_000L)
             if (endpoint == null) {
-                setStatusMessage("Wireless debugging is off. Enable it in Developer Options, then tap Start service.")
+                setStatusMessage("Wireless debugging is off. Enable it in Developer Options, then tap Start.")
                 if (openSettingsIfMissing) {
                     openDeveloperOptions(app)
                 }
@@ -122,7 +123,18 @@ object WirelessAdbCoordinator {
             latestConnectEndpoint.set(endpoint)
 
             // 3. Bootstrap VScreenShellMain via mutual TLS ADB
-            val result = PrivilegeBridge.bootstrapViaWirelessAdb(app, endpoint)
+            var result = PrivilegeBridge.bootstrapViaWirelessAdb(app, endpoint)
+            if (result.first == null && usedCachedEndpoint) {
+                Log.i(TAG, "Cached connect endpoint :${endpoint.port} failed (${result.second}); refreshing via mDNS")
+                latestConnectEndpoint.set(null)
+                val refreshed = AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 4_000L)
+                if (refreshed != null && refreshed.port != endpoint.port) {
+                    endpoint = refreshed
+                    latestConnectEndpoint.set(refreshed)
+                    result = PrivilegeBridge.bootstrapViaWirelessAdb(app, refreshed)
+                }
+            }
+
             if (result.first != null) {
                 setStatusMessage(null)
                 WirelessAdbPairingService.notifyReadyAndStop(app)
@@ -135,9 +147,20 @@ object WirelessAdbCoordinator {
                     err.contains("rejected", ignoreCase = true)
                 ) {
                     AdbKeyStore.setPaired(app, false)
+                    latestConnectEndpoint.set(null)
                     setStatusMessage("Pairing expired or revoked. Tap Pair to re-pair with a 6-digit code.")
+                } else if (err.contains("ECONNREFUSED", ignoreCase = true) ||
+                    err.contains("Connection refused", ignoreCase = true) ||
+                    err.contains("failed to connect", ignoreCase = true)
+                ) {
+                    latestConnectEndpoint.set(null)
+                    setStatusMessage("Wireless debugging port is unreachable. Make sure Wireless debugging is on, then tap Start.")
+                } else if (err.contains("timed out", ignoreCase = true) ||
+                    err.contains("timeout", ignoreCase = true)
+                ) {
+                    setStatusMessage("Connection timed out. Make sure Wireless debugging is on and try again.")
                 } else {
-                    setStatusMessage(err)
+                    setStatusMessage("Failed to start built-in service. Check Wireless debugging and retry.")
                 }
             }
             PhoneRpcDispatcher.emitReadinessChanged()

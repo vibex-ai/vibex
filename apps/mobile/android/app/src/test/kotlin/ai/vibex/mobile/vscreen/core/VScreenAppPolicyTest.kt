@@ -62,4 +62,22 @@ class VScreenAppPolicyTest {
         assertTrue(blockedDecision.isOverridden)
         assertNotNull(blockedDecision.reason)
     }
+
+    @Test
+    fun stableOrderComparatorSortsByLabelThenPackageName() {
+        val keys = listOf(
+            VScreenAppPolicy.AppOrderKey("Notes", "com.z.notes"),
+            VScreenAppPolicy.AppOrderKey("Alipay", "com.eg.android.AlipayGphone"),
+            VScreenAppPolicy.AppOrderKey("notes", "com.a.notes"),
+        ).sortedWith(VScreenAppPolicy.STABLE_ORDER_COMPARATOR)
+
+        assertEquals(
+            listOf(
+                "com.eg.android.AlipayGphone",
+                "com.a.notes",
+                "com.z.notes",
+            ),
+            keys.map { it.packageName },
+        )
+    }
 }

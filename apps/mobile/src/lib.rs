@@ -165,10 +165,9 @@ pub fn App() -> impl IntoElement {
         let pairing = pairing.clone();
         move || {
             if settings_open.get_untracked() {
-                if settings_page.get_untracked() == SettingsPage::Root {
-                    settings_open.set(false);
-                } else {
-                    settings_page.set(SettingsPage::Root);
+                match settings_page.get_untracked().parent() {
+                    None => settings_open.set(false),
+                    Some(parent) => settings_page.set(parent),
                 }
             } else if pairing.overlay_open() {
                 pairing.close_overlay();
@@ -456,11 +455,9 @@ fn settings_host(
             on_set_app_access_mode: Rc::new(move |package, mode| {
                 let arg = format!("{package}|{mode}");
                 state.set(phone_control::perform_action("set_app_access_mode", &arg));
-                state.set(phone_control::perform_action("list_app_policies", ""));
             }),
             on_reset_app_policies: Rc::new(move || {
                 state.set(phone_control::perform_action("reset_app_policies", ""));
-                state.set(phone_control::perform_action("list_app_policies", ""));
             }),
         })
     } else {

@@ -11,7 +11,11 @@ use std::rc::Rc;
 use nsh_base::button;
 use nsh_core::{element::ImageSrc, platform::Appearance, prelude::*};
 
-use crate::{copy, theme, ui::action, update};
+use crate::{
+    copy, theme,
+    ui::{action, field, surface},
+    update,
+};
 
 /// The page the settings centre is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,6 +35,16 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
+    /// The page that pressing Back returns to, or `None` when Back closes the
+    /// settings centre.
+    pub fn parent(self) -> Option<SettingsPage> {
+        match self {
+            SettingsPage::Root => None,
+            SettingsPage::PhoneAppPolicy => Some(SettingsPage::PhoneControl),
+            _ => Some(SettingsPage::Root),
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             SettingsPage::Root => copy::text("Settings", "设置", "設定"),
@@ -205,6 +219,7 @@ pub fn settings(host: SettingsHost) -> impl IntoElement {
 
 fn page_shell(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
     let confirm_clear = signal(false);
+    let confirm_reset_policies = signal(false);
     view()
         .absolute()
         .inset(px(0.0))
@@ -222,14 +237,25 @@ fn page_shell(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
                         .px(px(PAGE_GUTTER))
                         .pt(px(theme::SPACING_SM))
                         .pb_safe_area_plus(px(theme::SPACING_XL))
-                        .child(body(host.clone(), page, confirm_clear)),
+                        .child(body(
+                            host.clone(),
+                            page,
+                            confirm_clear,
+                            confirm_reset_policies,
+                        )),
                 ),
             ),
         )
-        .child(clear_dialog(host, confirm_clear))
+        .child(clear_dialog(host.clone(), confirm_clear))
+        .child(reset_policy_dialog(host, confirm_reset_policies))
 }
 
-fn body(host: SettingsHost, page: SettingsPage, confirm_clear: Signal<bool>) -> AnyElement {
+fn body(
+    host: SettingsHost,
+    page: SettingsPage,
+    confirm_clear: Signal<bool>,
+    confirm_reset_policies: Signal<bool>,
+) -> AnyElement {
     match page {
         SettingsPage::Root => root_page(host, confirm_clear).into_element(),
         SettingsPage::Runtime => runtime_page(host).into_element(),
@@ -239,17 +265,20 @@ fn body(host: SettingsHost, page: SettingsPage, confirm_clear: Signal<bool>) -> 
         SettingsPage::Notifications => notifications_page(host).into_element(),
         SettingsPage::Device => device_page(host).into_element(),
         SettingsPage::PhoneControl => phone_control_page(host).into_element(),
-        SettingsPage::PhoneAppPolicy => phone_app_policy_page(host).into_element(),
+        SettingsPage::PhoneAppPolicy => {
+            phone_app_policy_page(host, confirm_reset_policies).into_element()
+        }
         SettingsPage::About => about_page(host).into_element(),
     }
 }
 
 fn header(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
-    let on_back: Rc<dyn Fn()> = if page == SettingsPage::Root {
-        host.on_close.clone()
-    } else {
-        let page = host.page;
-        Rc::new(move || page.set(SettingsPage::Root))
+    let on_back: Rc<dyn Fn()> = match page.parent() {
+        None => host.on_close.clone(),
+        Some(parent) => {
+            let page = host.page;
+            Rc::new(move || page.set(parent))
+        }
     };
     view().pt_safe_area().child(
         view()
@@ -970,6 +999,218 @@ fn device_page(host: SettingsHost) -> impl IntoElement {
         .child(plain_card(rows))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChecklistTone {
+    Ready,
+    ActionNeeded,
+    Error,
+    Active,
+    Optional,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicyFilter {
+    All,
+    Blocked,
+    ReadOnly,
+    Allowed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppPolicyRowIdentity {
+    package_name: String,
+    label: String,
+    locked: bool,
+    is_default_blocked: bool,
+}
+
+/// Readable amber ink for light and dark surfaces (bright amber on dark, deeper
+/// amber on light so small labels maintain clear contrast).
+fn status_warn_ink() -> Hsla {
+    if nsh_core::element::dark() {
+        theme::accent_yellow()
+    } else {
+        theme::accent_yellow().darken(0.18)
+    }
+}
+
+/// Converts raw Wireless ADB status / exception strings into concise,
+/// localized user-facing copy and indicates whether the message is an error.
+fn friendly_adb_status_message(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_lowercase();
+    if lower.contains("econnrefused")
+        || lower.contains("connection refused")
+        || lower.contains("failed to connect")
+        || lower.contains("unreachable")
+    {
+        return (
+            copy::text(
+                "Cannot reach Wireless debugging. Enable it in Developer Options, then tap Start.",
+                "无法连接无线调试端口，请确认已开启无线调试后点击「启动」",
+                "無法連線無線除錯連接埠，請確認已開啟無線除錯後點擊「啟動」",
+            )
+            .to_owned(),
+            true,
+        );
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return (
+            copy::text(
+                "Connection timed out. Check Wireless debugging and try again.",
+                "连接超时，请确认无线调试已开启后重试",
+                "連線逾時，請確認無線除錯已開啟後重試",
+            )
+            .to_owned(),
+            true,
+        );
+    }
+    if lower.contains("wireless debugging is off") {
+        return (
+            copy::text(
+                "Wireless debugging is off. Enable it in Developer Options, then tap Start.",
+                "无线调试未开启，请在开发者选项中开启后点击「启动」",
+                "無線除錯未開啟，請在開發人員選項中開啟後點擊「啟動」",
+            )
+            .to_owned(),
+            true,
+        );
+    }
+    if lower.contains("pairing expired") || lower.contains("revoked") {
+        return (
+            copy::text(
+                "Pairing expired or revoked. Tap Pair to enter a new 6-digit code.",
+                "配对已失效或被撤销，请点击「去配对」重新输码",
+                "配對已失效或被撤銷，請點擊「去配對」重新輸碼",
+            )
+            .to_owned(),
+            true,
+        );
+    }
+    if lower.contains("allow notifications") {
+        return (
+            copy::text(
+                "Allow notifications to enter the 6-digit pairing code, then tap Pair again.",
+                "请先允许通知权限以输入 6 位配对码，再点击「去配对」",
+                "請先允許通知權限以輸入 6 位配對碼，再點擊「去配對」",
+            )
+            .to_owned(),
+            true,
+        );
+    }
+    if lower.contains("connecting to built-in") {
+        return (
+            copy::text(
+                "Starting built-in virtual-screen service...",
+                "正在启动内置虚拟副屏服务...",
+                "正在啟動內建虛擬副屏服務...",
+            )
+            .to_owned(),
+            false,
+        );
+    }
+    if lower.contains("open wireless debugging") || lower.contains("waiting for pairing dialog") {
+        return (
+            copy::text(
+                "Open Wireless debugging and tap \"Pair device with pairing code\"",
+                "请在「无线调试」中点击「使用配对码配对设备」",
+                "請在「無線除錯」中點擊「使用配對碼配對裝置」",
+            )
+            .to_owned(),
+            false,
+        );
+    }
+    if lower.contains("pairing port") {
+        return (
+            copy::text(
+                "Pairing port found — enter the 6-digit code in the notification",
+                "已发现配对端口，请在通知栏输入 6 位配对码",
+                "已發現配對連接埠，請在通知列輸入 6 位配對碼",
+            )
+            .to_owned(),
+            false,
+        );
+    }
+    if lower.contains("failed to start built-in service") {
+        return (
+            copy::text(
+                "Could not start built-in service. Check Wireless debugging and retry.",
+                "内置服务启动失败，请检查无线调试状态后重试",
+                "內建服務啟動失敗，請檢查無線除錯狀態後重試",
+            )
+            .to_owned(),
+            true,
+        );
+    }
+    let is_error = lower.contains("failed")
+        || lower.contains("error")
+        || trimmed.contains("失败")
+        || trimmed.contains("未发现");
+    (trimmed.to_owned(), is_error)
+}
+
+fn filter_and_sort_app_policies(
+    entries: &[PhoneAppPolicyEntry],
+    filter: PolicyFilter,
+    query: &str,
+    pinned: &[String],
+) -> Vec<AppPolicyRowIdentity> {
+    let needle = query.trim().to_lowercase();
+    let mut rows: Vec<AppPolicyRowIdentity> = entries
+        .iter()
+        .filter(|entry| {
+            let matches_query = needle.is_empty()
+                || entry.label.to_lowercase().contains(&needle)
+                || entry.package_name.to_lowercase().contains(&needle);
+            if !matches_query {
+                return false;
+            }
+            match filter {
+                PolicyFilter::All => true,
+                PolicyFilter::Blocked => {
+                    entry.access_mode == "blocked" || pinned.contains(&entry.package_name)
+                }
+                PolicyFilter::ReadOnly => {
+                    entry.access_mode == "read_only" || pinned.contains(&entry.package_name)
+                }
+                PolicyFilter::Allowed => {
+                    entry.access_mode == "allowed" || pinned.contains(&entry.package_name)
+                }
+            }
+        })
+        .map(|entry| AppPolicyRowIdentity {
+            package_name: entry.package_name.clone(),
+            label: entry.label.clone(),
+            locked: entry.locked,
+            is_default_blocked: entry.is_default_blocked,
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then_with(|| {
+                a.package_name
+                    .to_lowercase()
+                    .cmp(&b.package_name.to_lowercase())
+            })
+    });
+    rows
+}
+
+fn app_policy_summary_text(blocked: u32, read_only: u32) -> String {
+    match (blocked, read_only) {
+        (0, 0) => String::new(),
+        (b, 0) => format!("{b} {}", copy::text("blocked", "个禁止", "個禁止")),
+        (0, r) => format!("{r} {}", copy::text("read-only", "个只读", "個唯讀")),
+        (b, r) => format!(
+            "{b} {} · {r} {}",
+            copy::text("blocked", "禁止", "禁止"),
+            copy::text("read-only", "只读", "唯讀"),
+        ),
+    }
+}
+
 fn phone_control_page(host: SettingsHost) -> impl IntoElement {
     let Some(pc) = host.phone_control else {
         return view()
@@ -1014,204 +1255,399 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
         .into_element(),
     ]);
 
-    let checklist_rows: Vec<AnyElement> = vec![
-        phone_checklist_row(
-            copy::text(
-                "Wireless Debugging (built-in)",
-                "无线调试自配对（免装 Shizuku）",
-                "無線除錯自配對（免裝 Shizuku）",
-            ),
-            move || {
-                state.with(|s| {
-                    if s.privilege_ready && s.privilege_mode == "wireless_adb" {
+    let readiness_header = view()
+        .w_full()
+        .py(px(8.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(copy::text("Readiness", "环境就绪检查", "環境就緒檢查"))
+                        .text_size(px(theme::font_caption()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(subtle_text),
+                )
+                .child(
+                    view()
+                        .h(px(20.0))
+                        .px(px(7.0))
+                        .rounded_full()
+                        .items_center()
+                        .justify_center()
+                        .bg(move || {
+                            if state.with(|s| s.privilege_ready && s.overlay_ready) {
+                                theme::tint(theme::accent_success())
+                            } else {
+                                theme::tint(theme::accent_yellow())
+                            }
+                        })
+                        .child(
+                            text(move || {
+                                if state.with(|s| s.privilege_ready && s.overlay_ready) {
+                                    copy::text("Ready", "已就绪", "已就緒")
+                                } else {
+                                    copy::text("Action needed", "待配置", "待設定")
+                                }
+                            })
+                            .text_size(px(theme::font_hint()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if state.with(|s| s.privilege_ready && s.overlay_ready) {
+                                    theme::accent_success()
+                                } else {
+                                    status_warn_ink()
+                                }
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            button()
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded_full()
+                .bg(theme::fill)
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .active(|style| style.opacity(0.7))
+                .accessibility_label(copy::text("Refresh status", "刷新检测状态", "重新整理狀態"))
+                .on_press({
+                    let refresh = pc.on_refresh.clone();
+                    move || refresh()
+                })
+                .child(
+                    svg(icon(include_str!("../../assets/icons/refresh.svg")))
+                        .w(px(13.0))
+                        .h(px(13.0))
+                        .text_color(theme::text_secondary),
+                )
+                .child(
+                    text(copy::text("Refresh", "刷新", "重新整理"))
+                        .text_size(px(theme::font_hint()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary),
+                ),
+        );
+
+    let privilege_mode_ready = computed(move || {
+        state.with(|s| {
+            if s.privilege_ready {
+                Some(s.privilege_mode.clone())
+            } else {
+                None
+            }
+        })
+    });
+
+    let privilege_block = dynamic({
+        let on_wireless_adb = pc.on_wireless_adb_action.clone();
+        let on_repair = pc.on_wireless_adb_repair.clone();
+        let on_shizuku = pc.on_request_shizuku.clone();
+        move || {
+            if let Some(mode) = privilege_mode_ready.get() {
+                let (title, detail) = match mode.as_str() {
+                    "root" => (
+                        copy::text("Root", "Root 权限", "Root 權限"),
                         copy::text(
-                            "Built-in shell service is active",
+                            "Virtual-screen service is active",
+                            "虚拟副屏服务运行中",
+                            "虛擬副屏服務執行中",
+                        ),
+                    ),
+                    "shizuku" => (
+                        copy::text("Shizuku", "Shizuku", "Shizuku"),
+                        copy::text(
+                            "Authorized · virtual-screen service active",
+                            "已授权 · 虚拟副屏服务运行中",
+                            "已授權 · 虛擬副屏服務執行中",
+                        ),
+                    ),
+                    _ => (
+                        copy::text("Wireless debugging", "无线调试", "無線除錯"),
+                        copy::text(
+                            "Built-in virtual-screen service active",
                             "内置虚拟副屏服务运行中",
                             "內建虛擬副屏服務執行中",
-                        )
-                        .to_owned()
-                    } else if let Some(msg) = s.adb_status_message.as_deref()
-                        && !msg.is_empty()
-                    {
-                        msg.to_owned()
-                    } else if s.adb_pairing_active {
-                        copy::text(
-                            "Tap \"Pair device with pairing code\" in Wireless debugging, then enter the 6-digit code in the notification",
-                            "请在「无线调试」中点击「使用配对码配对设备」，并在通知栏输入 6 位配对码",
-                            "請在「無線除錯」中點擊「使用配對碼配對裝置」，並在通知列輸入 6 位配對碼",
-                        )
-                        .to_owned()
-                    } else if s.adb_paired {
-                        copy::text(
-                            "Paired — enable Wireless debugging and tap Start",
-                            "已配对，开启无线调试后点击「启动」即可",
-                            "已配對，開啟無線除錯後點擊「啟動」即可",
-                        )
-                        .to_owned()
-                    } else {
-                        copy::text(
-                            "No external app needed — pair once via Android Wireless debugging",
-                            "无需安装 Shizuku，通过系统无线调试一键激活",
-                            "無需安裝 Shizuku，透過系統無線除錯一鍵啟用",
-                        )
-                        .to_owned()
+                        ),
+                    ),
+                };
+                return phone_checklist_row(
+                    title,
+                    move || detail.to_owned(),
+                    || ChecklistTone::Ready,
+                    || "",
+                    on_wireless_adb.clone(),
+                )
+                .into_element();
+            }
+
+            let repair_inline = when(
+                move || state.with(|s| s.adb_paired && !s.adb_pairing_active && !s.privilege_ready),
+                {
+                    let on_repair = on_repair.clone();
+                    move || {
+                        let on_repair = on_repair.clone();
+                        view()
+                            .w_full()
+                            .pl(px(36.0))
+                            .pr(px(16.0))
+                            .pb(px(10.0))
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                button()
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme::fill)
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .active(|style| style.opacity(0.7))
+                                    .on_press(move || on_repair())
+                                    .child(
+                                        svg(icon(include_str!("../../assets/icons/refresh.svg")))
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .text_color(theme::text_secondary),
+                                    )
+                                    .child(
+                                        text(copy::text(
+                                            "Revoked? Re-pair Wireless debugging",
+                                            "授权失效？重新配对无线调试",
+                                            "授權失效？重新配對無線除錯",
+                                        ))
+                                        .text_size(px(theme::font_hint()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_secondary),
+                                    ),
+                            )
                     }
-                })
-            },
-            move || state.with(|s| s.privilege_ready && s.privilege_mode == "wireless_adb"),
-            move || {
-                state.with(|s| {
-                    if s.adb_pairing_active {
-                        copy::text("Cancel", "取消", "取消")
-                    } else if s.adb_paired {
-                        copy::text("Start", "启动", "啟動")
-                    } else {
-                        copy::text("Pair", "去配对", "去配對")
-                    }
-                })
-            },
-            pc.on_wireless_adb_action.clone(),
-        )
-        .into_element(),
-        when(
-            move || state.with(|s| s.adb_paired && !s.privilege_ready),
-            {
-                let repair = pc.on_wireless_adb_repair.clone();
-                move || {
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .child(divider())
-                        .child(action_row(
-                            icon(include_str!("../../assets/icons/refresh.svg")),
-                            copy::text("Re-pair Wireless debugging", "重新配对无线调试", "重新配對無線除錯"),
-                            copy::text(
-                                "Use this if you revoked wireless debugging authorizations in Developer Options",
-                                "若在开发者选项中撤销了授权，可点此重新输码配对",
-                                "若在開發人員選項中撤銷了授權，可點此重新輸碼配對",
-                            ),
-                            false,
-                            false,
+                },
+            );
+
+            view()
+                .w_full()
+                .flex_col()
+                .child(phone_checklist_row(
+                    copy::text("Wireless debugging", "无线调试", "無線除錯"),
+                    move || {
+                        state.with(|s| {
+                            if let Some(msg) = s.adb_status_message.as_deref()
+                                && !msg.trim().is_empty()
                             {
-                                let repair = repair.clone();
-                                move || repair()
-                            },
-                        ))
-                }
-            },
-        )
-        .into_element(),
+                                friendly_adb_status_message(msg).0
+                            } else if s.adb_pairing_active {
+                                copy::text(
+                                    "Tap \"Pair device with pairing code\" in Wireless debugging, then enter the 6-digit code in the notification",
+                                    "请在「无线调试」中点击「使用配对码配对设备」，并在通知栏输入 6 位配对码",
+                                    "請在「無線除錯」中點擊「使用配對碼配對裝置」，並在通知列輸入 6 位配對碼",
+                                )
+                                .to_owned()
+                            } else if s.adb_paired {
+                                copy::text(
+                                    "Paired — enable Wireless debugging and tap Start",
+                                    "已配对，开启无线调试后点击「启动」即可",
+                                    "已配對，開啟無線除錯後點擊「啟動」即可",
+                                )
+                                .to_owned()
+                            } else {
+                                copy::text(
+                                    "Built-in mode, no Shizuku required — pair once via Android Wireless debugging",
+                                    "内置模式，免装 Shizuku，通过系统无线调试一次配对即可",
+                                    "內建模式，免裝 Shizuku，透過系統無線除錯一次配對即可",
+                                )
+                                .to_owned()
+                            }
+                        })
+                    },
+                    move || {
+                        state.with(|s| {
+                            if s.adb_pairing_active {
+                                ChecklistTone::Active
+                            } else if let Some(msg) = s.adb_status_message.as_deref()
+                                && !msg.trim().is_empty()
+                            {
+                                if friendly_adb_status_message(msg).1 {
+                                    ChecklistTone::Error
+                                } else {
+                                    ChecklistTone::Active
+                                }
+                            } else {
+                                ChecklistTone::ActionNeeded
+                            }
+                        })
+                    },
+                    move || {
+                        state.with(|s| {
+                            if s.adb_pairing_active {
+                                copy::text("Cancel", "取消", "取消")
+                            } else if s.adb_paired {
+                                copy::text("Start", "启动", "啟動")
+                            } else {
+                                copy::text("Pair", "去配对", "去配對")
+                            }
+                        })
+                    },
+                    on_wireless_adb.clone(),
+                ))
+                .child(repair_inline)
+                .child(divider())
+                .child(phone_checklist_row(
+                    copy::text("Shizuku / Root", "Shizuku / Root", "Shizuku / Root"),
+                    move || {
+                        state.with(|s| {
+                            if s.shizuku_alive {
+                                copy::text(
+                                    "Shizuku detected — tap to authorize",
+                                    "检测到 Shizuku，点击直接授权",
+                                    "偵測到 Shizuku，點擊直接授權",
+                                )
+                                .to_owned()
+                            } else {
+                                copy::text(
+                                    "Optional alternative if you already use Shizuku or Root",
+                                    "可选替代方案 · 已装 Shizuku 或已 Root 可直接授权",
+                                    "可選替代方案 · 已裝 Shizuku 或已 Root 可直接授權",
+                                )
+                                .to_owned()
+                            }
+                        })
+                    },
+                    move || {
+                        state.with(|s| {
+                            if s.shizuku_alive {
+                                ChecklistTone::Active
+                            } else {
+                                ChecklistTone::Optional
+                            }
+                        })
+                    },
+                    || copy::text("Authorize", "去授权", "去授權"),
+                    on_shizuku.clone(),
+                ))
+                .into_element()
+        }
+    });
+
+    let checklist_rows: Vec<AnyElement> = vec![
+        privilege_block.into_element(),
         divider().into_element(),
         phone_checklist_row(
-            copy::text(
-                "Shizuku / Root (optional)",
-                "Shizuku / Root（可选替代）",
-                "Shizuku / Root（可選替代）",
-            ),
-            move || {
-                state.with(|s| {
-                    if s.privilege_ready && s.privilege_mode == "root" {
-                        copy::text("Root ready", "Root 已就绪", "Root 已就緒").to_owned()
-                    } else if s.privilege_ready && s.privilege_mode == "shizuku" {
-                        copy::text("Shizuku granted", "Shizuku 已授权", "Shizuku 已授權")
-                            .to_owned()
-                    } else if s.shizuku_alive {
-                        copy::text("Tap to authorize Shizuku", "点击授予 Shizuku 权限", "點擊授予 Shizuku 權限")
-                            .to_owned()
-                    } else if s.privilege_ready {
-                        copy::text("Not needed while built-in mode is active", "已启用内置无线调试，无需额外配置", "已啟用內建無線除錯，無需額外設定")
-                            .to_owned()
-                    } else {
-                        copy::text("Alternative if you already use Shizuku or Root", "如已装 Shizuku 或已 Root 也可直接授权", "如已裝 Shizuku 或已 Root 也可直接授權")
-                            .to_owned()
-                    }
-                })
-            },
-            move || {
-                state.with(|s| {
-                    s.privilege_ready
-                        && (s.privilege_mode == "shizuku" || s.privilege_mode == "root")
-                })
-            },
-            move || copy::text("Setup", "去授权", "去授權"),
-            pc.on_request_shizuku.clone(),
-        )
-        .into_element(),
-        divider().into_element(),
-        phone_checklist_row(
-            copy::text("Floating preview overlay", "悬浮副屏预览", "懸浮副屏預覽"),
+            copy::text("Floating preview", "悬浮副屏预览", "懸浮副屏預覽"),
             move || {
                 state.with(|s| {
                     if s.overlay_ready {
-                        copy::text("Ready", "已就绪", "已就緒").to_owned()
+                        copy::text(
+                            "Overlay permission granted",
+                            "悬浮窗权限已开启",
+                            "懸浮窗權限已開啟",
+                        )
+                        .to_owned()
                     } else {
-                        copy::text("Required to watch AI and take over", "用于实时观看 AI 动作并随时接管", "用於即時觀看 AI 動作並隨時接管")
-                            .to_owned()
+                        copy::text(
+                            "Required to watch AI actions and take over anytime",
+                            "必需权限 · 用于实时查看 AI 操作并随时接管",
+                            "必需權限 · 用於即時檢視 AI 操作並隨時接管",
+                        )
+                        .to_owned()
                     }
                 })
             },
-            move || state.with(|s| s.overlay_ready),
-            move || copy::text("Grant", "去开启", "去開啟"),
+            move || {
+                state.with(|s| {
+                    if s.overlay_ready {
+                        ChecklistTone::Ready
+                    } else {
+                        ChecklistTone::ActionNeeded
+                    }
+                })
+            },
+            || copy::text("Enable", "去开启", "去開啟"),
             pc.on_open_overlay_settings.clone(),
         )
         .into_element(),
         divider().into_element(),
         phone_checklist_row(
-            copy::text("Read-only Accessibility", "无障碍 UI 树（只读）", "無障礙 UI 樹（唯讀）"),
+            copy::text("Accessibility", "无障碍服务", "無障礙服務"),
             move || {
                 state.with(|s| {
                     if s.accessibility_ready {
-                        copy::text("Enabled (virtual display only)", "已开启（仅读取虚拟副屏）", "已開啟（僅讀取虛擬副屏）")
-                            .to_owned()
+                        copy::text(
+                            "Read-only · virtual display only",
+                            "已开启 · 只读模式，仅读取虚拟副屏",
+                            "已開啟 · 唯讀模式，僅讀取虛擬副屏",
+                        )
+                        .to_owned()
                     } else {
-                        copy::text("Improves element accuracy & Unicode input", "提升控件定位精度与中文输入", "提升控制項定位精度與中文輸入")
-                            .to_owned()
+                        copy::text(
+                            "Optional · improves UI targeting and Unicode text input",
+                            "可选 · 提升控件定位精度与中文输入体验",
+                            "可選 · 提升控制項定位精度與中文輸入體驗",
+                        )
+                        .to_owned()
                     }
                 })
             },
-            move || state.with(|s| s.accessibility_ready),
-            move || copy::text("Enable", "去开启", "去開啟"),
+            move || {
+                state.with(|s| {
+                    if s.accessibility_ready {
+                        ChecklistTone::Ready
+                    } else {
+                        ChecklistTone::Optional
+                    }
+                })
+            },
+            || copy::text("Enable", "去开启", "去開啟"),
             pc.on_open_a11y_settings.clone(),
         )
         .into_element(),
         divider().into_element(),
         phone_checklist_row(
-            copy::text("Background keep-alive", "后台保活（电池无限制）", "背景保活（電池無限制）"),
+            copy::text("Background keep-alive", "后台保活", "背景保活"),
             move || {
                 state.with(|s| {
                     if s.battery_unrestricted {
-                        copy::text("Unrestricted", "已设为无限制", "已設為無限制").to_owned()
+                        copy::text(
+                            "Battery usage unrestricted",
+                            "电池已设为无限制",
+                            "電池已設為無限制",
+                        )
+                        .to_owned()
                     } else {
-                        copy::text("Recommended so screen-off tasks stay alive", "建议开启，防止锁屏后断连", "建議開啟，防止鎖屏後斷線")
-                            .to_owned()
+                        copy::text(
+                            "Optional · keeps screen-off tasks from disconnecting",
+                            "可选 · 设为电池无限制，防止锁屏后断连",
+                            "可選 · 設為電池無限制，防止鎖屏後斷線",
+                        )
+                        .to_owned()
                     }
                 })
             },
-            move || state.with(|s| s.battery_unrestricted),
-            move || copy::text("Allow", "去设置", "去設定"),
-            pc.on_open_battery_settings.clone(),
-        )
-        .into_element(),
-        divider().into_element(),
-        action_row(
-            icon(include_str!("../../assets/icons/refresh.svg")),
-            copy::text("Refresh status", "刷新检测状态", "重新整理狀態"),
-            copy::text(
-                "Re-check Wireless debugging, overlay, and accessibility permissions",
-                "重新检测无线调试、悬浮窗与无障碍权限",
-                "重新偵測無線除錯、懸浮窗與無障礙權限",
-            ),
-            false,
-            false,
-            {
-                let refresh = pc.on_refresh.clone();
-                move || refresh()
+            move || {
+                state.with(|s| {
+                    if s.battery_unrestricted {
+                        ChecklistTone::Ready
+                    } else {
+                        ChecklistTone::Optional
+                    }
+                })
             },
+            || copy::text("Allow", "去设置", "去設定"),
+            pc.on_open_battery_settings.clone(),
         )
         .into_element(),
     ];
 
-    let behavior_rows: Vec<AnyElement> = vec![
+    let behavior_rows: Vec<AnyElement> =
+        vec![
         toggle_row(
             copy::text(
                 "Auto-mute virtual display",
@@ -1236,7 +1672,7 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
             .py(px(10.0))
             .flex_row()
             .items_center()
-            .justify_between()
+            .gap(px(12.0))
             .active(|style| style.opacity(0.8))
             .on_press({
                 let toggle = pc.on_toggle_self_test.clone();
@@ -1245,27 +1681,17 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
             .child(
                 view()
                     .flex_1()
+                    .min_w(px(0.0))
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
-                        text(move || {
-                            if state.with(|s| s.self_test_active) {
-                                copy::text(
-                                    "Stop virtual screen test",
-                                    "停止副屏测试",
-                                    "停止副屏測試",
-                                )
-                            } else {
-                                copy::text("Test virtual screen", "测试虚拟副屏", "測試虛擬副屏")
-                            }
-                        })
-                        .text_size(px(theme::font_body()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::foreground),
+                        text(copy::text("Test virtual screen", "测试虚拟副屏", "測試虛擬副屏"))
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::foreground),
                     )
                     .child(
                         text(copy::text(
-                            "Opens Android Settings inside a local floating virtual display",
+                            "Opens Android Settings in a local floating display to verify setup",
                             "在本地悬浮副屏中打开系统设置以验证环境",
                             "在本地懸浮副屏中開啟系統設定以驗證環境",
                         ))
@@ -1273,49 +1699,151 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                         .text_color(subtitle_text),
                     ),
             )
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(move || {
+                        if state.with(|s| s.self_test_active) {
+                            theme::tint(theme::accent_red())
+                        } else {
+                            theme::fill()
+                        }
+                    })
+                    .child(
+                        text(move || {
+                            if state.with(|s| s.self_test_active) {
+                                copy::text("Stop", "停止测试", "停止測試")
+                            } else {
+                                copy::text("Test", "开始测试", "開始測試")
+                            }
+                        })
+                        .text_size(px(theme::font_micro()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if state.with(|s| s.self_test_active) {
+                                theme::accent_red()
+                            } else {
+                                theme::foreground()
+                            }
+                        }),
+                    ),
+            )
             .into_element(),
     ];
+
+    let app_policy_entry = button()
+        .w_full()
+        .min_h(px(ROW_MIN))
+        .px(px(16.0))
+        .py(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .active(|style| style.opacity(0.8))
+        .on_press({
+            let open_policy = pc.on_open_app_policy.clone();
+            move || open_policy()
+        })
+        .child(icon_tile(
+            icon(include_str!("../../assets/icons/shield-alert.svg")),
+            false,
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    text(copy::text(
+                        "App access policy",
+                        "应用访问策略",
+                        "應用存取策略",
+                    ))
+                    .text_size(px(theme::font_body()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::foreground),
+                )
+                .child(
+                    text(copy::text(
+                        "Choose which apps AI may open, observe, or never touch",
+                        "设置 AI 可打开、只读观察或禁止访问的应用",
+                        "設定 AI 可開啟、唯讀觀察或禁止存取的應用",
+                    ))
+                    .text_size(px(theme::font_micro()))
+                    .text_color(subtitle_text),
+                ),
+        )
+        .child(
+            text(move || {
+                state.with(|s| app_policy_summary_text(s.blocked_app_count, s.read_only_app_count))
+            })
+            .flex_shrink_0()
+            .text_size(px(theme::font_micro()))
+            .text_color(subtle_text),
+        )
+        .child(
+            svg(icon(include_str!("../../assets/icons/chevron-right.svg")))
+                .w(px(theme::ICON_SM))
+                .h(px(theme::ICON_SM))
+                .flex_shrink_0()
+                .text_color(subtle_icon),
+        );
 
     let active_controls = when(move || state.with(|s| s.display_active), {
         let open_overlay = pc.on_open_overlay.clone();
         let stop_ai = pc.on_stop_ai.clone();
         move || {
-            plain_card(vec![
-                action_row(
-                    icon(include_str!("../../assets/icons/monitor.svg")),
-                    copy::text("Show floating preview", "显示副屏悬浮窗", "顯示副屏懸浮窗"),
-                    copy::text(
-                        "Bring back the live virtual-screen preview window",
-                        "重新唤起实时虚拟副屏预览浮窗",
-                        "重新喚起即時虛擬副屏預覽浮窗",
-                    ),
-                    false,
-                    true,
-                    {
-                        let open_overlay = open_overlay.clone();
-                        move || open_overlay()
-                    },
-                )
-                .into_element(),
-                divider().into_element(),
-                action_row(
-                    icon(include_str!("../../assets/icons/square.svg")),
-                    copy::text("Emergency stop AI", "紧急停止 AI 控制", "緊急停止 AI 控制"),
-                    copy::text(
-                        "Immediately cancels in-flight touches and locks AI out",
-                        "立即中断正在执行的触控并锁定 AI 控制权",
-                        "立即中斷正在執行的觸控並鎖定 AI 控制權",
-                    ),
-                    true,
-                    false,
-                    {
-                        let stop_ai = stop_ai.clone();
-                        move || stop_ai()
-                    },
-                )
-                .into_element(),
-            ])
-            .into_element()
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(CARD_GAP))
+                .child(section_label(copy::text(
+                    "Active session",
+                    "当前会话",
+                    "目前工作階段",
+                )))
+                .child(plain_card(vec![
+                    action_row(
+                        icon(include_str!("../../assets/icons/monitor.svg")),
+                        copy::text("Show floating preview", "显示副屏悬浮窗", "顯示副屏懸浮窗"),
+                        copy::text(
+                            "Bring back the live virtual-screen preview window",
+                            "重新唤起实时虚拟副屏预览浮窗",
+                            "重新喚起即時虛擬副屏預覽浮窗",
+                        ),
+                        false,
+                        true,
+                        {
+                            let open_overlay = open_overlay.clone();
+                            move || open_overlay()
+                        },
+                    )
+                    .into_element(),
+                    divider().into_element(),
+                    action_row(
+                        icon(include_str!("../../assets/icons/square.svg")),
+                        copy::text("Emergency stop AI", "紧急停止 AI 控制", "緊急停止 AI 控制"),
+                        copy::text(
+                            "Immediately cancels in-flight touches and locks AI out",
+                            "立即中断正在执行的触控并锁定 AI 控制权",
+                            "立即中斷正在執行的觸控並鎖定 AI 控制權",
+                        ),
+                        true,
+                        false,
+                        {
+                            let stop_ai = stop_ai.clone();
+                            move || stop_ai()
+                        },
+                    )
+                    .into_element(),
+                ]))
+                .into_element()
         }
     });
 
@@ -1325,29 +1853,12 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
         .gap(px(CARD_GAP))
         .child(section_label(copy::text("Control switch", "控制开关", "控制開關")))
         .child(master_card)
-        .child(section_label(copy::text("Readiness checklist", "环境就绪检查", "環境就緒檢查")))
+        .child(readiness_header)
         .child(plain_card(checklist_rows))
         .child(section_label(copy::text("Virtual display", "副屏行为", "副屏行為")))
         .child(plain_card(behavior_rows))
         .child(section_label(copy::text("Safety", "安全策略", "安全策略")))
-        .child(plain_card(vec![
-            action_row(
-                icon(include_str!("../../assets/icons/shield-alert.svg")),
-                copy::text("App access policy", "应用访问策略", "應用存取策略"),
-                copy::text(
-                    "Choose which apps AI may open, observe, or never touch",
-                    "设置 AI 可打开、只读观察或完全禁止的应用",
-                    "設定 AI 可開啟、唯讀觀察或完全禁止的應用",
-                ),
-                false,
-                true,
-                {
-                    let open_policy = pc.on_open_app_policy.clone();
-                    move || open_policy()
-                },
-            )
-            .into_element(),
-        ]))
+        .child(plain_card(vec![app_policy_entry.into_element()]))
         .child(active_controls)
         .child(footer_note(copy::text(
             "Both this switch and the Desktop paired-device toggle must be enabled before an Agent can control this phone.",
@@ -1357,7 +1868,10 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
         .into_element()
 }
 
-fn phone_app_policy_page(host: SettingsHost) -> impl IntoElement {
+fn phone_app_policy_page(
+    host: SettingsHost,
+    confirm_reset_policies: Signal<bool>,
+) -> impl IntoElement {
     let Some(pc) = host.phone_control else {
         return view()
             .w_full()
@@ -1371,141 +1885,236 @@ fn phone_app_policy_page(host: SettingsHost) -> impl IntoElement {
     };
     let state = pc.state;
     let on_set = pc.on_set_app_access_mode.clone();
-    let on_reset = pc.on_reset_app_policies.clone();
-    let on_refresh = pc.on_refresh.clone();
+    let on_reload = pc.on_open_app_policy.clone();
 
-    let summary = plain_card(vec![
-        phone_checklist_row(
-            copy::text("Blocked apps", "禁止访问的应用", "禁止存取的應用"),
-            move || state.with(|s| format!("{}", s.blocked_app_count)),
-            move || state.with(|s| s.blocked_app_count == 0),
-            move || copy::text("Review", "查看", "檢視"),
-            {
-                let refresh = on_refresh.clone();
-                Rc::new(move || refresh())
-            },
-        )
-        .into_element(),
-        divider().into_element(),
-        phone_checklist_row(
-            copy::text(
-                "Read-only apps",
-                "只读应用（可观察不可操作）",
-                "唯讀應用（可觀察不可操作）",
-            ),
-            move || state.with(|s| format!("{}", s.read_only_app_count)),
-            move || state.with(|s| s.read_only_app_count == 0),
-            move || copy::text("Review", "查看", "檢視"),
-            {
-                let refresh = on_refresh.clone();
-                Rc::new(move || refresh())
-            },
-        )
-        .into_element(),
-        divider().into_element(),
-        action_row(
-            icon(include_str!("../../assets/icons/refresh.svg")),
-            copy::text("Restore defaults", "恢复默认策略", "恢復預設策略"),
-            copy::text(
-                "Financial, credential, and installer apps return to blocked",
-                "金融、密码管理与安装器类应用恢复为默认禁止",
-                "金融、密碼管理與安裝器類應用恢復為預設禁止",
-            ),
-            false,
-            false,
-            {
-                let reset = on_reset.clone();
-                move || reset()
-            },
-        )
-        .into_element(),
-    ]);
+    let search_query = signal(String::new());
+    let active_filter = signal(PolicyFilter::All);
+    // Packages whose mode was edited under a non-All filter remain pinned in
+    // place until the user switches filter tabs or edits the search query, so
+    // rows never jump or vanish under the user's finger.
+    let pinned_packages = signal(Vec::<String>::new());
 
-    let list = dynamic(move || {
-        let entries = state.with(|s| s.app_policies.clone());
-        if entries.is_empty() {
-            return plain_card(vec![
-                phone_checklist_row(
-                    copy::text(
-                        "No apps reported yet",
-                        "尚未获取应用列表",
-                        "尚未取得應用清單",
-                    ),
+    let visible_rows = computed(move || {
+        let filter = active_filter.get();
+        let query = search_query.get();
+        let pinned = pinned_packages.get();
+        state.with(|s| filter_and_sort_app_policies(&s.app_policies, filter, &query, &pinned))
+    });
+
+    let has_any_apps = computed(move || state.with(|s| !s.app_policies.is_empty()));
+    let has_overrides =
+        computed(move || state.with(|s| s.app_policies.iter().any(|entry| entry.is_overridden)));
+
+    let search_bar = surface::field_pill()
+        .w_full()
+        .mb(px(10.0))
+        .child(surface::field_glyph(icon(include_str!(
+            "../../assets/icons/search.svg"
+        ))))
+        .child(
+            field::text_field_bare_with(
+                search_query,
+                copy::text(
+                    "Search app name or package",
+                    "搜索应用名或包名",
+                    "搜尋應用名稱或套件名稱",
+                ),
+                move |_| {
+                    if !pinned_packages.with_untracked(Vec::is_empty) {
+                        pinned_packages.set(Vec::new());
+                    }
+                },
+            )
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full(),
+        )
+        .child(when(
+            move || !search_query.with(String::is_empty),
+            move || {
+                surface::field_clear(
+                    copy::text("Clear search", "清除搜索", "清除搜尋"),
                     move || {
-                        copy::text(
-                            "Tap refresh to load this phone's apps",
-                            "点击上方刷新以载入本机应用",
-                            "點擊上方重新整理以載入本機應用",
-                        )
-                        .to_owned()
-                    },
-                    || false,
-                    || copy::text("Refresh", "刷新", "重新整理"),
-                    {
-                        let refresh = on_refresh.clone();
-                        Rc::new(move || refresh())
+                        search_query.set(String::new());
+                        pinned_packages.set(Vec::new());
+                        dismiss_keyboard();
                     },
                 )
-                .into_element(),
+            },
+        ));
+
+    let filter_bar = surface::segment_track()
+        .w_full()
+        .mb(px(8.0))
+        .child(policy_filter_segment(
+            PolicyFilter::All,
+            active_filter,
+            pinned_packages,
+            move || {
+                let total = state.with(|s| s.app_policies.len());
+                if total == 0 {
+                    copy::text("All", "全部", "全部").to_owned()
+                } else {
+                    format!("{} {total}", copy::text("All", "全部", "全部"))
+                }
+            },
+        ))
+        .child(policy_filter_segment(
+            PolicyFilter::Blocked,
+            active_filter,
+            pinned_packages,
+            move || {
+                let count = state.with(|s| {
+                    s.app_policies
+                        .iter()
+                        .filter(|e| e.access_mode == "blocked")
+                        .count()
+                });
+                format!("{} {count}", copy::text("Block", "禁止", "禁止"))
+            },
+        ))
+        .child(policy_filter_segment(
+            PolicyFilter::ReadOnly,
+            active_filter,
+            pinned_packages,
+            move || {
+                let count = state.with(|s| {
+                    s.app_policies
+                        .iter()
+                        .filter(|e| e.access_mode == "read_only")
+                        .count()
+                });
+                format!("{} {count}", copy::text("Read", "只读", "唯讀"))
+            },
+        ))
+        .child(policy_filter_segment(
+            PolicyFilter::Allowed,
+            active_filter,
+            pinned_packages,
+            move || {
+                let count = state.with(|s| {
+                    s.app_policies
+                        .iter()
+                        .filter(|e| e.access_mode == "allowed")
+                        .count()
+                });
+                format!("{} {count}", copy::text("Allow", "允许", "允許"))
+            },
+        ));
+
+    let section_header = view()
+        .w_full()
+        .py(px(8.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            text(copy::text("App policy", "应用策略", "應用策略"))
+                .text_size(px(theme::font_caption()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(subtle_text),
+        )
+        .child(when(
+            move || has_overrides.get(),
+            move || {
+                button()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(theme::fill)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .active(|style| style.opacity(0.7))
+                    .on_press(move || confirm_reset_policies.set(true))
+                    .child(
+                        svg(icon(include_str!("../../assets/icons/rotate-ccw.svg")))
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .text_color(theme::text_secondary),
+                    )
+                    .child(
+                        text(copy::text("Restore defaults", "恢复默认", "恢復預設"))
+                            .text_size(px(theme::font_hint()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_secondary),
+                    )
+            },
+        ));
+
+    let list = dynamic(move || {
+        let identities = visible_rows.get();
+        if identities.is_empty() {
+            if !has_any_apps.get() {
+                let on_reload = on_reload.clone();
+                return plain_card(vec![
+                    view()
+                        .w_full()
+                        .py(px(28.0))
+                        .px(px(20.0))
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            text(copy::text(
+                                "No apps loaded yet",
+                                "尚未获取应用列表",
+                                "尚未取得應用清單",
+                            ))
+                            .text_size(px(theme::font_detail()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_secondary),
+                        )
+                        .child(
+                            button()
+                                .h(px(34.0))
+                                .px(px(16.0))
+                                .rounded_full()
+                                .bg(theme::action_primary)
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.opacity(0.75))
+                                .on_press(move || on_reload())
+                                .child(
+                                    text(copy::text("Refresh", "刷新列表", "重新整理"))
+                                        .text_size(px(theme::font_caption()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::action_primary_label),
+                                ),
+                        )
+                        .into_element(),
+                ])
+                .into_element();
+            }
+            return plain_card(vec![
+                view()
+                    .w_full()
+                    .py(px(28.0))
+                    .px(px(20.0))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(copy::text(
+                            "No matching apps",
+                            "没有符合条件的应用",
+                            "沒有符合條件的應用",
+                        ))
+                        .text_size(px(theme::font_detail()))
+                        .text_color(subtitle_text),
+                    )
+                    .into_element(),
             ])
             .into_element();
         }
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for (index, entry) in entries.into_iter().enumerate() {
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(identities.len() * 2);
+        for (index, item) in identities.into_iter().enumerate() {
             if index > 0 {
                 rows.push(divider().into_element());
             }
-            let pkg = entry.package_name.clone();
-            let next_mode = match entry.access_mode.as_str() {
-                "allowed" => "read_only",
-                "read_only" => "blocked",
-                _ => "allowed",
-            };
-            let set_mode = on_set.clone();
-            let locked = entry.locked;
-            let detail = if locked {
-                copy::text(
-                    "Vibex itself can never run inside the virtual display",
-                    "Vibex 自身永远不会在虚拟屏中运行",
-                    "Vibex 自身永遠不會在虛擬螢幕中執行",
-                )
-                .to_owned()
-            } else if let Some(reason) = entry.reason.as_deref() {
-                reason.to_owned()
-            } else {
-                match entry.access_mode.as_str() {
-                    "read_only" => copy::text(
-                        "AI can observe this app but not tap or type",
-                        "AI 可观察该应用，但无法点击或输入",
-                        "AI 可觀察該應用，但無法點擊或輸入",
-                    ),
-                    "blocked" => copy::text(
-                        "AI cannot open or drive this app",
-                        "AI 无法打开或操作该应用",
-                        "AI 無法開啟或操作該應用",
-                    ),
-                    _ => copy::text(
-                        "AI may open and drive this app",
-                        "AI 可打开并操作该应用",
-                        "AI 可開啟並操作該應用",
-                    ),
-                }
-                .to_owned()
-            };
             rows.push(
-                policy_app_row(
-                    entry.label,
-                    entry.package_name,
-                    entry.access_mode,
-                    detail,
-                    locked,
-                    move || {
-                        if !locked {
-                            set_mode(&pkg, next_mode);
-                        }
-                    },
-                )
-                .into_element(),
+                policy_app_row(item, state, active_filter, pinned_packages, on_set.clone())
+                    .into_element(),
             );
         }
         plain_card(rows).into_element()
@@ -1515,96 +2124,139 @@ fn phone_app_policy_page(host: SettingsHost) -> impl IntoElement {
         .w_full()
         .flex_col()
         .gap(px(CARD_GAP))
-        .child(section_label(copy::text("Summary", "概览", "概覽")))
-        .child(summary)
-        .child(section_label(copy::text("Per-app policy", "逐应用策略", "逐應用策略")))
+        .child(search_bar)
+        .child(filter_bar)
+        .child(section_header)
         .child(list)
         .child(footer_note(copy::text(
-            "Tap a row to cycle Allowed / Read-only / Blocked. Financial, password-manager, authenticator, and installer apps stay blocked by default.",
-            "点击一行可在「允许 / 只读 / 禁止」间切换；金融、密码管理、验证器与安装器类应用默认禁止。",
-            "點擊一列可在「允許 / 唯讀 / 禁止」間切換；金融、密碼管理、驗證器與安裝器類應用預設禁止。",
+            "Select Allow, Read, or Block directly on any app. Financial, password-manager, authenticator, and installer apps default to Block.",
+            "可直接点击「允许 / 只读 / 禁止」切换策略；金融、密码管理、验证器与安装器类应用默认禁止。",
+            "可直接點擊「允許 / 唯讀 / 禁止」切換策略；金融、密碼管理、驗證器與安裝器類應用預設禁止。",
         )))
         .into_element()
 }
 
-fn policy_app_row(
-    label: String,
-    package_name: String,
-    access_mode: String,
-    detail: String,
-    locked: bool,
-    on_press: impl Fn() + 'static,
+fn policy_filter_segment(
+    choice: PolicyFilter,
+    active: Signal<PolicyFilter>,
+    pinned: Signal<Vec<String>>,
+    label: impl Fn() -> String + 'static,
 ) -> impl IntoElement {
-    let (badge_label, badge_color) = match access_mode.as_str() {
-        "blocked" => (copy::text("Blocked", "禁止", "禁止"), theme::accent_red()),
-        "read_only" => (
-            copy::text("Read-only", "只读", "唯讀"),
-            theme::accent_yellow(),
-        ),
-        _ => (
-            copy::text("Allowed", "允许", "允許"),
-            theme::accent_success(),
-        ),
-    };
+    let selected = move || active.get() == choice;
     button()
-        .w_full()
-        .min_h(px(ROW_MIN))
-        .px(px(16.0))
-        .py(px(9.0))
+        .on_press(move || {
+            if active.get_untracked() != choice {
+                pinned.set(Vec::new());
+                active.set(choice);
+            }
+        })
+        .flex_auto()
+        .min_w(px(0.0))
+        .h_full()
+        .px(px(6.0))
         .flex_row()
         .items_center()
-        .gap(px(12.0))
-        .opacity(if locked { 0.55_f32 } else { 1.0_f32 })
-        .active(|style| style.opacity(0.8))
-        .on_press(on_press)
+        .justify_center()
+        .rounded(px(theme::RADIUS_CHIP - 3.0))
+        .style_when(selected, |style| style.bg(theme::raised()).shadow_xs())
+        .active(|style| style.opacity(0.7))
         .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    text(label)
-                        .truncate()
-                        .text_size(px(theme::font_body()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::foreground),
-                )
-                .child(
-                    text(package_name)
-                        .truncate()
-                        .text_size(px(theme::font_micro()))
-                        .text_color(subtitle_text),
-                )
-                .child(
-                    text(detail)
-                        .text_size(px(theme::font_micro()))
-                        .text_color(subtitle_text),
-                ),
-        )
-        .child(
-            view()
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(10.0))
-                .bg(badge_color.opacity(0.16))
-                .child(
-                    text(badge_label)
-                        .text_size(px(theme::font_micro()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(badge_color),
-                ),
+            text(label)
+                .truncate()
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme::foreground()
+                    } else {
+                        theme::text_muted()
+                    }
+                }),
         )
 }
 
-fn phone_checklist_row(
-    title: &'static str,
-    detail: impl Fn() -> String + 'static,
-    ready: impl Fn() -> bool + Copy + 'static,
-    action_label: impl Fn() -> &'static str + 'static,
-    on_press: Rc<dyn Fn()>,
+fn policy_app_row(
+    item: AppPolicyRowIdentity,
+    state: Signal<PhoneControlUiState>,
+    active_filter: Signal<PolicyFilter>,
+    pinned: Signal<Vec<String>>,
+    on_set: AppAccessModeHandler,
 ) -> impl IntoElement {
+    let subtitle = if item.locked {
+        copy::text(
+            "Vibex cannot run in virtual display",
+            "Vibex 自身不可在副屏运行",
+            "Vibex 自身不可在副屏執行",
+        )
+        .to_owned()
+    } else if item.is_default_blocked {
+        format!(
+            "{} · {}",
+            copy::text("Protected by default", "默认保护", "預設保護"),
+            item.package_name
+        )
+    } else {
+        item.package_name.clone()
+    };
+
+    let trailing: AnyElement = if item.locked {
+        view()
+            .flex_shrink_0()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .bg(theme::block_inset)
+            .items_center()
+            .justify_center()
+            .child(
+                text(copy::text("Locked", "已锁定", "已鎖定"))
+                    .text_size(px(theme::font_hint()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(subtitle_text),
+            )
+            .into_element()
+    } else {
+        view()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(10.0))
+            .bg(theme::fill)
+            .child(policy_mode_segment(
+                item.package_name.clone(),
+                "allowed",
+                copy::text("Allow", "允许", "允許"),
+                theme::accent_success,
+                state,
+                active_filter,
+                pinned,
+                on_set.clone(),
+            ))
+            .child(policy_mode_segment(
+                item.package_name.clone(),
+                "read_only",
+                copy::text("Read", "只读", "唯讀"),
+                status_warn_ink,
+                state,
+                active_filter,
+                pinned,
+                on_set.clone(),
+            ))
+            .child(policy_mode_segment(
+                item.package_name.clone(),
+                "blocked",
+                copy::text("Block", "禁止", "禁止"),
+                theme::accent_red,
+                state,
+                active_filter,
+                pinned,
+                on_set,
+            ))
+            .into_element()
+    };
+
     view()
         .w_full()
         .min_h(px(ROW_MIN))
@@ -1613,19 +2265,7 @@ fn phone_checklist_row(
         .flex_row()
         .items_center()
         .gap(px(12.0))
-        .child(
-            view()
-                .size(px(10.0))
-                .flex_shrink_0()
-                .rounded(px(5.0))
-                .bg(move || {
-                    if ready() {
-                        theme::color_token("chart-2")
-                    } else {
-                        theme::color_token("chart-4")
-                    }
-                }),
-        )
+        .opacity(if item.locked { 0.6_f32 } else { 1.0_f32 })
         .child(
             view()
                 .flex_1()
@@ -1633,7 +2273,118 @@ fn phone_checklist_row(
                 .flex_col()
                 .gap(px(2.0))
                 .child(
+                    text(item.label)
+                        .truncate()
+                        .text_size(px(theme::font_detail()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground),
+                )
+                .child(
+                    text(subtitle)
+                        .truncate()
+                        .text_size(px(theme::font_hint()))
+                        .text_color(subtitle_text),
+                ),
+        )
+        .child(trailing)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn policy_mode_segment(
+    package_name: String,
+    target_mode: &'static str,
+    label: &'static str,
+    active_ink: fn() -> Hsla,
+    state: Signal<PhoneControlUiState>,
+    active_filter: Signal<PolicyFilter>,
+    pinned: Signal<Vec<String>>,
+    on_set: AppAccessModeHandler,
+) -> impl IntoElement {
+    let pkg_for_sel = package_name.clone();
+    let selected = computed(move || {
+        state.with(|s| {
+            s.app_policies
+                .iter()
+                .find(|entry| entry.package_name == pkg_for_sel)
+                .is_some_and(|entry| entry.access_mode == target_mode)
+        })
+    });
+    button()
+        .h(px(30.0))
+        .px(px(9.0))
+        .rounded(px(8.0))
+        .items_center()
+        .justify_center()
+        .style_when(
+            move || selected.get(),
+            |style| style.bg(theme::raised()).shadow_xs(),
+        )
+        .active(|style| style.opacity(0.7))
+        .on_press(move || {
+            if selected.get_untracked() {
+                return;
+            }
+            if active_filter.get_untracked() != PolicyFilter::All {
+                let mut next = pinned.get_untracked();
+                if !next.contains(&package_name) {
+                    next.push(package_name.clone());
+                    pinned.set(next);
+                }
+            }
+            on_set(&package_name, target_mode);
+        })
+        .child(
+            text(label)
+                .text_size(px(theme::font_hint()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected.get() {
+                        active_ink()
+                    } else {
+                        theme::text_muted()
+                    }
+                }),
+        )
+}
+
+fn phone_checklist_row(
+    title: &'static str,
+    detail: impl Fn() -> String + 'static,
+    tone: impl Fn() -> ChecklistTone + Copy + 'static,
+    action_label: impl Fn() -> &'static str + Copy + 'static,
+    on_press: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let ready = move || tone() == ChecklistTone::Ready;
+    view()
+        .w_full()
+        .min_h(px(ROW_MIN))
+        .px(px(16.0))
+        .py(px(11.0))
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            view()
+                .size(px(8.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(move || match tone() {
+                    ChecklistTone::Ready => theme::accent_success(),
+                    ChecklistTone::ActionNeeded => theme::accent_yellow(),
+                    ChecklistTone::Error => theme::accent_red(),
+                    ChecklistTone::Active => theme::accent_blue(),
+                    ChecklistTone::Optional => theme::text_muted().opacity(0.45),
+                }),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(3.0))
+                .child(
                     text(title)
+                        .truncate()
                         .text_size(px(theme::font_body()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::foreground),
@@ -1641,42 +2392,166 @@ fn phone_checklist_row(
                 .child(
                     text(detail)
                         .text_size(px(theme::font_micro()))
-                        .text_color(subtitle_text),
+                        .line_height(theme::line_height_for(theme::font_micro()))
+                        .text_color(move || match tone() {
+                            ChecklistTone::Error => theme::accent_red(),
+                            ChecklistTone::Active => theme::accent_blue(),
+                            _ => subtitle_text(),
+                        }),
                 ),
         )
-        .child(
-            button()
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(12.0))
-                .bg(move || {
-                    if ready() {
-                        theme::block_inset()
-                    } else {
-                        theme::color_token("chart-1").opacity(0.16)
-                    }
-                })
-                .active(|style| style.opacity(0.75))
-                .on_press(move || on_press())
+        .child(when(ready, || {
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
                 .child(
-                    text(move || {
-                        if ready() {
-                            copy::text("OK", "已就绪", "已就緒")
-                        } else {
-                            action_label()
+                    svg(icon(include_str!("../../assets/icons/check.svg")))
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .text_color(theme::accent_success),
+                )
+                .child(
+                    text(copy::text("Ready", "已就绪", "已就緒"))
+                        .text_size(px(theme::font_micro()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent_success),
+                )
+        }))
+        .child(when(move || !ready(), {
+            let on_press = on_press.clone();
+            move || {
+                let on_press = on_press.clone();
+                button()
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(move || match tone() {
+                        ChecklistTone::ActionNeeded | ChecklistTone::Error => {
+                            theme::action_primary()
                         }
+                        ChecklistTone::Active => theme::fill_strong(),
+                        ChecklistTone::Optional | ChecklistTone::Ready => theme::fill(),
                     })
-                    .text_size(px(theme::font_micro()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if ready() {
-                            subtitle_text()
-                        } else {
-                            theme::color_token("chart-1")
-                        }
-                    }),
-                ),
-        )
+                    .active(|style| style.opacity(0.75))
+                    .on_press(move || on_press())
+                    .child(
+                        text(action_label)
+                            .text_size(px(theme::font_micro()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || match tone() {
+                                ChecklistTone::ActionNeeded | ChecklistTone::Error => {
+                                    theme::action_primary_label()
+                                }
+                                ChecklistTone::Active
+                                | ChecklistTone::Optional
+                                | ChecklistTone::Ready => theme::foreground(),
+                            }),
+                    )
+            }
+        }))
+}
+
+fn reset_policy_dialog(host: SettingsHost, open: Signal<bool>) -> impl IntoElement {
+    let on_reset = host.phone_control.map(|pc| pc.on_reset_app_policies);
+    view().child(when(move || open.get(), {
+        let on_reset = on_reset.clone();
+        move || {
+            let on_reset = on_reset.clone();
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .z_index(40)
+                .bg(nsh_core::color::black().opacity(0.55))
+                .p(px(24.0))
+                .items_center()
+                .justify_center()
+                .on_press(|| {})
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(360.0))
+                        .rounded(px(24.0))
+                        .shadow_lg()
+                        .bg(theme::block_surface)
+                        .p(px(23.0))
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            text(copy::text(
+                                "Restore default app policies?",
+                                "恢复默认应用策略？",
+                                "恢復預設應用策略？",
+                            ))
+                            .text_size(px(theme::font_heading()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::foreground),
+                        )
+                        .child(
+                            text(copy::text(
+                                "Custom rules will be cleared. Financial, password-manager, authenticator, and installer apps return to Block.",
+                                "所有自定义规则将被清除，金融、密码管理、验证器与安装器类应用恢复为默认禁止。",
+                                "所有自訂規則將被清除，金融、密碼管理、驗證器與安裝器類應用恢復為預設禁止。",
+                            ))
+                            .text_size(px(theme::font_detail()))
+                            .line_height(theme::line_height_for(theme::font_detail()))
+                            .text_color(theme::text_secondary),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(10.0))
+                                .pt(px(10.0))
+                                .child(
+                                    button()
+                                        .flex_1()
+                                        .h(px(44.0))
+                                        .rounded(px(14.0))
+                                        .bg(theme::block_inset)
+                                        .items_center()
+                                        .justify_center()
+                                        .active(|style| style.opacity(0.75))
+                                        .on_press(move || open.set(false))
+                                        .child(
+                                            text(copy::text("Cancel", "取消", "取消"))
+                                                .text_size(px(theme::font_detail()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::foreground),
+                                        ),
+                                )
+                                .child(
+                                    button()
+                                        .flex_1()
+                                        .h(px(44.0))
+                                        .rounded(px(14.0))
+                                        .bg(theme::accent_red().opacity(0.15))
+                                        .items_center()
+                                        .justify_center()
+                                        .active(|style| style.opacity(0.75))
+                                        .on_press({
+                                            let on_reset = on_reset.clone();
+                                            move || {
+                                                if let Some(reset) = on_reset.as_ref() {
+                                                    reset();
+                                                }
+                                                open.set(false);
+                                            }
+                                        })
+                                        .child(
+                                            text(copy::text("Restore", "恢复默认", "恢復預設"))
+                                                .text_size(px(theme::font_detail()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::accent_red),
+                                        ),
+                                ),
+                        ),
+                )
+        }
+    }))
 }
 
 fn about_page(host: SettingsHost) -> impl IntoElement {
@@ -2466,4 +3341,88 @@ fn open_url(url: &'static str) {
 /// An SVG from this crate's assets, drawn inline.
 fn icon(markup: &'static str) -> ImageSrc {
     ImageSrc::svg_markup(markup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(pkg: &str, label: &str, mode: &str) -> PhoneAppPolicyEntry {
+        PhoneAppPolicyEntry {
+            package_name: pkg.to_owned(),
+            label: label.to_owned(),
+            access_mode: mode.to_owned(),
+            is_default_blocked: false,
+            is_overridden: false,
+            locked: false,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn settings_page_parent_walks_nested_phone_policy_back_to_phone_control() {
+        assert_eq!(
+            SettingsPage::PhoneAppPolicy.parent(),
+            Some(SettingsPage::PhoneControl)
+        );
+        assert_eq!(
+            SettingsPage::PhoneControl.parent(),
+            Some(SettingsPage::Root)
+        );
+        assert_eq!(SettingsPage::Root.parent(), None);
+    }
+
+    #[test]
+    fn friendly_adb_status_message_sanitizes_raw_socket_errors() {
+        let previous = copy::preference();
+        copy::set_preference(copy::LanguagePreference::SimplifiedChinese);
+
+        let raw = "failed to connect to /127.0.0.1 (port 44285) from /127.0.0.1 (port 42718) after 6000ms: isConnected failed: ECONNREFUSED (Connection refused)";
+        let (msg, is_err) = friendly_adb_status_message(raw);
+        assert!(is_err);
+        assert!(!msg.contains("127.0.0.1"));
+        assert!(!msg.contains("ECONNREFUSED"));
+
+        let (progress, progress_err) =
+            friendly_adb_status_message("Connecting to built-in virtual-screen service...");
+        assert!(!progress_err);
+        assert!(!progress.is_empty());
+
+        copy::set_preference(previous);
+    }
+
+    #[test]
+    fn app_policy_order_is_stable_across_mode_changes_and_pins_edited_rows_in_filters() {
+        let before = vec![
+            sample_entry("com.example.zeta", "Zeta", "blocked"),
+            sample_entry("com.example.alpha", "Alpha", "allowed"),
+            sample_entry("com.example.mid", "Mid", "read_only"),
+        ];
+        let mut after = before.clone();
+        after[1].access_mode = "blocked".to_owned();
+        after[0].access_mode = "allowed".to_owned();
+
+        let order_before = filter_and_sort_app_policies(&before, PolicyFilter::All, "", &[]);
+        let order_after = filter_and_sort_app_policies(&after, PolicyFilter::All, "", &[]);
+        assert_eq!(order_before, order_after);
+        let pkgs: Vec<&str> = order_before
+            .iter()
+            .map(|r| r.package_name.as_str())
+            .collect();
+        assert_eq!(
+            pkgs,
+            vec!["com.example.alpha", "com.example.mid", "com.example.zeta"]
+        );
+
+        // Under Blocked filter, pinning a newly allowed app keeps it in place.
+        let pinned = vec!["com.example.zeta".to_owned()];
+        let filtered = filter_and_sort_app_policies(&after, PolicyFilter::Blocked, "", &pinned);
+        let filtered_pkgs: Vec<&str> = filtered.iter().map(|r| r.package_name.as_str()).collect();
+        assert_eq!(filtered_pkgs, vec!["com.example.alpha", "com.example.zeta"]);
+
+        // Search matches both app label and package name.
+        let searched = filter_and_sort_app_policies(&before, PolicyFilter::All, "MID", &[]);
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].package_name, "com.example.mid");
+    }
 }

@@ -183,8 +183,9 @@ object VScreenAppPolicy {
             val pkg = ai.packageName ?: continue
             if (pkg == context.packageName || !seen.add(pkg)) continue
             val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            if (isSystem) continue
-            when (resolve(context, pkg).mode) {
+            val decision = resolve(context, pkg)
+            if (isSystem && !decision.isDefaultBlocked && !decision.isOverridden) continue
+            when (decision.mode) {
                 AccessMode.BLOCKED -> blocked++
                 AccessMode.READ_ONLY -> readOnly++
                 AccessMode.ALLOWED -> {}
@@ -192,6 +193,14 @@ object VScreenAppPolicy {
         }
         return Pair(blocked, readOnly)
     }
+
+    internal data class AppOrderKey(
+        val label: String,
+        val packageName: String,
+    )
+
+    internal val STABLE_ORDER_COMPARATOR: Comparator<AppOrderKey> =
+        compareBy<AppOrderKey>({ it.label.lowercase() }, { it.packageName.lowercase() })
 
     fun listPoliciesJson(context: Context): JSONObject {
         val pm = context.applicationContext.packageManager
@@ -231,19 +240,14 @@ object VScreenAppPolicy {
             rows.add(Row(pkg, label, decision, isSystem))
         }
 
-        // Surface blocked and read-only apps first so users can audit sensitive rules at a glance.
-        rows.sortWith(
-            compareBy<Row>(
-                {
-                    when (it.decision.mode) {
-                        AccessMode.BLOCKED -> 0
-                        AccessMode.READ_ONLY -> 1
-                        AccessMode.ALLOWED -> 2
-                    }
-                },
-                { it.label.lowercase() },
-            ),
-        )
+        // Keep row order deterministic and independent of access mode so changing
+        // an app's policy never causes rows to jump around while editing.
+        rows.sortWith { a, b ->
+            STABLE_ORDER_COMPARATOR.compare(
+                AppOrderKey(a.label, a.pkg),
+                AppOrderKey(b.label, b.pkg),
+            )
+        }
 
         var blockedCount = 0
         var readOnlyCount = 0
