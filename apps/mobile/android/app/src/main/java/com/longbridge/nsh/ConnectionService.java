@@ -7,7 +7,10 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 /**
  * Keeps the process — and the authenticated desktop connection — runnable
@@ -20,6 +23,7 @@ import android.os.IBinder;
 public final class ConnectionService extends Service {
     private static final String CHANNEL_ID = "vibex_connection";
     private static final int NOTIFICATION_ID = 0x564258;
+    private static final String POWER_LOCK_TAG = "vibex:phone_control";
     private static final String EXTRA_CONTENT_TEXT =
             "ai.vibex.mobile.extra.CONNECTION_CONTENT_TEXT";
     private static final String EXTRA_CHANNEL_NAME =
@@ -32,6 +36,10 @@ public final class ConnectionService extends Service {
             "Keeps the desktop connection alive in the background";
 
     private static final String ACTION_STOP_AI = "ai.vibex.mobile.action.STOP_AI";
+    private static volatile ConnectionService activeInstance;
+
+    private PowerManager.WakeLock cpuWakeLock;
+    private WifiManager.WifiLock wifiLock;
 
     public static void start(
             Context context,
@@ -58,9 +66,23 @@ public final class ConnectionService extends Service {
         app.stopService(new Intent(app, ConnectionService.class));
     }
 
+    /**
+     * Re-evaluates whether this service should hold CPU and Wi-Fi locks.
+     *
+     * <p>Called when the user toggles remote phone control so lockscreen
+     * keepalive starts or releases immediately without waiting for reconnect.
+     */
+    public static void refreshPowerLocks() {
+        ConnectionService service = activeInstance;
+        if (service != null) {
+            service.syncPowerLocks();
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         ensureChannel(DEFAULT_CHANNEL_NAME, DEFAULT_CHANNEL_DESCRIPTION);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(this);
     }
@@ -106,11 +128,13 @@ public final class ConnectionService extends Service {
                 .setShowWhen(false)
                 .build();
         startForeground(NOTIFICATION_ID, notification);
+        syncPowerLocks();
         return START_NOT_STICKY;
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
+        releasePowerLocks();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
         super.onTaskRemoved(rootIntent);
@@ -118,6 +142,10 @@ public final class ConnectionService extends Service {
 
     @Override
     public void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        releasePowerLocks();
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.onServiceDestroyed();
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
@@ -126,6 +154,69 @@ public final class ConnectionService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    private synchronized void syncPowerLocks() {
+        boolean shouldHold = false;
+        try {
+            shouldHold = ai.vibex.mobile.vscreen.core.VScreenEngine.INSTANCE.isEnabledByUser(this);
+        } catch (Throwable ignored) {
+            shouldHold = false;
+        }
+        if (shouldHold) {
+            acquirePowerLocks();
+        } else {
+            releasePowerLocks();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private synchronized void acquirePowerLocks() {
+        try {
+            if (cpuWakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, POWER_LOCK_TAG);
+                    cpuWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (cpuWakeLock != null && !cpuWakeLock.isHeld()) {
+                cpuWakeLock.acquire();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (wifiLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext()
+                        .getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                            ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                            : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    wifiLock = wm.createWifiLock(mode, POWER_LOCK_TAG);
+                    wifiLock.setReferenceCounted(false);
+                }
+            }
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private synchronized void releasePowerLocks() {
+        try {
+            if (cpuWakeLock != null && cpuWakeLock.isHeld()) {
+                cpuWakeLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void ensureChannel(String name, String description) {

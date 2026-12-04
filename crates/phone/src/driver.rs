@@ -126,6 +126,8 @@ impl MockPhoneDriver {
                 overlay_granted: true,
                 a11y_enabled: true,
                 battery_unrestricted: true,
+                screen_on: Some(true),
+                device_locked: Some(false),
                 control_state: PhoneControlState::Idle,
                 display_active: false,
                 display_id: None,
@@ -253,6 +255,19 @@ impl MockPhoneDriver {
         }
     }
 
+    pub fn set_lock_state(
+        &self,
+        device_id: &str,
+        screen_on: Option<bool>,
+        device_locked: Option<bool>,
+    ) {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(device) = guard.devices.get_mut(device_id) {
+            device.status.screen_on = screen_on;
+            device.status.device_locked = device_locked;
+        }
+    }
+
     pub fn set_act_failure(&self, device_id: &str, error: Option<PhoneError>) {
         let mut guard = self.state.lock().unwrap();
         match error {
@@ -369,6 +384,8 @@ impl PhoneDriver for MockPhoneDriver {
             foreground_activity: device.status.foreground_activity.clone(),
             width: device.status.width,
             height: device.status.height,
+            screen_on: device.status.screen_on,
+            device_locked: device.status.device_locked,
         })
     }
 
@@ -409,6 +426,8 @@ impl PhoneDriver for MockPhoneDriver {
             } else {
                 None
             },
+            screen_on: device.status.screen_on,
+            device_locked: device.status.device_locked,
         })
     }
 

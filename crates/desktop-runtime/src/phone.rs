@@ -331,6 +331,10 @@ impl PhoneDriver for RemotePhoneDriver {
             nodes: Vec<PhoneUiNode>,
             #[serde(default)]
             mime_type: Option<String>,
+            #[serde(default)]
+            screen_on: Option<bool>,
+            #[serde(default)]
+            device_locked: Option<bool>,
         }
         let wire: WireObserve = serde_json::from_value(result)
             .map_err(|err| PhoneError::internal(format!("invalid observe response: {err}")))?;
@@ -354,6 +358,8 @@ impl PhoneDriver for RemotePhoneDriver {
             rotation: wire.rotation,
             nodes: wire.nodes,
             screenshot,
+            screen_on: wire.screen_on,
+            device_locked: wire.device_locked,
         })
     }
 

@@ -476,9 +476,16 @@ impl PhoneMcpHandler {
             obs.rotation,
             &obs.nodes,
         );
+        let mut lock_meta = String::new();
+        if let Some(screen_on) = obs.screen_on {
+            lock_meta.push_str(&format!(" screen_on={screen_on}"));
+        }
+        if let Some(device_locked) = obs.device_locked {
+            lock_meta.push_str(&format!(" device_locked={device_locked}"));
+        }
         let summary_text = format!(
-            "device={} ({}) snapshot={} epoch={}\n{}",
-            device.display_name, device.device_id, obs.snapshot_id, obs.epoch, fenced
+            "device={} ({}) snapshot={} epoch={}{}\n{}",
+            device.display_name, device.device_id, obs.snapshot_id, obs.epoch, lock_meta, fenced
         );
         let mut text = summary_text;
         if let Some(frame) = &obs.screenshot
@@ -524,6 +531,8 @@ impl PhoneMcpHandler {
                     "foreground_package": obs.foreground_package,
                     "node_count": obs.nodes.len(),
                     "has_screenshot": obs.screenshot.is_some(),
+                    "screen_on": obs.screen_on,
+                    "device_locked": obs.device_locked,
                 }),
             )
             .await;
@@ -1818,6 +1827,8 @@ mod tests {
                 overlay_granted: true,
                 a11y_enabled: true,
                 battery_unrestricted: true,
+                screen_on: Some(true),
+                device_locked: Some(false),
                 control_state: PhoneControlState::Idle,
                 display_active: false,
                 display_id: None,
@@ -1898,5 +1909,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(launched["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn status_launch_and_observe_report_lockscreen_state() {
+        let driver = Arc::new(MockPhoneDriver::with_default_device(
+            "dev-locked",
+            "OnePlus",
+        ));
+        driver.set_lock_state("dev-locked", Some(false), Some(true));
+        let handler = PhoneMcpHandler::new(driver, Arc::new(PhonePolicy::new()));
+        let session = PhoneMcpSession {
+            agent_session_id: "sess-locked".to_string(),
+            workspace_id: None,
+            agent_label: "agent-1".to_string(),
+        };
+
+        let status_res = handler
+            .handle_message(
+                &session,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "phone_status", "arguments": {} }
+                }),
+            )
+            .await
+            .unwrap();
+        let status_json: Value =
+            serde_json::from_str(status_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(status_json["status"]["screen_on"], json!(false));
+        assert_eq!(status_json["status"]["device_locked"], json!(true));
+
+        let launch_res = handler
+            .handle_message(
+                &session,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_launch_app",
+                        "arguments": { "package_name": "com.example.notes" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let launch_json: Value =
+            serde_json::from_str(launch_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(launch_json["launched"]["screen_on"], json!(false));
+        assert_eq!(launch_json["launched"]["device_locked"], json!(true));
+
+        let obs_res = handler
+            .handle_message(
+                &session,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "phone_observe", "arguments": {} }
+                }),
+            )
+            .await
+            .unwrap();
+        let obs_text = obs_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(obs_text.contains("screen_on=false"));
+        assert!(obs_text.contains("device_locked=true"));
     }
 }

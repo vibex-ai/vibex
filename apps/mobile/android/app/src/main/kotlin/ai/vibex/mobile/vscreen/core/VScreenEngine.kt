@@ -9,6 +9,7 @@ import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
 import ai.vibex.mobile.vscreen.priv.VScreenPrivilegedService
 import ai.vibex.mobile.vscreen.ui.StrongConfirmCoordinator
 import ai.vibex.mobile.vscreen.ui.VScreenHandoffNotifier
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -275,6 +276,10 @@ object VScreenEngine {
         if (!enabled) {
             destroySession("disabled_by_user")
         }
+        try {
+            com.longbridge.nsh.ConnectionService.refreshPowerLocks()
+        } catch (_: Throwable) {
+        }
     }
 
     fun isAutoMuteEnabled(context: Context): Boolean =
@@ -301,6 +306,26 @@ object VScreenEngine {
         return pm.isIgnoringBatteryOptimizations(context.packageName)
     }
 
+    fun isScreenInteractive(context: Context): Boolean {
+        val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            ?: return true
+        return try {
+            pm.isInteractive
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    fun isDeviceLocked(context: Context): Boolean {
+        val km = context.applicationContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            ?: return false
+        return try {
+            km.isDeviceLocked || km.isKeyguardLocked
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun isCapableAndReady(context: Context): Boolean =
         PrivilegeBridge.isApiSupported() &&
             isEnabledByUser(context) &&
@@ -315,6 +340,8 @@ object VScreenEngine {
         val a11yReady = VScreenAccessibilityService.isConnected()
         val overlayReady = hasOverlayPermission(app)
         val batteryUnrestricted = isBatteryUnrestricted(app)
+        val screenOn = isScreenInteractive(app)
+        val deviceLocked = isDeviceLocked(app)
         val displayId = currentDisplayId.get()
         val state = stateRef.get()
         val epoch = try {
@@ -349,6 +376,8 @@ object VScreenEngine {
             put("overlay_granted", overlayReady)
             put("overlay_ready", overlayReady)
             put("battery_unrestricted", batteryUnrestricted)
+            put("screen_on", screenOn)
+            put("device_locked", deviceLocked)
             put("ready", apiSupported && enabledByUser && privReady)
             put("missing_requirements", missing)
             put("control_state", state.wireValue)
@@ -632,6 +661,8 @@ object VScreenEngine {
             put("width", currentWidth.get())
             put("height", currentHeight.get())
             put("control_state", stateRef.get().wireValue)
+            put("screen_on", isScreenInteractive(context))
+            put("device_locked", isDeviceLocked(context))
         }
         return RpcResult(ok = true, payloadJson = out)
     }
@@ -748,6 +779,8 @@ object VScreenEngine {
             put("mime_type", "image/jpeg")
             put("frame_seq", seq)
             put("observed_at_ms", now)
+            put("screen_on", isScreenInteractive(context))
+            put("device_locked", isDeviceLocked(context))
         }
         return RpcResult(ok = true, payloadJson = payload, jpegBytes = jpegBytes)
     }

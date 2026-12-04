@@ -100,6 +100,10 @@ pub struct PhoneStatusSnapshot {
     pub a11y_enabled: bool,
     #[serde(default)]
     pub battery_unrestricted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_locked: Option<bool>,
     #[serde(default)]
     pub control_state: PhoneControlState,
     #[serde(default)]
@@ -191,6 +195,10 @@ pub struct PhoneLaunchAppResult {
     pub foreground_activity: Option<String>,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_locked: Option<bool>,
 }
 
 /// Bounds in upright logical pixels on the virtual display.
@@ -336,6 +344,8 @@ pub struct PhoneObserveResult {
     pub rotation: u32,
     pub nodes: Vec<PhoneUiNode>,
     pub screenshot: Option<PhoneScreenshotFrame>,
+    pub screen_on: Option<bool>,
+    pub device_locked: Option<bool>,
 }
 
 /// Supported high-level actions in `phone_act` / `device.phone.act`.

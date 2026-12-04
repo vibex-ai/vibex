@@ -74,6 +74,8 @@ use super::{
 
 const DEFAULT_WS_TICKET_TTL_MS: u32 = 30_000;
 const MAX_WS_TICKET_TTL_MS: u32 = 60_000;
+const DEFAULT_WS_KEEPALIVE_INTERVAL_MS: u64 = 20_000;
+const DEFAULT_WS_IDLE_TIMEOUT_MS: u64 = 45_000;
 const DEFAULT_OUTBOUND_QUEUE_CAPACITY: usize = 128;
 const DEFAULT_MAX_CONNECTIONS: usize = 16;
 const DEFAULT_MAX_IN_FLIGHT_RPCS_PER_CONNECTION: usize = 32;
@@ -370,6 +372,12 @@ pub struct RemoteGatewayConfig {
     pub max_in_flight_rpcs_per_connection: usize,
     pub outbound_queue_capacity: usize,
     pub ws_ticket_ttl_ms: u32,
+    /// How long a connection may stay silent before the gateway sends a
+    /// server-initiated liveness ping (Direct WS `Ping` or Relay `Control::Ping`).
+    pub ws_keepalive_interval_ms: u64,
+    /// Maximum time a connection may remain completely silent before the
+    /// gateway evicts it as a dead/half-open link and marks the device offline.
+    pub ws_idle_timeout_ms: u64,
     /// Required when `tls_policy` is `ServerCertificate`; ignored otherwise.
     pub tls_identity: Option<RemoteGatewayTlsIdentity>,
     /// Trust `X-Forwarded-For` from the immediate hop. Only enable behind a
@@ -420,6 +428,8 @@ impl Default for RemoteGatewayConfig {
             max_in_flight_rpcs_per_connection: DEFAULT_MAX_IN_FLIGHT_RPCS_PER_CONNECTION,
             outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE_CAPACITY,
             ws_ticket_ttl_ms: DEFAULT_WS_TICKET_TTL_MS,
+            ws_keepalive_interval_ms: DEFAULT_WS_KEEPALIVE_INTERVAL_MS,
+            ws_idle_timeout_ms: DEFAULT_WS_IDLE_TIMEOUT_MS,
             relay_live_preview_enabled: true,
         }
     }
@@ -472,6 +482,14 @@ impl RemoteGatewayConfig {
             return Err(VibexError::validation(
                 "remote_gateway_ticket_ttl_invalid",
                 "RemoteGateway WS ticket TTL is invalid",
+            ));
+        }
+        if self.ws_keepalive_interval_ms == 0
+            || self.ws_idle_timeout_ms < self.ws_keepalive_interval_ms
+        {
+            return Err(VibexError::validation(
+                "remote_gateway_keepalive_invalid",
+                "RemoteGateway WS keepalive interval and idle timeout are invalid",
             ));
         }
         if self.deployment_mode == RemoteGatewayDeploymentMode::Loopback
@@ -1706,6 +1724,7 @@ impl RemoteGateway {
         attachment_tasks: &mut RelayAttachmentTasks,
     ) -> VibexResult<Vec<RemoteJsonMessageV2>> {
         let (state, ticket) = self.relay_active_state(context)?;
+        state.registry.touch_relay_device(&context.device_id);
         match message {
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(hello)) => {
                 let proof = hello.relay_auth.as_ref().ok_or_else(|| {
@@ -1745,6 +1764,10 @@ impl RemoteGateway {
                         sent_at_ms: unix_timestamp_ms(),
                     }),
                 )])
+            }
+            RemoteJsonMessageV2::Control(RemoteControlMessageV2::Pong(_)) => {
+                self.relay_authenticated_proof(context, authenticated_proof)?;
+                Ok(Vec::new())
             }
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribe(request)) => {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
@@ -1911,6 +1934,7 @@ impl RemoteGateway {
         authenticated_proof: Option<&RemoteAuthProof>,
     ) -> VibexResult<Vec<RelayRemoteOutbound>> {
         let (state, ticket) = self.relay_active_state(context)?;
+        state.registry.touch_relay_device(&context.device_id);
         self.relay_authenticated_proof(context, authenticated_proof)?;
         let (outbound, mut receiver) = mpsc::channel(8);
         handle_active_binary(&state, &ticket, encoded, &outbound, sequences).await?;
@@ -1926,6 +1950,7 @@ impl RemoteGateway {
                 OutboundFrame::Binary(bytes) => {
                     messages.push(RelayRemoteOutbound::Binary(bytes));
                 }
+                OutboundFrame::Ping(_) => {}
                 OutboundFrame::Close(reason) => {
                     messages.push(RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
                         RemoteControlMessageV2::Close(reason),
@@ -1973,6 +1998,8 @@ impl RemoteGateway {
         let gateway = self.clone();
         let context = context.clone();
         let registry = state.registry.clone();
+        let keepalive_interval = Duration::from_millis(state.config.ws_keepalive_interval_ms);
+        let idle_timeout = Duration::from_millis(state.config.ws_idle_timeout_ms);
         let sender = outbound.clone();
         // The caller owns the tasks; this loop only borrows them, so dropping
         // the caller's handle stops the pumps even while the loop is still
@@ -1983,6 +2010,13 @@ impl RemoteGateway {
         let loop_tasks = Arc::downgrade(&shared_tasks);
         tokio::spawn(async move {
             let mut validation = tokio::time::interval(Duration::from_millis(500));
+            let keepalive_step = (keepalive_interval / 2).max(Duration::from_millis(5));
+            let mut keepalive = tokio::time::interval_at(
+                tokio::time::Instant::now() + keepalive_step,
+                keepalive_step,
+            );
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_ping_sent: Option<tokio::time::Instant> = None;
             loop {
                 let message = tokio::select! {
                     changed = disconnect.changed() => {
@@ -2005,6 +2039,31 @@ impl RemoteGateway {
                             )),
                         )),
                     },
+                    _ = keepalive.tick() => match registry.connection_idle(&connection_id) {
+                        Some(idle) if idle >= idle_timeout => Some(RelayRemoteOutbound::Json(
+                            RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(
+                                relay_close_reason(
+                                    "remote_relay_idle_timeout",
+                                    "Relay peer stopped responding to keepalive probes",
+                                ),
+                            )),
+                        )),
+                        Some(idle)
+                            if idle >= keepalive_interval
+                                && last_ping_sent
+                                    .is_none_or(|sent| sent.elapsed() >= keepalive_interval) =>
+                        {
+                            last_ping_sent = Some(tokio::time::Instant::now());
+                            let now_ms = unix_timestamp_ms();
+                            Some(RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                                RemoteControlMessageV2::Ping(RemotePing {
+                                    nonce: now_ms.max(0) as u64,
+                                    sent_at_ms: now_ms,
+                                }),
+                            )))
+                        }
+                        _ => None,
+                    },
                     frame = frame_receiver.recv() => match frame {
                         Some(OutboundFrame::Text(text)) => serde_json::from_str(&text)
                             .ok()
@@ -2012,6 +2071,7 @@ impl RemoteGateway {
                         Some(OutboundFrame::Binary(bytes)) => {
                             Some(RelayRemoteOutbound::Binary(bytes))
                         }
+                        Some(OutboundFrame::Ping(_)) => None,
                         Some(OutboundFrame::Close(reason)) => Some(RelayRemoteOutbound::Json(
                             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)),
                         )),
@@ -2844,6 +2904,7 @@ struct ActiveConnection {
     control_state: Option<String>,
     relay: bool,
     updated_at_ms: i64,
+    last_activity: tokio::time::Instant,
 }
 
 impl ConnectionRegistry {
@@ -2894,9 +2955,37 @@ impl ConnectionRegistry {
                 control_state: None,
                 relay,
                 updated_at_ms: unix_timestamp_ms(),
+                last_activity: tokio::time::Instant::now(),
             },
         );
         Ok(receiver)
+    }
+
+    fn touch_connection(&self, connection_id: &RequestId) {
+        if let Ok(mut connections) = self.connections.lock()
+            && let Some(connection) = connections.get_mut(connection_id)
+        {
+            connection.last_activity = tokio::time::Instant::now();
+        }
+    }
+
+    fn touch_relay_device(&self, device_id: &DeviceId) {
+        if let Ok(mut connections) = self.connections.lock() {
+            let now = tokio::time::Instant::now();
+            for connection in connections.values_mut() {
+                if connection.relay && &connection.device_id == device_id {
+                    connection.last_activity = now;
+                }
+            }
+        }
+    }
+
+    fn connection_idle(&self, connection_id: &RequestId) -> Option<Duration> {
+        self.connections.lock().ok().and_then(|connections| {
+            connections
+                .get(connection_id)
+                .map(|connection| connection.last_activity.elapsed())
+        })
     }
 
     fn update_device_capabilities(&self, device_id: &DeviceId, capabilities: Vec<String>) {
@@ -3814,6 +3903,7 @@ async fn consume_ws_ticket(state: &GatewayState, ticket: &str) -> VibexResult<Ws
 enum OutboundFrame {
     Text(String),
     Binary(Vec<u8>),
+    Ping(Vec<u8>),
     Close(RemoteCloseReason),
 }
 
@@ -3826,6 +3916,7 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
             let result = match frame {
                 OutboundFrame::Text(text) => writer.send(Message::Text(text.into())).await,
                 OutboundFrame::Binary(bytes) => writer.send(Message::Binary(bytes.into())).await,
+                OutboundFrame::Ping(payload) => writer.send(Message::Ping(payload.into())).await,
                 OutboundFrame::Close(reason) => {
                     writer
                         .send(Message::Close(Some(CloseFrame {
@@ -3969,6 +4060,15 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
         state.config.max_in_flight_rpcs_per_connection,
     ));
 
+    let keepalive_interval = Duration::from_millis(state.config.ws_keepalive_interval_ms);
+    let idle_timeout = Duration::from_millis(state.config.ws_idle_timeout_ms);
+    let keepalive_step = (keepalive_interval / 2).max(Duration::from_millis(5));
+    let mut keepalive =
+        tokio::time::interval_at(tokio::time::Instant::now() + keepalive_step, keepalive_step);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_activity = tokio::time::Instant::now();
+    let mut last_ping_sent: Option<tokio::time::Instant> = None;
+
     loop {
         tokio::select! {
             changed = disconnect.changed() => {
@@ -3982,11 +4082,28 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
                 }
                 break;
             }
+            _ = keepalive.tick() => {
+                let idle = last_activity.elapsed();
+                if idle >= idle_timeout {
+                    break;
+                }
+                if idle >= keepalive_interval
+                    && last_ping_sent.is_none_or(|sent| sent.elapsed() >= keepalive_interval)
+                {
+                    last_ping_sent = Some(tokio::time::Instant::now());
+                    // Non-blocking send: if the outbound buffer is stalled on a
+                    // half-open socket, `last_activity` will expire on the next tick.
+                    let _ = outbound_tx.try_send(OutboundFrame::Ping(Vec::new()));
+                }
+            }
             incoming = reader.next() => {
                 let Some(incoming) = incoming else { break; };
                 let Ok(incoming) = incoming else { break; };
                 match incoming {
                     Message::Text(text) => {
+                        last_activity = tokio::time::Instant::now();
+                        last_ping_sent = None;
+                        state.registry.touch_connection(&connection_id);
                         if !handle_active_text(
                             &state,
                             &ticket,
@@ -4000,6 +4117,9 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
                         }
                     }
                     Message::Binary(bytes) => {
+                        last_activity = tokio::time::Instant::now();
+                        last_ping_sent = None;
+                        state.registry.touch_connection(&connection_id);
                         if let Err(error) = handle_active_binary(
                             &state,
                             &ticket,
@@ -4015,7 +4135,11 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
                         }
                     }
                     Message::Close(_) => break,
-                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Ping(_) | Message::Pong(_) => {
+                        last_activity = tokio::time::Instant::now();
+                        last_ping_sent = None;
+                        state.registry.touch_connection(&connection_id);
+                    }
                 }
             }
         }
@@ -9988,5 +10112,198 @@ mod tests {
         )
         .await
         .expect("direct frame must remain allowed");
+    }
+
+    #[tokio::test]
+    async fn direct_ws_evicts_unresponsive_peer_after_idle_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:0");
+        config.ws_keepalive_interval_ms = 40;
+        config.ws_idle_timeout_ms = 120;
+        let gateway = test_gateway(&directory, config);
+        let database_path = directory.path().join("gateway.db");
+        let device_identity = StaticSecret::random_from_rng(OsRng);
+        let device_public = PublicKey::from(&device_identity);
+        let auth = pair_test_device(
+            &database_path,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(device_public.as_bytes())),
+        );
+        let address = gateway.start().await.unwrap().unwrap();
+        let origin = format!("http://{address}");
+
+        let ticket = issue_test_ticket(&gateway, auth.clone()).await;
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(ws_request(address, &origin, &ticket.subprotocol))
+                .await
+                .unwrap();
+        let client_ephemeral = StaticSecret::random_from_rng(OsRng);
+        let client_ephemeral_public = PublicKey::from(&client_ephemeral);
+        let identity = gateway.identity().unwrap();
+        let mut hello = RemoteHello {
+            client_id: "frozen-phone-test".to_string(),
+            client_type: vibex_core::RemoteClientType::Mobile,
+            app_version: "test".to_string(),
+            protocol_range: RemoteProtocolVersionRange::v2(),
+            device_id: auth.device_id.clone(),
+            device_identity_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(device_public.as_bytes()),
+            client_ephemeral_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(client_ephemeral_public.as_bytes()),
+            identity_proof: String::new(),
+            relay_auth: None,
+            transport_endpoint: None,
+            permission_context_hash: None,
+            capabilities: vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+            enabled_features: Vec::new(),
+            last_session_epoch: None,
+            cursors: Vec::new(),
+        };
+        let transcript = hello_transcript(
+            &hello,
+            &ticket.proof_challenge,
+            identity.server_id(),
+            gateway.status().session_epoch,
+        )
+        .unwrap();
+        let server_public =
+            decode_x25519_public_key(&identity.public_key_base64(), "test_server_key_invalid")
+                .unwrap();
+        let shared = device_identity.diffie_hellman(&server_public);
+        let key = derive_key(
+            shared.as_bytes(),
+            b"vibex.remote.v2.identity-proof",
+            &transcript,
+        )
+        .unwrap();
+        hello.identity_proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(authentication_tag(&key, &transcript).unwrap());
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&RemoteJsonMessageV2::Control(
+                    RemoteControlMessageV2::Hello(hello),
+                ))
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        // Read ServerInfo so the connection is fully established, then stop
+        // reading/responding to simulate a frozen locked phone.
+        let _server_info = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(gateway.status().active_connections, 1);
+
+        let evicted = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if gateway.status().active_connections == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        assert!(
+            evicted.is_ok(),
+            "gateway must evict an unresponsive direct WebSocket after ws_idle_timeout_ms"
+        );
+        drop(socket);
+        gateway.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_outbound_probes_and_evicts_silent_peer_after_idle_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = RemoteGatewayConfig {
+            ws_keepalive_interval_ms: 40,
+            ws_idle_timeout_ms: 140,
+            ..Default::default()
+        };
+        let gateway = test_gateway(&directory, config);
+        let database_path = directory.path().join("gateway.db");
+        let device_identity = StaticSecret::random_from_rng(OsRng);
+        let device_public = PublicKey::from(&device_identity);
+        let device_public_b64 =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(device_public.as_bytes());
+        let auth = pair_test_device(
+            &database_path,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(device_public_b64.clone()),
+        );
+        let context = gateway
+            .relay_handshake_context(&auth.device_id, &device_public_b64, "https://relay.example")
+            .unwrap();
+        let subscriptions = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let (_sender, mut receiver, _tasks) = gateway
+            .relay_outbound(&context, subscriptions.clone())
+            .unwrap();
+        assert_eq!(gateway.status().active_connections, 1);
+
+        // First silent interval triggers a server-initiated Control::Ping.
+        let probe = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let nonce = match probe {
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::Ping(ping),
+            )) => ping.nonce,
+            other => panic!("expected server Control::Ping probe, got {other:?}"),
+        };
+
+        // Replying with Control::Pong is accepted and refreshes liveness.
+        let mut attachment_tasks = RelayAttachmentTasks::default();
+        let reply = gateway
+            .relay_process_json(
+                &context,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Pong(RemotePing {
+                    nonce,
+                    sent_at_ms: unix_timestamp_ms(),
+                })),
+                &subscriptions,
+                Some(&auth),
+                None,
+                &mut attachment_tasks,
+            )
+            .await
+            .expect("Control::Pong over Relay must be accepted");
+        assert!(reply.is_empty());
+        assert_eq!(gateway.status().active_connections, 1);
+
+        // Going completely silent afterwards closes and unregisters the Relay session.
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(frame) = receiver.recv().await {
+                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                    RemoteControlMessageV2::Close(reason),
+                )) = frame
+                {
+                    return Some(reason);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap();
+        assert!(
+            closed.is_some(),
+            "silent Relay peer must receive a Close frame on idle timeout"
+        );
+
+        let unregistered = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if gateway.status().active_connections == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            unregistered.is_ok(),
+            "silent Relay session must be unregistered after idle timeout"
+        );
     }
 }
