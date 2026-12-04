@@ -1724,7 +1724,9 @@ impl RemoteGateway {
         attachment_tasks: &mut RelayAttachmentTasks,
     ) -> VibexResult<Vec<RemoteJsonMessageV2>> {
         let (state, ticket) = self.relay_active_state(context)?;
-        state.registry.touch_relay_device(&context.device_id);
+        state
+            .registry
+            .touch_relay_connection(&context.device_id, &context.proof_challenge);
         match message {
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(hello)) => {
                 let proof = hello.relay_auth.as_ref().ok_or_else(|| {
@@ -1743,9 +1745,11 @@ impl RemoteGateway {
                 }
                 let connection = open_migrated_database(&self.inner.db_path)?;
                 RemoteTrustService::authenticate(&connection, proof.clone())?;
-                state
-                    .registry
-                    .update_device_capabilities(&context.device_id, hello.capabilities.clone());
+                state.registry.update_relay_device_capabilities(
+                    &context.device_id,
+                    &context.proof_challenge,
+                    hello.capabilities.clone(),
+                );
                 Ok(vec![RemoteJsonMessageV2::Control(
                     RemoteControlMessageV2::ServerInfo(self.relay_server_info(context, &hello)?),
                 )])
@@ -1886,9 +1890,11 @@ impl RemoteGateway {
             }
             RemoteJsonMessageV2::DeviceEvent(event) => {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
-                state
-                    .registry
-                    .record_device_event(&context.device_id, event);
+                state.registry.record_relay_device_event(
+                    &context.device_id,
+                    &context.proof_challenge,
+                    event,
+                );
                 Ok(Vec::new())
             }
             RemoteJsonMessageV2::Control(_)
@@ -1934,7 +1940,9 @@ impl RemoteGateway {
         authenticated_proof: Option<&RemoteAuthProof>,
     ) -> VibexResult<Vec<RelayRemoteOutbound>> {
         let (state, ticket) = self.relay_active_state(context)?;
-        state.registry.touch_relay_device(&context.device_id);
+        state
+            .registry
+            .touch_relay_connection(&context.device_id, &context.proof_challenge);
         self.relay_authenticated_proof(context, authenticated_proof)?;
         let (outbound, mut receiver) = mpsc::channel(8);
         handle_active_binary(&state, &ticket, encoded, &outbound, sequences).await?;
@@ -1964,10 +1972,11 @@ impl RemoteGateway {
     /// Opens the Relay outbound pump for one paired device.
     ///
     /// The returned [`GatewayEventTasks`] must outlive the session: it owns the
-    /// agent event pumps that feed this device. The desktop stores it on the
-    /// session so that dropping a session (a device reconnecting, or the Relay
-    /// link being torn down) stops the pumps instead of leaving them pushing
-    /// frames into a channel nobody reads.
+    /// agent event pumps that feed this device and unregisters the synthetic
+    /// Relay connection when dropped. The desktop stores it on the session so
+    /// that dropping a session (a device reconnecting, or the Relay link being
+    /// torn down) stops the pumps and removes the stale connection immediately
+    /// instead of leaving it behind in `ConnectionRegistry`.
     pub fn relay_outbound(
         &self,
         context: &RelayRemoteHandshakeContext,
@@ -1981,20 +1990,21 @@ impl RemoteGateway {
         let (outbound, receiver) = mpsc::channel(state.config.outbound_queue_capacity);
         let (frames, mut frame_receiver) = mpsc::channel(state.config.outbound_queue_capacity);
         let connection_id = RequestId::new();
-        let mut disconnect = state.registry.register_with_outbound(
+        let mut disconnect = state.registry.register_relay_with_outbound(
             connection_id.clone(),
             context.device_id.clone(),
             frames.clone(),
             Vec::new(),
             state.config.max_connections,
-            true,
+            context.proof_challenge.clone(),
         )?;
-        let event_tasks = spawn_gateway_events(
+        let mut event_tasks = spawn_gateway_events(
             &state,
             frames.clone(),
             subscriptions,
             ticket.auth.permission_level,
         );
+        event_tasks.set_relay_cleanup(state.registry.clone(), connection_id.clone());
         let gateway = self.clone();
         let context = context.clone();
         let registry = state.registry.clone();
@@ -2002,10 +2012,10 @@ impl RemoteGateway {
         let idle_timeout = Duration::from_millis(state.config.ws_idle_timeout_ms);
         let sender = outbound.clone();
         // The caller owns the tasks; this loop only borrows them, so dropping
-        // the caller's handle stops the pumps even while the loop is still
-        // running. A strong clone here would keep them alive exactly in the
-        // case that matters: a session the desktop already dropped while the
-        // forwarding loop kept draining its channel.
+        // the caller's handle stops the pumps and unregisters the connection
+        // even while the loop is still running. A strong clone here would keep
+        // them alive exactly in the case that matters: a session the desktop
+        // already dropped while the forwarding loop kept draining its channel.
         let shared_tasks = Arc::new(event_tasks);
         let loop_tasks = Arc::downgrade(&shared_tasks);
         tokio::spawn(async move {
@@ -2019,10 +2029,14 @@ impl RemoteGateway {
             let mut last_ping_sent: Option<tokio::time::Instant> = None;
             loop {
                 let message = tokio::select! {
+                    _ = outbound.closed() => break,
                     changed = disconnect.changed() => {
-                        let reason = changed
-                            .ok()
-                            .and_then(|_| disconnect.borrow().clone())
+                        if changed.is_err() {
+                            break;
+                        }
+                        let reason = disconnect
+                            .borrow()
+                            .clone()
                             .unwrap_or_else(|| relay_close_reason(
                                 "remote_relay_session_closed",
                                 "Relay Remote v2 session closed",
@@ -2848,6 +2862,7 @@ pub struct InboundDeviceEvent {
 
 struct PendingDeviceRpc {
     device_id: DeviceId,
+    connection_id: RequestId,
     tx: oneshot::Sender<VibexResult<DeviceRpcCallOutcome>>,
     attached_frame: Option<Vec<u8>>,
 }
@@ -2856,6 +2871,7 @@ struct PendingDeviceRpc {
 struct ConnectionRegistry {
     connections: Arc<Mutex<HashMap<RequestId, ActiveConnection>>>,
     pending_device_rpcs: Arc<Mutex<HashMap<String, PendingDeviceRpc>>>,
+    next_registration_seq: Arc<AtomicU64>,
     device_events: broadcast::Sender<InboundDeviceEvent>,
     /// Live phone screen frames, fanned out to whoever is watching.
     ///
@@ -2889,6 +2905,7 @@ impl Default for ConnectionRegistry {
         Self {
             connections: Arc::new(Mutex::new(HashMap::new())),
             pending_device_rpcs: Arc::new(Mutex::new(HashMap::new())),
+            next_registration_seq: Arc::new(AtomicU64::new(1)),
             device_events,
             phone_frames,
         }
@@ -2903,6 +2920,8 @@ struct ActiveConnection {
     readiness: Option<JsonValue>,
     control_state: Option<String>,
     relay: bool,
+    relay_session_key: Option<String>,
+    registered_seq: u64,
     updated_at_ms: i64,
     last_activity: tokio::time::Instant,
 }
@@ -2935,6 +2954,48 @@ impl ConnectionRegistry {
         max_connections: usize,
         relay: bool,
     ) -> VibexResult<watch::Receiver<Option<RemoteCloseReason>>> {
+        self.register_connection(
+            connection_id,
+            device_id,
+            outbound,
+            capabilities,
+            max_connections,
+            relay,
+            None,
+        )
+    }
+
+    fn register_relay_with_outbound(
+        &self,
+        connection_id: RequestId,
+        device_id: DeviceId,
+        outbound: mpsc::Sender<OutboundFrame>,
+        capabilities: Vec<String>,
+        max_connections: usize,
+        relay_session_key: String,
+    ) -> VibexResult<watch::Receiver<Option<RemoteCloseReason>>> {
+        self.register_connection(
+            connection_id,
+            device_id,
+            outbound,
+            capabilities,
+            max_connections,
+            true,
+            Some(relay_session_key),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_connection(
+        &self,
+        connection_id: RequestId,
+        device_id: DeviceId,
+        outbound: mpsc::Sender<OutboundFrame>,
+        capabilities: Vec<String>,
+        max_connections: usize,
+        relay: bool,
+        relay_session_key: Option<String>,
+    ) -> VibexResult<watch::Receiver<Option<RemoteCloseReason>>> {
         let mut connections = self.connections.lock().map_err(|_| gateway_state_error())?;
         if connections.len() >= max_connections {
             return Err(VibexError::new(
@@ -2944,6 +3005,7 @@ impl ConnectionRegistry {
             ));
         }
         let (disconnect, receiver) = watch::channel(None);
+        let registered_seq = self.next_registration_seq.fetch_add(1, Ordering::Relaxed);
         connections.insert(
             connection_id,
             ActiveConnection {
@@ -2954,6 +3016,8 @@ impl ConnectionRegistry {
                 readiness: None,
                 control_state: None,
                 relay,
+                relay_session_key,
+                registered_seq,
                 updated_at_ms: unix_timestamp_ms(),
                 last_activity: tokio::time::Instant::now(),
             },
@@ -2969,11 +3033,14 @@ impl ConnectionRegistry {
         }
     }
 
-    fn touch_relay_device(&self, device_id: &DeviceId) {
+    fn touch_relay_connection(&self, device_id: &DeviceId, relay_session_key: &str) {
         if let Ok(mut connections) = self.connections.lock() {
             let now = tokio::time::Instant::now();
             for connection in connections.values_mut() {
-                if connection.relay && &connection.device_id == device_id {
+                if connection.relay
+                    && &connection.device_id == device_id
+                    && connection.relay_session_key.as_deref() == Some(relay_session_key)
+                {
                     connection.last_activity = now;
                 }
             }
@@ -2988,11 +3055,19 @@ impl ConnectionRegistry {
         })
     }
 
-    fn update_device_capabilities(&self, device_id: &DeviceId, capabilities: Vec<String>) {
+    fn update_relay_device_capabilities(
+        &self,
+        device_id: &DeviceId,
+        relay_session_key: &str,
+        capabilities: Vec<String>,
+    ) {
         if let Ok(mut connections) = self.connections.lock() {
             let now = unix_timestamp_ms();
             for connection in connections.values_mut() {
-                if &connection.device_id == device_id {
+                if connection.relay
+                    && &connection.device_id == device_id
+                    && connection.relay_session_key.as_deref() == Some(relay_session_key)
+                {
                     connection.capabilities = capabilities.clone();
                     connection.updated_at_ms = now;
                 }
@@ -3001,38 +3076,45 @@ impl ConnectionRegistry {
     }
 
     fn unregister(&self, connection_id: &RequestId) {
-        let removed_device = if let Ok(mut connections) = self.connections.lock() {
-            let removed = connections.remove(connection_id);
-            removed.and_then(|conn| {
+        let removed = if let Ok(mut connections) = self.connections.lock() {
+            connections.remove(connection_id).map(|conn| {
                 let still_connected = connections
                     .values()
                     .any(|other| other.device_id == conn.device_id);
-                (!still_connected).then_some(conn.device_id)
+                (conn.device_id, still_connected)
             })
         } else {
             None
         };
 
-        if let Some(device_id) = removed_device {
-            let failed = if let Ok(mut pending) = self.pending_device_rpcs.lock() {
-                let keys: Vec<String> = pending
-                    .iter()
-                    .filter(|(_, item)| item.device_id == device_id)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                keys.into_iter()
-                    .filter_map(|key| pending.remove(&key))
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            for item in failed {
-                let _ = item.tx.send(Err(VibexError::new(
-                    ErrorCategory::Remote,
-                    "remote_device_disconnected",
-                    "paired device disconnected while a device RPC was in flight",
-                )));
-            }
+        let Some((device_id, still_connected)) = removed else {
+            return;
+        };
+
+        let failed = if let Ok(mut pending) = self.pending_device_rpcs.lock() {
+            let keys: Vec<String> = pending
+                .iter()
+                .filter(|(_, item)| {
+                    &item.connection_id == connection_id
+                        || (!still_connected && item.device_id == device_id)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| pending.remove(&key))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for item in failed {
+            let _ = item.tx.send(Err(VibexError::new(
+                ErrorCategory::Remote,
+                "remote_device_disconnected",
+                "paired device disconnected while a device RPC was in flight",
+            )));
+        }
+
+        if !still_connected {
             let _ = self.device_events.send(InboundDeviceEvent {
                 device_id,
                 event: RemoteDeviceEventV2::new("phone.device_disconnected", None),
@@ -3041,10 +3123,34 @@ impl ConnectionRegistry {
     }
 
     fn record_device_event(&self, device_id: &DeviceId, event: RemoteDeviceEventV2) {
+        self.record_device_event_scoped(device_id, None, event);
+    }
+
+    fn record_relay_device_event(
+        &self,
+        device_id: &DeviceId,
+        relay_session_key: &str,
+        event: RemoteDeviceEventV2,
+    ) {
+        self.record_device_event_scoped(device_id, Some(relay_session_key), event);
+    }
+
+    fn record_device_event_scoped(
+        &self,
+        device_id: &DeviceId,
+        relay_session_key: Option<&str>,
+        event: RemoteDeviceEventV2,
+    ) {
         if let Ok(mut connections) = self.connections.lock() {
             let now = unix_timestamp_ms();
             for connection in connections.values_mut() {
                 if &connection.device_id != device_id {
+                    continue;
+                }
+                if let Some(session_key) = relay_session_key
+                    && (!connection.relay
+                        || connection.relay_session_key.as_deref() != Some(session_key))
+                {
                     continue;
                 }
                 connection.updated_at_ms = now;
@@ -3145,47 +3251,54 @@ impl ConnectionRegistry {
         request: RemoteDeviceRpcRequestV2,
         relay_live_preview: RelayLivePreviewPolicy,
     ) -> VibexResult<DeviceRpcCallOutcome> {
-        let (outbound, is_relay) = {
+        let (connection_id, outbound, is_relay) = {
+            struct Candidate {
+                rank: (u8, tokio::time::Instant, u64),
+                connection_id: RequestId,
+                outbound: mpsc::Sender<OutboundFrame>,
+                is_relay: bool,
+            }
+
             let connections = self.connections.lock().map_err(|_| gateway_state_error())?;
-            let mut direct_preferred = None;
-            let mut relay_preferred = None;
-            let mut direct_fallback = None;
-            let mut relay_fallback = None;
-            for conn in connections.values() {
-                if &conn.device_id != device_id {
+            let mut best: Option<Candidate> = None;
+            for (conn_id, conn) in connections.iter() {
+                if &conn.device_id != device_id || conn.outbound.is_closed() {
                     continue;
                 }
                 let has_vscreen = conn
                     .capabilities
                     .iter()
                     .any(|cap| cap == REMOTE_CAPABILITY_ANDROID_VSCREEN_V1);
-                match (conn.relay, has_vscreen) {
-                    (false, true) => {
-                        direct_preferred = Some((conn.outbound.clone(), false));
-                        break;
-                    }
-                    (true, true) => {
-                        relay_preferred.get_or_insert((conn.outbound.clone(), true));
-                    }
-                    (false, false) => {
-                        direct_fallback.get_or_insert((conn.outbound.clone(), false));
-                    }
-                    (true, false) => {
-                        relay_fallback.get_or_insert((conn.outbound.clone(), true));
-                    }
+                let tier = match (conn.relay, has_vscreen) {
+                    (false, true) => 3,
+                    (true, true) => 2,
+                    (false, false) => 1,
+                    (true, false) => 0,
+                };
+                let rank = (tier, conn.last_activity, conn.registered_seq);
+                if best.as_ref().is_none_or(|current| rank > current.rank) {
+                    best = Some(Candidate {
+                        rank,
+                        connection_id: conn_id.clone(),
+                        outbound: conn.outbound.clone(),
+                        is_relay: conn.relay,
+                    });
                 }
             }
-            direct_preferred
-                .or(relay_preferred)
-                .or(direct_fallback)
-                .or(relay_fallback)
-                .ok_or_else(|| {
-                    VibexError::new(
-                        ErrorCategory::Remote,
-                        "remote_device_offline",
-                        format!("paired device '{}' is not currently connected", device_id),
-                    )
-                })?
+            best.map(|candidate| {
+                (
+                    candidate.connection_id,
+                    candidate.outbound,
+                    candidate.is_relay,
+                )
+            })
+            .ok_or_else(|| {
+                VibexError::new(
+                    ErrorCategory::Remote,
+                    "remote_device_offline",
+                    format!("paired device '{}' is not currently connected", device_id),
+                )
+            })?
         };
 
         if request.method == "device.phone.stream_start" && is_relay {
@@ -3224,6 +3337,7 @@ impl ConnectionRegistry {
                 request_key.clone(),
                 PendingDeviceRpc {
                     device_id: device_id.clone(),
+                    connection_id,
                     tx,
                     attached_frame: None,
                 },
@@ -4808,6 +4922,7 @@ pub struct GatewayEventTasks {
     timeline: JoinHandle<()>,
     notifications: JoinHandle<()>,
     domains: JoinHandle<()>,
+    relay_cleanup: Option<(ConnectionRegistry, RequestId)>,
 }
 
 impl std::fmt::Debug for GatewayEventTasks {
@@ -4817,6 +4932,7 @@ impl std::fmt::Debug for GatewayEventTasks {
             .field("timeline_finished", &self.timeline.is_finished())
             .field("notifications_finished", &self.notifications.is_finished())
             .field("domains_finished", &self.domains.is_finished())
+            .field("has_relay_cleanup", &self.relay_cleanup.is_some())
             .finish()
     }
 }
@@ -4827,21 +4943,27 @@ impl GatewayEventTasks {
         self.notifications.abort();
         self.domains.abort();
     }
+
+    fn set_relay_cleanup(&mut self, registry: ConnectionRegistry, connection_id: RequestId) {
+        self.relay_cleanup = Some((registry, connection_id));
+    }
 }
 
-/// Dropping the owner must stop the event pumps.
+/// Dropping the owner must stop the event pumps and unregister any synthetic
+/// Relay connection bound to them.
 ///
 /// The Relay path hands the tasks' handles to no one: `relay_outbound` spawns
 /// the forwarding loop and returns only the channel ends. Without this, a
 /// session dropped by the desktop (a device reconnecting, or the whole relay
-/// link going away) left three tasks per session alive, each still holding the
-/// agent event subscriptions and pushing frames at a `frames` sender whose
-/// receiver had been dropped. They only stopped if a send happened to fail
-/// after the fact, which is exactly the case where the desktop stops reading
-/// and the Relay link stalls.
+/// link going away) left both the event pumps and the `ConnectionRegistry`
+/// entry alive, allowing reverse device RPCs to route onto a dead session and
+/// time out.
 impl Drop for GatewayEventTasks {
     fn drop(&mut self) {
         self.abort();
+        if let Some((registry, connection_id)) = self.relay_cleanup.take() {
+            registry.unregister(&connection_id);
+        }
     }
 }
 
@@ -4865,6 +4987,7 @@ fn spawn_gateway_events(
             permission_level,
         ),
         domains: spawn_domain_events(state, outbound, subscriptions, permission_level),
+        relay_cleanup: None,
     }
 }
 
@@ -9889,6 +10012,7 @@ mod tests {
                 let _hold = domains_tx;
                 std::future::pending::<()>().await;
             }),
+            relay_cleanup: None,
         };
 
         // Nothing has finished yet, so every receiver is still pending.
@@ -9926,6 +10050,7 @@ mod tests {
             }),
             notifications: tokio::spawn(async { std::future::pending::<()>().await }),
             domains: tokio::spawn(async { std::future::pending::<()>().await }),
+            relay_cleanup: None,
         });
 
         // This is what the spawned loop holds.
@@ -10305,5 +10430,446 @@ mod tests {
             unregistered.is_ok(),
             "silent Relay session must be unregistered after idle timeout"
         );
+    }
+
+    fn signed_relay_hello(
+        gateway: &RemoteGateway,
+        context: &RelayRemoteHandshakeContext,
+        auth: &RemoteAuthProof,
+        device_identity: &StaticSecret,
+        capabilities: Vec<String>,
+    ) -> RemoteHello {
+        let identity = gateway.identity().unwrap();
+        let client_ephemeral = StaticSecret::random_from_rng(OsRng);
+        let client_ephemeral_public = PublicKey::from(&client_ephemeral);
+        let mut hello = RemoteHello {
+            client_id: "relay-test-mobile".to_string(),
+            client_type: vibex_core::RemoteClientType::Mobile,
+            app_version: "test".to_string(),
+            protocol_range: RemoteProtocolVersionRange::v2(),
+            device_id: auth.device_id.clone(),
+            device_identity_public_key: context.device_identity_public_key.clone(),
+            client_ephemeral_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(client_ephemeral_public.as_bytes()),
+            identity_proof: String::new(),
+            relay_auth: Some(auth.clone()),
+            transport_endpoint: Some(context.transport_endpoint.clone()),
+            permission_context_hash: Some(context.permission_context_hash.clone()),
+            capabilities,
+            enabled_features: Vec::new(),
+            last_session_epoch: None,
+            cursors: Vec::new(),
+        };
+        let transcript = hello_transcript(
+            &hello,
+            &context.proof_challenge,
+            identity.server_id(),
+            context.session_epoch,
+        )
+        .unwrap();
+        let server_public =
+            decode_x25519_public_key(&identity.public_key_base64(), "test_server_key_invalid")
+                .unwrap();
+        let shared = device_identity.diffie_hellman(&server_public);
+        let key = derive_key(
+            shared.as_bytes(),
+            b"vibex.remote.v2.identity-proof",
+            &transcript,
+        )
+        .unwrap();
+        hello.identity_proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(authentication_tag(&key, &transcript).unwrap());
+        hello
+    }
+
+    #[tokio::test]
+    async fn relay_outbound_drop_unregisters_stale_session_and_routes_rpc_to_live_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(&directory, RemoteGatewayConfig::default());
+        let database_path = directory.path().join("gateway.db");
+        let device_identity = StaticSecret::random_from_rng(OsRng);
+        let device_public_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(PublicKey::from(&device_identity).as_bytes());
+        let auth = pair_test_device(
+            &database_path,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(device_public_b64.clone()),
+        );
+
+        let subscriptions_old = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let context_old = gateway
+            .relay_handshake_context(&auth.device_id, &device_public_b64, "https://relay.example")
+            .unwrap();
+        let (_tx_old, rx_old, tasks_old) = gateway
+            .relay_outbound(&context_old, subscriptions_old.clone())
+            .unwrap();
+        let mut attachments_old = RelayAttachmentTasks::default();
+        let hello_old = signed_relay_hello(
+            &gateway,
+            &context_old,
+            &auth,
+            &device_identity,
+            vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+        );
+        gateway
+            .relay_process_json(
+                &context_old,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(hello_old)),
+                &subscriptions_old,
+                None,
+                None,
+                &mut attachments_old,
+            )
+            .await
+            .unwrap();
+        assert_eq!(gateway.status().active_connections, 1);
+
+        // Mobile reconnects over Relay with a fresh handshake context, and the
+        // desktop replaces/drops the superseded session.
+        let subscriptions_new = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let context_new = gateway
+            .relay_handshake_context(&auth.device_id, &device_public_b64, "https://relay.example")
+            .unwrap();
+        let (_tx_new, mut rx_new, _tasks_new) = gateway
+            .relay_outbound(&context_new, subscriptions_new.clone())
+            .unwrap();
+        let mut attachments_new = RelayAttachmentTasks::default();
+        let hello_new = signed_relay_hello(
+            &gateway,
+            &context_new,
+            &auth,
+            &device_identity,
+            vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+        );
+        gateway
+            .relay_process_json(
+                &context_new,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(hello_new)),
+                &subscriptions_new,
+                None,
+                None,
+                &mut attachments_new,
+            )
+            .await
+            .unwrap();
+        assert_eq!(gateway.status().active_connections, 2);
+
+        drop(rx_old);
+        drop(tasks_old);
+        assert_eq!(
+            gateway.status().active_connections,
+            1,
+            "dropping the superseded Relay session must unregister it immediately"
+        );
+
+        let request = RemoteDeviceRpcRequestV2::new("device.phone.status", None, 2_000, None);
+        let req_id = request.request_id.clone();
+        let gateway_for_rpc = gateway.clone();
+        let device_for_rpc = auth.device_id.clone();
+        let rpc_task = tokio::spawn(async move {
+            gateway_for_rpc
+                .call_device_rpc(&device_for_rpc, request)
+                .await
+        });
+
+        let delivered = tokio::time::timeout(Duration::from_secs(1), rx_new.recv())
+            .await
+            .expect("RPC must arrive on the live Relay session without timing out")
+            .expect("live Relay outbound receiver must remain open");
+        match delivered {
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::DeviceRpcRequest(req)) => {
+                assert_eq!(req.request_id, req_id);
+                assert_eq!(req.method, "device.phone.status");
+            }
+            other => panic!("expected DeviceRpcRequest on live Relay session, got {other:?}"),
+        }
+
+        gateway
+            .relay_process_json(
+                &context_new,
+                RemoteJsonMessageV2::DeviceRpcResponse(RemoteDeviceRpcResponseV2::success(
+                    req_id,
+                    Some(serde_json::json!({ "ready": true })),
+                    false,
+                )),
+                &subscriptions_new,
+                Some(&auth),
+                None,
+                &mut attachments_new,
+            )
+            .await
+            .unwrap();
+
+        let outcome = rpc_task.await.unwrap().unwrap();
+        assert!(outcome.response.ok);
+    }
+
+    #[tokio::test]
+    async fn relay_outbound_dropping_receiver_alone_evicts_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(&directory, RemoteGatewayConfig::default());
+        let database_path = directory.path().join("gateway.db");
+        let device_identity = StaticSecret::random_from_rng(OsRng);
+        let device_public_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(PublicKey::from(&device_identity).as_bytes());
+        let auth = pair_test_device(
+            &database_path,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(device_public_b64.clone()),
+        );
+        let context = gateway
+            .relay_handshake_context(&auth.device_id, &device_public_b64, "https://relay.example")
+            .unwrap();
+        let subscriptions = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let (_sender, receiver, _tasks) = gateway.relay_outbound(&context, subscriptions).unwrap();
+        assert_eq!(gateway.status().active_connections, 1);
+
+        drop(receiver);
+
+        let unregistered = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if gateway.status().active_connections == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            unregistered.is_ok(),
+            "dropping the Relay outbound receiver must terminate and unregister the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_activity_and_capabilities_are_scoped_to_matching_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = RemoteGatewayConfig {
+            ws_keepalive_interval_ms: 80,
+            ws_idle_timeout_ms: 300,
+            ..Default::default()
+        };
+        let gateway = test_gateway(&directory, config);
+        let database_path = directory.path().join("gateway.db");
+        let device_identity = StaticSecret::random_from_rng(OsRng);
+        let device_public_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(PublicKey::from(&device_identity).as_bytes());
+        let auth = pair_test_device(
+            &database_path,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(device_public_b64.clone()),
+        );
+
+        let subs_silent = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let ctx_silent = gateway
+            .relay_handshake_context(&auth.device_id, &device_public_b64, "https://relay.example")
+            .unwrap();
+        let (_tx_silent, mut rx_silent, _tasks_silent) = gateway
+            .relay_outbound(&ctx_silent, subs_silent.clone())
+            .unwrap();
+
+        let subs_active = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let ctx_active = gateway
+            .relay_handshake_context(&auth.device_id, &device_public_b64, "https://relay.example")
+            .unwrap();
+        let (_tx_active, _rx_active, _tasks_active) = gateway
+            .relay_outbound(&ctx_active, subs_active.clone())
+            .unwrap();
+
+        let mut attachments_active = RelayAttachmentTasks::default();
+        let hello_active = signed_relay_hello(
+            &gateway,
+            &ctx_active,
+            &auth,
+            &device_identity,
+            vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+        );
+        gateway
+            .relay_process_json(
+                &ctx_active,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(hello_active)),
+                &subs_active,
+                None,
+                None,
+                &mut attachments_active,
+            )
+            .await
+            .unwrap();
+
+        // Hello on ctx_active must NOT copy android_vscreen.v1 onto ctx_silent.
+        {
+            let connections = gateway.inner.registry.connections.lock().unwrap();
+            let silent_conn = connections
+                .values()
+                .find(|c| {
+                    c.relay_session_key.as_deref() == Some(ctx_silent.proof_challenge.as_str())
+                })
+                .expect("silent connection registered");
+            let active_conn = connections
+                .values()
+                .find(|c| {
+                    c.relay_session_key.as_deref() == Some(ctx_active.proof_challenge.as_str())
+                })
+                .expect("active connection registered");
+            assert!(
+                silent_conn.capabilities.is_empty(),
+                "sibling Relay session must not inherit capabilities from active Hello"
+            );
+            assert!(
+                active_conn
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == REMOTE_CAPABILITY_ANDROID_VSCREEN_V1)
+            );
+        }
+
+        // Keep ctx_active alive with periodic Pongs while ctx_silent stays quiet.
+        // Activity on ctx_active must NOT extend ctx_silent's idle timer.
+        let keepalive_task = {
+            let gateway = gateway.clone();
+            let ctx_active = ctx_active.clone();
+            let subs_active = subs_active.clone();
+            let auth = auth.clone();
+            tokio::spawn(async move {
+                let mut attachments = RelayAttachmentTasks::default();
+                let mut nonce = 1_u64;
+                loop {
+                    let _ = gateway
+                        .relay_process_json(
+                            &ctx_active,
+                            RemoteJsonMessageV2::Control(RemoteControlMessageV2::Pong(
+                                RemotePing {
+                                    nonce,
+                                    sent_at_ms: unix_timestamp_ms(),
+                                },
+                            )),
+                            &subs_active,
+                            Some(&auth),
+                            None,
+                            &mut attachments,
+                        )
+                        .await;
+                    nonce = nonce.saturating_add(1);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+        };
+
+        let silent_closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(frame) = rx_silent.recv().await {
+                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                    RemoteControlMessageV2::Close(reason),
+                )) = frame
+                {
+                    return Some(reason);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap();
+        assert!(
+            silent_closed.is_some(),
+            "silent Relay session must still hit idle timeout even while a sibling session is active"
+        );
+
+        let evicted = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if gateway.status().active_connections == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        keepalive_task.abort();
+        assert!(
+            evicted.is_ok(),
+            "only the silent Relay session should be evicted while the active session remains (active_connections={})",
+            gateway.status().active_connections
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_registry_prefers_newest_live_connection_and_fails_rpc_on_its_disconnect() {
+        let registry = ConnectionRegistry::default();
+        let phone = DeviceId::new();
+        let old_conn = RequestId::new();
+        let new_conn = RequestId::new();
+        let closed_conn = RequestId::new();
+
+        let (old_tx, mut old_rx) = mpsc::channel(4);
+        let (new_tx, mut new_rx) = mpsc::channel(4);
+        let (closed_tx, closed_rx) = mpsc::channel(4);
+        drop(closed_rx);
+
+        registry
+            .register_with_outbound(
+                old_conn.clone(),
+                phone.clone(),
+                old_tx,
+                vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+                8,
+                true,
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        registry
+            .register_with_outbound(
+                new_conn.clone(),
+                phone.clone(),
+                new_tx,
+                vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+                8,
+                true,
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        registry
+            .register_with_outbound(
+                closed_conn,
+                phone.clone(),
+                closed_tx,
+                vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+                8,
+                true,
+            )
+            .unwrap();
+
+        let req = RemoteDeviceRpcRequestV2::new("device.phone.status", None, 5_000, None);
+        let reg_clone = registry.clone();
+        let phone_clone = phone.clone();
+        let rpc_task = tokio::spawn(async move {
+            reg_clone
+                .call_device_rpc(
+                    &phone_clone,
+                    req,
+                    RelayLivePreviewPolicy {
+                        local_allowed: true,
+                        server_allowed: true,
+                    },
+                )
+                .await
+        });
+
+        let delivered = tokio::time::timeout(Duration::from_secs(1), new_rx.recv())
+            .await
+            .expect("RPC must route to the newest live Relay connection")
+            .unwrap();
+        assert!(matches!(delivered, OutboundFrame::Text(_)));
+        assert!(
+            old_rx.try_recv().is_err(),
+            "older Relay connection must not receive RPC when a newer live one exists"
+        );
+
+        // Unregistering the connection carrying the in-flight RPC must fail it
+        // immediately even while `old_conn` is still registered for the device.
+        registry.unregister(&new_conn);
+        let err = tokio::time::timeout(Duration::from_secs(1), rpc_task)
+            .await
+            .expect("in-flight RPC must fail immediately instead of timing out")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, "remote_device_disconnected");
     }
 }
