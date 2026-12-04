@@ -109589,6 +109589,16 @@ impl FoundationSettings {
                     .iter()
                     .map(|(project, _)| (project.id.as_str().to_string(), project.name.clone()))
                     .collect::<BTreeMap<_, _>>();
+                let agent_brands = this
+                    .agent_snapshots
+                    .iter()
+                    .map(|agent| {
+                        (
+                            agent.id.as_str().to_string(),
+                            (agent.label.clone(), agent_brand_identity(agent)),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>();
                 (
                     this.ui_state.session.auto_archive_after_days,
                     this.auto_archive_status(unix_timestamp_ms()),
@@ -109600,6 +109610,7 @@ impl FoundationSettings {
                     this.archived_sessions_error.clone(),
                     this.ui_state.sidebar.organization.clone(),
                     project_names,
+                    agent_brands,
                     this.pending_session_restore_ids.clone(),
                 )
             })
@@ -109616,6 +109627,7 @@ impl FoundationSettings {
             error,
             org,
             project_names,
+            agent_brands,
             pending_restore_ids,
         ) = snapshot.unwrap_or_else(|| {
             (
@@ -109628,6 +109640,7 @@ impl FoundationSettings {
                 false,
                 None,
                 SidebarOrganizationState::default(),
+                BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeSet::new(),
             )
@@ -110157,6 +110170,7 @@ impl FoundationSettings {
                 &org,
                 &session_by_id,
                 &project_names,
+                &agent_brands,
                 &pending_restore_ids,
                 active_sort,
                 &query,
@@ -110172,6 +110186,7 @@ impl FoundationSettings {
                 &org,
                 &session_by_id,
                 &project_names,
+                &agent_brands,
                 &pending_restore_ids,
                 active_sort,
                 &query,
@@ -110185,6 +110200,7 @@ impl FoundationSettings {
                 session,
                 0,
                 &project_names,
+                &agent_brands,
                 &pending_restore_ids,
                 cx,
             ));
@@ -110438,6 +110454,7 @@ impl FoundationSettings {
         org: &SidebarOrganizationState,
         session_by_id: &BTreeMap<String, &AgentSession>,
         project_names: &BTreeMap<String, String>,
+        agent_brands: &BTreeMap<String, (String, String)>,
         pending_restore_ids: &BTreeSet<String>,
         sort: ArchivedSortOrder,
         query: &str,
@@ -110655,6 +110672,7 @@ impl FoundationSettings {
                 org,
                 session_by_id,
                 project_names,
+                agent_brands,
                 pending_restore_ids,
                 sort,
                 child_query,
@@ -110690,6 +110708,7 @@ impl FoundationSettings {
                 org,
                 session_by_id,
                 project_names,
+                agent_brands,
                 pending_restore_ids,
                 sort,
                 child_query,
@@ -110715,6 +110734,7 @@ impl FoundationSettings {
                 session,
                 depth + 1,
                 project_names,
+                agent_brands,
                 pending_restore_ids,
                 cx,
             ));
@@ -110729,6 +110749,7 @@ impl FoundationSettings {
         org: &SidebarOrganizationState,
         session_by_id: &BTreeMap<String, &AgentSession>,
         project_names: &BTreeMap<String, String>,
+        agent_brands: &BTreeMap<String, (String, String)>,
         pending_restore_ids: &BTreeSet<String>,
         sort: ArchivedSortOrder,
         query: &str,
@@ -110955,25 +110976,27 @@ impl FoundationSettings {
                 session,
                 depth + 1,
                 project_names,
+                agent_brands,
                 pending_restore_ids,
                 cx,
             ));
         }
     }
 
-    /// One archived session: checkbox, clickable title/metadata for read-only
-    /// timeline preview, and Restore & Open / Restore / Delete actions.
+    /// One archived session: checkbox, leading agent logo, clickable
+    /// title/metadata for read-only timeline preview, and Restore & Open /
+    /// Restore / Delete actions.
     fn archived_session_row(
         &self,
         session: &AgentSession,
         depth: usize,
         project_names: &BTreeMap<String, String>,
+        agent_brands: &BTreeMap<String, (String, String)>,
         pending_restore_ids: &BTreeSet<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = cx.theme().is_dark();
         let border = theme::semantic_color("border", is_dark);
-        let muted = theme::semantic_color("muted", is_dark);
         let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
         let restore_pending = pending_restore_ids.contains(session.id.as_str());
         let selection_key = ArchivedSelectionKey::Session(session.id.as_str().to_string());
@@ -111004,10 +111027,20 @@ impl FoundationSettings {
             locale::text("Active", "活跃于", "活躍於"),
         );
 
-        let badge_label = if session.is_terminal() {
-            locale::text("Terminal", "终端", "終端機").to_string()
+        let (agent_label, brand_identity) = agent_brands
+            .get(session.agent_id.as_str())
+            .map(|(label, identity)| (label.clone(), identity.clone()))
+            .unwrap_or_else(|| {
+                let id = session.agent_id.as_str().to_string();
+                (id.clone(), id)
+            });
+        let logo_tooltip = if session.is_terminal() {
+            format!(
+                "{agent_label} · {}",
+                locale::text("Terminal", "终端", "終端機")
+            )
         } else {
-            session.agent_id.as_str().to_string()
+            agent_label
         };
         let indent = px((depth as f32) * 20.0);
 
@@ -111055,6 +111088,9 @@ impl FoundationSettings {
                             )))
                             .min_w_0()
                             .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_archived_session_preview(
@@ -111064,34 +111100,32 @@ impl FoundationSettings {
                                 );
                             }))
                             .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "archived-session-logo-{}",
+                                        session.id.as_str()
+                                    )))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(logo_tooltip.clone()).build(window, cx)
+                                    })
+                                    .child(agent_brand_icon(&brand_identity, px(16.0), None)),
+                            )
+                            .child(
                                 v_flex()
                                     .min_w_0()
-                                    .w_full()
+                                    .flex_1()
                                     .gap(px(2.0))
                                     .child(
-                                        h_flex()
+                                        div()
                                             .min_w_0()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .truncate()
-                                                    .child(title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(muted)
-                                                    .text_xs()
-                                                    .text_color(muted_foreground)
-                                                    .child(badge_label),
-                                            ),
+                                            .text_sm()
+                                            .font_medium()
+                                            .truncate()
+                                            .child(title),
                                     )
                                     .child(
                                         div()
@@ -154086,6 +154120,26 @@ mod route_picker_tests {
         assert!(archived_page.contains("render_archived_group_tree("));
         assert!(archived_page.contains("open_archived_session_preview("));
         assert!(archived_page.contains("archived-preview-scroll"));
+
+        let session_row = archived_page
+            .split_once("\n    fn archived_session_row(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("archived_session_row should remain inspectable");
+        let logo_pos = session_row
+            .find("agent_brand_icon(&brand_identity")
+            .expect("archived_session_row should render the session's agent logo");
+        let title_pos = session_row
+            .find(".child(title)")
+            .expect("archived_session_row should render the session title");
+        assert!(
+            logo_pos < title_pos,
+            "archived_session_row should render the agent logo on the left before the title"
+        );
+        assert!(
+            !session_row.contains("badge_label"),
+            "archived_session_row should not render the trailing agent text badge"
+        );
     }
 
     #[test]
