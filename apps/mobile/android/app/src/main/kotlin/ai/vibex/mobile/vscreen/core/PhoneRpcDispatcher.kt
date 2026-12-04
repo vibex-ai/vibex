@@ -115,10 +115,13 @@ object PhoneRpcDispatcher {
             } catch (t: Throwable) {
                 Log.w(TAG, "Shizuku listener registration skipped", t)
             }
-            // Quietly re-attach if the shell daemon is already running from before an app restart.
+            // Quietly re-attach if the shell daemon is already running from before an app restart,
+            // or re-bootstrap via paired Wireless ADB / Shizuku when phone control is enabled.
             scope.launch {
                 VScreenAppPolicy.refreshCounts(app)
-                if (PrivilegeBridge.tryRebindRunningDaemon(app) != null) {
+                val bound = PrivilegeBridge.tryRebindRunningDaemon(app)
+                    ?: if (VScreenEngine.isEnabledByUser(app)) PrivilegeBridge.ensureBound(app) else null
+                if (bound != null) {
                     emitReadinessChanged()
                 }
             }

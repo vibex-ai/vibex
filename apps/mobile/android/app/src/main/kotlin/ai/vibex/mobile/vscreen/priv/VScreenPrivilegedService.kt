@@ -71,6 +71,18 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         // MotionEvent.FLAG_CANCELED = 0x20
         private const val MOTION_FLAG_CANCELED = 0x20
 
+        // PowerManager constants for display-scoped PowerGroup wake/keep-alive (never targets display 0)
+        private const val WAKE_REASON_APPLICATION = 2
+        private const val USER_ACTIVITY_EVENT_OTHER = 0
+        private const val USER_ACTIVITY_EVENT_BUTTON = 1
+        private const val USER_ACTIVITY_EVENT_TOUCH = 2
+        private const val SCREEN_DIM_WAKE_LOCK = 0x00000006
+        private const val ACQUIRE_CAUSES_WAKEUP = 0x10000000
+        private const val INTERACTIVE_WAIT_TIMEOUT_MS = 240L
+        private const val INTERACTIVE_POLL_INTERVAL_MS = 15L
+        private const val INTERACTIVE_SETTLE_MS = 25L
+        private const val USER_ACTIVITY_THROTTLE_MS = 1_000L
+
         private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
         private val COMPONENT_CLASS_REGEX = Regex("^\\.?[a-zA-Z0-9_.$]+$")
 
@@ -100,6 +112,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
     private val epoch = AtomicLong(1L)
     private val mutedPackages = ConcurrentHashMap.newKeySet<String>()
     private val displayLock = Any()
+    private val powerWakeLockGuard = Any()
 
     @Volatile
     private var virtualDisplay: VirtualDisplay? = null
@@ -124,6 +137,15 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
 
     @Volatile
     private var touchActive: Boolean = false
+
+    @Volatile
+    private var cachedPowerService: Any? = null
+
+    @Volatile
+    private var lastUserActivityMs: Long = 0L
+
+    private var displayWakeLockToken: IBinder? = null
+    private var displayWakeLockDisplayId: Int = -1
 
     init {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -178,6 +200,9 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
                     displayWidth = safeW
                     displayHeight = safeH
                 }
+                if (surface != null) {
+                    ensureVirtualDisplayInteractive(currentDisplayId, USER_ACTIVITY_EVENT_OTHER)
+                }
                 return currentDisplayId
             }
 
@@ -209,6 +234,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
             displayWidth = safeW
             displayHeight = safeH
             hideImeOnDisplay(currentDisplayId)
+            ensureVirtualDisplayInteractive(currentDisplayId, USER_ACTIVITY_EVENT_OTHER)
             return currentDisplayId
         }
     }
@@ -251,6 +277,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         enforceCallerUid()
         synchronized(displayLock) {
             virtualDisplay?.surface = null
+            releaseDisplayWakeLock()
         }
     }
 
@@ -261,6 +288,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
 
     private fun destroyDisplayInternal() {
         synchronized(displayLock) {
+            releaseDisplayWakeLock()
             try {
                 virtualDisplay?.release()
             } catch (_: Throwable) {
@@ -330,6 +358,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
             mutePackageAudio(pkg, safeUserId)
         }
 
+        ensureVirtualDisplayInteractive(displayId, USER_ACTIVITY_EVENT_OTHER)
         val launched = launchViaShellOrOptions(pkg, displayId, safeUserId)
         if (!launched) {
             return JSONObject()
@@ -431,6 +460,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
     override fun injectTap(expectedEpoch: Long, x: Float, y: Float, durationMs: Int): Boolean {
         enforceCallerUid()
         val displayId = requireValidVirtualDisplay(expectedEpoch) ?: return false
+        if (!ensureVirtualDisplayInteractive(displayId, USER_ACTIVITY_EVENT_TOUCH)) return false
         val downTime = SystemClock.uptimeMillis()
         val holdMs = durationMs.coerceIn(30, 3_000).toLong()
         touchActive = true
@@ -463,6 +493,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
     ): Boolean {
         enforceCallerUid()
         val displayId = requireValidVirtualDisplay(expectedEpoch) ?: return false
+        if (!ensureVirtualDisplayInteractive(displayId, USER_ACTIVITY_EVENT_TOUCH)) return false
         val totalMs = durationMs.coerceIn(80, 3_000)
         val steps = max(4, totalMs / 16)
         val downTime = SystemClock.uptimeMillis()
@@ -511,6 +542,11 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         val displayId = currentDisplayId
         if (displayId <= 0) return false
         if (expectedEpoch > 0 && epoch.get() != expectedEpoch) return false
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (!ensureVirtualDisplayInteractive(displayId, USER_ACTIVITY_EVENT_TOUCH)) return false
+        } else if (action != MotionEvent.ACTION_CANCEL) {
+            getPowerService()?.let { bumpDisplayUserActivity(it, displayId, USER_ACTIVITY_EVENT_TOUCH, force = false) }
+        }
         val now = SystemClock.uptimeMillis()
         val dt = if (downTime > 0) downTime else now
         val et = if (eventTime > 0) eventTime else now
@@ -520,6 +556,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
     override fun injectKey(expectedEpoch: Long, keyCode: Int): Boolean {
         enforceCallerUid()
         val displayId = requireValidVirtualDisplay(expectedEpoch) ?: return false
+        if (!ensureVirtualDisplayInteractive(displayId, USER_ACTIVITY_EVENT_BUTTON)) return false
         val now = SystemClock.uptimeMillis()
         val flags = KeyEvent.FLAG_FROM_SYSTEM or KeyEvent.FLAG_VIRTUAL_HARD_KEY
         val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags, InputDevice.SOURCE_KEYBOARD)
@@ -743,6 +780,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
             mutePackageAudio(pkg, safeUserId)
         }
 
+        ensureVirtualDisplayInteractive(displayId, USER_ACTIVITY_EVENT_OTHER)
         var returned = false
         val mainTaskId = queryTaskIdForPackageOnDisplay(0, pkg)
         if (mainTaskId > 0) {
@@ -872,6 +910,194 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         } catch (t: Throwable) {
             Log.w(TAG, "injectInputEvent failed", t)
             false
+        }
+    }
+
+    /**
+     * Ensures the virtual display's isolated PowerGroup (`FLAG_OWN_DISPLAY_GROUP`) is awake and
+     * interactive without ever waking physical display 0.
+     *
+     * When the phone is locked or screen-off, Android puts the virtual display's PowerGroup into
+     * DOZING (`displayInteractive=false`), causing `InputDispatcher` to silently drop injected
+     * events even though `injectInputEvent` still returns `true`.
+     */
+    private fun ensureVirtualDisplayInteractive(displayId: Int, userActivityEvent: Int): Boolean {
+        if (displayId <= 0) return false
+        val power = getPowerService() ?: return true
+        val initial = queryDisplayInteractive(power, displayId)
+        if (initial == true) {
+            bumpDisplayUserActivity(power, displayId, userActivityEvent, force = false)
+            return true
+        }
+
+        val wokeByDisplayApi = wakeDisplayGroupOnly(power, displayId)
+        val wokeRequested = if (wokeByDisplayApi) true else acquireDisplayWakeLock(power, displayId)
+
+        if (initial == null) {
+            bumpDisplayUserActivity(power, displayId, userActivityEvent, force = true)
+            return true
+        }
+
+        if (wokeRequested && waitForDisplayInteractive(power, displayId)) {
+            bumpDisplayUserActivity(power, displayId, userActivityEvent, force = true)
+            Log.i(TAG, "Woke isolated PowerGroup for virtual displayId=$displayId (display 0 untouched)")
+            return true
+        }
+
+        // Fallback if wakeUpWithDisplayId returned without flipping interactive state.
+        if (wokeByDisplayApi && acquireDisplayWakeLock(power, displayId) && waitForDisplayInteractive(power, displayId)) {
+            bumpDisplayUserActivity(power, displayId, userActivityEvent, force = true)
+            Log.i(TAG, "Woke virtual displayId=$displayId via display-scoped wake lock")
+            return true
+        }
+
+        Log.w(TAG, "Virtual displayId=$displayId stayed non-interactive; refusing silent input drop")
+        return false
+    }
+
+    private fun waitForDisplayInteractive(power: Any, displayId: Int): Boolean {
+        val deadline = SystemClock.uptimeMillis() + INTERACTIVE_WAIT_TIMEOUT_MS
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (queryDisplayInteractive(power, displayId) == true) {
+                // Allow InputDispatcher to observe the displayInteractive flip before ACTION_DOWN.
+                SystemClock.sleep(INTERACTIVE_SETTLE_MS)
+                return true
+            }
+            SystemClock.sleep(INTERACTIVE_POLL_INTERVAL_MS)
+        }
+        if (queryDisplayInteractive(power, displayId) == true) {
+            SystemClock.sleep(INTERACTIVE_SETTLE_MS)
+            return true
+        }
+        return false
+    }
+
+    private fun getPowerService(): Any? {
+        cachedPowerService?.let { return it }
+        return try {
+            val sm = Class.forName("android.os.ServiceManager")
+            val binder = sm.getMethod("getService", String::class.java).invoke(null, "power") as? IBinder
+                ?: return null
+            val stub = Class.forName("android.os.IPowerManager\$Stub")
+            val service = stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+                ?: return null
+            cachedPowerService = service
+            service
+        } catch (t: Throwable) {
+            Log.w(TAG, "IPowerManager lookup failed: ${t.message}")
+            null
+        }
+    }
+
+    private fun queryDisplayInteractive(power: Any, displayId: Int): Boolean? {
+        if (displayId <= 0) return false
+        return try {
+            val method = power.javaClass.getMethod("isDisplayInteractive", Int::class.javaPrimitiveType)
+            method.invoke(power, displayId) as? Boolean
+        } catch (t: Throwable) {
+            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+            Log.d(TAG, "IPowerManager.isDisplayInteractive unavailable: ${cause.javaClass.simpleName}: ${cause.message}")
+            null
+        }
+    }
+
+    private fun wakeDisplayGroupOnly(power: Any, displayId: Int): Boolean {
+        if (displayId <= 0) return false
+        return try {
+            val method = power.javaClass.getMethod(
+                "wakeUpWithDisplayId",
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType,
+            )
+            method.invoke(
+                power,
+                SystemClock.uptimeMillis(),
+                WAKE_REASON_APPLICATION,
+                "vibex:vscreen",
+                "com.android.shell",
+                displayId,
+            )
+            true
+        } catch (t: Throwable) {
+            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+            Log.w(TAG, "IPowerManager.wakeUpWithDisplayId($displayId) failed: ${cause.javaClass.simpleName}: ${cause.message}")
+            false
+        }
+    }
+
+    private fun bumpDisplayUserActivity(power: Any, displayId: Int, event: Int, force: Boolean) {
+        if (displayId <= 0) return
+        val now = SystemClock.uptimeMillis()
+        if (!force && (now - lastUserActivityMs) < USER_ACTIVITY_THROTTLE_MS) return
+        try {
+            val method = power.javaClass.getMethod(
+                "userActivity",
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            )
+            method.invoke(power, displayId, now, event, 0)
+            lastUserActivityMs = now
+        } catch (t: Throwable) {
+            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+            Log.d(TAG, "IPowerManager.userActivity($displayId) unavailable: ${cause.javaClass.simpleName}: ${cause.message}")
+        }
+    }
+
+    private fun acquireDisplayWakeLock(power: Any, displayId: Int): Boolean {
+        if (displayId <= 0) return false
+        synchronized(powerWakeLockGuard) {
+            releaseDisplayWakeLockLocked(power)
+            val token: IBinder = Binder()
+            val flags = SCREEN_DIM_WAKE_LOCK or ACQUIRE_CAUSES_WAKEUP
+            for (method in power.javaClass.methods) {
+                if (method.name != "acquireWakeLock") continue
+                val params = method.parameterTypes
+                if (params.size !in 7..8 || params[6] != Int::class.javaPrimitiveType) continue
+                val args: Array<Any?> = if (params.size == 8) {
+                    arrayOf(token, flags, "vibex:vscreen", "com.android.shell", null, null, displayId, null)
+                } else {
+                    arrayOf(token, flags, "vibex:vscreen", "com.android.shell", null, null, displayId)
+                }
+                try {
+                    method.invoke(power, *args)
+                    displayWakeLockToken = token
+                    displayWakeLockDisplayId = displayId
+                    return true
+                } catch (t: Throwable) {
+                    val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+                    Log.w(TAG, "IPowerManager.acquireWakeLock(displayId=$displayId) failed: ${cause.javaClass.simpleName}: ${cause.message}")
+                }
+            }
+            return false
+        }
+    }
+
+    private fun releaseDisplayWakeLock() {
+        val power = cachedPowerService ?: return
+        synchronized(powerWakeLockGuard) {
+            releaseDisplayWakeLockLocked(power)
+        }
+    }
+
+    private fun releaseDisplayWakeLockLocked(power: Any) {
+        val token = displayWakeLockToken ?: return
+        displayWakeLockToken = null
+        displayWakeLockDisplayId = -1
+        try {
+            val method = power.javaClass.getMethod(
+                "releaseWakeLock",
+                IBinder::class.java,
+                Int::class.javaPrimitiveType,
+            )
+            method.invoke(power, token, 0)
+        } catch (t: Throwable) {
+            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+            Log.d(TAG, "IPowerManager.releaseWakeLock failed: ${cause.javaClass.simpleName}: ${cause.message}")
         }
     }
 
