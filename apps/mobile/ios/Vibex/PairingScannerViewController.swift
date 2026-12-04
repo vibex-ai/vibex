@@ -2,8 +2,9 @@
 //  PairingScannerViewController.swift
 //  Vibex
 //
-//  The pairing scanner: a full-screen camera with a viewfinder, close, a hint
-//  and a photo-library fallback for when the code is already a screenshot.
+//  The pairing scanner: a full-screen camera with a viewfinder guide, close,
+//  zoom toggle, tap-to-focus, pinch-to-zoom, a hint and a photo-library
+//  fallback for when the code is already a screenshot.
 //
 //  It matches the Android shell's `ScannerActivity` — same layout, same copy,
 //  same rule that only a `vibex://` pairing entry is accepted, and the same
@@ -26,6 +27,11 @@ final class PairingScannerViewController: UIViewController {
     private let session = AVCaptureSession()
     private let previewLayer = AVCaptureVideoPreviewLayer()
     private let overlay = ViewfinderOverlay()
+    private var videoDevice: AVCaptureDevice?
+    private var zoomButton: UIButton?
+    private var baseZoomFactor: CGFloat = 1.0
+    private var pinchStartZoomFactor: CGFloat = 1.0
+    private var maxZoomFactor: CGFloat = 1.0
     private var handled = false
     private var previewConfigured = false
 
@@ -33,6 +39,7 @@ final class PairingScannerViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
         configureControls()
+        installGestures()
         requestCamera()
     }
 
@@ -64,6 +71,12 @@ final class PairingScannerViewController: UIViewController {
         close.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         view.addSubview(close)
 
+        let zoom = makePillButton(title: "1×")
+        zoom.isHidden = true
+        zoom.addTarget(self, action: #selector(zoomToggleTapped), for: .touchUpInside)
+        view.addSubview(zoom)
+        zoomButton = zoom
+
         let hint = UILabel()
         hint.translatesAutoresizingMaskIntoConstraints = false
         hint.text = Copy.text(
@@ -77,18 +90,9 @@ final class PairingScannerViewController: UIViewController {
         hint.numberOfLines = 2
         view.addSubview(hint)
 
-        var configuration = UIButton.Configuration.plain()
-        configuration.title = Copy.text("Choose from photos", "从相册选择", "從相簿選擇")
-        configuration.baseForegroundColor = .white
-        configuration.contentInsets = NSDirectionalEdgeInsets(
-            top: 12, leading: 24, bottom: 12, trailing: 24
+        let pick = makePillButton(
+            title: Copy.text("Choose from photos", "从相册选择", "從相簿選擇")
         )
-        let pick = UIButton(configuration: configuration)
-        pick.translatesAutoresizingMaskIntoConstraints = false
-        pick.backgroundColor = UIColor.white.withAlphaComponent(0.2)
-        pick.layer.cornerRadius = 24
-        pick.layer.borderWidth = 1
-        pick.layer.borderColor = UIColor.white.withAlphaComponent(0.4).cgColor
         pick.addTarget(self, action: #selector(pickImageTapped), for: .touchUpInside)
         view.addSubview(pick)
 
@@ -106,7 +110,38 @@ final class PairingScannerViewController: UIViewController {
             hint.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             hint.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
             hint.bottomAnchor.constraint(equalTo: pick.topAnchor, constant: -16),
+            zoom.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            zoom.bottomAnchor.constraint(equalTo: hint.topAnchor, constant: -14),
         ])
+    }
+
+    private func makePillButton(title: String) -> UIButton {
+        var configuration = UIButton.Configuration.plain()
+        configuration.title = title
+        configuration.baseForegroundColor = .white
+        configuration.contentInsets = NSDirectionalEdgeInsets(
+            top: 12, leading: 24, bottom: 12, trailing: 24
+        )
+        let button = UIButton(configuration: configuration)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.backgroundColor = UIColor.white.withAlphaComponent(0.2)
+        button.layer.cornerRadius = 24
+        button.layer.borderWidth = 1
+        button.layer.borderColor = UIColor.white.withAlphaComponent(0.4).cgColor
+        return button
+    }
+
+    private func installGestures() {
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap))
+        doubleTap.numberOfTapsRequired = 2
+        overlay.addGestureRecognizer(doubleTap)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        tap.require(toFail: doubleTap)
+        overlay.addGestureRecognizer(tap)
+
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        overlay.addGestureRecognizer(pinch)
     }
 
     // MARK: - Camera
@@ -131,12 +166,28 @@ final class PairingScannerViewController: UIViewController {
         }
     }
 
+    private static func preferredBackCamera() -> AVCaptureDevice? {
+        // Multi-camera virtual devices automatically switch to the macro lens
+        // on Pro iPhones when held close to a desktop screen.
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [
+                .builtInTripleCamera,
+                .builtInDualWideCamera,
+                .builtInDualCamera,
+                .builtInWideAngleCamera,
+            ],
+            mediaType: .video,
+            position: .back
+        )
+        return discovery.devices.first ?? AVCaptureDevice.default(for: .video)
+    }
+
     private func startSession() {
         guard !previewConfigured else {
             startRunning()
             return
         }
-        guard let camera = AVCaptureDevice.default(for: .video),
+        guard let camera = Self.preferredBackCamera(),
               let input = try? AVCaptureDeviceInput(device: camera),
               session.canAddInput(input)
         else {
@@ -149,11 +200,18 @@ final class PairingScannerViewController: UIViewController {
             return
         }
         session.beginConfiguration()
+        if session.canSetSessionPreset(.hd1920x1080) {
+            session.sessionPreset = .hd1920x1080
+        }
         session.addInput(input)
         session.addOutput(metadata)
         metadata.setMetadataObjectsDelegate(self, queue: .main)
         metadata.metadataObjectTypes = [.qr]
         session.commitConfiguration()
+
+        videoDevice = camera
+        configureCameraFocusAndZoom(camera)
+
         previewConfigured = true
         previewLayer.session = session
         // The connection exists only once the input is added; the preview then
@@ -162,6 +220,123 @@ final class PairingScannerViewController: UIViewController {
             connection.videoRotationAngle = 90
         }
         startRunning()
+    }
+
+    private func configureCameraFocusAndZoom(_ camera: AVCaptureDevice) {
+        // Multi-camera virtual devices that include an ultra-wide lens start at
+        // 0.5x (`videoZoomFactor == 1.0`), with the natural 1x wide lens at the
+        // first switch-over factor. Wide+telephoto dual cameras start at wide.
+        let startsWithUltraWide =
+            camera.constituentDevices.first?.deviceType == .builtInUltraWideCamera
+        let naturalWide = startsWithUltraWide
+            ? (camera.virtualDeviceSwitchOverVideoZoomFactors.first.map {
+                CGFloat(truncating: $0)
+            } ?? 1.0)
+            : 1.0
+        baseZoomFactor = max(camera.minAvailableVideoZoomFactor, naturalWide)
+        maxZoomFactor = min(camera.maxAvailableVideoZoomFactor, baseZoomFactor * 4.0)
+
+        do {
+            try camera.lockForConfiguration()
+            if camera.isFocusModeSupported(.continuousAutoFocus) {
+                camera.focusMode = .continuousAutoFocus
+            }
+            if camera.isAutoFocusRangeRestrictionSupported {
+                camera.autoFocusRangeRestriction = .near
+            }
+            if camera.isSmoothAutoFocusSupported {
+                camera.isSmoothAutoFocusEnabled = true
+            }
+            if camera.isExposureModeSupported(.continuousAutoExposure) {
+                camera.exposureMode = .continuousAutoExposure
+            }
+            if baseZoomFactor >= camera.minAvailableVideoZoomFactor
+                && baseZoomFactor <= camera.maxAvailableVideoZoomFactor
+            {
+                camera.videoZoomFactor = baseZoomFactor
+            }
+            camera.unlockForConfiguration()
+        } catch {
+            // Fall back to the camera's default configuration when locking fails.
+        }
+        updateZoomLabel()
+    }
+
+    private func setRelativeZoom(_ relativeFactor: CGFloat) {
+        guard let camera = videoDevice, maxZoomFactor > baseZoomFactor else { return }
+        let target = max(baseZoomFactor, min(maxZoomFactor, baseZoomFactor * relativeFactor))
+        do {
+            try camera.lockForConfiguration()
+            camera.videoZoomFactor = target
+            camera.unlockForConfiguration()
+        } catch {
+            return
+        }
+        updateZoomLabel()
+    }
+
+    private func updateZoomLabel() {
+        guard let camera = videoDevice, let button = zoomButton else { return }
+        let canZoom = maxZoomFactor >= baseZoomFactor * 1.5
+        button.isHidden = !canZoom
+        guard canZoom else { return }
+        let relative = max(1.0, camera.videoZoomFactor / max(1.0, baseZoomFactor))
+        let rounded = relative.rounded()
+        let label = abs(relative - rounded) < 0.08
+            ? "\(Int(rounded))×"
+            : String(format: "%.1f×", relative)
+        var configuration = button.configuration ?? UIButton.Configuration.plain()
+        configuration.title = label
+        button.configuration = configuration
+    }
+
+    @objc private func zoomToggleTapped() {
+        guard let camera = videoDevice, maxZoomFactor >= baseZoomFactor * 1.5 else { return }
+        let relative = camera.videoZoomFactor / max(1.0, baseZoomFactor)
+        setRelativeZoom(relative < 1.5 ? 2.0 : 1.0)
+    }
+
+    @objc private func handleDoubleTap() {
+        zoomToggleTapped()
+    }
+
+    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        guard let camera = videoDevice, maxZoomFactor > baseZoomFactor else { return }
+        switch gesture.state {
+        case .began:
+            pinchStartZoomFactor = camera.videoZoomFactor / max(1.0, baseZoomFactor)
+        case .changed:
+            setRelativeZoom(pinchStartZoomFactor * gesture.scale)
+        default:
+            break
+        }
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        guard let camera = videoDevice else { return }
+        let viewPoint = gesture.location(in: overlay)
+        overlay.showFocusIndicator(at: viewPoint)
+        let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: viewPoint)
+        do {
+            try camera.lockForConfiguration()
+            if camera.isFocusPointOfInterestSupported {
+                camera.focusPointOfInterest = devicePoint
+                if camera.isFocusModeSupported(.continuousAutoFocus) {
+                    camera.focusMode = .continuousAutoFocus
+                } else if camera.isFocusModeSupported(.autoFocus) {
+                    camera.focusMode = .autoFocus
+                }
+            }
+            if camera.isExposurePointOfInterestSupported {
+                camera.exposurePointOfInterest = devicePoint
+                if camera.isExposureModeSupported(.continuousAutoExposure) {
+                    camera.exposureMode = .continuousAutoExposure
+                }
+            }
+            camera.unlockForConfiguration()
+        } catch {
+            // Focus point adjustment is best-effort.
+        }
     }
 
     private func startRunning() {
@@ -187,6 +362,7 @@ final class PairingScannerViewController: UIViewController {
     private func finishScan(_ value: String) {
         guard !handled else { return }
         handled = true
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
         stopSession()
         onCode?(value)
         dismiss(animated: true)
@@ -301,14 +477,17 @@ extension PairingScannerViewController: AVCaptureMetadataOutputObjectsDelegate {
         from connection: AVCaptureConnection
     ) {
         MainActor.assumeIsolated {
-            guard !handled,
-                  let code = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-                  let value = code.stringValue,
-                  Self.isPairingEntry(value)
-            else {
+            guard !handled else { return }
+            for object in metadataObjects {
+                guard let code = object as? AVMetadataMachineReadableCodeObject,
+                      let value = code.stringValue,
+                      Self.isPairingEntry(value)
+                else {
+                    continue
+                }
+                finishScan(value)
                 return
             }
-            finishScan(value)
         }
     }
 }
@@ -347,9 +526,35 @@ private struct SessionBox: @unchecked Sendable {
 
 // MARK: - Viewfinder
 
-/// The scrim and corner brackets around the scan area, as the Android
-/// scanner draws them.
+/// The scrim, corner brackets, and tap-to-focus ring around the scan area, as
+/// the Android scanner draws them.
 private final class ViewfinderOverlay: UIView {
+    private var focusPoint: CGPoint?
+    private var clearFocusTask: Task<Void, Never>?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func showFocusIndicator(at point: CGPoint) {
+        clearFocusTask?.cancel()
+        focusPoint = point
+        setNeedsDisplay()
+        clearFocusTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled else { return }
+            self?.focusPoint = nil
+            self?.setNeedsDisplay()
+        }
+    }
+
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         let side = min(280, rect.width - 48)
@@ -357,7 +562,7 @@ private final class ViewfinderOverlay: UIView {
         let top = (rect.height - side) * 0.42
         let frame = CGRect(x: left, y: top, width: side, height: side)
 
-        context.setFillColor(UIColor.black.withAlphaComponent(0.6).cgColor)
+        context.setFillColor(UIColor.black.withAlphaComponent(0.4).cgColor)
         context.fill(CGRect(x: 0, y: 0, width: rect.width, height: frame.minY))
         context.fill(
             CGRect(x: 0, y: frame.maxY, width: rect.width, height: rect.height - frame.maxY)
@@ -386,5 +591,19 @@ private final class ViewfinderOverlay: UIView {
             context.addLine(to: end)
         }
         context.strokePath()
+
+        if let point = focusPoint {
+            context.setStrokeColor(UIColor.white.withAlphaComponent(0.8).cgColor)
+            context.setLineWidth(2)
+            let radius: CGFloat = 26
+            context.strokeEllipse(
+                in: CGRect(
+                    x: point.x - radius,
+                    y: point.y - radius,
+                    width: radius * 2,
+                    height: radius * 2
+                )
+            )
+        }
     }
 }

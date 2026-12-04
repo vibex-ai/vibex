@@ -55,7 +55,9 @@ use crate::{
 const PAIRING_OFFER_TTL_MS: u32 = 90_000;
 const OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const QR_QUIET_ZONE_MODULES: usize = 4;
-const QR_MODULE_SCALE: usize = 2;
+const QR_MIN_MODULE_SCALE: usize = 2;
+const QR_MAX_MODULE_SCALE: usize = 4;
+const QR_TARGET_MAX_SIZE_PX: usize = 340;
 const DIALOG_MAX_WIDTH: f32 = 760.0;
 /// The trust store clamps an audit read to this many records, so the count the
 /// dialog shows is a floor rather than a total once it is reached.
@@ -212,10 +214,11 @@ impl ActivePairingOffer {
     fn from_response(
         response: RemoteCreatePairingOfferResponse,
         preferred_entry: Option<RemoteConnectivityMethod>,
+        fallback_entry: Option<RemoteConnectivityMethod>,
     ) -> VibexResult<Self> {
         let entries = pairing_entries(&response.offer.summary);
-        let selected_entry =
-            preferred_pairing_entry(&entries, preferred_entry).ok_or_else(|| {
+        let selected_entry = preferred_pairing_entry(&entries, preferred_entry, fallback_entry)
+            .ok_or_else(|| {
                 VibexError::capability(
                     "remote_pairing_routes_unavailable",
                     "pairing offer has no usable mobile entry",
@@ -616,6 +619,13 @@ impl PairingViewState {
     fn show_pairing(&mut self) {
         self.page = RemoteAccessPage::Pairing;
         self.error_code = None;
+        if let Some(method) = self.selected_entry.remote_method()
+            && let Some(offer) = self.active_offer.as_mut()
+            && !offer.is_terminal(unix_timestamp_ms())
+            && offer.entries.iter().any(|entry| entry.method == method)
+        {
+            let _ = offer.select_entry(method);
+        }
     }
 
     fn show_devices(&mut self) {
@@ -667,15 +677,29 @@ impl PairingViewState {
         self.error_code = None;
     }
 
-    fn preferred_entry(&self) -> Option<RemoteConnectivityMethod> {
+    fn last_successful_pairing_entry(&self) -> Option<RemoteConnectivityMethod> {
         self.connectivity
             .as_ref()
             .and_then(|snapshot| snapshot.last_successful_pairing_entry)
     }
 
+    fn preferred_entry(&self) -> Option<RemoteConnectivityMethod> {
+        if self.page == RemoteAccessPage::Pairing {
+            self.active_offer
+                .as_ref()
+                .map(|offer| offer.selected_entry)
+                .or_else(|| self.selected_entry.remote_method())
+        } else {
+            self.selected_entry.remote_method()
+        }
+        .or(Some(self.selected_method))
+    }
+
     fn install_offer(&mut self, response: RemoteCreatePairingOfferResponse) -> VibexResult<()> {
+        let preferred = self.preferred_entry();
+        let fallback = self.last_successful_pairing_entry();
         self.active_offer = None;
-        let offer = ActivePairingOffer::from_response(response, self.preferred_entry())?;
+        let offer = ActivePairingOffer::from_response(response, preferred, fallback)?;
         self.permission = offer.summary.permission_level;
         self.active_offer = Some(offer);
         self.notice = None;
@@ -3696,7 +3720,53 @@ impl RemoteAccessPairing {
                 .active_offer
                 .as_ref()
                 .is_some_and(|offer| offer.summary.claimed_device_id.is_some());
-        let entity = cx.weak_entity();
+        let selector = if disabled {
+            let labels = permission_options()
+                .into_iter()
+                .map(permission_label)
+                .collect::<Vec<_>>();
+            render_locked_segmented_bar(
+                if zero_config {
+                    "zero-config-pairing-permission-locked"
+                } else {
+                    "remote-pairing-permission-locked"
+                },
+                &labels,
+                selected,
+                cx,
+            )
+        } else {
+            let entity = cx.weak_entity();
+            TabBar::new(if zero_config {
+                "zero-config-pairing-permission"
+            } else {
+                "remote-pairing-permission"
+            })
+            .segmented()
+            .selected_index(selected)
+            .children(
+                permission_options()
+                    .into_iter()
+                    .map(|permission| Tab::new().flex_1().label(permission_label(permission))),
+            )
+            .on_click(move |index, _, cx| {
+                let permission = permission_options()
+                    .get(*index)
+                    .copied()
+                    .unwrap_or(RemoteDevicePermissionLevel::ReadOnly);
+                let _ = entity.update(cx, |this, cx| {
+                    this.dispatch_action(
+                        if zero_config {
+                            RemoteAccessAction::SetZeroConfigPermission(permission)
+                        } else {
+                            RemoteAccessAction::SetPermission(permission)
+                        },
+                        cx,
+                    )
+                });
+            })
+            .into_any_element()
+        };
         v_flex()
             .w_full()
             .gap_2()
@@ -3719,37 +3789,7 @@ impl RemoteAccessPairing {
                             .child(permission_description(permission)),
                     ),
             )
-            .child(
-                TabBar::new(if zero_config {
-                    "zero-config-pairing-permission"
-                } else {
-                    "remote-pairing-permission"
-                })
-                .segmented()
-                .selected_index(selected)
-                .children(permission_options().into_iter().map(|permission| {
-                    Tab::new()
-                        .flex_1()
-                        .label(permission_label(permission))
-                        .disabled(disabled)
-                }))
-                .on_click(move |index, _, cx| {
-                    let permission = permission_options()
-                        .get(*index)
-                        .copied()
-                        .unwrap_or(RemoteDevicePermissionLevel::ReadOnly);
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch_action(
-                            if zero_config {
-                                RemoteAccessAction::SetZeroConfigPermission(permission)
-                            } else {
-                                RemoteAccessAction::SetPermission(permission)
-                            },
-                            cx,
-                        )
-                    });
-                }),
-            )
+            .child(selector)
             .into_any_element()
     }
 
@@ -3859,22 +3899,37 @@ impl RemoteAccessPairing {
             cx.theme().primary
         };
 
-        let entry_selector = TabBar::new("pairing-entry-selector")
-            .segmented()
-            .selected_index(selected_index)
-            .children(offer.entries.iter().map(|entry| {
-                Tab::new()
-                    .flex_1()
-                    .label(method_short_label(entry.method))
-                    .disabled(pending || terminal)
-            }))
-            .on_click(move |index, _, cx| {
-                if let Some(method) = entry_methods.get(*index).copied() {
-                    let _ = entry_entity.update(cx, |this, cx| {
-                        this.dispatch_action(RemoteAccessAction::SelectEntry(method), cx)
-                    });
-                }
-            });
+        let entry_selector = if pending || terminal {
+            let labels = offer
+                .entries
+                .iter()
+                .map(|entry| method_short_label(entry.method))
+                .collect::<Vec<_>>();
+            render_locked_segmented_bar(
+                "pairing-entry-selector-locked",
+                &labels,
+                selected_index,
+                cx,
+            )
+        } else {
+            TabBar::new("pairing-entry-selector")
+                .segmented()
+                .selected_index(selected_index)
+                .children(
+                    offer
+                        .entries
+                        .iter()
+                        .map(|entry| Tab::new().flex_1().label(method_short_label(entry.method))),
+                )
+                .on_click(move |index, _, cx| {
+                    if let Some(method) = entry_methods.get(*index).copied() {
+                        let _ = entry_entity.update(cx, |this, cx| {
+                            this.dispatch_action(RemoteAccessAction::SelectEntry(method), cx)
+                        });
+                    }
+                })
+                .into_any_element()
+        };
 
         let qr_visual = div()
             .id("pairing-qr-secret-region")
@@ -4853,6 +4908,10 @@ fn format_verification_code(value: &str) -> String {
     }
 }
 
+fn qr_module_scale(image_modules: usize) -> usize {
+    (QR_TARGET_MAX_SIZE_PX / image_modules.max(1)).clamp(QR_MIN_MODULE_SCALE, QR_MAX_MODULE_SCALE)
+}
+
 fn render_qr(value: &str) -> VibexResult<(Arc<RenderImage>, u32)> {
     let code = QrCode::with_error_correction_level(value.as_bytes(), EcLevel::L).map_err(|_| {
         VibexError::validation(
@@ -4862,7 +4921,8 @@ fn render_qr(value: &str) -> VibexResult<(Arc<RenderImage>, u32)> {
     })?;
     let modules = code.width();
     let image_modules = modules.saturating_add(QR_QUIET_ZONE_MODULES * 2);
-    let image_size = image_modules.saturating_mul(QR_MODULE_SCALE);
+    let module_scale = qr_module_scale(image_modules);
+    let image_size = image_modules.saturating_mul(module_scale);
     let image_size = u32::try_from(image_size).map_err(|_| {
         VibexError::validation(
             "remote_pairing_qr_size_invalid",
@@ -4875,10 +4935,10 @@ fn render_qr(value: &str) -> VibexResult<(Arc<RenderImage>, u32)> {
             if code[(x, y)] != QrColor::Dark {
                 continue;
             }
-            let left = (x + QR_QUIET_ZONE_MODULES) * QR_MODULE_SCALE;
-            let top = (y + QR_QUIET_ZONE_MODULES) * QR_MODULE_SCALE;
-            for offset_y in 0..QR_MODULE_SCALE {
-                for offset_x in 0..QR_MODULE_SCALE {
+            let left = (x + QR_QUIET_ZONE_MODULES) * module_scale;
+            let top = (y + QR_QUIET_ZONE_MODULES) * module_scale;
+            for offset_y in 0..module_scale {
+                for offset_x in 0..module_scale {
                     pixels.put_pixel(
                         u32::try_from(left + offset_x).unwrap_or_default(),
                         u32::try_from(top + offset_y).unwrap_or_default(),
@@ -4892,6 +4952,53 @@ fn render_qr(value: &str) -> VibexResult<(Arc<RenderImage>, u32)> {
         Arc::new(RenderImage::new(vec![Frame::new(pixels)])),
         image_size,
     ))
+}
+
+/// Read-only segmented control matching `TabBar::segmented()` geometry and
+/// semantic tokens. Used whenever a segmented selector is locked (e.g. after
+/// pairing completes or while a request is in flight) because
+/// `gpui_component::tab::TabVariant::Segmented::disabled` paints an opaque
+/// `tab_bar` fill on every tab, hiding the selected option inside heavy dark
+/// boxes.
+fn render_locked_segmented_bar(
+    id: &'static str,
+    labels: &[&'static str],
+    selected_index: usize,
+    cx: &App,
+) -> AnyElement {
+    let radius = cx.theme().radius_lg;
+    let inner_radius = (radius - px(2.0)).max(px(0.0));
+    h_flex()
+        .id(id)
+        .w_full()
+        .h(px(32.0))
+        .px(px(4.0))
+        .gap(px(2.0))
+        .items_center()
+        .rounded(radius)
+        .bg(cx.theme().tokens.tab_bar_segmented)
+        .children(labels.iter().enumerate().map(|(ix, label)| {
+            let selected = ix == selected_index;
+            h_flex()
+                .flex_1()
+                .h(px(24.0))
+                .px_3()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .rounded(inner_radius)
+                .text_sm()
+                .when(selected, |item| {
+                    item.bg(cx.theme().tokens.background)
+                        .shadow_xs()
+                        .text_color(cx.theme().tab_active_foreground.opacity(0.8))
+                })
+                .when(!selected, |item| {
+                    item.text_color(cx.theme().muted_foreground.opacity(0.6))
+                })
+                .child(*label)
+        }))
+        .into_any_element()
 }
 
 fn pairing_entries(summary: &RemotePairingOfferSummary) -> Vec<PairingEntry> {
@@ -4921,9 +5028,11 @@ fn pairing_entries(summary: &RemotePairingOfferSummary) -> Vec<PairingEntry> {
 fn preferred_pairing_entry(
     entries: &[PairingEntry],
     preferred: Option<RemoteConnectivityMethod>,
+    fallback: Option<RemoteConnectivityMethod>,
 ) -> Option<RemoteConnectivityMethod> {
     preferred
         .filter(|method| entries.iter().any(|entry| entry.method == *method))
+        .or_else(|| fallback.filter(|method| entries.iter().any(|entry| entry.method == *method)))
         .or_else(|| {
             entries
                 .iter()
@@ -5679,12 +5788,49 @@ mod tests {
     }
 
     #[test]
-    fn remote_access_pairing_defaults_to_read_only_and_tailnet() {
+    fn remote_access_pairing_follows_selected_connection_method() {
         let mut state = PairingViewState::default();
-        state.apply_connectivity(connectivity(None));
+        state.apply_connectivity(connectivity(Some(RemoteConnectivityMethod::TailscaleServe)));
+        // Default Setup selection is OfficialRelay, which maps to SelfHostedRelay.
         state.install_offer(offer_response()).unwrap();
-
         assert_eq!(state.permission, RemoteDevicePermissionLevel::ReadOnly);
+        assert_eq!(
+            state.active_offer.as_ref().unwrap().selected_entry,
+            RemoteConnectivityMethod::SelfHostedRelay
+        );
+
+        // Selecting Tailscale on Setup opens the pairing QR on Tailnet.
+        state.select_connection_entry(RemoteAccessEntry::TailscaleServe);
+        state.install_offer(offer_response()).unwrap();
+        assert_eq!(
+            state.active_offer.as_ref().unwrap().selected_entry,
+            RemoteConnectivityMethod::TailscaleServe
+        );
+
+        // Selecting Direct on Setup opens the pairing QR on Direct.
+        state.select_connection_entry(RemoteAccessEntry::Direct);
+        state.install_offer(offer_response()).unwrap();
+        assert_eq!(
+            state.active_offer.as_ref().unwrap().selected_entry,
+            RemoteConnectivityMethod::Direct
+        );
+
+        // Switching to another entry on Setup and resuming syncs the active QR.
+        state.select_connection_entry(RemoteAccessEntry::OfficialRelay);
+        state.show_pairing();
+        assert_eq!(
+            state.active_offer.as_ref().unwrap().selected_entry,
+            RemoteConnectivityMethod::SelfHostedRelay
+        );
+
+        // Switching QR entry on the Pairing page is preserved when regenerating.
+        state
+            .active_offer
+            .as_mut()
+            .unwrap()
+            .select_entry(RemoteConnectivityMethod::TailscaleServe)
+            .unwrap();
+        state.install_offer(offer_response()).unwrap();
         assert_eq!(
             state.active_offer.as_ref().unwrap().selected_entry,
             RemoteConnectivityMethod::TailscaleServe
@@ -5692,29 +5838,35 @@ mod tests {
     }
 
     #[test]
-    fn remote_access_pairing_uses_only_a_healthy_last_successful_entry() {
+    fn remote_access_pairing_falls_back_when_selected_entry_is_not_offered() {
         let mut state = PairingViewState::default();
-        state.apply_connectivity(connectivity(Some(
-            RemoteConnectivityMethod::SelfHostedRelay,
-        )));
-        state.install_offer(offer_response()).unwrap();
+        state.apply_connectivity(connectivity(Some(RemoteConnectivityMethod::Direct)));
+        // OfficialRelay is selected by default, so strip relay_candidate from
+        // the offer to verify fallback to last_successful_pairing_entry.
+        let mut without_relay = offer_response();
+        without_relay.offer.summary.relay_candidate = None;
+        state.install_offer(without_relay).unwrap();
         assert_eq!(
             state.active_offer.as_ref().unwrap().selected_entry,
-            RemoteConnectivityMethod::SelfHostedRelay
+            RemoteConnectivityMethod::Direct
         );
 
         let entries = vec![PairingEntry {
             method: RemoteConnectivityMethod::Direct,
         }];
         assert_eq!(
-            preferred_pairing_entry(&entries, Some(RemoteConnectivityMethod::SelfHostedRelay)),
+            preferred_pairing_entry(
+                &entries,
+                Some(RemoteConnectivityMethod::SelfHostedRelay),
+                Some(RemoteConnectivityMethod::TailscaleServe),
+            ),
             Some(RemoteConnectivityMethod::Direct)
         );
     }
 
     #[test]
     fn remote_access_pairing_switches_entry_without_changing_offer() {
-        let mut active = ActivePairingOffer::from_response(offer_response(), None).unwrap();
+        let mut active = ActivePairingOffer::from_response(offer_response(), None, None).unwrap();
         let offer_id = active.offer_id().clone();
         active
             .select_entry(RemoteConnectivityMethod::SelfHostedRelay)
@@ -5729,6 +5881,26 @@ mod tests {
             active.summary.permission_level,
             RemoteDevicePermissionLevel::ReadOnly
         );
+    }
+
+    #[test]
+    fn locked_pairing_segmented_selectors_avoid_broken_disabled_tabs() {
+        let source = include_str!("remote_access_pairing.rs");
+        let permission = source
+            .split_once("    fn render_permission_selector(")
+            .and_then(|(_, tail)| tail.split_once("    fn render_pairing_page("))
+            .map(|(body, _)| body)
+            .expect("permission selector should remain inspectable");
+        assert!(permission.contains("render_locked_segmented_bar("));
+        assert!(!permission.contains(".disabled(disabled)"));
+
+        let sheet = source
+            .split_once("    fn render_offer_sheet(")
+            .and_then(|(_, tail)| tail.split_once("    fn render_lan_window("))
+            .map(|(body, _)| body)
+            .expect("offer sheet should remain inspectable");
+        assert!(sheet.contains("render_locked_segmented_bar("));
+        assert!(!sheet.contains(".disabled(pending || terminal)\n            }))"));
     }
 
     #[test]
@@ -5790,13 +5962,13 @@ mod tests {
 
     #[test]
     fn claimed_or_expired_offer_drops_private_material() {
-        let mut active = ActivePairingOffer::from_response(offer_response(), None).unwrap();
+        let mut active = ActivePairingOffer::from_response(offer_response(), None, None).unwrap();
         let mut claimed = active.summary.clone();
         claimed.claimed_device_id = Some(DeviceId::new());
         active.apply_status(claimed, unix_timestamp_ms());
         assert!(active.private.is_none());
 
-        let mut active = ActivePairingOffer::from_response(offer_response(), None).unwrap();
+        let mut active = ActivePairingOffer::from_response(offer_response(), None, None).unwrap();
         let expires_at_ms = active.summary.expires_at_ms;
         active.apply_status(active.summary.clone(), expires_at_ms);
         assert!(active.private.is_none());
@@ -6105,7 +6277,9 @@ mod tests {
         let code =
             QrCode::with_error_correction_level(private.launch_url.as_str().as_bytes(), EcLevel::L)
                 .unwrap();
-        let expected_size = (code.width() + QR_QUIET_ZONE_MODULES * 2) * QR_MODULE_SCALE;
+        let image_modules = code.width() + QR_QUIET_ZONE_MODULES * 2;
+        let expected_scale = qr_module_scale(image_modules);
+        let expected_size = image_modules * expected_scale;
 
         assert!(private.launch_url.as_str().len() > 900);
         assert!(
@@ -6115,6 +6289,7 @@ mod tests {
                 .starts_with("vibex://open/tailnet#/pair/")
         );
         assert!(!private.launch_url.as_str().contains("desktop-name"));
+        assert!(expected_scale >= QR_MIN_MODULE_SCALE);
         assert!(
             expected_size <= 560,
             "realistic pairing QR grew beyond the desktop dialog: {expected_size}px"
@@ -6128,7 +6303,33 @@ mod tests {
             private.qr_image.size(0).height.0,
             i32::try_from(expected_size).unwrap()
         );
-        assert_eq!(private.qr_size_px as usize % QR_MODULE_SCALE, 0);
+        assert_eq!(private.qr_size_px as usize % expected_scale, 0);
+
+        // Compact runtime offers omit the redundant grantedPermissions list,
+        // so desktop renders them with larger crisp modules (>= 3px) for much
+        // faster mobile camera acquisition.
+        let mut compact_offer = offer;
+        compact_offer.summary.granted_permissions.clear();
+        let compact_fragment = format!(
+            "#/pair/{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&compact_offer).unwrap())
+        );
+        let compact_private =
+            compose_private_offer(RemoteConnectivityMethod::TailscaleServe, compact_fragment)
+                .unwrap();
+        let compact_code = QrCode::with_error_correction_level(
+            compact_private.launch_url.as_str().as_bytes(),
+            EcLevel::L,
+        )
+        .unwrap();
+        let compact_modules = compact_code.width() + QR_QUIET_ZONE_MODULES * 2;
+        let compact_scale = qr_module_scale(compact_modules);
+        assert!(compact_code.width() < code.width());
+        assert!(compact_scale >= 3);
+        assert_eq!(
+            compact_private.qr_size_px as usize,
+            compact_modules * compact_scale
+        );
     }
 
     fn device_detail(

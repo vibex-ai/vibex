@@ -116,7 +116,14 @@ impl RemoteTrustService {
             )
         })?;
 
-        let encoded_offer = serde_json::to_vec(&offer).map_err(|_| {
+        // The full granted_permissions expansion is stored in the database and
+        // returned in `offer.summary`, while mobile clients derive permissions
+        // from the claim response and already default missing lists on decode.
+        // Omitting it from the QR fragment shrinks the payload by ~400 bytes
+        // and drops several QR versions for much faster camera scanning.
+        let mut launch_offer = offer.clone();
+        launch_offer.summary.granted_permissions.clear();
+        let encoded_offer = serde_json::to_vec(&launch_offer).map_err(|_| {
             VibexError::validation(
                 "remote_pairing_offer_encode_failed",
                 "failed to encode remote pairing offer",
@@ -525,6 +532,26 @@ mod tests {
         for forbidden in ["authToken", "deviceGrantToken", "workspace", "privateKey"] {
             assert!(!created.launch_fragment.contains(forbidden));
         }
+        assert!(!created.offer.summary.granted_permissions.is_empty());
+        let fragment_bytes = URL_SAFE_NO_PAD
+            .decode(created.launch_fragment.strip_prefix("#/pair/").unwrap())
+            .unwrap();
+        let fragment_json = String::from_utf8(fragment_bytes).unwrap();
+        assert!(!fragment_json.contains("grantedPermissions"));
+        let decoded_launch: RemotePairingOffer = serde_json::from_str(&fragment_json).unwrap();
+        assert_eq!(
+            decoded_launch.summary.offer_id,
+            created.offer.summary.offer_id
+        );
+        assert_eq!(
+            decoded_launch.summary.permission_level,
+            created.offer.summary.permission_level
+        );
+        assert_eq!(
+            decoded_launch.one_time_challenge,
+            created.offer.one_time_challenge
+        );
+        assert!(decoded_launch.summary.granted_permissions.is_empty());
         let canceled = RemoteTrustService::cancel_pairing_offer(
             &conn,
             RemoteCancelPairingOfferRequest {

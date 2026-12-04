@@ -1021,12 +1021,12 @@ pub struct RemotePairingOfferSummary {
     pub server_identity_public_key: String,
     pub offer_id: RequestId,
     pub expires_at_ms: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_candidates: Vec<RemotePairingCandidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_candidate: Option<RemotePairingCandidate>,
     pub permission_level: RemoteDevicePermissionLevel,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_permissions: Vec<RemoteActionClass>,
     pub canceled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
