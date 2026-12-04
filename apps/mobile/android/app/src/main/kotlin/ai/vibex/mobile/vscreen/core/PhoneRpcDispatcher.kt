@@ -108,6 +108,7 @@ object PhoneRpcDispatcher {
         if (initialized.compareAndSet(false, true)) {
             VScreenOverlay.attach(app)
             VScreenEngine.addListener(engineListener)
+            WirelessAdbCoordinator.init(app)
             try {
                 Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
                 Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
@@ -116,7 +117,7 @@ object PhoneRpcDispatcher {
                 Log.w(TAG, "Shizuku listener registration skipped", t)
             }
             // Quietly re-attach if the shell daemon is already running from before an app restart,
-            // or re-bootstrap via paired Wireless ADB / Shizuku when phone control is enabled.
+            // or re-bootstrap via local TCP ADB / paired Wireless ADB / Shizuku when phone control is enabled.
             scope.launch {
                 VScreenAppPolicy.refreshCounts(app)
                 val bound = PrivilegeBridge.tryRebindRunningDaemon(app)
@@ -233,6 +234,14 @@ object PhoneRpcDispatcher {
 
             "connect_wireless_adb" -> {
                 WirelessAdbCoordinator.connectOrBootstrapAsync(ctx, openSettingsIfMissing = true)
+            }
+
+            "enable_local_adb_tcp" -> {
+                WirelessAdbCoordinator.enableOfflineLocalAdbAsync(ctx)
+            }
+
+            "open_developer_options" -> {
+                WirelessAdbCoordinator.openDeveloperOptions(ctx)
             }
 
             "reset_wireless_adb_pairing" -> {
@@ -376,8 +385,13 @@ object PhoneRpcDispatcher {
 
             "refresh_status" -> {
                 PrivilegeBridge.isRootAvailable(forceRefresh = true)
+                WirelessAdbCoordinator.refreshLocalAdbStateAsync(ctx)
                 scope.launch {
-                    PrivilegeBridge.tryRebindRunningDaemon(ctx)
+                    val bound = PrivilegeBridge.tryRebindRunningDaemon(ctx)
+                        ?: if (VScreenEngine.isEnabledByUser(ctx)) PrivilegeBridge.ensureBound(ctx) else null
+                    if (bound != null) {
+                        WirelessAdbCoordinator.setStatusMessage(null)
+                    }
                     emitReadinessChanged()
                 }
                 emitReadinessChanged()

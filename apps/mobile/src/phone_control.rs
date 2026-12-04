@@ -590,6 +590,31 @@ fn update_cached_from_value(v: &Value) {
                 .get("adb_status_message")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            usb_debugging_enabled: v
+                .get("usb_debugging_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.usb_debugging_enabled),
+            local_adb_port_open: v
+                .get("local_adb_port_open")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.local_adb_port_open),
+            local_adb_authorized: v
+                .get("local_adb_authorized")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.local_adb_authorized),
+            local_adb_port: v
+                .get("local_adb_port")
+                .and_then(Value::as_u64)
+                .and_then(|port| u16::try_from(port).ok())
+                .unwrap_or(if guard.local_adb_port > 0 {
+                    guard.local_adb_port
+                } else {
+                    5555
+                }),
+            write_secure_settings_granted: v
+                .get("write_secure_settings_granted")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.write_secure_settings_granted),
             overlay_ready: v
                 .get("overlay_ready")
                 .or_else(|| v.get("overlay_granted"))

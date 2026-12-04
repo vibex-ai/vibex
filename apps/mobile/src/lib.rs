@@ -418,6 +418,9 @@ fn settings_host(
                     "",
                 ));
             }),
+            on_enable_local_adb_tcp: Rc::new(move || {
+                state.set(phone_control::perform_action("enable_local_adb_tcp", ""));
+            }),
             on_request_shizuku: Rc::new(move || {
                 state.set(phone_control::perform_action("request_shizuku", ""));
             }),

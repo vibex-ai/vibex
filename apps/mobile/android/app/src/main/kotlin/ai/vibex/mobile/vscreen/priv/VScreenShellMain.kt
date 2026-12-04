@@ -98,6 +98,12 @@ object VScreenShellMain {
             runRebindLoop(serverSocket, shellContext, targetPackage, binder, daemonSecret, localPort)
         }
 
+        // Best-effort grant of WRITE_SECURE_SETTINGS so the host app can re-enable
+        // Wireless Debugging automatically when returning to Wi-Fi after a disconnect.
+        thread(isDaemon = true, name = "vibex-shell-perms") {
+            grantWriteSecureSettings(targetPackage)
+        }
+
         var delivered = deliverBinderToApp(shellContext, targetPackage, binder, initialToken, localPort)
         note("ready uid=${Process.myUid()} pid=${Process.myPid()} port=$localPort delivered=$delivered")
         if (!delivered) {
@@ -120,6 +126,26 @@ object VScreenShellMain {
         }
 
         Looper.loop()
+    }
+
+    private fun grantWriteSecureSettings(targetPackage: String) {
+        try {
+            val proc = ProcessBuilder(
+                "pm",
+                "grant",
+                targetPackage,
+                "android.permission.WRITE_SECURE_SETTINGS",
+            ).redirectErrorStream(true).start()
+            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText().trim() }
+            val code = proc.waitFor()
+            if (code == 0) {
+                Log.i(TAG, "Granted WRITE_SECURE_SETTINGS to $targetPackage")
+            } else {
+                Log.w(TAG, "pm grant WRITE_SECURE_SETTINGS exited with $code: $out")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "pm grant WRITE_SECURE_SETTINGS skipped: ${t.message}")
+        }
     }
 
     /**

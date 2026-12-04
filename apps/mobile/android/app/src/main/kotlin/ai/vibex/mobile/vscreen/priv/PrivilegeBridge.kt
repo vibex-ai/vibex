@@ -1,6 +1,7 @@
 package ai.vibex.mobile.vscreen.priv
 
 import ai.vibex.mobile.vscreen.IVScreenPrivileged
+import ai.vibex.mobile.vscreen.adb.AdbAuthRequiredException
 import ai.vibex.mobile.vscreen.adb.AdbKeyStore
 import ai.vibex.mobile.vscreen.adb.AdbMdnsDiscovery
 import ai.vibex.mobile.vscreen.adb.AdbTlsClient
@@ -15,6 +16,7 @@ import android.os.IBinder
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
@@ -31,9 +33,9 @@ import java.util.concurrent.atomic.AtomicReference
  * Privilege channel manager for Android virtual-screen control.
  *
  * Priority order:
- * 1. Built-in Wireless Debugging self-paired shell daemon (`wireless_adb`)
- *    running [VScreenPrivilegedService] at `uid=2000` via `app_process` with
- *    loopback rebind across app restarts (no external manager app required).
+ * 1. Built-in shell daemon (`wireless_adb`) running [VScreenPrivilegedService] at
+ *    `uid=2000` via `app_process`, bootstrapped over loopback rebind, local TCP ADB
+ *    (`127.0.0.1:5555`, works without Wi-Fi), or Wireless Debugging TLS.
  * 2. Shizuku (`shizuku`) via [Shizuku.bindUserService].
  * 3. Root fallback (`root`, `su 2000` preferred, `su 0` fallback) bootstrapping
  *    [VScreenShellMain] or executing shell commands.
@@ -45,6 +47,8 @@ object PrivilegeBridge {
 
     private val boundService = AtomicReference<IVScreenPrivileged?>(null)
     private val boundSource = AtomicReference("none")
+    @Volatile
+    private var lastAppContext: Context? = null
     private var pendingShizukuBind: CompletableDeferred<IVScreenPrivileged?>? = null
     private var userServiceArgs: Shizuku.UserServiceArgs? = null
 
@@ -70,6 +74,7 @@ object PrivilegeBridge {
             boundService.set(null)
             boundSource.set("none")
             PhoneRpcDispatcher.emitReadinessChanged()
+            lastAppContext?.let { WirelessAdbCoordinator.onShellDaemonDied(it) }
         }
     }
 
@@ -178,6 +183,7 @@ object PrivilegeBridge {
         binder: IBinder,
         daemonPort: Int,
     ): Boolean {
+        lastAppContext = context.applicationContext
         synchronized(shellBindLock) {
             val pending = pendingShellTokens.remove(token)
             if (pending == null) {
@@ -224,6 +230,8 @@ object PrivilegeBridge {
         context: Context,
         forceWirelessAdb: Boolean = false,
     ): IVScreenPrivileged? = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        lastAppContext = app
         if (forceWirelessAdb) {
             if (isWirelessAdbActive()) {
                 currentService()?.let { return@withContext it }
@@ -231,7 +239,6 @@ object PrivilegeBridge {
         } else {
             currentService()?.let { return@withContext it }
         }
-        val app = context.applicationContext
         val ports = linkedSetOf<Int>()
         val savedPort = AdbKeyStore.getLastDaemonPort(app)
         if (savedPort in 1..65535) ports.add(savedPort)
@@ -281,6 +288,7 @@ object PrivilegeBridge {
         forceWirelessAdb: Boolean = false,
     ): Pair<IVScreenPrivileged?, String?> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
+        lastAppContext = app
         if (forceWirelessAdb) {
             if (isWirelessAdbActive()) {
                 currentService()?.let { return@withContext Pair(it, null) }
@@ -308,9 +316,73 @@ object PrivilegeBridge {
             return@withContext Pair(null, t.message ?: "Wireless ADB connection failed")
         }
 
+        awaitBootstrapDelivery(app, token, deferred, forceWirelessAdb)
+    }
+
+    /**
+     * Connects to `adbd` listening on local loopback TCP (`127.0.0.1:[port]`) via classic
+     * ADB RSA authentication and launches [VScreenShellMain] at `uid=2000`.
+     *
+     * Because loopback TCP does not depend on Wi-Fi or Wireless Debugging mDNS, this lets
+     * the virtual-screen service start and self-heal on cellular-only connections until the
+     * next device reboot.
+     */
+    suspend fun bootstrapViaLocalTcp(
+        context: Context,
+        port: Int = AdbKeyStore.getLocalTcpPort(context),
+        allowPrompt: Boolean = false,
+        forceWirelessAdb: Boolean = false,
+        onAwaitingUserApproval: (() -> Unit)? = null,
+    ): Pair<IVScreenPrivileged?, String?> = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        lastAppContext = app
+        if (forceWirelessAdb) {
+            if (isWirelessAdbActive()) {
+                currentService()?.let { return@withContext Pair(it, null) }
+            }
+        } else {
+            currentService()?.let { return@withContext Pair(it, null) }
+        }
+
+        val apkPath = app.applicationInfo.sourceDir
+        if (apkPath.isNullOrBlank()) {
+            return@withContext Pair(null, "Unable to locate Vibex APK path")
+        }
+
+        val secret = AdbKeyStore.getOrCreateDaemonSecret(app)
+        val (token, deferred) = prepareShellWait("wireless_adb")
+        val launchCmd = buildShellLaunchCommand(app.packageName, apkPath, token, secret)
+
+        try {
+            AdbTlsClient.connectLocalTcp(
+                context = app,
+                port = port,
+                allowPrompt = allowPrompt,
+                onAwaitingUserApproval = onAwaitingUserApproval,
+            ).use { adb ->
+                val out = adb.execShell(launchCmd, maxWaitMs = 8_000)
+                Log.i(TAG, "Local TCP ADB (:$port) bootstrap output: ${out.trim()}")
+            }
+        } catch (auth: AdbAuthRequiredException) {
+            clearShellWait(token)
+            return@withContext Pair(null, auth.message ?: "Local ADB authorization required")
+        } catch (t: Throwable) {
+            clearShellWait(token)
+            return@withContext Pair(null, t.message ?: "Local TCP ADB connection failed")
+        }
+
+        awaitBootstrapDelivery(app, token, deferred, forceWirelessAdb)
+    }
+
+    private suspend fun awaitBootstrapDelivery(
+        app: Context,
+        token: String,
+        deferred: CompletableDeferred<IVScreenPrivileged?>,
+        forceWirelessAdb: Boolean,
+    ): Pair<IVScreenPrivileged?, String?> {
         val svc = withTimeoutOrNull(8_000L) { deferred.await() }
         if (svc != null) {
-            return@withContext Pair(svc, null)
+            return Pair(svc, null)
         }
         clearShellWait(token)
 
@@ -320,44 +392,67 @@ object PrivilegeBridge {
         // instead of a dead end.
         val rebound = tryRebindRunningDaemon(app, forceWirelessAdb = forceWirelessAdb)
         if (rebound != null) {
-            return@withContext Pair(rebound, null)
+            return Pair(rebound, null)
         }
         val tail = readBootstrapLogTail()
         val detail = if (tail.isNotBlank()) " ($tail)" else ""
-        Pair(null, "Timed out waiting for virtual-screen shell service$detail")
+        return Pair(null, "Timed out waiting for virtual-screen shell service$detail")
     }
 
     /**
      * Returns the bound [IVScreenPrivileged] service, connecting on demand via:
      * 1. Existing bound Binder
      * 2. Running shell daemon loopback rebind
-     * 3. Built-in Wireless ADB (if already paired and local connect port is discoverable)
-     * 4. Shizuku UserService
-     * 5. Root `su 2000` / `su 0` shell bootstrap
+     * 3. Local loopback TCP ADB (`127.0.0.1:5555`, silent RSA auth — works on cellular)
+     * 4. Built-in Wireless ADB TLS (auto-enabling Wireless Debugging on Wi-Fi when permitted)
+     * 5. Shizuku UserService
+     * 6. Root `su 2000` / `su 0` shell bootstrap
      */
     suspend fun ensureBound(context: Context): IVScreenPrivileged? {
-        currentService()?.let { return it }
         val app = context.applicationContext
+        lastAppContext = app
+        currentService()?.let { return it }
 
         // 1. Rebind running shell daemon if alive (works even with wireless debugging off)
         tryRebindRunningDaemon(app)?.let { return it }
 
-        // 2. Built-in Wireless ADB if already paired and connect service is live
+        // 2. Local loopback TCP ADB (works without Wi-Fi once port 5555 is open & authorized)
+        val localPort = AdbKeyStore.getLocalTcpPort(app)
+        val localOpen = withContext(Dispatchers.IO) { AdbTlsClient.isLocalTcpPortListening(localPort) }
+        WirelessAdbCoordinator.updateLocalTcpPortOpenCache(localOpen)
+        if (localOpen) {
+            val (svc, err) = bootstrapViaLocalTcp(app, localPort, allowPrompt = false)
+            if (svc != null) return svc
+            if (err != null) {
+                Log.d(TAG, "Silent local TCP ADB bootstrap skipped: $err")
+            }
+        }
+
+        // 3. Built-in Wireless ADB if already paired and Wi-Fi / connect service is live
         if (AdbKeyStore.isPaired(app)) {
-            val ep = WirelessAdbCoordinator.currentConnectEndpoint()
-                ?: AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 2_500L)
+            var ep = WirelessAdbCoordinator.currentConnectEndpoint()
+                ?: AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 2_000L)
+            if (ep == null &&
+                AdbKeyStore.isWifiConnected(app) &&
+                !AdbKeyStore.isWirelessDebuggingEnabled(app) &&
+                AdbKeyStore.tryEnableWirelessDebugging(app)
+            ) {
+                Log.i(TAG, "Re-enabled Wireless Debugging via WRITE_SECURE_SETTINGS on Wi-Fi")
+                delay(1_200L)
+                ep = AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 3_000L)
+            }
             if (ep != null) {
                 val (svc, _) = bootstrapViaWirelessAdb(app, ep)
                 if (svc != null) return svc
             }
         }
 
-        // 3. Shizuku UserService
+        // 4. Shizuku UserService
         if (isShizukuGranted()) {
             ensureShizukuBound(app)?.let { return it }
         }
 
-        // 4. Root shell bootstrap
+        // 5. Root shell bootstrap
         if (isRootAvailable()) {
             bootstrapViaRoot(app)?.let { return it }
         }
@@ -472,6 +567,8 @@ object PrivilegeBridge {
             append("else ")
             append("CLASSPATH='$quotedApk' nohup app_process /system/bin --nice-name=vibex_vscreen_svc $mainClass $packageName < '$cfg' > '$logFile' 2>&1 & ")
             append("fi; ")
+            // Give setsid/nohup a moment to detach before the ADB shell stream closes.
+            append("sleep 0.25 2>/dev/null || true; ")
             append("echo VIBEX_LAUNCHED")
         }
     }

@@ -81,6 +81,11 @@ pub struct PhoneControlUiState {
     pub adb_paired: bool,
     pub adb_pairing_active: bool,
     pub adb_status_message: Option<String>,
+    pub usb_debugging_enabled: bool,
+    pub local_adb_port_open: bool,
+    pub local_adb_authorized: bool,
+    pub local_adb_port: u16,
+    pub write_secure_settings_granted: bool,
     pub overlay_ready: bool,
     pub accessibility_ready: bool,
     pub battery_unrestricted: bool,
@@ -118,6 +123,7 @@ pub struct PhoneControlSettingsHost {
     pub on_set_auto_mute: Rc<dyn Fn(bool)>,
     pub on_wireless_adb_action: Rc<dyn Fn()>,
     pub on_wireless_adb_repair: Rc<dyn Fn()>,
+    pub on_enable_local_adb_tcp: Rc<dyn Fn()>,
     pub on_request_shizuku: Rc<dyn Fn()>,
     pub on_open_overlay_settings: Rc<dyn Fn()>,
     pub on_open_a11y_settings: Rc<dyn Fn()>,
@@ -1131,6 +1137,61 @@ fn friendly_adb_status_message(raw: &str) -> (String, bool) {
             false,
         );
     }
+    if lower.contains("always allow") || lower.contains("usb debugging dialog") {
+        return (
+            copy::text(
+                "Check \"Always allow\" and tap Allow on the USB debugging dialog",
+                "请在系统弹出的「允许 USB 调试」弹窗中勾选始终允许并点击允许",
+                "請在系統彈出的「允許 USB 除錯」對話框中勾選一律允許並點擊允許",
+            )
+            .to_owned(),
+            false,
+        );
+    }
+    if lower.contains("enabling local adb port") || lower.contains("checking local adb port") {
+        return (
+            copy::text(
+                "Enabling local ADB port :5555...",
+                "正在开启本机 ADB 5555 端口...",
+                "正在開啟本機 ADB 5555 連接埠...",
+            )
+            .to_owned(),
+            false,
+        );
+    }
+    if lower.contains("connecting to local adb port") {
+        return (
+            copy::text(
+                "Connecting to local ADB port :5555...",
+                "正在连接本机 ADB 5555 端口...",
+                "正在連線本機 ADB 5555 連接埠...",
+            )
+            .to_owned(),
+            false,
+        );
+    }
+    if lower.contains("is not open") && lower.contains("adb tcpip") {
+        return (
+            copy::text(
+                "Port :5555 is closed. Connect Wi-Fi and tap Enable, or run `adb tcpip 5555` from a computer over USB.",
+                "本机 5555 端口未开启：请连 Wi-Fi 后点击「开启」，或插电脑执行 adb tcpip 5555",
+                "本機 5555 連接埠未開啟：請連 Wi-Fi 後點擊「開啟」，或插電腦執行 adb tcpip 5555",
+            )
+            .to_owned(),
+            true,
+        );
+    }
+    if lower.contains("authorization was cancelled") {
+        return (
+            copy::text(
+                "USB debugging authorization was cancelled or timed out. Tap again and choose \"Always allow\".",
+                "USB 调试授权已取消或超时，请重试并勾选「始终允许」",
+                "USB 除錯授權已取消或逾時，請重試並勾選「一律允許」",
+            )
+            .to_owned(),
+            true,
+        );
+    }
     if lower.contains("failed to start built-in service") {
         return (
             copy::text(
@@ -1147,6 +1208,14 @@ fn friendly_adb_status_message(raw: &str) -> (String, bool) {
         || trimmed.contains("失败")
         || trimmed.contains("未发现");
     (trimmed.to_owned(), is_error)
+}
+
+fn is_local_adb_status_message(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("local adb")
+        || lower.contains("adb tcpip")
+        || lower.contains("always allow")
+        || lower.contains("usb debugging dialog")
 }
 
 fn filter_and_sort_app_policies(
@@ -1896,6 +1965,116 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
 
     let checklist_rows: Vec<AnyElement> = vec![
         privilege_block.into_element(),
+        divider().into_element(),
+        phone_checklist_row(
+            copy::text("No-Wi-Fi keepalive", "无 Wi-Fi 离网保活", "無 Wi-Fi 離網保活"),
+            move || {
+                state.with(|s| {
+                    if s.privilege_mode == "root" {
+                        return copy::text(
+                            "Root stays available on cellular and across reboots",
+                            "Root 模式无需 Wi-Fi，断网和重启后均可自动恢复",
+                            "Root 模式無需 Wi-Fi，斷網與重新開機後皆可自動恢復",
+                        )
+                        .to_owned();
+                    }
+                    if let Some(msg) = s.adb_status_message.as_deref()
+                        && !msg.trim().is_empty()
+                        && is_local_adb_status_message(msg)
+                    {
+                        return friendly_adb_status_message(msg).0;
+                    }
+                    let port = if s.local_adb_port > 0 {
+                        s.local_adb_port
+                    } else {
+                        5555
+                    };
+                    if s.local_adb_port_open && s.local_adb_authorized {
+                        format!(
+                            "{} :{port} {}",
+                            copy::text("Local ADB", "本机 ADB", "本機 ADB"),
+                            copy::text(
+                                "ready · works on cellular until reboot",
+                                "已就绪 · 断 Wi-Fi 纯流量可用（重启手机后需重开）",
+                                "已就緒 · 斷 Wi-Fi 純流量可用（重開機後需重開）",
+                            ),
+                        )
+                    } else if s.local_adb_port_open {
+                        format!(
+                            "{} :{port} {}",
+                            copy::text("Local ADB", "本机 ADB", "本機 ADB"),
+                            copy::text(
+                                "detected — tap Authorize and check Always allow",
+                                "已开启，点击「去授权」并在弹窗中勾选始终允许",
+                                "已開啟，點擊「去授權」並在對話框中勾選一律允許",
+                            ),
+                        )
+                    } else if !s.usb_debugging_enabled {
+                        copy::text(
+                            "Optional · keep USB debugging on, then tap Enable on Wi-Fi (or run `adb tcpip 5555` via USB) for cellular control",
+                            "可选 · 建议先开启「USB 调试」，连 Wi-Fi 点「开启」（或插电脑执行 adb tcpip 5555）以支持纯流量自愈",
+                            "可選 · 建議先開啟「USB 除錯」，連 Wi-Fi 點「開啟」（或插電腦執行 adb tcpip 5555）以支援純流量自癒",
+                        )
+                        .to_owned()
+                    } else if s.write_secure_settings_granted {
+                        copy::text(
+                            "Wi-Fi auto-recovery ready · tap Enable (or run `adb tcpip 5555` via USB) for cellular-only control",
+                            "已支持重连 Wi-Fi 自动恢复 · 点「开启」（或插电脑执行 adb tcpip 5555）可支持纯流量控制",
+                            "已支援重連 Wi-Fi 自動恢復 · 點「開啟」（或插電腦執行 adb tcpip 5555）可支援純流量控制",
+                        )
+                        .to_owned()
+                    } else {
+                        copy::text(
+                            "Optional · tap Enable on Wi-Fi (or run `adb tcpip 5555` via USB) to stay active on cellular",
+                            "可选 · 连 Wi-Fi 点「开启」（或插电脑执行 adb tcpip 5555），断 Wi-Fi 纯流量也能自愈",
+                            "可選 · 連 Wi-Fi 點「開啟」（或插電腦執行 adb tcpip 5555），斷 Wi-Fi 純流量也能自癒",
+                        )
+                        .to_owned()
+                    }
+                })
+            },
+            move || {
+                state.with(|s| {
+                    if s.privilege_mode == "root"
+                        || (s.local_adb_port_open && s.local_adb_authorized)
+                    {
+                        ChecklistTone::Ready
+                    } else if let Some(msg) = s.adb_status_message.as_deref()
+                        && !msg.trim().is_empty()
+                        && is_local_adb_status_message(msg)
+                    {
+                        if friendly_adb_status_message(msg).1 {
+                            ChecklistTone::Error
+                        } else {
+                            ChecklistTone::Active
+                        }
+                    } else if s.local_adb_port_open {
+                        ChecklistTone::Active
+                    } else {
+                        ChecklistTone::Optional
+                    }
+                })
+            },
+            move || {
+                state.with(|s| {
+                    if s.privilege_mode == "root" {
+                        ""
+                    } else if s.local_adb_port_open && s.local_adb_authorized {
+                        if s.privilege_ready {
+                            ""
+                        } else {
+                            copy::text("Start", "启动", "啟動")
+                        }
+                    } else if s.local_adb_port_open {
+                        copy::text("Authorize", "去授权", "去授權")
+                    } else {
+                        copy::text("Enable", "开启", "開啟")
+                    }
+                })
+            },
+            pc.on_enable_local_adb_tcp.clone(),
+        )
+        .into_element(),
         divider().into_element(),
         phone_checklist_row(
             copy::text("Floating preview", "悬浮副屏预览", "懸浮副屏預覽"),
@@ -3744,6 +3923,24 @@ mod tests {
             friendly_adb_status_message("Connecting to built-in virtual-screen service...");
         assert!(!progress_err);
         assert!(!progress.is_empty());
+
+        let (prompt, prompt_err) = friendly_adb_status_message(
+            "Check 'Always allow' and tap Allow on the USB debugging dialog",
+        );
+        assert!(!prompt_err);
+        assert!(prompt.contains("USB 调试"));
+        assert!(is_local_adb_status_message(
+            "Check 'Always allow' and tap Allow on the USB debugging dialog"
+        ));
+
+        let (closed, closed_err) = friendly_adb_status_message(
+            "Local ADB port :5555 is not open. Connect Wi-Fi to activate on-device, or run 'adb tcpip 5555' from a computer over USB.",
+        );
+        assert!(closed_err);
+        assert!(closed.contains("adb tcpip 5555"));
+        assert!(is_local_adb_status_message(
+            "Local ADB port :5555 is not open. Connect Wi-Fi to activate on-device, or run 'adb tcpip 5555' from a computer over USB."
+        ));
 
         copy::set_preference(previous);
     }

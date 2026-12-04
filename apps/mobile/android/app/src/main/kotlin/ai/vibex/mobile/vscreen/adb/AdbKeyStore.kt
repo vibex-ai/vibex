@@ -1,6 +1,12 @@
 package ai.vibex.mobile.vscreen.adb
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.provider.Settings
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -20,6 +26,7 @@ import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
+import javax.crypto.Cipher
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.X509ExtendedKeyManager
@@ -27,15 +34,20 @@ import javax.net.ssl.X509TrustManager
 
 /**
  * Manages the persistent RSA-2048 identity, self-signed X.509 v3 client certificate,
- * and AOSP ADB RSA public-key wire encoding used by the built-in wireless ADB client.
+ * and AOSP ADB RSA public-key wire encoding used by the built-in wireless and local
+ * TCP ADB clients.
  */
 object AdbKeyStore {
+    const val DEFAULT_LOCAL_TCP_PORT = 5555
+
     private const val DIR_NAME = "vscreen_adb"
     private const val PRIVATE_KEY_FILE = "adb_key.pk8"
     private const val PUBLIC_KEY_FILE = "adb_pub.der"
     private const val CERT_FILE = "adb_cert.der"
     private const val PREFS_NAME = "vibex_vscreen_adb"
     private const val KEY_PAIRED = "wireless_adb_paired"
+    private const val KEY_LOCAL_TCP_AUTHORIZED = "local_adb_tcp_authorized"
+    private const val KEY_LOCAL_TCP_PORT = "local_adb_tcp_port"
     private const val KEY_DAEMON_SECRET = "shell_daemon_secret"
     private const val KEY_DAEMON_PORT = "shell_daemon_port"
 
@@ -43,6 +55,16 @@ object AdbKeyStore {
     private const val RSA_MODULUS_BYTES = RSA_MODULUS_BITS / 8 // 256
     private const val RSA_MODULUS_WORDS = RSA_MODULUS_BYTES / 4 // 64
     private const val ADB_PUBKEY_STRUCT_BYTES = 4 + 4 + RSA_MODULUS_BYTES + RSA_MODULUS_BYTES + 4 // 524
+
+    // DER-encoded ASN.1 DigestInfo prefix for SHA-1 (RFC 8017 §9.2):
+    // SEQUENCE { SEQUENCE { OID 1.3.14.3.2.26 (sha1), NULL }, OCTET STRING (20 bytes) }
+    internal val SHA1_DIGEST_INFO_PREFIX = byteArrayOf(
+        0x30, 0x21,
+        0x30, 0x09,
+        0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A,
+        0x05, 0x00,
+        0x04, 0x14,
+    )
 
     data class Identity(
         val keyPair: KeyPair,
@@ -92,12 +114,28 @@ object AdbKeyStore {
                 privFile.writeBytes(created.keyPair.private.encoded)
                 pubFile.writeBytes(created.keyPair.public.encoded)
                 certFile.writeBytes(created.certificate.encoded)
-                // If identity was regenerated, prior adbd pairing is invalidated.
+                // If identity was regenerated, prior adbd pairing and local TCP grants are invalidated.
                 setPaired(context, false)
+                setLocalTcpAuthorized(context, false)
             }
             cachedIdentity = identity
             return identity
         }
+    }
+
+    /**
+     * Signs an `adbd` classic `ADB_AUTH_TOKEN` challenge using PKCS#1 v1.5 over the
+     * raw SHA-1 DigestInfo + token payload (`adbd` verifies the 20-byte token directly
+     * as a pre-computed SHA-1 digest via `RSA_verify(NID_sha1, token, ...)`).
+     */
+    fun signAdbAuthToken(identity: Identity, token: ByteArray): ByteArray {
+        require(token.size == 20) { "Expected 20-byte ADB auth token, got ${token.size}" }
+        val payload = ByteArray(SHA1_DIGEST_INFO_PREFIX.size + token.size)
+        System.arraycopy(SHA1_DIGEST_INFO_PREFIX, 0, payload, 0, SHA1_DIGEST_INFO_PREFIX.size)
+        System.arraycopy(token, 0, payload, SHA1_DIGEST_INFO_PREFIX.size, token.size)
+        val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, identity.keyPair.private)
+        return cipher.doFinal(payload)
     }
 
     fun isPaired(context: Context): Boolean =
@@ -111,6 +149,91 @@ object AdbKeyStore {
             .edit()
             .putBoolean(KEY_PAIRED, paired)
             .apply()
+    }
+
+    fun isLocalTcpAuthorized(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LOCAL_TCP_AUTHORIZED, false)
+
+    fun setLocalTcpAuthorized(context: Context, authorized: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_LOCAL_TCP_AUTHORIZED, authorized)
+            .apply()
+    }
+
+    fun getLocalTcpPort(context: Context): Int {
+        val sysPort = readSystemAdbTcpPort()
+        if (sysPort != null) return sysPort
+        val saved = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_LOCAL_TCP_PORT, DEFAULT_LOCAL_TCP_PORT)
+        return if (saved in 1..65535) saved else DEFAULT_LOCAL_TCP_PORT
+    }
+
+    fun setLocalTcpPort(context: Context, port: Int) {
+        if (port !in 1..65535) return
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_LOCAL_TCP_PORT, port)
+            .apply()
+    }
+
+    @SuppressLint("PrivateApi")
+    fun readSystemAdbTcpPort(): Int? {
+        return try {
+            val sp = Class.forName("android.os.SystemProperties")
+            val get = sp.getMethod("get", String::class.java, String::class.java)
+            val raw = (get.invoke(null, "service.adb.tcp.port", "") as? String)?.trim().orEmpty()
+            val port = raw.toIntOrNull()
+            if (port != null && port in 1..65535) port else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun isUsbDebuggingEnabled(context: Context): Boolean = try {
+        Settings.Global.getInt(context.applicationContext.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun isWirelessDebuggingEnabled(context: Context): Boolean = try {
+        Settings.Global.getInt(context.applicationContext.contentResolver, "adb_wifi_enabled", 0) == 1
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun hasWriteSecureSettings(context: Context): Boolean = try {
+        context.applicationContext.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            PackageManager.PERMISSION_GRANTED
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun tryEnableWirelessDebugging(context: Context): Boolean {
+        val app = context.applicationContext
+        if (!hasWriteSecureSettings(app)) return false
+        return try {
+            Settings.Global.putInt(app.contentResolver, "adb_wifi_enabled", 1)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun isWifiConnected(context: Context): Boolean {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        return try {
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun getOrCreateDaemonSecret(context: Context): String {

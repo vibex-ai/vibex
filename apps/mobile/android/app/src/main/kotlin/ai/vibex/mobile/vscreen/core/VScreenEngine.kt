@@ -371,6 +371,11 @@ object VScreenEngine {
             put("adb_paired", AdbKeyStore.isPaired(app))
             put("adb_pairing_active", WirelessAdbCoordinator.isPairingActive())
             WirelessAdbCoordinator.currentStatusMessage()?.let { put("adb_status_message", it) }
+            put("usb_debugging_enabled", AdbKeyStore.isUsbDebuggingEnabled(app))
+            put("local_adb_port_open", WirelessAdbCoordinator.isLocalTcpPortOpenCached())
+            put("local_adb_authorized", AdbKeyStore.isLocalTcpAuthorized(app))
+            put("local_adb_port", AdbKeyStore.getLocalTcpPort(app))
+            put("write_secure_settings_granted", AdbKeyStore.hasWriteSecureSettings(app))
             put("a11y_enabled", a11yReady)
             put("accessibility_ready", a11yReady)
             put("overlay_granted", overlayReady)
