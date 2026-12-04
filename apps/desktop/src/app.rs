@@ -2839,6 +2839,14 @@ struct SessionToolState {
     availability: SessionToolAvailability,
 }
 
+impl SessionToolState {
+    /// Whether this panel is actually active for the session: enabled and
+    /// deliverable to the Agent on its transport.
+    fn is_active(&self) -> bool {
+        self.enabled && matches!(self.availability, SessionToolAvailability::Available)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum RuntimeChoiceMenuAction {
     NewSession(SessionRuntimeSelection),
@@ -58388,7 +58396,7 @@ impl VibexWorkbench {
         let trigger_session_id = session_id.clone();
         let enabled_names: Vec<&'static str> = states
             .iter()
-            .filter(|state| state.enabled)
+            .filter(|state| state.is_active())
             .map(|state| match state.tool {
                 AgentBuiltinTool::Browser => {
                     locale::text("Browser tools", "浏览器工具", "瀏覽器工具")
@@ -65914,22 +65922,23 @@ impl VibexWorkbench {
         // turn the list into a wall of icons that says nothing.
         let sidebar_tool_mark = {
             let states = self.session_tool_states(session);
-            let deviates = AgentBuiltinTool::ALL.iter().any(|tool| {
-                let session_wants = states
-                    .iter()
-                    .any(|state| state.tool == *tool && state.enabled);
-                let inherited = matches!(session.tools.choice(*tool), SessionToolChoice::Inherit);
+            let deviates = states.iter().any(|state| {
+                if !matches!(state.availability, SessionToolAvailability::Available) {
+                    return false;
+                }
+                let inherited =
+                    matches!(session.tools.choice(state.tool), SessionToolChoice::Inherit);
                 !inherited
-                    && session_wants
+                    && state.enabled
                         != self
                             .ui_state
                             .agent_tools
-                            .enabled(session.agent_id.as_str(), *tool)
+                            .enabled(session.agent_id.as_str(), state.tool)
             });
-            deviates.then(|| {
+            let marks = deviates.then(|| {
                 states
                     .iter()
-                    .filter(|state| state.enabled)
+                    .filter(|state| state.is_active())
                     .map(|state| {
                         let icon = match state.tool {
                             AgentBuiltinTool::Browser => "icons/vibex/globe.svg",
@@ -65942,7 +65951,8 @@ impl VibexWorkbench {
                             .text_color(cx.theme().success)
                     })
                     .collect::<Vec<_>>()
-            })
+            });
+            marks.filter(|marks| !marks.is_empty())
         };
         // The running cue reaches the title itself: while the Agent generates,
         // the label runs the same sweep the timeline's thinking row does, at the
@@ -135246,9 +135256,29 @@ mod tests {
         );
     }
 
-    /// The sidebar only marks rows that depart from the Agent's defaults.
+    /// The sidebar only marks rows that depart from the Agent's defaults, and
+    /// never paints an unavailable capability as active.
     #[test]
     fn the_sidebar_marks_only_sessions_that_override_the_defaults() {
+        let unavailable_enabled = SessionToolState {
+            tool: AgentBuiltinTool::Computer,
+            enabled: true,
+            availability: SessionToolAvailability::Unavailable("disabled"),
+        };
+        let available_enabled = SessionToolState {
+            tool: AgentBuiltinTool::Phone,
+            enabled: true,
+            availability: SessionToolAvailability::Available,
+        };
+        let available_disabled = SessionToolState {
+            tool: AgentBuiltinTool::Browser,
+            enabled: false,
+            availability: SessionToolAvailability::Available,
+        };
+        assert!(!unavailable_enabled.is_active());
+        assert!(available_enabled.is_active());
+        assert!(!available_disabled.is_active());
+
         let source = include_str!("app.rs");
         let sidebar = source
             .split_once("    fn render_sidebar_session(")
@@ -135260,6 +135290,20 @@ mod tests {
         assert!(
             sidebar.contains("deviates.then("),
             "a row that follows the Agent must not paint a mark"
+        );
+        assert!(
+            sidebar.contains(".filter(|state| state.is_active())"),
+            "sidebar capability marks must exclude unavailable tools"
+        );
+
+        let pill = source
+            .split_once("    fn render_session_capability_pill(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// The read-only panel behind"))
+            .map(|(body, _)| body)
+            .expect("session capability pill should remain inspectable");
+        assert!(
+            pill.contains(".filter(|state| state.is_active())"),
+            "capability pill tooltip summary must exclude unavailable tools"
         );
     }
 
