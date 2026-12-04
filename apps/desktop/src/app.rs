@@ -260,6 +260,7 @@ use crate::local_history_import::LocalHistoryImportDialog;
 use crate::locale::{self, Strings};
 use crate::management::{ManagementCenter, ManagementEvent};
 use crate::motion::{self, hover_blend, hover_listener};
+use crate::onboarding;
 use crate::performance_log;
 use crate::platform::{
     StorageUsage, launch_at_login_enabled, open_external_url, reveal_path_in_file_manager,
@@ -13303,6 +13304,7 @@ pub struct VibexWorkbench {
     /// consumed by the render pass, next to the startup setup that defers for
     /// the same reason.
     session_removal_new_session_pending: bool,
+    pub(crate) onboarding: onboarding::OnboardingState,
     agent_snapshots: Vec<AgentSnapshotEntry>,
     new_session_agent_id: Option<AgentId>,
     /// The Agent mark the new-session sentence was wearing, and the one it is
@@ -14333,11 +14335,15 @@ impl VibexWorkbench {
                 let store = UiStateStore::new(ui_state_path(&config.home_dir));
                 match store.load_read_only() {
                     Ok(load) => {
+                        let mut state = load.state;
+                        if load.recovered_corrupt_state {
+                            state.onboarding.mark_auto_skipped(None);
+                        }
                         let note = load.recovered_corrupt_state.then(|| {
                             "Corrupt UI state was detected; recovery is waiting for the runtime lock"
                                 .to_string()
                         });
-                        (Some(config), load.state, note)
+                        (Some(config), state, note)
                     }
                     Err(error) => (
                         Some(config),
@@ -14412,6 +14418,14 @@ impl VibexWorkbench {
         Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
         let focus_handle = cx.focus_handle();
         let new_session_project_menu_focus = cx.focus_handle();
+        let onboarding_open = config.is_some()
+            && ui_state.onboarding.should_show_on_launch()
+            && !onboarding::onboarding_env_disabled();
+        let onboarding = onboarding::OnboardingState::new(
+            onboarding_open,
+            ui_state.onboarding.last_step,
+            cx.focus_handle(),
+        );
         let settings_open_on_start = std::env::var_os("VIBEX_FOUNDATION_OPEN_SETTINGS").is_some();
         let settings_view = FoundationSettings::new(
             cx.weak_entity(),
@@ -15280,6 +15294,7 @@ impl VibexWorkbench {
             initial_new_session_panel_handled: false,
             initial_new_session_setup_pending: false,
             session_removal_new_session_pending: false,
+            onboarding,
             agent_snapshots: Vec::new(),
             new_session_agent_id: None,
             new_session_logo_swap: None,
@@ -15555,7 +15570,11 @@ impl VibexWorkbench {
             Some(cx.observe_window_activation(window, |_this, window, cx| {
                 motion::set_window_active(window.is_window_active(), cx);
             }));
-        let focus = self.focus_handle.clone();
+        let focus = if self.onboarding.open {
+            self.onboarding.focus_handle.clone()
+        } else {
+            self.focus_handle.clone()
+        };
         window.defer(cx, move |window, cx| {
             if window.focused(cx).is_none() {
                 focus.focus(window, cx);
@@ -16474,6 +16493,7 @@ impl VibexWorkbench {
             }
             return;
         }
+        self.reconcile_onboarding_on_runtime_ready(cx);
         self.startup_loading = false;
         self.startup_loading_indicator_visible = false;
         self.startup_loading_indicator_task = None;
@@ -17673,6 +17693,14 @@ impl VibexWorkbench {
             eprintln!("vibex-fonts: {error}");
         }
         self.ui_state = state;
+        if !self.onboarding.reentry {
+            if !self.ui_state.onboarding.should_show_on_launch() {
+                self.onboarding.open = false;
+            } else if self.onboarding.open {
+                self.onboarding.step =
+                    onboarding::OnboardingStep::from_index(self.ui_state.onboarding.last_step);
+            }
+        }
         // The window is only known once the saved state is in memory, and the
         // overview load that applies it can already have finished — a remote
         // authority boots before this file is read. Re-arm the launch pass so
@@ -55988,10 +56016,16 @@ impl VibexWorkbench {
     }
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding.open {
+            return;
+        }
         self.toggle_sidebar(cx);
     }
 
     fn on_toggle_preview(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding.open {
+            return;
+        }
         self.toggle_preview(cx);
     }
 
@@ -56001,6 +56035,9 @@ impl VibexWorkbench {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.onboarding.open {
+            return;
+        }
         self.toggle_right_rail(cx);
     }
 
@@ -56010,7 +56047,7 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.conversation_context_active() {
+        if self.onboarding.open || !self.conversation_context_active() {
             return;
         }
         if self.composer_terminal_mode {
@@ -56045,6 +56082,9 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.onboarding.open {
+            return;
+        }
         self.open_conversation_find(window, cx);
     }
 
@@ -56054,11 +56094,14 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.onboarding.open {
+            return;
+        }
         self.toggle_command_palette(window, cx);
     }
 
     fn on_new_session(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
-        if self.agent_action_pending || self.sidebar_picker_task.is_some() {
+        if self.onboarding.open || self.agent_action_pending || self.sidebar_picker_task.is_some() {
             return;
         }
         self.open_new_project_session(window, cx);
@@ -56070,10 +56113,16 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.onboarding.open {
+            return;
+        }
         self.open_pairing(window, cx);
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding.open {
+            return;
+        }
         // The settings dialog is modal; a palette still up would paint over it.
         self.close_command_palette(window, cx);
         self.toggle_settings(window, cx);
@@ -56085,6 +56134,9 @@ impl VibexWorkbench {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.onboarding.open {
+            return;
+        }
         self.toggle_runtime_manager(cx);
     }
 
@@ -98435,7 +98487,7 @@ fn sidebar_project_default_appearance(project: &ProjectRecord) -> SidebarProject
 
 /// A caption button a client-side-decorated window can draw in its title bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowControl {
+pub(crate) enum WindowControl {
     Minimize,
     Maximize,
     Close,
@@ -98462,7 +98514,7 @@ impl WindowControl {
 
 /// Which edge of the title bar a caption cluster sits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowControlSide {
+pub(crate) enum WindowControlSide {
     Left,
     Right,
 }
@@ -98478,9 +98530,9 @@ enum WindowControlPlatform {
 
 /// The caption buttons Vibex draws, split by title-bar edge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct WindowControlLayout {
-    left: Vec<WindowControl>,
-    right: Vec<WindowControl>,
+pub(crate) struct WindowControlLayout {
+    pub(crate) left: Vec<WindowControl>,
+    pub(crate) right: Vec<WindowControl>,
 }
 
 impl WindowControlLayout {
@@ -98652,6 +98704,40 @@ fn workbench_window_controls(
         .when(side == WindowControlSide::Right, |this| this.border_l_1())
         .border_color(cx.theme().border)
         .bg(cx.theme().background)
+        .children(
+            controls
+                .iter()
+                .map(|control| window_control_button(*control, control_width, maximized, cx)),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn window_control_layout_for_onboarding(window: &Window) -> WindowControlLayout {
+    window_control_layout(window)
+}
+
+pub(crate) fn render_onboarding_window_controls(
+    side: WindowControlSide,
+    controls: &[WindowControl],
+    wide: bool,
+    maximized: bool,
+    cx: &App,
+) -> AnyElement {
+    let control_width = if wide {
+        TITLE_BAR_WIDE_WINDOW_CONTROL_WIDTH
+    } else {
+        TITLE_BAR_NARROW_WINDOW_CONTROL_WIDTH
+    };
+    let element_id = match side {
+        WindowControlSide::Left => "onboarding-window-controls-left",
+        WindowControlSide::Right => "onboarding-window-controls-right",
+    };
+
+    h_flex()
+        .id(element_id)
+        .h_full()
+        .flex_none()
+        .items_stretch()
         .children(
             controls
                 .iter()
@@ -99584,6 +99670,27 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
             strings.language,
             strings.language_description,
             &["language", "locale", "语言", "語言"],
+        ),
+        settings_search_candidate(
+            SettingsSection::General,
+            locale::text("Setup guide", "入门引导", "入門引導"),
+            locale::text(
+                "Revisit the first-launch guide for language, theme, Agents, and workspace setup.",
+                "重新打开初次安装引导，快速调整语言、主题、Agent 与初始项目目录。",
+                "重新開啟初次安裝引導，快速調整語言、主題、Agent 與初始專案目錄。",
+            ),
+            &[
+                "onboarding",
+                "setup",
+                "welcome",
+                "guide",
+                "tour",
+                "引导",
+                "引導",
+                "向导",
+                "入門",
+                "入门",
+            ],
         ),
         settings_search_candidate(
             SettingsSection::General,
@@ -105164,6 +105271,27 @@ impl FoundationSettings {
                                 "登入系統時啟動 Vibex。",
                             ),
                             launch_at_login,
+                            stacked,
+                            cx,
+                        ),
+                        setting_row(
+                            locale::text("Setup guide", "入门引导", "入門引導"),
+                            locale::text(
+                                "Revisit the first-launch guide for language, theme, Agents, and workspace setup.",
+                                "重新打开初次安装引导，快速调整语言、主题、Agent 与初始项目目录。",
+                                "重新開啟初次安裝引導，快速調整語言、主題、Agent 與初始專案目錄。",
+                            ),
+                            Button::new("settings-reopen-onboarding")
+                                .small()
+                                .outline()
+                                .label(locale::text("Open…", "打开…", "開啟…"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let workbench = this.workbench.clone();
+                                    this.close_settings_and_dialogs(window, cx);
+                                    let _ = workbench.update(cx, |wb, cx| {
+                                        wb.open_onboarding_reentry(window, cx);
+                                    });
+                                })),
                             stacked,
                             cx,
                         ),
@@ -115505,6 +115633,10 @@ impl Render for VibexWorkbench {
         let composer_suggestion_overlay =
             suggestion_target.map(|target| self.render_composer_suggestions(target, window, cx));
         let attachment_image_preview = self.render_attachment_image_preview(window, cx);
+        let onboarding_overlay = self
+            .onboarding
+            .open
+            .then(|| onboarding::render_onboarding_overlay(self, window, cx));
         let startup_loading = self
             .startup_loading
             .then(|| startup_loading_overlay(self.startup_loading_indicator_visible, cx));
@@ -115596,6 +115728,9 @@ impl Render for VibexWorkbench {
             .on_action(cx.listener(Self::on_undo_image_edit))
             .on_action(cx.listener(Self::on_redo_image_edit))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.onboarding.open {
+                    return;
+                }
                 let modifiers = event.keystroke.modifiers;
                 if event.keystroke.key.eq_ignore_ascii_case("f")
                     && (modifiers.control || modifiers.platform)
@@ -115698,7 +115833,518 @@ impl Render for VibexWorkbench {
                 this.child(preview)
             })
             .when_some(command_palette_overlay, |this, overlay| this.child(overlay))
+            .when_some(onboarding_overlay, |this, overlay| this.child(overlay))
             .when_some(startup_loading, |this, overlay| this.child(overlay))
+    }
+}
+
+impl VibexWorkbench {
+    pub(crate) fn is_first_run_onboarding_open(&self) -> bool {
+        self.onboarding.is_first_run_open()
+    }
+
+    pub(crate) fn onboarding_agent_snapshots(&self) -> &[AgentSnapshotEntry] {
+        &self.agent_snapshots
+    }
+
+    pub(crate) fn onboarding_is_local_authority(&self) -> bool {
+        self.remote_client.is_none() && self.local_authority().is_some()
+    }
+
+    pub(crate) fn open_onboarding_reentry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.onboarding.open = true;
+        self.onboarding.reentry = true;
+        self.onboarding.step = onboarding::OnboardingStep::Welcome;
+        self.onboarding
+            .scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        self.onboarding.focus_handle.focus(window, cx);
+        if matches!(
+            self.onboarding.history_scan,
+            onboarding::OnboardingHistoryScanState::Idle
+        ) {
+            self.start_onboarding_history_scan(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_onboarding_step(
+        &mut self,
+        step: onboarding::OnboardingStep,
+        cx: &mut Context<Self>,
+    ) {
+        self.onboarding.step = step;
+        self.onboarding
+            .scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        if !self.onboarding.reentry {
+            self.ui_state.onboarding.set_last_step(step.index());
+            self.queue_ui_state();
+        }
+        if step == onboarding::OnboardingStep::Workspace
+            && matches!(
+                self.onboarding.history_scan,
+                onboarding::OnboardingHistoryScanState::Idle
+            )
+        {
+            self.start_onboarding_history_scan(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.onboarding.reentry {
+            self.ui_state.onboarding.mark_dismissed(unix_timestamp_ms());
+            self.queue_ui_state();
+        }
+        self.onboarding.open = false;
+        self.onboarding.reentry = false;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn complete_onboarding_with_action(
+        &mut self,
+        post_action: Option<onboarding::OnboardingPostAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_reentry = self.onboarding.reentry;
+        if !was_reentry || self.ui_state.onboarding.should_show_on_launch() {
+            self.ui_state.onboarding.mark_completed(unix_timestamp_ms());
+            self.queue_ui_state();
+        }
+        self.onboarding.open = false;
+        self.onboarding.reentry = false;
+        let selected_workspace_path = self.onboarding.selected_workspace_path.take();
+        let open_pairing_after_finish =
+            std::mem::take(&mut self.onboarding.open_pairing_after_finish);
+        let history_selections = match &self.onboarding.history_scan {
+            onboarding::OnboardingHistoryScanState::Ready(scan) => {
+                onboarding::selected_history_import_items(
+                    scan,
+                    &self.onboarding.selected_history_folders,
+                )
+            }
+            _ => Vec::new(),
+        };
+        self.onboarding.selected_history_folders.clear();
+        self.focus_handle.focus(window, cx);
+
+        if let Some(root_path) = selected_workspace_path {
+            self.open_picked_project_workspace(root_path, window, cx);
+        }
+        if !history_selections.is_empty() {
+            self.run_onboarding_history_import(history_selections, window, cx);
+        }
+
+        let effective_action = post_action.or_else(|| {
+            open_pairing_after_finish.then_some(onboarding::OnboardingPostAction::OpenPairing)
+        });
+        if let Some(action) = effective_action {
+            let workbench = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = workbench.update(cx, |this, cx| match action {
+                    onboarding::OnboardingPostAction::OpenPairing => {
+                        this.open_pairing(window, cx);
+                    }
+                    onboarding::OnboardingPostAction::OpenConnectionsSettings => {
+                        this.open_settings_section(SettingsSection::Connections, window, cx);
+                    }
+                    onboarding::OnboardingPostAction::OpenAgentAuth(agent_id) => {
+                        this.open_agent_auth_management(agent_id, cx);
+                    }
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    fn reconcile_onboarding_on_runtime_ready(&mut self, cx: &mut Context<Self>) {
+        if !self.onboarding.open || self.onboarding.reentry {
+            return;
+        }
+        if onboarding::should_auto_skip_onboarding(
+            self.workspaces.len(),
+            self.sessions.len(),
+            self.runtime_registry.runtimes.len(),
+        ) {
+            self.ui_state
+                .onboarding
+                .mark_auto_skipped(Some(unix_timestamp_ms()));
+            self.onboarding.open = false;
+            self.queue_ui_state();
+            return;
+        }
+        if matches!(
+            self.onboarding.history_scan,
+            onboarding::OnboardingHistoryScanState::Idle
+        ) {
+            self.start_onboarding_history_scan(cx);
+        }
+    }
+
+    pub(crate) fn start_onboarding_history_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(runtime) = self.local_authority() else {
+            return;
+        };
+        self.onboarding.history_scan = onboarding::OnboardingHistoryScanState::Scanning;
+        let scan = gpui_tokio::Tokio::spawn(cx, async move {
+            runtime.agent().manager().scan_local_history().await
+        });
+        let entity = cx.weak_entity();
+        self.onboarding.history_scan_task =
+            Some(cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+                let outcome = scan.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.onboarding.history_scan_task = None;
+                    match outcome {
+                        Ok(Ok(result)) => {
+                            this.onboarding.history_scan =
+                                onboarding::OnboardingHistoryScanState::Ready(result);
+                        }
+                        Ok(Err(error)) => {
+                            this.onboarding.history_scan =
+                                onboarding::OnboardingHistoryScanState::Failed(error.to_string());
+                        }
+                        Err(error) => {
+                            this.onboarding.history_scan =
+                                onboarding::OnboardingHistoryScanState::Failed(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_set_locale(
+        &mut self,
+        mode: LocaleMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_locale(mode, window, cx);
+        let appearance = self.ui_state.appearance.clone();
+        let session = self.ui_state.session.clone();
+        let terminal_preferences = self.ui_state.terminal_preferences.clone();
+        let network_proxy = self.ui_state.network_proxy.clone();
+        let browser = self.ui_state.browser.clone();
+        self.settings_view.update(cx, |settings, cx| {
+            settings.sync_controls(
+                &appearance,
+                &session,
+                &terminal_preferences,
+                &network_proxy,
+                &browser,
+                window,
+                cx,
+            );
+        });
+    }
+
+    pub(crate) fn onboarding_set_theme(
+        &mut self,
+        mode: ModelThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_theme(mode, window, cx);
+    }
+
+    pub(crate) fn onboarding_set_theme_variant(
+        &mut self,
+        mode: GpuiThemeMode,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_theme_variant(mode, id, window, cx);
+    }
+
+    pub(crate) fn onboarding_set_close_behavior(
+        &mut self,
+        behavior: CloseBehavior,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_close_behavior(behavior, cx);
+    }
+
+    pub(crate) fn onboarding_apply_network_proxy(
+        &mut self,
+        next: NetworkProxyUiState,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let applied = self.apply_network_proxy(next, cx);
+        cx.notify();
+        applied
+    }
+
+    pub(crate) fn onboarding_refresh_agents(&mut self, cx: &mut Context<Self>) {
+        self.onboarding.refreshing_agents = true;
+        self.load_agent_overview(cx);
+        let entity = cx.weak_entity();
+        cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                this.onboarding.refreshing_agents = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_install_managed_agent(
+        &mut self,
+        agent_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(parsed_agent_id) = AgentId::parse(agent_id.clone()) else {
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if !self
+            .onboarding
+            .installing_agent_ids
+            .insert(agent_id.clone())
+        {
+            return;
+        }
+        self.onboarding.agent_install_errors.remove(&agent_id);
+        let install_key = agent_id.clone();
+        let job = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .management()
+                .install_managed_agent(MutationRequest::new(parsed_agent_id.clone()))
+                .await
+                .map_err(remote_error_into_vibex)?;
+            backend
+                .management()
+                .update_agent_config(MutationRequest::new(vibex_core::AgentUpdateConfigRequest {
+                    agent_id: parsed_agent_id.clone(),
+                    added: Some(true),
+                    enabled: Some(true),
+                    label_override: None,
+                    description_override: None,
+                    order_index: None,
+                    command: None,
+                    env: None,
+                    params: None,
+                }))
+                .await
+                .map_err(remote_error_into_vibex)?;
+            backend
+                .management()
+                .refresh_agent_snapshot(vibex_core::AgentRefreshSnapshotRequest {
+                    agent_id: parsed_agent_id,
+                    cwd_scope: None,
+                })
+                .await
+                .map_err(remote_error_into_vibex)?;
+            Ok::<(), vibex_core::VibexError>(())
+        });
+        let entity = cx.weak_entity();
+        let task = cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+            let outcome = job.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.onboarding.installing_agent_ids.remove(&agent_id);
+                this.onboarding.agent_install_tasks.remove(&agent_id);
+                match outcome {
+                    Ok(Ok(())) => {
+                        this.onboarding.agent_install_errors.remove(&agent_id);
+                    }
+                    Ok(Err(error)) => {
+                        this.onboarding
+                            .agent_install_errors
+                            .insert(agent_id.clone(), error.to_string());
+                    }
+                    Err(error) => {
+                        this.onboarding
+                            .agent_install_errors
+                            .insert(agent_id.clone(), error.to_string());
+                    }
+                }
+                this.load_agent_overview(cx);
+                cx.notify();
+            });
+        });
+        self.onboarding
+            .agent_install_tasks
+            .insert(install_key, task);
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_open_directory_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let locale_mode = self.ui_state.appearance.locale;
+        let workbench = cx.weak_entity();
+        let source = match &self.backend {
+            Some(backend)
+                if self.remote_client.is_some()
+                    && backend
+                        .capabilities()
+                        .workspace
+                        .supports(BackendOperation::WorkspaceBrowseDirectories) =>
+            {
+                DirectoryBrowseTarget::Authority(backend.clone())
+            }
+            _ => DirectoryBrowseTarget::Local,
+        };
+        let remote = source.is_authority();
+        let initial_dir = self
+            .onboarding
+            .selected_workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|root| !root.is_empty() && (remote || Path::new(root).is_dir()))
+            .map(PathBuf::from);
+        let on_pick: DirectoryPickHandler = Arc::new(move |root_path, _, cx| {
+            workbench
+                .update(cx, |workbench, cx| {
+                    workbench.onboarding.selected_workspace_path = Some(root_path);
+                    cx.notify();
+                })
+                .is_ok()
+        });
+        let favorites = self.ui_state.workbench.favorite_project_directories.clone();
+        let favorites_workbench = cx.weak_entity();
+        let on_favorites_change: DirectoryFavoritesHandler = Arc::new(move |favorites, cx| {
+            let _ = favorites_workbench.update(cx, |workbench, cx| {
+                workbench.set_favorite_project_directories(favorites, cx);
+            });
+        });
+        let dialog_view: Entity<DirectoryPickerDialog> = cx.new(|cx| {
+            DirectoryPickerDialog::new(
+                locale_mode,
+                initial_dir,
+                favorites,
+                source,
+                on_pick,
+                on_favorites_change,
+                window,
+                cx,
+            )
+        });
+        let title = locale::text("Choose project directory", "选择项目目录", "選擇專案目錄");
+        let viewport = window.viewport_size();
+        let dialog_width = (f32::from(viewport.width) - 48.0).clamp(420.0, 640.0);
+        let dialog_height = (f32::from(viewport.height) - 48.0).clamp(1.0, 520.0);
+        let dialog_entity = dialog_view.downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let is_dark = cx.theme().is_dark();
+            let popover = theme::semantic_color("popover", is_dark);
+            let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
+            let footer = dialog_entity
+                .update(cx, |picker, cx| picker.render_footer(cx).into_any_element())
+                .unwrap_or_else(|_| div().into_any_element());
+            let content_view = dialog_view.clone();
+            dialog
+                .title(title)
+                .w(px(dialog_width))
+                .max_w(px(dialog_width))
+                .h(px(dialog_height))
+                .rounded(px(14.0))
+                .bg(popover)
+                .text_color(popover_foreground)
+                .border_color(popover_foreground.opacity(0.10))
+                .keyboard(false)
+                .overlay(true)
+                .overlay_closable(true)
+                .content(move |content, _, _| {
+                    content
+                        .min_h_0()
+                        .overflow_hidden()
+                        .pt(px(4.0))
+                        .child(content_view.clone())
+                })
+                .footer(footer)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn onboarding_open_history_import_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_local_history_import_dialog(None, None, window, cx);
+    }
+
+    fn run_onboarding_history_import(
+        &mut self,
+        selections: Vec<vibex_core::LocalHistorySelection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.local_authority() else {
+            return;
+        };
+        let import_job = gpui_tokio::Tokio::spawn(cx, async move {
+            runtime
+                .agent()
+                .manager()
+                .import_local_history(selections)
+                .await
+        });
+        let entity = cx.weak_entity();
+        cx.spawn_in(window, async move |_, cx| {
+            let outcome = import_job.await;
+            let _ = entity.update_in(cx, |this, window, cx| match outcome {
+                Ok(Ok(result)) => {
+                    let imported = result.sessions.len();
+                    let first_session = result.sessions.first().map(|session| session.id.clone());
+                    this.complete_local_history_import(first_session, cx);
+                    if imported > 0 {
+                        let message = match locale::current_locale() {
+                            locale::ResolvedLocale::ZhCn => {
+                                format!("已导入 {imported} 个本地历史会话")
+                            }
+                            locale::ResolvedLocale::ZhTw => {
+                                format!("已匯入 {imported} 個本機歷史工作階段")
+                            }
+                            _ => {
+                                if imported == 1 {
+                                    "Imported 1 local session".to_string()
+                                } else {
+                                    format!("Imported {imported} local sessions")
+                                }
+                            }
+                        };
+                        hint_layer::push(
+                            window,
+                            hint_notification(NotificationType::Success, message),
+                            cx,
+                        );
+                    }
+                }
+                Ok(Err(error)) => {
+                    hint_layer::push(
+                        window,
+                        hint_notification(NotificationType::Error, error.to_string()),
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    hint_layer::push(
+                        window,
+                        hint_notification(NotificationType::Error, error.to_string()),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -154623,5 +155269,165 @@ mod route_picker_tests {
             "Core API",
             "unrelated"
         ));
+    }
+
+    #[gpui::test]
+    fn onboarding_full_window_flow_renders_and_transitions_cleanly(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        // Headless test instances without a config stay closed by default so
+        // existing workbench tests are unaffected.
+        workbench.read_with(cx, |this, _| {
+            assert!(!this.onboarding.open);
+            assert!(!this.is_first_run_onboarding_open());
+        });
+
+        // Activate first-run onboarding and render all four steps in both
+        // Light and Dark themes without requiring any field to be configured.
+        workbench.update(cx, |this, cx| {
+            this.startup_loading = false;
+            this.onboarding.open = true;
+            this.onboarding.reentry = false;
+            this.onboarding.step = onboarding::OnboardingStep::Welcome;
+            cx.notify();
+        });
+
+        for mode in [ModelThemeMode::Light, ModelThemeMode::Dark] {
+            cx.update(|window, cx| {
+                workbench.update(cx, |this, cx| {
+                    this.onboarding_set_theme(mode, window, cx);
+                });
+            });
+            for step in onboarding::OnboardingStep::ALL {
+                workbench.update(cx, |this, cx| {
+                    this.set_onboarding_step(step, cx);
+                    assert_eq!(this.onboarding.step, step);
+                    assert_eq!(this.ui_state.onboarding.last_step, step.index());
+                    assert!(this.is_first_run_onboarding_open());
+                });
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                cx.run_until_parked();
+            }
+        }
+
+        // Locale and close behavior changes apply immediately during onboarding.
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                this.onboarding_set_locale(LocaleMode::ZhCn, window, cx);
+                this.onboarding_set_close_behavior(CloseBehavior::Quit, cx);
+                assert_eq!(this.ui_state.appearance.locale, LocaleMode::ZhCn);
+                assert_eq!(
+                    this.ui_state.desktop_behavior.close_behavior,
+                    CloseBehavior::Quit
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        // Skipping first-run onboarding persists Dismissed and exposes the workbench.
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                this.dismiss_onboarding(window, cx);
+                assert!(!this.onboarding.open);
+                assert!(!this.is_first_run_onboarding_open());
+                assert_eq!(
+                    this.ui_state.onboarding.outcome,
+                    vibex_desktop_model::OnboardingOutcome::Dismissed
+                );
+                assert!(this.ui_state.onboarding.completed_at_ms.is_some());
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        // Re-opening from Settings -> General enters re-entry mode and closing
+        // it preserves the prior outcome without overwriting last_step.
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                let prior_step = this.ui_state.onboarding.last_step;
+                this.open_onboarding_reentry(window, cx);
+                assert!(this.onboarding.open);
+                assert!(this.onboarding.reentry);
+                assert!(!this.is_first_run_onboarding_open());
+                assert_eq!(this.onboarding.step, onboarding::OnboardingStep::Welcome);
+                this.set_onboarding_step(onboarding::OnboardingStep::Appearance, cx);
+                assert_eq!(this.ui_state.onboarding.last_step, prior_step);
+                this.dismiss_onboarding(window, cx);
+                assert!(!this.onboarding.open);
+                assert_eq!(
+                    this.ui_state.onboarding.outcome,
+                    vibex_desktop_model::OnboardingOutcome::Dismissed
+                );
+            });
+        });
+
+        // Completing onboarding persists Completed even without a workspace.
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                this.ui_state.onboarding = vibex_desktop_model::OnboardingUiState::default();
+                this.onboarding.open = true;
+                this.onboarding.reentry = false;
+                this.set_onboarding_step(onboarding::OnboardingStep::Workspace, cx);
+                this.complete_onboarding_with_action(None, window, cx);
+                assert!(!this.onboarding.open);
+                assert_eq!(
+                    this.ui_state.onboarding.outcome,
+                    vibex_desktop_model::OnboardingOutcome::Completed
+                );
+                assert!(this.ui_state.onboarding.completed_at_ms.is_some());
+            });
+        });
+
+        // Runtime reconciliation auto-skips onboarding when existing user
+        // sessions are already present.
+        workbench.update(cx, |this, cx| {
+            this.ui_state.onboarding = vibex_desktop_model::OnboardingUiState::default();
+            this.onboarding.open = true;
+            this.onboarding.reentry = false;
+            this.sessions.push(AgentSession {
+                id: VibexSessionId::new(),
+                title: "Existing session".into(),
+                project_id: ProjectId::new(),
+                workspace_id: vibex_core::WorkspaceId::new(),
+                workspace_root: "/workspace/existing".into(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("codex").unwrap(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                last_message_at_ms: 250,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+            });
+            this.reconcile_onboarding_on_runtime_ready(cx);
+            assert!(!this.onboarding.open);
+            assert_eq!(
+                this.ui_state.onboarding.outcome,
+                vibex_desktop_model::OnboardingOutcome::AutoSkippedExistingUser
+            );
+        });
     }
 }

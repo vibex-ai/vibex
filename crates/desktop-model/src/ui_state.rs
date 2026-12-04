@@ -1990,6 +1990,96 @@ pub struct KeyboardUiState {
     pub shortcuts: BTreeMap<String, String>,
 }
 
+pub const CURRENT_ONBOARDING_FLOW_VERSION: u16 = 1;
+pub const ONBOARDING_STEP_COUNT: u8 = 4;
+
+/// Lifecycle outcome of the first-launch desktop onboarding flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingOutcome {
+    /// Fresh installation that has not yet completed or skipped onboarding.
+    #[default]
+    Pending,
+    /// User completed the onboarding flow.
+    Completed,
+    /// User explicitly skipped the onboarding flow.
+    Dismissed,
+    /// Existing installation detected on upgrade or via existing workspace data.
+    AutoSkippedExistingUser,
+}
+
+/// Persisted local desktop state for the first-launch onboarding flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingUiState {
+    #[serde(default)]
+    pub flow_version: u16,
+    #[serde(default)]
+    pub outcome: OnboardingOutcome,
+    #[serde(default)]
+    pub last_step: u8,
+    #[serde(default)]
+    pub completed_at_ms: Option<i64>,
+}
+
+impl Default for OnboardingUiState {
+    fn default() -> Self {
+        Self {
+            flow_version: CURRENT_ONBOARDING_FLOW_VERSION,
+            outcome: OnboardingOutcome::Pending,
+            last_step: 0,
+            completed_at_ms: None,
+        }
+    }
+}
+
+impl OnboardingUiState {
+    /// Sentinel decoded when an existing pre-onboarding state file omits the
+    /// `onboarding` field so `UiStateStore` can exempt upgrading users.
+    fn legacy_missing() -> Self {
+        Self {
+            flow_version: 0,
+            outcome: OnboardingOutcome::Pending,
+            last_step: 0,
+            completed_at_ms: None,
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.last_step = self.last_step.min(ONBOARDING_STEP_COUNT.saturating_sub(1));
+    }
+
+    pub const fn should_show_on_launch(&self) -> bool {
+        matches!(self.outcome, OnboardingOutcome::Pending)
+    }
+
+    pub fn set_last_step(&mut self, step: u8) {
+        self.flow_version = CURRENT_ONBOARDING_FLOW_VERSION;
+        self.last_step = step.min(ONBOARDING_STEP_COUNT.saturating_sub(1));
+    }
+
+    pub fn mark_completed(&mut self, now_ms: i64) {
+        self.flow_version = CURRENT_ONBOARDING_FLOW_VERSION;
+        self.outcome = OnboardingOutcome::Completed;
+        self.last_step = ONBOARDING_STEP_COUNT.saturating_sub(1);
+        self.completed_at_ms = Some(now_ms);
+    }
+
+    pub fn mark_dismissed(&mut self, now_ms: i64) {
+        self.flow_version = CURRENT_ONBOARDING_FLOW_VERSION;
+        self.outcome = OnboardingOutcome::Dismissed;
+        self.completed_at_ms = Some(now_ms);
+    }
+
+    pub fn mark_auto_skipped(&mut self, now_ms: Option<i64>) {
+        self.flow_version = CURRENT_ONBOARDING_FLOW_VERSION;
+        self.outcome = OnboardingOutcome::AutoSkippedExistingUser;
+        if self.completed_at_ms.is_none() {
+            self.completed_at_ms = now_ms;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UiStateMigration {
@@ -2004,6 +2094,8 @@ pub struct DesktopUiStateV1 {
     pub schema_version: u32,
     pub source_app_version: String,
     pub appearance: AppearanceUiState,
+    #[serde(default = "OnboardingUiState::legacy_missing")]
+    pub onboarding: OnboardingUiState,
     #[serde(default)]
     pub network_proxy: NetworkProxyUiState,
     /// AI Souls progress: the guardians whose encounter this user has won.
@@ -2067,6 +2159,7 @@ impl Default for DesktopUiStateV1 {
             schema_version: DESKTOP_UI_STATE_SCHEMA_VERSION,
             source_app_version: env!("CARGO_PKG_VERSION").to_string(),
             appearance: AppearanceUiState::default(),
+            onboarding: OnboardingUiState::default(),
             network_proxy: NetworkProxyUiState::default(),
             arena: ArenaUiState::default(),
             workbench: WorkbenchUiState::default(),
@@ -2106,6 +2199,7 @@ impl DesktopUiStateV1 {
         }
         self.source_app_version = bounded_required(&self.source_app_version, 80)
             .ok_or(UiStateError::Validation("source app version is empty"))?;
+        self.onboarding.normalize();
         self.computer.normalize();
         self.arena.normalize();
         self.appearance.window_scale_percent = self.appearance.window_scale_percent.clamp(75, 200);
@@ -2440,6 +2534,7 @@ pub struct UiStateStore {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiStateLoad {
     pub state: DesktopUiStateV1,
+    pub existed_on_disk: bool,
     pub recovered_corrupt_state: bool,
     pub corrupt_backup_path: Option<PathBuf>,
 }
@@ -2490,6 +2585,7 @@ impl UiStateStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(UiStateLoad {
                     state: DesktopUiStateV1::default(),
+                    existed_on_disk: false,
                     recovered_corrupt_state: false,
                     corrupt_backup_path: None,
                 });
@@ -2499,8 +2595,14 @@ impl UiStateStore {
         match decode_and_migrate(&bytes) {
             Ok(mut state) => {
                 state.normalize()?;
+                if state.onboarding.flow_version == 0
+                    && state.onboarding.outcome == OnboardingOutcome::Pending
+                {
+                    state.onboarding.mark_auto_skipped(quarantine_at_ms);
+                }
                 Ok(UiStateLoad {
                     state,
+                    existed_on_disk: true,
                     recovered_corrupt_state: false,
                     corrupt_backup_path: None,
                 })
@@ -2514,6 +2616,7 @@ impl UiStateStore {
                     .transpose()?;
                 Ok(UiStateLoad {
                     state: DesktopUiStateV1::default(),
+                    existed_on_disk: true,
                     recovered_corrupt_state: true,
                     corrupt_backup_path: backup,
                 })
@@ -5401,5 +5504,106 @@ mod tests {
                 .remembered_new_session_transport(Some(&claude)),
             NewSessionTransport::Acp
         );
+    }
+
+    #[test]
+    fn onboarding_defaults_pending_on_missing_file_and_auto_skips_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let fresh = store.load_read_only().unwrap();
+        assert!(!fresh.existed_on_disk);
+        assert!(fresh.state.onboarding.should_show_on_launch());
+        assert_eq!(
+            fresh.state.onboarding.flow_version,
+            CURRENT_ONBOARDING_FLOW_VERSION
+        );
+        assert_eq!(fresh.state.onboarding.outcome, OnboardingOutcome::Pending);
+        assert_eq!(fresh.state.onboarding.last_step, 0);
+
+        let mut legacy_json = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
+        legacy_json
+            .as_object_mut()
+            .expect("root state should serialize as an object")
+            .remove("onboarding");
+        fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        let upgraded = store.load_or_default(42_000).unwrap();
+        assert!(upgraded.existed_on_disk);
+        assert!(!upgraded.state.onboarding.should_show_on_launch());
+        assert_eq!(
+            upgraded.state.onboarding.outcome,
+            OnboardingOutcome::AutoSkippedExistingUser
+        );
+        assert_eq!(
+            upgraded.state.onboarding.flow_version,
+            CURRENT_ONBOARDING_FLOW_VERSION
+        );
+        assert_eq!(upgraded.state.onboarding.completed_at_ms, Some(42_000));
+    }
+
+    #[test]
+    fn onboarding_round_trips_pending_step_completed_and_dismissed_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let mut state = DesktopUiStateV1::default();
+        state.onboarding.set_last_step(2);
+        store.save(&state).unwrap();
+
+        let resumed = store.load_or_default(1_000).unwrap();
+        assert!(resumed.existed_on_disk);
+        assert!(resumed.state.onboarding.should_show_on_launch());
+        assert_eq!(resumed.state.onboarding.last_step, 2);
+
+        let mut completed = resumed.state;
+        completed.onboarding.mark_completed(2_000);
+        store.save(&completed).unwrap();
+        let loaded_completed = store.load_or_default(3_000).unwrap();
+        assert!(!loaded_completed.state.onboarding.should_show_on_launch());
+        assert_eq!(
+            loaded_completed.state.onboarding.outcome,
+            OnboardingOutcome::Completed
+        );
+        assert_eq!(
+            loaded_completed.state.onboarding.last_step,
+            ONBOARDING_STEP_COUNT - 1
+        );
+        assert_eq!(
+            loaded_completed.state.onboarding.completed_at_ms,
+            Some(2_000)
+        );
+
+        let mut dismissed = loaded_completed.state;
+        dismissed.onboarding.mark_dismissed(4_000);
+        store.save(&dismissed).unwrap();
+        let loaded_dismissed = store.load_or_default(5_000).unwrap();
+        assert!(!loaded_dismissed.state.onboarding.should_show_on_launch());
+        assert_eq!(
+            loaded_dismissed.state.onboarding.outcome,
+            OnboardingOutcome::Dismissed
+        );
+        assert_eq!(
+            loaded_dismissed.state.onboarding.completed_at_ms,
+            Some(4_000)
+        );
+    }
+
+    #[test]
+    fn onboarding_normalization_clamps_last_step_and_corrupt_load_marks_existed_on_disk() {
+        let mut state = DesktopUiStateV1::default();
+        state.onboarding.last_step = 99;
+        state.normalize().unwrap();
+        assert_eq!(state.onboarding.last_step, ONBOARDING_STEP_COUNT - 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        fs::write(&path, b"{invalid").unwrap();
+        let store = UiStateStore::new(&path);
+        let recovered = store.load_read_only().unwrap();
+        assert!(recovered.existed_on_disk);
+        assert!(recovered.recovered_corrupt_state);
     }
 }

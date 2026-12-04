@@ -124,13 +124,13 @@ impl SystemTray {
             return true;
         }
 
-        let run_in_background = self
-            .workbench
-            .read(cx)
+        let workbench = self.workbench.read(cx);
+        let run_in_background = workbench
             .ui_state()
             .desktop_behavior
             .close_behavior
-            .runs_in_background();
+            .runs_in_background()
+            && !workbench.is_first_run_onboarding_open();
         if !run_in_background {
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             self.quitting = true;

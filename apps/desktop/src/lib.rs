@@ -26,6 +26,7 @@ pub mod management;
 pub mod markdown;
 pub mod motion;
 pub mod office_surface;
+pub mod onboarding;
 pub mod operator_access;
 pub mod pdf_surface;
 #[allow(dead_code)]
