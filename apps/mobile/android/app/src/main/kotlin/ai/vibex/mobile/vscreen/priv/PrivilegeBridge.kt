@@ -66,11 +66,11 @@ object PrivilegeBridge {
 
     private val shellDeathRecipient = IBinder.DeathRecipient {
         Log.w(TAG, "Shell privileged Binder died")
-        boundService.set(null)
         if (boundSource.get() != "shizuku") {
+            boundService.set(null)
             boundSource.set("none")
+            PhoneRpcDispatcher.emitReadinessChanged()
         }
-        PhoneRpcDispatcher.emitReadinessChanged()
     }
 
     private val serviceConnection = object : ServiceConnection {
@@ -193,8 +193,12 @@ object PrivilegeBridge {
                 binder.linkToDeath(shellDeathRecipient, 0)
             } catch (_: Throwable) {
             }
+            val previousSource = boundSource.get()
             boundService.set(iface)
             boundSource.set(pendingShellSource)
+            if (previousSource == "shizuku" && pendingShellSource != "shizuku") {
+                unbindShizukuServiceOnly()
+            }
             if (daemonPort in 1..65535) {
                 AdbKeyStore.setLastDaemonPort(context, daemonPort)
             }
@@ -216,8 +220,17 @@ object PrivilegeBridge {
      * loopback using the persisted 256-bit daemon secret. Succeeds even when Wireless
      * Debugging has been turned off after initial activation.
      */
-    suspend fun tryRebindRunningDaemon(context: Context): IVScreenPrivileged? = withContext(Dispatchers.IO) {
-        currentService()?.let { return@withContext it }
+    suspend fun tryRebindRunningDaemon(
+        context: Context,
+        forceWirelessAdb: Boolean = false,
+    ): IVScreenPrivileged? = withContext(Dispatchers.IO) {
+        if (forceWirelessAdb) {
+            if (isWirelessAdbActive()) {
+                currentService()?.let { return@withContext it }
+            }
+        } else {
+            currentService()?.let { return@withContext it }
+        }
         val app = context.applicationContext
         val ports = linkedSetOf<Int>()
         val savedPort = AdbKeyStore.getLastDaemonPort(app)
@@ -265,9 +278,16 @@ object PrivilegeBridge {
     suspend fun bootstrapViaWirelessAdb(
         context: Context,
         endpoint: AdbMdnsDiscovery.Endpoint,
+        forceWirelessAdb: Boolean = false,
     ): Pair<IVScreenPrivileged?, String?> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
-        currentService()?.let { return@withContext Pair(it, null) }
+        if (forceWirelessAdb) {
+            if (isWirelessAdbActive()) {
+                currentService()?.let { return@withContext Pair(it, null) }
+            }
+        } else {
+            currentService()?.let { return@withContext Pair(it, null) }
+        }
 
         val apkPath = app.applicationInfo.sourceDir
         if (apkPath.isNullOrBlank()) {
@@ -298,7 +318,7 @@ object PrivilegeBridge {
         // ContentProvider, a ROM that dropped the external call). It publishes
         // its loopback port, so one rebind turns that into a working service
         // instead of a dead end.
-        val rebound = tryRebindRunningDaemon(app)
+        val rebound = tryRebindRunningDaemon(app, forceWirelessAdb = forceWirelessAdb)
         if (rebound != null) {
             return@withContext Pair(rebound, null)
         }
@@ -345,9 +365,27 @@ object PrivilegeBridge {
         return null
     }
 
-    private suspend fun ensureShizukuBound(context: Context): IVScreenPrivileged? {
+    /**
+     * Explicitly binds the Shizuku privileged UserService and makes it the active
+     * channel even when another privilege mode (e.g. Wireless ADB) is already bound.
+     */
+    suspend fun switchToShizuku(context: Context): IVScreenPrivileged? {
+        if (!isShizukuGranted()) return null
+        return ensureShizukuBound(context.applicationContext, forceSwitch = true)
+    }
+
+    private suspend fun ensureShizukuBound(
+        context: Context,
+        forceSwitch: Boolean = false,
+    ): IVScreenPrivileged? {
         val deferred = synchronized(this) {
-            currentService()?.let { return it }
+            if (forceSwitch) {
+                if (boundSource.get() == "shizuku") {
+                    currentService()?.let { return it }
+                }
+            } else {
+                currentService()?.let { return it }
+            }
             val existingDeferred = pendingShizukuBind
             if (existingDeferred != null && !existingDeferred.isCompleted) {
                 existingDeferred
@@ -463,7 +501,7 @@ object PrivilegeBridge {
         }
     }
 
-    fun unbind() {
+    private fun unbindShizukuServiceOnly() {
         val args = userServiceArgs
         if (args != null) {
             try {
@@ -473,6 +511,10 @@ object PrivilegeBridge {
             }
             userServiceArgs = null
         }
+    }
+
+    fun unbind() {
+        unbindShizukuServiceOnly()
         boundService.set(null)
         boundSource.set("none")
     }

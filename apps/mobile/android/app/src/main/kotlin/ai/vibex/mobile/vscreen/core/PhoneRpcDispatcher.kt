@@ -46,8 +46,16 @@ object PhoneRpcDispatcher {
     @Volatile
     private var activityRef: WeakReference<Activity>? = null
 
-    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
-        emitReadinessChanged()
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+        val ctx = appContext
+        if (grantResult == PackageManager.PERMISSION_GRANTED && ctx != null) {
+            scope.launch {
+                PrivilegeBridge.switchToShizuku(ctx)
+                emitReadinessChanged()
+            }
+        } else {
+            emitReadinessChanged()
+        }
     }
 
     private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
@@ -257,6 +265,11 @@ object PhoneRpcDispatcher {
                         ctx.startActivity(intent)
                     } catch (t: Throwable) {
                         Log.w(TAG, "Failed to open Shizuku", t)
+                    }
+                } else if (PrivilegeBridge.isShizukuGranted()) {
+                    scope.launch {
+                        PrivilegeBridge.switchToShizuku(ctx)
+                        emitReadinessChanged()
                     }
                 }
                 emitReadinessChanged()

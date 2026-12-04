@@ -102,7 +102,7 @@ object WirelessAdbCoordinator {
         scope.launch {
             setStatusMessage("Connecting to built-in virtual-screen service...")
             // 1. Fast path: rebind already-running shell daemon (works even with Wi-Fi debugging off).
-            val rebound = PrivilegeBridge.tryRebindRunningDaemon(app)
+            val rebound = PrivilegeBridge.tryRebindRunningDaemon(app, forceWirelessAdb = true)
             if (rebound != null) {
                 setStatusMessage(null)
                 PhoneRpcDispatcher.emitReadinessChanged()
@@ -123,7 +123,7 @@ object WirelessAdbCoordinator {
             latestConnectEndpoint.set(endpoint)
 
             // 3. Bootstrap VScreenShellMain via mutual TLS ADB
-            var result = PrivilegeBridge.bootstrapViaWirelessAdb(app, endpoint)
+            var result = PrivilegeBridge.bootstrapViaWirelessAdb(app, endpoint, forceWirelessAdb = true)
             if (result.first == null && usedCachedEndpoint) {
                 Log.i(TAG, "Cached connect endpoint :${endpoint.port} failed (${result.second}); refreshing via mDNS")
                 latestConnectEndpoint.set(null)
@@ -131,7 +131,7 @@ object WirelessAdbCoordinator {
                 if (refreshed != null && refreshed.port != endpoint.port) {
                     endpoint = refreshed
                     latestConnectEndpoint.set(refreshed)
-                    result = PrivilegeBridge.bootstrapViaWirelessAdb(app, refreshed)
+                    result = PrivilegeBridge.bootstrapViaWirelessAdb(app, refreshed, forceWirelessAdb = true)
                 }
             }
 
@@ -265,7 +265,7 @@ object WirelessAdbCoordinator {
                 }
                 latestConnectEndpoint.set(connectEp)
 
-                var (svc, err) = PrivilegeBridge.bootstrapViaWirelessAdb(app, connectEp)
+                var (svc, err) = PrivilegeBridge.bootstrapViaWirelessAdb(app, connectEp, forceWirelessAdb = true)
                 if (svc == null && usedCachedConnect) {
                     Log.i(TAG, "Cached connect endpoint :${connectEp.port} failed ($err); refreshing via mDNS")
                     latestConnectEndpoint.set(null)
@@ -273,7 +273,7 @@ object WirelessAdbCoordinator {
                     if (refreshedConnect != null && refreshedConnect.port != connectEp.port) {
                         connectEp = refreshedConnect
                         latestConnectEndpoint.set(refreshedConnect)
-                        val retry = PrivilegeBridge.bootstrapViaWirelessAdb(app, refreshedConnect)
+                        val retry = PrivilegeBridge.bootstrapViaWirelessAdb(app, refreshedConnect, forceWirelessAdb = true)
                         svc = retry.first
                         err = retry.second
                     }

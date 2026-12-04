@@ -1336,6 +1336,7 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                 ),
         );
 
+    let privilege_options_open = signal(false);
     let privilege_mode_ready = computed(move || {
         state.with(|s| {
             if s.privilege_ready {
@@ -1378,14 +1379,370 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                         ),
                     ),
                 };
-                return phone_checklist_row(
-                    title,
-                    move || detail.to_owned(),
-                    || ChecklistTone::Ready,
-                    || "",
-                    on_wireless_adb.clone(),
-                )
-                .into_element();
+
+                let is_expanded =
+                    move || privilege_options_open.get() || state.with(|s| s.adb_pairing_active);
+                let is_wireless_active = mode == "wireless_adb";
+                let is_shizuku_active = mode == "shizuku";
+                let on_wireless_for_panel = on_wireless_adb.clone();
+                let on_repair_for_panel = on_repair.clone();
+                let on_shizuku_for_panel = on_shizuku.clone();
+
+                return view()
+                    .w_full()
+                    .flex_col()
+                    .child(phone_checklist_row(
+                        title,
+                        move || detail.to_owned(),
+                        || ChecklistTone::Ready,
+                        || "",
+                        on_wireless_adb.clone(),
+                    ))
+                    .child(
+                        button()
+                            .w_full()
+                            .min_h(px(36.0))
+                            .pl(px(36.0))
+                            .pr(px(16.0))
+                            .pb(px(10.0))
+                            .pt(px(2.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .active(|style| style.opacity(0.65))
+                            .on_press(move || {
+                                privilege_options_open.set(!privilege_options_open.get_untracked());
+                            })
+                            .child(
+                                text(copy::text(
+                                    "Switch mode or re-pair",
+                                    "切换激活方式 / 重新配对",
+                                    "切換啟用方式 / 重新配對",
+                                ))
+                                .text_size(px(theme::font_hint()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(subtle_text),
+                            )
+                            .child(
+                                svg(move || {
+                                    if is_expanded() {
+                                        icon(include_str!("../../assets/icons/chevron-up.svg"))
+                                    } else {
+                                        icon(include_str!("../../assets/icons/chevron-down.svg"))
+                                    }
+                                })
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .flex_shrink_0()
+                                .text_color(subtle_icon),
+                            ),
+                    )
+                    .child(when(is_expanded, {
+                        move || {
+                            let on_wireless = on_wireless_for_panel.clone();
+                            let on_repair = on_repair_for_panel.clone();
+                            let on_shizuku = on_shizuku_for_panel.clone();
+                            let on_wireless_action = {
+                                let on_wireless = on_wireless.clone();
+                                let on_repair = on_repair.clone();
+                                move || {
+                                    if state.with_untracked(|s| s.adb_pairing_active) {
+                                        on_wireless();
+                                    } else if is_wireless_active {
+                                        on_repair();
+                                    } else {
+                                        on_wireless();
+                                    }
+                                }
+                            };
+
+                            let wireless_row = view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(move || {
+                                                if is_wireless_active
+                                                    && !state.with(|s| s.adb_pairing_active)
+                                                {
+                                                    copy::text(
+                                                        "Re-pair Wireless debugging",
+                                                        "重新配对无线调试",
+                                                        "重新配對無線除錯",
+                                                    )
+                                                } else {
+                                                    copy::text(
+                                                        "Wireless debugging",
+                                                        "无线调试",
+                                                        "無線除錯",
+                                                    )
+                                                }
+                                            })
+                                            .truncate()
+                                            .text_size(px(theme::font_caption()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                state.with(|s| {
+                                                    if let Some(msg) =
+                                                        s.adb_status_message.as_deref()
+                                                        && !msg.trim().is_empty()
+                                                    {
+                                                        friendly_adb_status_message(msg).0
+                                                    } else if s.adb_pairing_active {
+                                                        copy::text(
+                                                            "Tap \"Pair device with pairing code\" in Wireless debugging and enter the 6-digit code in the notification",
+                                                            "请在「无线调试」中点击「使用配对码配对设备」，并在通知栏输入 6 位配对码",
+                                                            "請在「無線除錯」中點擊「使用配對碼配對裝置」，並在通知列輸入 6 位配對碼",
+                                                        )
+                                                        .to_owned()
+                                                    } else if is_wireless_active {
+                                                        copy::text(
+                                                            "Re-enter a 6-digit pairing code if authorization was revoked",
+                                                            "若在开发者选项中撤销了授权，可重新输码配对",
+                                                            "若在開發人員選項中撤銷了授權，可重新輸碼配對",
+                                                        )
+                                                        .to_owned()
+                                                    } else if s.adb_paired {
+                                                        copy::text(
+                                                            "Paired — switch back to built-in Wireless debugging",
+                                                            "已配对，可切换回内置无线调试",
+                                                            "已配對，可切換回內建無線除錯",
+                                                        )
+                                                        .to_owned()
+                                                    } else {
+                                                        copy::text(
+                                                            "Pair once via Android Wireless debugging",
+                                                            "免装 Shizuku，通过系统无线调试配对",
+                                                            "免裝 Shizuku，透過系統無線除錯配對",
+                                                        )
+                                                        .to_owned()
+                                                    }
+                                                })
+                                            })
+                                            .text_size(px(theme::font_hint()))
+                                            .line_height(theme::line_height_for(theme::font_hint()))
+                                            .text_color(move || {
+                                                state.with(|s| {
+                                                    if let Some(msg) =
+                                                        s.adb_status_message.as_deref()
+                                                        && !msg.trim().is_empty()
+                                                    {
+                                                        if friendly_adb_status_message(msg).1 {
+                                                            theme::accent_red()
+                                                        } else {
+                                                            theme::accent_blue()
+                                                        }
+                                                    } else if s.adb_pairing_active {
+                                                        theme::accent_blue()
+                                                    } else {
+                                                        subtitle_text()
+                                                    }
+                                                })
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(when(
+                                            move || {
+                                                !is_wireless_active
+                                                    && state.with(|s| {
+                                                        s.adb_paired && !s.adb_pairing_active
+                                                    })
+                                            },
+                                            {
+                                                let on_repair = on_repair.clone();
+                                                move || {
+                                                    let on_repair = on_repair.clone();
+                                                    button()
+                                                        .h(px(28.0))
+                                                        .px(px(10.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(theme::raised)
+                                                        .shadow_xs()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .active(|style| style.opacity(0.75))
+                                                        .on_press(move || on_repair())
+                                                        .child(
+                                                            text(copy::text(
+                                                                "Re-pair",
+                                                                "重配对",
+                                                                "重配對",
+                                                            ))
+                                                            .text_size(px(theme::font_hint()))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::text_secondary),
+                                                        )
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            button()
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(theme::raised)
+                                                .shadow_xs()
+                                                .items_center()
+                                                .justify_center()
+                                                .active(|style| style.opacity(0.75))
+                                                .on_press(on_wireless_action)
+                                                .child(
+                                                    text(move || {
+                                                        state.with(|s| {
+                                                            if s.adb_pairing_active {
+                                                                copy::text("Cancel", "取消", "取消")
+                                                            } else if is_wireless_active {
+                                                                copy::text(
+                                                                    "Re-pair",
+                                                                    "重新配对",
+                                                                    "重新配對",
+                                                                )
+                                                            } else if s.adb_paired {
+                                                                copy::text("Switch", "切换", "切換")
+                                                            } else {
+                                                                copy::text(
+                                                                    "Pair",
+                                                                    "去配对",
+                                                                    "去配對",
+                                                                )
+                                                            }
+                                                        })
+                                                    })
+                                                    .text_size(px(theme::font_hint()))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::foreground),
+                                                ),
+                                        ),
+                                );
+
+                            let shizuku_row = view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text("Shizuku")
+                                                .truncate()
+                                                .text_size(px(theme::font_caption()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                if is_shizuku_active {
+                                                    copy::text(
+                                                        "Currently active via Shizuku",
+                                                        "当前已通过 Shizuku 运行",
+                                                        "目前已透過 Shizuku 執行",
+                                                    )
+                                                } else {
+                                                    state.with(|s| {
+                                                        if s.shizuku_granted {
+                                                            copy::text(
+                                                                "Authorized — tap to switch to Shizuku",
+                                                                "已授权，点击切换到 Shizuku",
+                                                                "已授權，點擊切換到 Shizuku",
+                                                            )
+                                                        } else if s.shizuku_alive {
+                                                            copy::text(
+                                                                "Shizuku detected — tap to authorize and switch",
+                                                                "检测到 Shizuku，点击授权并切换",
+                                                                "偵測到 Shizuku，點擊授權並切換",
+                                                            )
+                                                        } else {
+                                                            copy::text(
+                                                                "Open Shizuku to authorize as an alternative",
+                                                                "已装 Shizuku 可点此打开并授权",
+                                                                "已裝 Shizuku 可點此開啟並授權",
+                                                            )
+                                                        }
+                                                    })
+                                                }
+                                            })
+                                            .text_size(px(theme::font_hint()))
+                                            .line_height(theme::line_height_for(theme::font_hint()))
+                                            .text_color(subtitle_text),
+                                        ),
+                                )
+                                .child(if is_shizuku_active {
+                                    text(copy::text("Active", "当前", "目前"))
+                                        .flex_shrink_0()
+                                        .text_size(px(theme::font_hint()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::accent_success)
+                                        .into_element()
+                                } else {
+                                    button()
+                                        .flex_shrink_0()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme::raised)
+                                        .shadow_xs()
+                                        .items_center()
+                                        .justify_center()
+                                        .active(|style| style.opacity(0.75))
+                                        .on_press(move || on_shizuku())
+                                        .child(
+                                            text(move || {
+                                                if state.with(|s| s.shizuku_granted) {
+                                                    copy::text("Switch", "切换", "切換")
+                                                } else {
+                                                    copy::text("Authorize", "去授权", "去授權")
+                                                }
+                                            })
+                                            .text_size(px(theme::font_hint()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::foreground),
+                                        )
+                                        .into_element()
+                                });
+
+                            view()
+                                .w_full()
+                                .px(px(14.0))
+                                .pb(px(12.0))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .rounded(px(12.0))
+                                        .bg(theme::fill)
+                                        .overflow_hidden()
+                                        .flex_col()
+                                        .child(wireless_row)
+                                        .child(divider_from(12.0))
+                                        .child(shizuku_row),
+                                )
+                        }
+                    }))
+                    .into_element();
             }
 
             let repair_inline = when(
