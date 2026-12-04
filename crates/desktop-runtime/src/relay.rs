@@ -369,6 +369,9 @@ impl RelayClientRuntime {
         if let Some(handle) = self.inner.task.lock().await.take() {
             handle.abort();
         }
+        if let Some(gateway) = self.inner.remote_gateway.as_ref() {
+            gateway.set_relay_server_live_preview(true);
+        }
         let settings = self.get_settings().await;
         self.set_status(if settings.enabled {
             RelayClientStatus::with_state(
@@ -492,12 +495,46 @@ impl RelayClientRuntime {
         }
     }
 
+    async fn refresh_server_live_preview_policy(
+        &self,
+        relay_url: &str,
+        stop_rx: &mut oneshot::Receiver<()>,
+    ) -> bool {
+        let Some(gateway) = self.inner.remote_gateway.as_ref() else {
+            return true;
+        };
+        let Some(info_url) = relay_info_url(relay_url) else {
+            return true;
+        };
+        let Ok(builder) = crate::network_proxy::async_client_builder() else {
+            return true;
+        };
+        let Ok(client) = builder.timeout(Duration::from_secs(3)).build() else {
+            return true;
+        };
+        let probe_result = tokio::select! {
+            result = fetch_relay_phone_live_preview_policy(&client, &info_url) => result,
+            _ = &mut *stop_rx => return false,
+        };
+        if let Some(allowed) = probe_result {
+            gateway.set_relay_server_live_preview(allowed);
+        }
+        true
+    }
+
     async fn connect_once(
         &self,
         settings: RelayClientSettings,
         ws_url: &str,
         stop_rx: &mut oneshot::Receiver<()>,
     ) -> RelayLoopExit {
+        if let Some(relay_url) = settings.relay_url.as_deref()
+            && !self
+                .refresh_server_live_preview_policy(relay_url, stop_rx)
+                .await
+        {
+            return RelayLoopExit::Stopped;
+        }
         let connect_result = tokio::select! {
             result = tokio::time::timeout(RELAY_WS_CONNECT_TIMEOUT, connect_async(ws_url)) => result,
             _ = &mut *stop_rx => return RelayLoopExit::Stopped,
@@ -1558,6 +1595,58 @@ fn relay_websocket_url(relay_url: &str) -> VibexResult<String> {
         ));
     };
     Ok(format!("{base}/ws"))
+}
+
+fn relay_info_url(relay_url: &str) -> Option<String> {
+    let trimmed = relay_url.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix("/ws").unwrap_or(trimmed);
+    let base = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        let rest = trimmed.strip_prefix("wss://")?;
+        format!("https://{rest}")
+    };
+    Some(format!("{base}/api/info"))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayPolicyInfoProbe {
+    #[serde(default)]
+    features: RelayPolicyFeaturesProbe,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayPolicyFeaturesProbe {
+    #[serde(default = "default_true")]
+    phone_live_preview: bool,
+}
+
+impl Default for RelayPolicyFeaturesProbe {
+    fn default() -> Self {
+        Self {
+            phone_live_preview: true,
+        }
+    }
+}
+
+async fn fetch_relay_phone_live_preview_policy(
+    client: &reqwest::Client,
+    info_url: &str,
+) -> Option<bool> {
+    let response = client.get(info_url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let parsed = response.json::<RelayPolicyInfoProbe>().await.ok()?;
+    Some(parsed.features.phone_live_preview)
 }
 
 fn reconnect_delay_ms(settings: &RelayClientSettings, attempt: u32) -> u64 {

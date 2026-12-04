@@ -230,6 +230,22 @@ impl PhoneSurface {
                         );
                     }
                     Err((code, err))
+                        if code == "remote_relay_server_live_preview_disabled"
+                            || err.contains("remote_relay_server_live_preview_disabled") =>
+                    {
+                        surface.stream = None;
+                        surface.stream_requested = false;
+                        surface.phase = SurfacePhase::Unsupported;
+                        surface.message = Some(
+                            locale::text(
+                                "Live phone preview is disabled by this Relay server. Switch to a Direct connection or use a self-hosted Relay that allows live preview.",
+                                "当前中继服务器已禁止手机实时画面。请切换直连（局域网 / Tailscale）或使用开放实时预览的自建中继。",
+                                "目前中繼伺服器已禁止手機即時畫面。請切換直連（區域網路 / Tailscale）或使用開放即時畫面的自建中繼。",
+                            )
+                            .into(),
+                        );
+                    }
+                    Err((code, err))
                         if code == "remote_relay_live_preview_disabled"
                             || err.contains("remote_relay_live_preview_disabled")
                             || err.contains("disabled over the Relay") =>

@@ -113306,13 +113306,31 @@ impl FoundationSettings {
                     })),
             );
 
-        let route_row = setting_row(
-            locale::text("Relay live preview", "中继实时预览", "中繼即時畫面"),
+        let relay_server_disallows_preview = self
+            .workbench
+            .read_with(cx, |this, _| {
+                this.local_authority()
+                    .is_some_and(|runtime| !runtime.relay_server_allows_live_preview())
+            })
+            .unwrap_or(false);
+
+        let route_description = if relay_server_disallows_preview {
             locale::text(
-                "A live stream is the one phone feature whose cost grows with how long it runs.                  Allow it over the Relay, or keep it to a Direct connection where the bandwidth                  is your own network. On by default.",
+                "A live stream is the one phone feature whose cost grows with how long it runs. Allow it over the Relay, or keep it to a Direct connection where the bandwidth is your own network. The active Relay server currently disables live preview, so live preview only works over Direct connections even when set to Any route.",
+                "实时画面是手机功能里唯一会随时间持续消耗流量的：可以允许它走中继，也可以限制为只在直连时使用（走你自己的网络）。当前连接的中继服务器已禁用实时预览，即便选择「任意线路」也仅在直连时可用。",
+                "即時畫面是手機功能裡唯一會隨時間持續消耗流量的：可以允許它走中繼，也可以限制為只在直連時使用（走你自己的網路）。目前連線的中繼伺服器已停用即時預覽，即使選擇「任意線路」也僅在直連時可用。",
+            )
+        } else {
+            locale::text(
+                "A live stream is the one phone feature whose cost grows with how long it runs. Allow it over the Relay, or keep it to a Direct connection where the bandwidth is your own network. On by default.",
                 "实时画面是手机功能里唯一会随时间持续消耗流量的：可以允许它走中继，也可以限制为只在直连时使用（走你自己的网络）。默认开启。",
                 "即時畫面是手機功能裡唯一會隨時間持續消耗流量的：可以允許它走中繼，也可以限制為只在直連時使用（走你自己的網路）。預設開啟。",
-            ),
+            )
+        };
+
+        let route_row = setting_row(
+            locale::text("Relay live preview", "中继实时预览", "中繼即時畫面"),
+            route_description,
             route_control,
             stacked,
             cx,

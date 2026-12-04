@@ -547,6 +547,10 @@ impl RelayEndpointInfo {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayEndpointFeatures {
@@ -557,6 +561,8 @@ pub struct RelayEndpointFeatures {
     pub websocket_frames: bool,
     pub http_pair_bridge: bool,
     pub http_command_bridge: bool,
+    #[serde(default = "default_true")]
+    pub phone_live_preview: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1518,6 +1524,9 @@ struct TransportInner {
     connection_generation: AtomicU64,
     control_waiter_generation: AtomicU64,
     reconnect_active: AtomicBool,
+    /// Relay server policy probed from `/api/info` (`features.phoneLivePreview`).
+    /// Always `true` on Direct connections and older Relay servers.
+    relay_server_live_preview_allowed: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -1601,6 +1610,7 @@ impl TransportInner {
             connection_generation: AtomicU64::new(0),
             control_waiter_generation: AtomicU64::new(0),
             reconnect_active: AtomicBool::new(false),
+            relay_server_live_preview_allowed: AtomicBool::new(true),
         }
     }
 }
@@ -2671,6 +2681,9 @@ impl RelayE2eeTransport {
             invalidate_connection(&self.inner).await;
         }
         let relay_info = self.probe_inner().await?;
+        self.inner
+            .relay_server_live_preview_allowed
+            .store(relay_info.features.phone_live_preview, Ordering::Release);
         let identity = self.config.remote.device_identity.clone().ok_or_else(|| {
             BackendError::permission(
                 "remote_client_identity_required",
@@ -5206,6 +5219,30 @@ fn dispatch_text(inner: &Shared<TransportInner>, text: &str) {
         }
         RemoteJsonMessageV2::Control(control) => dispatch_control(inner, control),
         RemoteJsonMessageV2::DeviceRpcRequest(request) => {
+            if request.method == "device.phone.stream_start"
+                && !inner
+                    .relay_server_live_preview_allowed
+                    .load(Ordering::Acquire)
+            {
+                let inner = inner.clone();
+                let response = RemoteDeviceRpcResponseV2::failure(
+                    request.request_id,
+                    "remote_relay_server_live_preview_disabled",
+                    "live phone preview is disabled by the Relay server",
+                    false,
+                );
+                spawn_background(async move {
+                    let mut writer = inner.writer.lock().await;
+                    if let Some(writer) = writer.as_mut() {
+                        let _ = send_transport_json(
+                            writer,
+                            &RemoteJsonMessageV2::DeviceRpcResponse(response),
+                        )
+                        .await;
+                    }
+                });
+                return;
+            }
             let handler = inner
                 .device_rpc_handler
                 .lock()
@@ -7168,6 +7205,7 @@ mod tests {
                 websocket_frames: true,
                 http_pair_bridge: true,
                 http_command_bridge: true,
+                phone_live_preview: true,
             },
             limits: RelayEndpointLimits {
                 max_total_connections: 10,
@@ -7191,6 +7229,46 @@ mod tests {
             info.validate_transport_capabilities().unwrap_err().code,
             "relay_transport_unavailable"
         );
+    }
+
+    #[test]
+    fn relay_endpoint_info_defaults_phone_live_preview_true_when_omitted() {
+        let legacy: RelayEndpointInfo = serde_json::from_value(serde_json::json!({
+            "serviceName": "Relay",
+            "serverVersion": "0.1.13",
+            "protocolVersion": { "major": 0, "minor": 5 },
+            "features": {
+                "pcWebsocket": true,
+                "deviceWebsocket": true,
+                "websocketFrames": true,
+                "httpPairBridge": true,
+                "httpCommandBridge": true
+            },
+            "limits": {
+                "maxBodyBytes": 1024
+            }
+        }))
+        .unwrap();
+        assert!(legacy.features.phone_live_preview);
+
+        let restricted: RelayEndpointInfo = serde_json::from_value(serde_json::json!({
+            "serviceName": "Relay",
+            "serverVersion": "0.1.13",
+            "protocolVersion": { "major": 0, "minor": 5 },
+            "features": {
+                "pcWebsocket": true,
+                "deviceWebsocket": true,
+                "websocketFrames": true,
+                "httpPairBridge": true,
+                "httpCommandBridge": true,
+                "phoneLivePreview": false
+            },
+            "limits": {
+                "maxBodyBytes": 1024
+            }
+        }))
+        .unwrap();
+        assert!(!restricted.features.phone_live_preview);
     }
 
     #[test]

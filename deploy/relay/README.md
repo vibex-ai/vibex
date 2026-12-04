@@ -125,6 +125,7 @@ All hard limits are configurable and the effective values are reported by
 | `VIBEX_RELAY_MAX_PUSH_INSTALLATIONS` | `256` | `maxPushInstallations` |
 | `VIBEX_RELAY_MAX_PUSH_DEDUP_ENTRIES` | `4096` | `maxPushDedupEntries` |
 | `VIBEX_RELAY_PUSH_ADAPTER_TIMEOUT_MS` | `10000` | `pushAdapterTimeoutMs` |
+| `VIBEX_RELAY_ALLOW_PHONE_LIVE_PREVIEW` | `true` | `features.phoneLivePreview` |
 
 `VIBEX_RELAY_MAX_CONNECTIONS_PER_ROOM` must remain `1`: one authoritative PC
 owns a room, while `VIBEX_RELAY_MAX_DEVICES_PER_ROOM` bounds concurrent paired

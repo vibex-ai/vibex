@@ -5007,6 +5007,12 @@ impl DesktopRuntime {
         let _ = self.remote.gateway().set_relay_live_preview(enabled);
     }
 
+    /// Returns whether the active Relay server allows live phone preview
+    /// (`true` when Relay is disabled or the server does not disallow it).
+    pub fn relay_server_allows_live_preview(&self) -> bool {
+        self.remote.gateway().relay_server_live_preview_allowed()
+    }
+
     pub fn phone(&self) -> Arc<PhoneRuntime> {
         Arc::clone(&self.phone)
     }

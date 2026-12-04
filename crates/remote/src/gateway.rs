@@ -598,6 +598,11 @@ struct RemoteGatewayInner {
     /// instead of the next frame. A reader who turns the stream off expects it
     /// to stop, so the flag is shared and read per frame.
     relay_live_preview: Arc<std::sync::atomic::AtomicBool>,
+    /// Server-declared live-preview policy probed from the active Relay's
+    /// `/api/info` (`features.phoneLivePreview`). Kept separate from the local
+    /// user preference (`relay_live_preview`) so switching back to Direct or to
+    /// a self-hosted Relay restores the user's setting without overwriting it.
+    relay_server_live_preview: Arc<std::sync::atomic::AtomicBool>,
     config_guard: Mutex<()>,
     dispatcher: RemoteDispatcher,
     db_path: PathBuf,
@@ -716,6 +721,7 @@ impl RemoteGateway {
                 relay_live_preview: Arc::new(std::sync::atomic::AtomicBool::new(
                     initial_config.relay_live_preview_enabled,
                 )),
+                relay_server_live_preview: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 config_state: RwLock::new(initial_config),
                 config_guard: Mutex::new(()),
                 dispatcher,
@@ -900,6 +906,25 @@ impl RemoteGateway {
             .relay_live_preview
             .store(enabled, std::sync::atomic::Ordering::Release);
         Ok(())
+    }
+
+    /// Applies the active Relay server's live-preview capability reported by
+    /// `/api/info` (`features.phoneLivePreview`).
+    ///
+    /// Stored separately from the local user preference so switching back to
+    /// Direct or to a self-hosted Relay restores the user's choice untouched.
+    pub fn set_relay_server_live_preview(&self, allowed: bool) {
+        self.inner
+            .relay_server_live_preview
+            .store(allowed, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns whether the currently configured Relay server permits live phone
+    /// preview streams (`true` when no Relay restriction is active).
+    pub fn relay_server_live_preview_allowed(&self) -> bool {
+        self.inner
+            .relay_server_live_preview
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn identity(&self) -> VibexResult<RemoteIdentity> {
@@ -1623,6 +1648,7 @@ impl RemoteGateway {
             local_lan_info: self.local_lan_gateway_info(),
             session_epoch: context.session_epoch,
             relay_live_preview: Arc::clone(&self.inner.relay_live_preview),
+            relay_server_live_preview: Arc::clone(&self.inner.relay_server_live_preview),
         };
         let auth = RemoteAuthContext {
             device_id: device.detail.device_id,
@@ -2080,6 +2106,7 @@ impl RemoteGateway {
                 local_lan_info: self.local_lan_gateway_info(),
                 session_epoch: context.session_epoch,
                 relay_live_preview: Arc::clone(&self.inner.relay_live_preview),
+                relay_server_live_preview: Arc::clone(&self.inner.relay_server_live_preview),
             },
             WsTicketRecord {
                 proof: RemoteAuthProof {
@@ -2135,6 +2162,7 @@ impl RemoteGateway {
             local_lan_info: self.local_lan_gateway_info(),
             session_epoch: epoch,
             relay_live_preview: Arc::clone(&self.inner.relay_live_preview),
+            relay_server_live_preview: Arc::clone(&self.inner.relay_server_live_preview),
         }))
     }
 
@@ -2159,6 +2187,7 @@ impl RemoteGateway {
             local_lan_info: self.local_lan_gateway_info(),
             session_epoch: epoch,
             relay_live_preview: Arc::clone(&self.inner.relay_live_preview),
+            relay_server_live_preview: Arc::clone(&self.inner.relay_server_live_preview),
         }))
     }
 
@@ -2386,10 +2415,13 @@ impl RemoteGateway {
         device_id: &DeviceId,
         request: RemoteDeviceRpcRequestV2,
     ) -> VibexResult<DeviceRpcCallOutcome> {
-        let allow_relay_live_preview = self.inner.relay_live_preview.load(Ordering::Acquire);
+        let relay_live_preview = RelayLivePreviewPolicy {
+            local_allowed: self.inner.relay_live_preview.load(Ordering::Acquire),
+            server_allowed: self.inner.relay_server_live_preview.load(Ordering::Acquire),
+        };
         self.inner
             .registry
-            .call_device_rpc(device_id, request, allow_relay_live_preview)
+            .call_device_rpc(device_id, request, relay_live_preview)
             .await
     }
 
@@ -2535,6 +2567,15 @@ struct GatewayState {
     /// Shared with the gateway so the Relay preview switch applies to frames
     /// already in flight, not only to the next connection.
     relay_live_preview: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared with the gateway so Relay server policy from `/api/info` applies
+    /// immediately to both outgoing `stream_start` RPCs and incoming frames.
+    relay_server_live_preview: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RelayLivePreviewPolicy {
+    local_allowed: bool,
+    server_allowed: bool,
 }
 
 /// Rate-limit identity of the current request, inserted by the security
@@ -3013,7 +3054,7 @@ impl ConnectionRegistry {
         &self,
         device_id: &DeviceId,
         request: RemoteDeviceRpcRequestV2,
-        allow_relay_live_preview: bool,
+        relay_live_preview: RelayLivePreviewPolicy,
     ) -> VibexResult<DeviceRpcCallOutcome> {
         let (outbound, is_relay) = {
             let connections = self.connections.lock().map_err(|_| gateway_state_error())?;
@@ -3058,11 +3099,19 @@ impl ConnectionRegistry {
                 })?
         };
 
-        if request.method == "device.phone.stream_start" && is_relay && !allow_relay_live_preview {
-            return Err(VibexError::capability(
-                "remote_relay_live_preview_disabled",
-                "live phone preview is disabled over the Relay on this runtime",
-            ));
+        if request.method == "device.phone.stream_start" && is_relay {
+            if !relay_live_preview.server_allowed {
+                return Err(VibexError::capability(
+                    "remote_relay_server_live_preview_disabled",
+                    "live phone preview is disabled by the Relay server",
+                ));
+            }
+            if !relay_live_preview.local_allowed {
+                return Err(VibexError::capability(
+                    "remote_relay_live_preview_disabled",
+                    "live phone preview is disabled over the Relay on this runtime",
+                ));
+            }
         }
 
         let request_key = request.request_id.as_str().to_string();
@@ -5259,14 +5308,25 @@ async fn handle_active_binary(
                 // switch. Refusing here rather than at `stream_start` keeps the
                 // check on the path that actually spends the bandwidth: a stream
                 // the phone started on its own cannot slip past it.
-                let relay_preview_allowed = state
-                    .relay_live_preview
-                    .load(std::sync::atomic::Ordering::Acquire);
-                if ticket.relay_authenticated && !relay_preview_allowed {
-                    return Err(VibexError::capability(
-                        "remote_relay_live_preview_disabled",
-                        "live phone preview is disabled over the Relay on this runtime",
-                    ));
+                if ticket.relay_authenticated {
+                    let server_preview_allowed = state
+                        .relay_server_live_preview
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if !server_preview_allowed {
+                        return Err(VibexError::capability(
+                            "remote_relay_server_live_preview_disabled",
+                            "live phone preview is disabled by the Relay server",
+                        ));
+                    }
+                    let relay_preview_allowed = state
+                        .relay_live_preview
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if !relay_preview_allowed {
+                        return Err(VibexError::capability(
+                            "remote_relay_live_preview_disabled",
+                            "live phone preview is disabled over the Relay on this runtime",
+                        ));
+                    }
                 }
                 let meta = frame
                     .header
@@ -8646,10 +8706,18 @@ mod tests {
         let req_id = request.request_id.clone();
         let reg_clone = registry.clone();
         let phone_clone = phone.clone();
-        let rpc_task =
-            tokio::spawn(
-                async move { reg_clone.call_device_rpc(&phone_clone, request, true).await },
-            );
+        let rpc_task = tokio::spawn(async move {
+            reg_clone
+                .call_device_rpc(
+                    &phone_clone,
+                    request,
+                    RelayLivePreviewPolicy {
+                        local_allowed: true,
+                        server_allowed: true,
+                    },
+                )
+                .await
+        });
 
         let outbound = rx.recv().await.expect("device RPC frame sent");
         let OutboundFrame::Text(text) = outbound else {
@@ -8684,8 +8752,18 @@ mod tests {
         let req2 = RemoteDeviceRpcRequestV2::new("device.phone.status", None, 5_000, None);
         let reg_clone = registry.clone();
         let phone_clone = phone.clone();
-        let rpc_task2 =
-            tokio::spawn(async move { reg_clone.call_device_rpc(&phone_clone, req2, true).await });
+        let rpc_task2 = tokio::spawn(async move {
+            reg_clone
+                .call_device_rpc(
+                    &phone_clone,
+                    req2,
+                    RelayLivePreviewPolicy {
+                        local_allowed: true,
+                        server_allowed: true,
+                    },
+                )
+                .await
+        });
         let _ = rx.recv().await.unwrap();
         registry.unregister(&socket_id);
         let err = rpc_task2.await.unwrap().unwrap_err();
@@ -8709,20 +8787,48 @@ mod tests {
             )
             .unwrap();
 
-        // Relay-only device with relay live preview disabled must reject before sending.
+        // Relay-only device with local relay live preview disabled must reject before sending.
         let req = RemoteDeviceRpcRequestV2::new("device.phone.stream_start", None, 5_000, None);
         let err = registry
-            .call_device_rpc(&phone, req, false)
+            .call_device_rpc(
+                &phone,
+                req,
+                RelayLivePreviewPolicy {
+                    local_allowed: false,
+                    server_allowed: true,
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code, "remote_relay_live_preview_disabled");
         assert!(
             relay_rx.try_recv().is_err(),
-            "stream_start must not be sent over Relay when disabled"
+            "stream_start must not be sent over Relay when disabled locally"
+        );
+
+        // Even when local preference allows any route, a Relay server disallowing
+        // live preview must reject before sending with the server-specific code.
+        let req_server =
+            RemoteDeviceRpcRequestV2::new("device.phone.stream_start", None, 5_000, None);
+        let err_server = registry
+            .call_device_rpc(
+                &phone,
+                req_server,
+                RelayLivePreviewPolicy {
+                    local_allowed: true,
+                    server_allowed: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_server.code, "remote_relay_server_live_preview_disabled");
+        assert!(
+            relay_rx.try_recv().is_err(),
+            "stream_start must not be sent over Relay when disabled by the Relay server"
         );
 
         // Once a Direct connection is also present, call_device_rpc prefers Direct
-        // and allows stream_start even when relay live preview is off.
+        // and allows stream_start even when relay live preview is off locally or on the Relay server.
         let direct_conn = RequestId::new();
         let (direct_tx, mut direct_rx) = mpsc::channel(4);
         registry
@@ -8740,8 +8846,18 @@ mod tests {
         let req2_id = req2.request_id.clone();
         let reg_clone = registry.clone();
         let phone_clone = phone.clone();
-        let task =
-            tokio::spawn(async move { reg_clone.call_device_rpc(&phone_clone, req2, false).await });
+        let task = tokio::spawn(async move {
+            reg_clone
+                .call_device_rpc(
+                    &phone_clone,
+                    req2,
+                    RelayLivePreviewPolicy {
+                        local_allowed: false,
+                        server_allowed: false,
+                    },
+                )
+                .await
+        });
 
         let outbound = direct_rx.recv().await.expect("routed to direct connection");
         assert!(matches!(outbound, OutboundFrame::Text(_)));
@@ -8808,6 +8924,7 @@ mod tests {
             local_lan_info: gateway.local_lan_gateway_info(),
             session_epoch: epoch,
             relay_live_preview: Arc::clone(&gateway.inner.relay_live_preview),
+            relay_server_live_preview: Arc::clone(&gateway.inner.relay_server_live_preview),
         }
     }
 
@@ -9792,5 +9909,84 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(old.code, "remote_binary_replay_detected");
+    }
+
+    #[tokio::test]
+    async fn relay_server_live_preview_blocks_incoming_relay_frames_even_when_local_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("phone-live-server-policy.db");
+        let identity_path = dir.path().join("identity.json");
+        let gateway = RemoteGateway::new(
+            RemoteGatewayConfig::default(),
+            RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled()),
+            &db_path,
+            &identity_path,
+        );
+        gateway.set_relay_live_preview(true).unwrap();
+        gateway.set_relay_server_live_preview(false);
+        assert!(!gateway.relay_server_live_preview_allowed());
+
+        let proof = pair_test_device(&db_path, RemoteDevicePermissionLevel::FullControl, None);
+        let state = gateway_state_for_test(&gateway);
+        let connection = open_migrated_database(&db_path).unwrap();
+        let auth = RemoteTrustService::authenticate(&connection, proof.clone()).unwrap();
+        let relay_ticket = WsTicketRecord {
+            proof: proof.clone(),
+            auth: auth.clone(),
+            expires_at_ms: unix_timestamp_ms() + 60_000,
+            proof_challenge: "challenge".to_string(),
+            relay_authenticated: true,
+        };
+        let direct_ticket = WsTicketRecord {
+            proof,
+            auth,
+            expires_at_ms: unix_timestamp_ms() + 60_000,
+            proof_challenge: "challenge".to_string(),
+            relay_authenticated: false,
+        };
+        let (outbound_tx, _outbound_rx) = mpsc::channel(4);
+        let mut sequences = HashMap::new();
+        let payload = vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9];
+        let encoded = RemoteBinaryFrame {
+            header: RemoteBinaryFrameHeader {
+                protocol_version: RemoteProtocolVersionRange::v2().max,
+                kind: RemoteBinaryFrameKind::PhoneScreenFrame,
+                stream_id: format!("{REMOTE_PHONE_STREAM_ID_PREFIX}test-relay"),
+                request_id: None,
+                generation: 1,
+                sequence: 1,
+                offset: 0,
+                total_size: Some(payload.len() as u64),
+                snapshot: false,
+                end_of_stream: false,
+                checksum_sha256: None,
+                payload_length: payload.len() as u32,
+            },
+            payload,
+        }
+        .encode()
+        .unwrap();
+
+        let err = handle_active_binary(
+            &state,
+            &relay_ticket,
+            &encoded,
+            &outbound_tx,
+            &mut sequences,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "remote_relay_server_live_preview_disabled");
+
+        // Direct leg remains allowed even while Relay server disallows live preview.
+        handle_active_binary(
+            &state,
+            &direct_ticket,
+            &encoded,
+            &outbound_tx,
+            &mut sequences,
+        )
+        .await
+        .expect("direct frame must remain allowed");
     }
 }

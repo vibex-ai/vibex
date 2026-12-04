@@ -749,6 +749,212 @@ async fn relay_reconnect_succeeds_while_previous_connection_is_still_open_and_su
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_server_disallowing_phone_live_preview_blocks_pc_and_mobile_even_when_any_route() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vibex_core::RemoteDeviceRpcRequestV2;
+    use vibex_remote_client::RelayE2eeTransport;
+
+    let root = std::env::temp_dir().join(format!(
+        "vibex-relay-preview-policy-{}-{}",
+        std::process::id(),
+        vibex_core::RequestId::new().as_str()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db_path = root.join("vibex.db");
+    let identity_path = root.join("remote-identity.json");
+    let workspace_root = root.join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+
+    let mut connection = open_database(&db_path).unwrap();
+    apply_migrations(&mut connection).unwrap();
+    drop(connection);
+
+    let direct_reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_address = direct_reservation.local_addr().unwrap();
+    drop(direct_reservation);
+    let gateway_config = RemoteGatewayConfig::loopback_enabled(direct_address.to_string());
+    let terminal_manager = TerminalManager::with_raw_observation_capacity(64, 16 * 1024);
+    let manager = Arc::new(vibex_agent::AgentManager::new(&db_path).unwrap());
+    let dispatcher = RemoteDispatcher::with_agent_and_workbench(
+        gateway_config.service.clone(),
+        manager,
+        RemoteWorkbenchRuntime::new(&db_path, terminal_manager),
+    );
+    let gateway = RemoteGateway::new(gateway_config, dispatcher.clone(), &db_path, identity_path);
+    gateway.set_relay_live_preview(true).unwrap();
+    let desktop_identity = gateway.identity().unwrap();
+    let relay_runtime =
+        RelayClientRuntime::with_remote_gateway(dispatcher, gateway.clone()).unwrap();
+
+    let relay_config = RelayServerConfig {
+        allow_phone_live_preview: false,
+        ..RelayServerConfig::default()
+    };
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_address = relay_listener.local_addr().unwrap();
+    let relay_url = format!("http://{relay_address}");
+    let relay_server = tokio::spawn(async move {
+        axum::serve(
+            relay_listener,
+            build_router(relay_config)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let settings = relay_runtime.get_settings().await;
+    relay_runtime
+        .update_settings(RelayClientSettingsUpdate {
+            enabled: Some(true),
+            relay_url: Some(Some(relay_url.clone())),
+            ..RelayClientSettingsUpdate::default()
+        })
+        .await
+        .unwrap();
+    relay_runtime.start().await.unwrap();
+    wait_for_pc(&relay_url, &relay_runtime).await;
+
+    // Connecting to a Relay server with `allow_phone_live_preview = false`
+    // must automatically propagate the server restriction into RemoteGateway.
+    assert!(
+        !gateway.relay_server_live_preview_allowed(),
+        "gateway must observe phoneLivePreview=false from Relay /api/info"
+    );
+
+    let pc_status = relay_runtime.get_status().await;
+    let device_seed = ClientDeviceIdentity::generate(DeviceId::new()).unwrap();
+    let connection = open_database(&db_path).unwrap();
+    let offer = RemoteTrustService::create_pairing_offer(
+        &connection,
+        &desktop_identity,
+        RemoteCreatePairingOfferRequest {
+            permission_level: RemoteDevicePermissionLevel::FullControl,
+            ttl_ms: Some(60_000),
+            direct_candidates: Vec::new(),
+            relay_candidate: Some(RemotePairingCandidate {
+                transport: RemotePairingTransport::SelfHostedRelay,
+                url: relay_url.clone(),
+                relay_room_id: Some(settings.room_id.clone()),
+                relay_pc_peer_id: Some(settings.pc_peer_id.clone()),
+                relay_pc_public_key: Some(pc_status.pc_public_key.clone()),
+            }),
+        },
+    )
+    .unwrap()
+    .offer;
+    drop(connection);
+    let claim_request = pairing_claim_request(
+        &offer,
+        "Relay preview policy phone",
+        device_seed.public_key_base64(),
+        vibex_core::RequestId::new().into_string(),
+    )
+    .unwrap();
+    let claimed = claim_pairing_offer_via_relay(
+        relay_url.clone(),
+        settings.room_id.clone(),
+        RelayPeerId::new(),
+        settings.pc_peer_id.clone(),
+        pc_status.pc_public_key.clone(),
+        claim_request,
+        device_seed.clone(),
+        true,
+    )
+    .await
+    .expect("Relay pairing claim");
+    let device_identity = ClientDeviceIdentity::from_private_key_base64(
+        claimed.device.device_id.clone(),
+        &device_seed.private_key_base64(),
+    )
+    .unwrap();
+
+    let mut remote = RemoteClientConfig::new(
+        &relay_url,
+        RemoteAuthProof {
+            device_id: claimed.device.device_id.clone(),
+            auth_token: claimed.device_grant_token.clone(),
+        },
+    )
+    .with_device_identity(device_identity);
+    remote.allow_insecure_local_dev = true;
+    remote.expected_server_id = Some(desktop_identity.server_id().to_string());
+    remote.expected_server_identity_public_key = Some(desktop_identity.public_key_base64());
+    let mobile_transport = RelayE2eeTransport::new(RelayClientConfig {
+        relay_url: relay_url.clone(),
+        room_id: settings.room_id.clone(),
+        local_peer_id: RelayPeerId::new(),
+        pc_peer_id: settings.pc_peer_id.clone(),
+        pc_public_key: Some(pc_status.pc_public_key.clone()),
+        remote,
+    })
+    .unwrap();
+    let rpc_handler_calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&rpc_handler_calls);
+    mobile_transport.set_device_rpc_handler(Some(Arc::new(move |_req| {
+        calls_clone.fetch_add(1, Ordering::SeqCst);
+    })));
+    mobile_transport
+        .connect()
+        .await
+        .expect("mobile Relay connect");
+
+    // Wait for the PC gateway to register the Relay device connection.
+    for _ in 0..100 {
+        if gateway
+            .connected_device_capabilities()
+            .iter()
+            .any(|dev| dev.device_id == claimed.device.device_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. PC-side enforcement: even with local `relay_live_preview = true`
+    // (Any route), stream_start is rejected locally before hitting the wire.
+    let pc_err = gateway
+        .call_device_rpc(
+            &claimed.device.device_id,
+            RemoteDeviceRpcRequestV2::new("device.phone.stream_start", None, 5_000, None),
+        )
+        .await
+        .expect_err("PC gateway must reject stream_start when Relay disallows live preview");
+    assert_eq!(pc_err.code, "remote_relay_server_live_preview_disabled");
+    assert_eq!(rpc_handler_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Mobile-side defense-in-depth: even if an older PC client ignored
+    // `phoneLivePreview=false` and sent `device.phone.stream_start` over Relay,
+    // mobile rejects it with the same server error code without starting a stream.
+    gateway.set_relay_server_live_preview(true);
+    let outcome = gateway
+        .call_device_rpc(
+            &claimed.device.device_id,
+            RemoteDeviceRpcRequestV2::new("device.phone.stream_start", None, 5_000, None),
+        )
+        .await
+        .expect("mobile should answer with a failure RPC response");
+    assert!(!outcome.response.ok);
+    assert_eq!(
+        outcome.response.error.as_ref().map(|e| e.code.as_str()),
+        Some("remote_relay_server_live_preview_disabled")
+    );
+    assert_eq!(rpc_handler_calls.load(Ordering::SeqCst), 0);
+
+    mobile_transport.disconnect().await.unwrap();
+    relay_runtime.stop().await.unwrap();
+    assert!(
+        gateway.relay_server_live_preview_allowed(),
+        "stopping Relay must reset the server live-preview restriction"
+    );
+    gateway.stop().await.unwrap();
+    relay_server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 async fn wait_for_pc(relay_url: &str, runtime: &RelayClientRuntime) {
     let client = reqwest::Client::builder()
         .no_proxy()

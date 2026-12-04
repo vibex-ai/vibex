@@ -104,6 +104,12 @@ pub struct RelayServerConfig {
     pub ip_ban_base_ms: i64,
     /// Maximum temporary ban duration after repeated strikes (ms).
     pub ip_ban_max_ms: i64,
+    /// Whether clients are allowed to stream live phone preview frames through
+    /// this Relay. Enabled (`true`) by default for self-hosted deployments;
+    /// public/official Relays may set this to `false` via
+    /// `VIBEX_RELAY_ALLOW_PHONE_LIVE_PREVIEW=false` and advertise it in
+    /// `/api/info` (`features.phoneLivePreview`).
+    pub allow_phone_live_preview: bool,
 }
 
 impl std::fmt::Debug for RelayServerConfig {
@@ -184,6 +190,7 @@ impl std::fmt::Debug for RelayServerConfig {
             .field("ip_penalty_window_ms", &self.ip_penalty_window_ms)
             .field("ip_ban_base_ms", &self.ip_ban_base_ms)
             .field("ip_ban_max_ms", &self.ip_ban_max_ms)
+            .field("allow_phone_live_preview", &self.allow_phone_live_preview)
             .finish()
     }
 }
@@ -345,6 +352,10 @@ impl RelayServerConfig {
         )?;
         apply_env_i64(&mut config.ip_ban_base_ms, "VIBEX_RELAY_IP_BAN_BASE_MS")?;
         apply_env_i64(&mut config.ip_ban_max_ms, "VIBEX_RELAY_IP_BAN_MAX_MS")?;
+        apply_env_bool(
+            &mut config.allow_phone_live_preview,
+            "VIBEX_RELAY_ALLOW_PHONE_LIVE_PREVIEW",
+        )?;
         config.validate()?;
         Ok(config)
     }
@@ -515,6 +526,28 @@ fn apply_env_i64(target: &mut i64, name: &str) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+fn parse_env_bool(value: &str, name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!("{name} must be a boolean (true/false)").into()),
+    }
+}
+
+fn apply_env_bool(target: &mut bool, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(value) = std::env::var(name) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            *target = parse_env_bool(trimmed, name)?;
+        }
+    }
+    Ok(())
+}
+
+fn default_true() -> bool {
+    true
+}
+
 pub fn parse_optional_env_bytes(name: &str) -> Result<Option<u64>, Box<dyn std::error::Error>> {
     std::env::var(name)
         .ok()
@@ -649,6 +682,7 @@ impl Default for RelayServerConfig {
             ip_penalty_window_ms: 5 * 60 * 1000,
             ip_ban_base_ms: 10 * 60 * 1000,
             ip_ban_max_ms: 24 * 60 * 60 * 1000,
+            allow_phone_live_preview: true,
         }
     }
 }
@@ -695,6 +729,8 @@ pub struct RelayServerFeatures {
     pub push_registration: bool,
     pub push_dispatch: bool,
     pub push_provider_configured: bool,
+    #[serde(default = "default_true")]
+    pub phone_live_preview: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1966,6 +2002,7 @@ impl RelayServerState {
                 push_registration: config.push_adapter_configured(),
                 push_dispatch: config.push_adapter_configured(),
                 push_provider_configured: config.push_adapter_configured(),
+                phone_live_preview: config.allow_phone_live_preview,
             },
             limits: RelayServerLimits {
                 room_ttl_ms: config.room_ttl_ms,
@@ -6434,5 +6471,45 @@ mod tests {
         })
         .await
         .expect("idle PC socket should unregister room and release connection guard");
+    }
+
+    #[test]
+    fn parse_env_bool_accepts_common_spellings_and_rejects_invalid() {
+        for truthy in ["true", "TRUE", "1", "yes", "on", "  True  "] {
+            assert!(
+                parse_env_bool(truthy, "VIBEX_RELAY_ALLOW_PHONE_LIVE_PREVIEW").unwrap(),
+                "expected truthy for {truthy:?}"
+            );
+        }
+        for falsy in ["false", "FALSE", "0", "no", "off", "  False  "] {
+            assert!(
+                !parse_env_bool(falsy, "VIBEX_RELAY_ALLOW_PHONE_LIVE_PREVIEW").unwrap(),
+                "expected falsy for {falsy:?}"
+            );
+        }
+        assert!(parse_env_bool("maybe", "VIBEX_RELAY_ALLOW_PHONE_LIVE_PREVIEW").is_err());
+    }
+
+    #[tokio::test]
+    async fn api_info_reports_phone_live_preview_feature_policy() {
+        let default_router = build_router(test_config());
+        let response = default_router
+            .oneshot(Request::get("/api/info").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let default_info: RelayServerInfo = json_body(response).await;
+        assert!(default_info.features.phone_live_preview);
+
+        let mut restricted = test_config();
+        restricted.allow_phone_live_preview = false;
+        let restricted_router = build_router(restricted);
+        let response = restricted_router
+            .oneshot(Request::get("/api/info").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let restricted_info: RelayServerInfo = json_body(response).await;
+        assert!(!restricted_info.features.phone_live_preview);
     }
 }

@@ -105,6 +105,9 @@ impl RemotePhoneDriver {
                     "remote_device_offline" | "remote_device_disconnected" => codes::DEVICE_OFFLINE,
                     "remote_device_rpc_timeout" => codes::TIMEOUT,
                     "remote_relay_live_preview_disabled" => "remote_relay_live_preview_disabled",
+                    "remote_relay_server_live_preview_disabled" => {
+                        "remote_relay_server_live_preview_disabled"
+                    }
                     _ => codes::INTERNAL_ERROR,
                 };
                 PhoneError::new(code, err.message)

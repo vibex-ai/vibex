@@ -898,6 +898,10 @@ pub struct RelayPublicationInfo {
     pub traffic_quota: RelayTrafficQuotaStatus,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayPublicationFeatures {
@@ -905,6 +909,8 @@ pub struct RelayPublicationFeatures {
     pub device_websocket: bool,
     pub websocket_frames: bool,
     pub http_pair_bridge: bool,
+    #[serde(default = "default_true")]
+    pub phone_live_preview: bool,
 }
 
 impl RelayPublicationInfo {
@@ -2588,31 +2594,34 @@ impl RemoteConnectivityController {
     pub async fn probe_relay_info(&self, origin: &str) -> VibexResult<RelayPublicationInfo> {
         let normalized = normalize_https_origin(origin)?;
         let info = self.inner.relay_probe.probe(&normalized).await?;
-        if info.traffic_quota.exceeded {
-            let matches_active_relay = {
-                let state = self.inner.state.lock().await;
-                state.settings.relay.desired_enabled
-                    && (state.settings.relay.origin.as_deref() == Some(normalized.as_str())
-                        || state
-                            .methods
-                            .get(&RemoteConnectivityMethod::SelfHostedRelay)
-                            .and_then(|runtime| runtime.origin.as_deref())
-                            == Some(normalized.as_str()))
-            };
-            if matches_active_relay {
-                let error = VibexError::process(
-                    RelayErrorCode::TrafficLimitExceeded.as_str(),
-                    "the Relay traffic limit has been reached",
-                );
-                self.record_method_error(
-                    RemoteConnectivityMethod::SelfHostedRelay,
-                    &error,
-                    RemoteRecoveryAction::None,
-                )
-                .await;
-                let _ = self.inner.relay.stop().await;
-                let _ = self.apply_routes().await;
-            }
+        let matches_active_relay = {
+            let state = self.inner.state.lock().await;
+            state.settings.relay.desired_enabled
+                && (state.settings.relay.origin.as_deref() == Some(normalized.as_str())
+                    || state
+                        .methods
+                        .get(&RemoteConnectivityMethod::SelfHostedRelay)
+                        .and_then(|runtime| runtime.origin.as_deref())
+                        == Some(normalized.as_str()))
+        };
+        if matches_active_relay {
+            self.inner
+                .gateway
+                .set_relay_server_live_preview(info.features.phone_live_preview);
+        }
+        if info.traffic_quota.exceeded && matches_active_relay {
+            let error = VibexError::process(
+                RelayErrorCode::TrafficLimitExceeded.as_str(),
+                "the Relay traffic limit has been reached",
+            );
+            self.record_method_error(
+                RemoteConnectivityMethod::SelfHostedRelay,
+                &error,
+                RemoteRecoveryAction::None,
+            )
+            .await;
+            let _ = self.inner.relay.stop().await;
+            let _ = self.apply_routes().await;
         }
         Ok(info)
     }
@@ -2649,17 +2658,30 @@ impl RemoteConnectivityController {
                 .state = RemoteMethodState::Enabling;
         }
         let publication = self.inner.relay_probe.probe(&origin).await;
-        if let Err(error) = publication.and_then(|info| info.validate_transport_capabilities()) {
-            let recovery = if error.code == RelayErrorCode::TrafficLimitExceeded.as_str() {
-                RemoteRecoveryAction::None
-            } else {
-                RemoteRecoveryAction::RepairRoute
-            };
-            self.record_method_error(RemoteConnectivityMethod::SelfHostedRelay, &error, recovery)
+        let publication_info = match publication.and_then(|info| {
+            info.validate_transport_capabilities()?;
+            Ok(info)
+        }) {
+            Ok(info) => info,
+            Err(error) => {
+                let recovery = if error.code == RelayErrorCode::TrafficLimitExceeded.as_str() {
+                    RemoteRecoveryAction::None
+                } else {
+                    RemoteRecoveryAction::RepairRoute
+                };
+                self.record_method_error(
+                    RemoteConnectivityMethod::SelfHostedRelay,
+                    &error,
+                    recovery,
+                )
                 .await;
-            let _ = self.apply_routes().await;
-            return Err(error);
-        }
+                let _ = self.apply_routes().await;
+                return Err(error);
+            }
+        };
+        self.inner
+            .gateway
+            .set_relay_server_live_preview(publication_info.features.phone_live_preview);
         let relay_settings = self.inner.state.lock().await.settings.relay.clone();
         if let Err(error) = self
             .inner
@@ -3070,6 +3092,7 @@ impl RemoteConnectivityController {
                     .await;
                 return Err(error);
             }
+            self.inner.gateway.set_relay_server_live_preview(true);
         }
         if method == RemoteConnectivityMethod::TailscaleServe
             && settings.tailscale.ownership == RemoteRouteOwnership::DesktopCreated
@@ -3614,16 +3637,29 @@ impl RemoteConnectivityController {
             return;
         };
         let publication = self.inner.relay_probe.probe(&origin).await;
-        if let Err(error) = publication.and_then(|info| info.validate_transport_capabilities()) {
-            let recovery = if error.code == RelayErrorCode::TrafficLimitExceeded.as_str() {
-                RemoteRecoveryAction::None
-            } else {
-                RemoteRecoveryAction::RepairRoute
-            };
-            self.record_method_error(RemoteConnectivityMethod::SelfHostedRelay, &error, recovery)
+        let publication_info = match publication.and_then(|info| {
+            info.validate_transport_capabilities()?;
+            Ok(info)
+        }) {
+            Ok(info) => info,
+            Err(error) => {
+                let recovery = if error.code == RelayErrorCode::TrafficLimitExceeded.as_str() {
+                    RemoteRecoveryAction::None
+                } else {
+                    RemoteRecoveryAction::RepairRoute
+                };
+                self.record_method_error(
+                    RemoteConnectivityMethod::SelfHostedRelay,
+                    &error,
+                    recovery,
+                )
                 .await;
-            return;
-        }
+                return;
+            }
+        };
+        self.inner
+            .gateway
+            .set_relay_server_live_preview(publication_info.features.phone_live_preview);
         let update = self
             .inner
             .relay
@@ -5447,6 +5483,7 @@ mod tests {
                 device_websocket: true,
                 websocket_frames: true,
                 http_pair_bridge: true,
+                phone_live_preview: true,
             },
             traffic_quota: RelayTrafficQuotaStatus::default(),
         };
@@ -5464,6 +5501,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn relay_publication_defaults_phone_live_preview_true_for_older_servers() {
+        let parsed: RelayPublicationInfo = serde_json::from_value(serde_json::json!({
+            "protocolVersion": { "major": 0, "minor": 5 },
+            "features": {
+                "pcWebsocket": true,
+                "deviceWebsocket": true,
+                "websocketFrames": true,
+                "httpPairBridge": true
+            }
+        }))
+        .unwrap();
+        assert!(parsed.features.phone_live_preview);
+
+        let restricted: RelayPublicationInfo = serde_json::from_value(serde_json::json!({
+            "protocolVersion": { "major": 0, "minor": 5 },
+            "features": {
+                "pcWebsocket": true,
+                "deviceWebsocket": true,
+                "websocketFrames": true,
+                "httpPairBridge": true,
+                "phoneLivePreview": false
+            }
+        }))
+        .unwrap();
+        assert!(!restricted.features.phone_live_preview);
+    }
+
     #[tokio::test]
     async fn enable_relay_rejects_exhausted_traffic_quota_and_probe_reports_it() {
         let _guard = CONTROLLER_TEST_LOCK.lock().await;
@@ -5478,6 +5543,7 @@ mod tests {
                 device_websocket: true,
                 websocket_frames: true,
                 http_pair_bridge: true,
+                phone_live_preview: true,
             },
             traffic_quota: RelayTrafficQuotaStatus {
                 enabled: true,

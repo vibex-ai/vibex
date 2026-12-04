@@ -34,6 +34,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!(
             "  VIBEX_RELAY_IP_PENALTY_THRESHOLD=<count> (optional escalating IP ban threshold)"
         );
+        println!(
+            "  VIBEX_RELAY_ALLOW_PHONE_LIVE_PREVIEW=true|false (default: true; set false to disallow live phone preview over this Relay)"
+        );
         return Ok(());
     }
 
