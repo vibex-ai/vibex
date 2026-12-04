@@ -122,6 +122,7 @@ pub fn attach_transport(transport: Arc<dyn RemoteTransport>) {
 
 /// Clears the active `RemoteTransport` binding when a session disconnects.
 pub fn detach_transport() {
+    live_stream_sender().clear();
     if let Ok(mut guard) = transport_slot().lock()
         && let Some(existing) = guard.take()
     {
@@ -299,6 +300,9 @@ fn emit_readiness_with_stream(streaming: bool) {
 /// question without taking the state lock.
 pub fn set_streaming(streaming: bool) {
     STREAMING.store(streaming, Ordering::Relaxed);
+    if !streaming {
+        live_stream_sender().clear();
+    }
     let stream_capable = vscreen_stream_supported();
     if let Ok(mut guard) = state_slot().lock() {
         guard.stream_capable = stream_capable;
@@ -316,28 +320,90 @@ pub fn is_streaming() -> bool {
     STREAMING.load(Ordering::Relaxed)
 }
 
-/// Puts one encoded live frame on the binary channel.
+struct PendingLiveFrame<T> {
+    target: T,
+    stream_id: String,
+    jpeg: Vec<u8>,
+}
+
+/// Single-slot latest-only queue for live screen frames.
 ///
-/// Runs on the Kotlin frame drain thread, so it hands the bytes to the runtime
-/// and returns: awaiting a socket write here would stall the drain that every
-/// other frame depends on.
-pub fn on_stream_frame(stream_id: String, sequence: u64, jpeg: Vec<u8>) {
-    if jpeg.is_empty() {
-        return;
+/// Replacing the pending slot guarantees bounded memory and zero task pileup on
+/// slow links; a single consumer sends frames strictly in order with monotonic
+/// wire sequence numbers per `stream_id`.
+struct LatestLiveFrameQueue<T> {
+    pending: Mutex<Option<PendingLiveFrame<T>>>,
+    notify: tokio::sync::Notify,
+    sequence_state: Mutex<(Option<String>, u64)>,
+}
+
+impl<T> LatestLiveFrameQueue<T> {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+            sequence_state: Mutex::new((None, 0)),
+        }
     }
-    let Some(transport) = transport_slot().lock().ok().and_then(|guard| guard.clone()) else {
-        return;
-    };
-    // A stream id that does not carry the prefix would be read by the gateway as
-    // a still belonging to a request, so it is normalized here rather than
-    // trusted from the device.
-    let stream_id = if stream_id.starts_with(REMOTE_PHONE_STREAM_ID_PREFIX) {
+
+    fn enqueue(&self, target: T, stream_id: String, jpeg: Vec<u8>) {
+        if jpeg.is_empty() {
+            return;
+        }
+        let normalized_id = normalize_stream_id(stream_id);
+        if let Ok(mut guard) = self.pending.lock() {
+            *guard = Some(PendingLiveFrame {
+                target,
+                stream_id: normalized_id,
+                jpeg,
+            });
+        }
+        self.notify.notify_one();
+    }
+
+    fn take_pending(&self) -> Option<(T, RemoteBinaryFrame)> {
+        let item = self.pending.lock().ok().and_then(|mut g| g.take())?;
+        let sequence = {
+            let mut seq = self.sequence_state.lock().ok()?;
+            if seq.0.as_deref() != Some(item.stream_id.as_str()) {
+                seq.0 = Some(item.stream_id.clone());
+                seq.1 = 0;
+            }
+            seq.1 = seq.1.saturating_add(1);
+            seq.1
+        };
+        let frame = build_live_phone_frame(item.stream_id, sequence, item.jpeg);
+        Some((item.target, frame))
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.pending.lock() {
+            *guard = None;
+        }
+    }
+
+    async fn next_frame(&self) -> (T, RemoteBinaryFrame) {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(item) = self.take_pending() {
+                return item;
+            }
+            notified.await;
+        }
+    }
+}
+
+fn normalize_stream_id(stream_id: String) -> String {
+    if stream_id.starts_with(REMOTE_PHONE_STREAM_ID_PREFIX) {
         stream_id
     } else {
         format!("{REMOTE_PHONE_STREAM_ID_PREFIX}{stream_id}")
-    };
+    }
+}
+
+fn build_live_phone_frame(stream_id: String, sequence: u64, jpeg: Vec<u8>) -> RemoteBinaryFrame {
     let payload_length = u32::try_from(jpeg.len()).unwrap_or(u32::MAX);
-    let frame = RemoteBinaryFrame {
+    RemoteBinaryFrame {
         header: RemoteBinaryFrameHeader {
             protocol_version: RemoteProtocolVersion {
                 major: vibex_core::REMOTE_PROTOCOL_V2_MAJOR,
@@ -357,12 +423,67 @@ pub fn on_stream_frame(stream_id: String, sequence: u64, jpeg: Vec<u8>) {
             payload_length,
         },
         payload: jpeg,
-    };
-    crate::runtime::handle().spawn(async move {
-        if let Err(err) = transport.send_binary(frame).await {
-            log::debug!("dropped a live phone frame: {err}");
+    }
+}
+
+struct LiveStreamSender {
+    queue: LatestLiveFrameQueue<Arc<dyn RemoteTransport>>,
+    worker_started: std::sync::atomic::AtomicBool,
+}
+
+impl LiveStreamSender {
+    fn new() -> Self {
+        Self {
+            queue: LatestLiveFrameQueue::new(),
+            worker_started: std::sync::atomic::AtomicBool::new(false),
         }
-    });
+    }
+
+    fn ensure_worker(&self) {
+        if self
+            .worker_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            crate::runtime::handle().spawn(async move {
+                let sender = live_stream_sender();
+                loop {
+                    let (transport, frame) = sender.queue.next_frame().await;
+                    if let Err(err) = transport.send_binary(frame).await {
+                        log::debug!("dropped a live phone frame: {err}");
+                    }
+                }
+            });
+        }
+    }
+
+    fn clear(&self) {
+        self.queue.clear();
+    }
+}
+
+static LIVE_STREAM_SENDER: OnceLock<LiveStreamSender> = OnceLock::new();
+
+fn live_stream_sender() -> &'static LiveStreamSender {
+    LIVE_STREAM_SENDER.get_or_init(LiveStreamSender::new)
+}
+
+/// Puts one encoded live frame on the binary channel.
+///
+/// Runs on the Kotlin frame drain thread, so it overwrites the single latest-only
+/// slot and returns immediately: awaiting a socket write here would stall the
+/// drain that every other frame depends on, and spawning a task per frame would
+/// allow out-of-order sends or unbounded backlog on slow links.
+pub fn on_stream_frame(stream_id: String, _sequence: u64, jpeg: Vec<u8>) {
+    if jpeg.is_empty() {
+        return;
+    }
+    let Some(transport) = transport_slot().lock().ok().and_then(|guard| guard.clone()) else {
+        return;
+    };
+    let sender = live_stream_sender();
+    sender.ensure_worker();
+    sender.queue.enqueue(transport, stream_id, jpeg);
 }
 
 /// Called from Android JNI when readiness, control state, or virtual display changes.
@@ -676,5 +797,54 @@ pub(crate) mod android_jni {
             Ok(Some(jstr.to_string()))
         });
         result.ok().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_live_frame_queue_coalesces_and_orders_sequences() {
+        let queue = LatestLiveFrameQueue::<u32>::new();
+        queue.enqueue(1, "42".to_string(), vec![1, 2, 3]);
+        queue.enqueue(1, "42".to_string(), vec![4, 5, 6]);
+        queue.enqueue(1, "42".to_string(), vec![7, 8, 9]);
+
+        // Only the latest frame survives; wire sequence starts at 1 with normalized prefix.
+        let (target, frame1) = queue.take_pending().expect("frame 1");
+        assert_eq!(target, 1);
+        assert_eq!(
+            frame1.header.stream_id,
+            format!("{REMOTE_PHONE_STREAM_ID_PREFIX}42")
+        );
+        assert_eq!(frame1.header.sequence, 1);
+        assert_eq!(frame1.payload, vec![7, 8, 9]);
+        assert!(queue.take_pending().is_none());
+
+        // Next frame on the same stream advances sequence monotonically.
+        queue.enqueue(
+            1,
+            format!("{REMOTE_PHONE_STREAM_ID_PREFIX}42"),
+            vec![10, 11],
+        );
+        let (_, frame2) = queue.take_pending().expect("frame 2");
+        assert_eq!(frame2.header.sequence, 2);
+        assert_eq!(frame2.payload, vec![10, 11]);
+
+        // Switching to a new stream_id resets sequence back to 1.
+        queue.enqueue(2, "99".to_string(), vec![99]);
+        let (target2, frame3) = queue.take_pending().expect("frame 3");
+        assert_eq!(target2, 2);
+        assert_eq!(
+            frame3.header.stream_id,
+            format!("{REMOTE_PHONE_STREAM_ID_PREFIX}99")
+        );
+        assert_eq!(frame3.header.sequence, 1);
+
+        // Clearing drops any pending unsent frame.
+        queue.enqueue(2, "99".to_string(), vec![100]);
+        queue.clear();
+        assert!(queue.take_pending().is_none());
     }
 }

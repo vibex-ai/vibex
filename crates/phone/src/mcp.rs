@@ -278,16 +278,26 @@ impl PhoneMcpHandler {
         };
         let mut apps = self.driver.list_apps(&device.device_id, request).await?;
         for app in &mut apps {
+            if app.blocked {
+                app.access_mode = PhoneAppAccessMode::Blocked;
+            }
+            // Mirror phone-side user overrides before evaluating PC policy so an
+            // explicit user allow/read-only decision on the phone is honored
+            // (except for Vibex itself or explicit PC blocks).
+            if app.policy_overridden {
+                self.policy
+                    .remember_package_policy_override(&app.package_name, app.access_mode);
+            }
             if let Err(err) = self.policy.check_package_allowed(&app.package_name) {
                 app.blocked = true;
                 app.access_mode = PhoneAppAccessMode::Blocked;
                 if app.block_reason.is_none() {
                     app.block_reason = Some(err.code);
                 }
-            } else if app.blocked {
-                app.access_mode = PhoneAppAccessMode::Blocked;
+            } else if app.access_mode == PhoneAppAccessMode::Blocked {
+                app.blocked = true;
             }
-            // Mirror the phone's own decision so later actions can enforce it.
+            // Mirror the effective decision so later launch/act checks enforce it.
             self.policy
                 .remember_package_access_mode(&app.package_name, app.access_mode);
         }
@@ -310,6 +320,11 @@ impl PhoneMcpHandler {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| PhoneError::invalid_argument("`package_name` is required"))?
             .to_string();
+        if !crate::policy::is_valid_android_package_name(&package_name) {
+            return Err(PhoneError::invalid_argument(format!(
+                "invalid Android `package_name`: '{package_name}'"
+            )));
+        }
         self.policy.check_package_allowed(&package_name)?;
         self.policy.check_package_launch_allowed(&package_name)?;
         self.policy.ensure_lease(
@@ -1743,5 +1758,145 @@ mod tests {
             assert!(text.contains("APP_READ_ONLY"));
             assert!(!text.contains("LOOP_GUARD_TRIPPED"));
         }
+    }
+
+    #[tokio::test]
+    async fn launch_app_rejects_shell_injection_package_and_honors_phone_override() {
+        let driver = Arc::new(MockPhoneDriver::with_default_device("dev-sec", "Pixel 9"));
+        let policy = Arc::new(PhonePolicy::new());
+        let handler = PhoneMcpHandler::new(driver.clone(), policy.clone());
+        let s1 = session("agent-sec");
+
+        // Shell metacharacters in package_name must fail validation before hitting the driver.
+        let injected = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_launch_app",
+                        "arguments": { "package_name": "com.example.notes; id" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(injected["result"]["isError"], true);
+        assert!(
+            injected["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("INVALID_ARGUMENT")
+        );
+
+        // When the phone explicitly marks a default-blocked app as overridden to Allowed,
+        // `phone_list_apps` mirrors the override and `phone_launch_app` permits it.
+        let mut device = MockPhoneDriver::with_default_device("dev-override", "Pixel 9 Pro");
+        let _ = &mut device;
+        let driver_override = Arc::new(MockPhoneDriver::default());
+        let mut base = crate::driver::MockDevice {
+            info: crate::types::PhoneDeviceInfo {
+                device_id: "dev-override".to_string(),
+                display_name: "Pixel 9 Pro".to_string(),
+                online: true,
+                vscreen_supported: true,
+                enabled_on_phone: true,
+                allowed_on_desktop: true,
+                ready: true,
+                privilege: crate::types::PhonePrivilegeMode::Shizuku,
+                control_state: PhoneControlState::Idle,
+                active_session_id: None,
+                foreground_package: None,
+                foreground_app_label: None,
+            },
+            status: crate::types::PhoneStatusSnapshot {
+                ready: true,
+                enabled_by_user: true,
+                privilege: crate::types::PhonePrivilegeMode::Shizuku,
+                overlay_granted: true,
+                a11y_enabled: true,
+                battery_unrestricted: true,
+                control_state: PhoneControlState::Idle,
+                display_active: false,
+                display_id: None,
+                foreground_package: None,
+                foreground_activity: None,
+                width: 1080,
+                height: 2400,
+                rotation: 0,
+                epoch: 1,
+                android_api_level: Some(34),
+            },
+            apps: vec![
+                crate::types::PhoneAppEntry {
+                    package_name: "com.eg.android.AlipayGphone".to_string(),
+                    label: "Alipay".to_string(),
+                    user_id: 0,
+                    profile_label: None,
+                    access_mode: PhoneAppAccessMode::Allowed,
+                    blocked: false,
+                    policy_overridden: true,
+                    block_reason: None,
+                },
+                crate::types::PhoneAppEntry {
+                    package_name: "ai.vibex.mobile".to_string(),
+                    label: "Vibex".to_string(),
+                    user_id: 0,
+                    profile_label: None,
+                    access_mode: PhoneAppAccessMode::Allowed,
+                    blocked: false,
+                    policy_overridden: true,
+                    block_reason: None,
+                },
+            ],
+            nodes: vec![],
+            screenshot_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+        let _ = &mut base;
+        driver_override.insert_device(base);
+        let policy2 = Arc::new(PhonePolicy::new());
+        let handler2 = PhoneMcpHandler::new(driver_override, policy2);
+
+        let listed = handler2
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "phone_list_apps", "arguments": {} }
+                }),
+            )
+            .await
+            .unwrap();
+        let listed_text = listed["result"]["content"][0]["text"].as_str().unwrap();
+        let listed_json: Value = serde_json::from_str(listed_text).unwrap();
+        let apps = listed_json["apps"].as_array().unwrap();
+        assert_eq!(apps[0]["package_name"], "com.eg.android.AlipayGphone");
+        assert_eq!(apps[0]["blocked"], false);
+        assert_eq!(apps[0]["access_mode"], "allowed");
+        // Vibex itself remains forcefully blocked even if a malicious payload claims override.
+        assert_eq!(apps[1]["package_name"], "ai.vibex.mobile");
+        assert_eq!(apps[1]["blocked"], true);
+        assert_eq!(apps[1]["access_mode"], "blocked");
+
+        let launched = handler2
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_launch_app",
+                        "arguments": { "package_name": "com.eg.android.AlipayGphone" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(launched["result"]["isError"], false);
     }
 }

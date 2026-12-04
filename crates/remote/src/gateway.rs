@@ -1936,6 +1936,7 @@ impl RemoteGateway {
             frames.clone(),
             Vec::new(),
             state.config.max_connections,
+            true,
         )?;
         let event_tasks = spawn_gateway_events(
             &state,
@@ -2385,9 +2386,10 @@ impl RemoteGateway {
         device_id: &DeviceId,
         request: RemoteDeviceRpcRequestV2,
     ) -> VibexResult<DeviceRpcCallOutcome> {
+        let allow_relay_live_preview = self.inner.relay_live_preview.load(Ordering::Acquire);
         self.inner
             .registry
-            .call_device_rpc(device_id, request)
+            .call_device_rpc(device_id, request, allow_relay_live_preview)
             .await
     }
 
@@ -2799,6 +2801,7 @@ struct ActiveConnection {
     capabilities: Vec<String>,
     readiness: Option<JsonValue>,
     control_state: Option<String>,
+    relay: bool,
     updated_at_ms: i64,
 }
 
@@ -2817,6 +2820,7 @@ impl ConnectionRegistry {
             outbound,
             Vec::new(),
             max_connections,
+            false,
         )
     }
 
@@ -2827,6 +2831,7 @@ impl ConnectionRegistry {
         outbound: mpsc::Sender<OutboundFrame>,
         capabilities: Vec<String>,
         max_connections: usize,
+        relay: bool,
     ) -> VibexResult<watch::Receiver<Option<RemoteCloseReason>>> {
         let mut connections = self.connections.lock().map_err(|_| gateway_state_error())?;
         if connections.len() >= max_connections {
@@ -2846,6 +2851,7 @@ impl ConnectionRegistry {
                 capabilities,
                 readiness: None,
                 control_state: None,
+                relay,
                 updated_at_ms: unix_timestamp_ms(),
             },
         );
@@ -2931,8 +2937,10 @@ impl ConnectionRegistry {
                                         .retain(|cap| cap != REMOTE_CAPABILITY_ANDROID_VSCREEN_V1);
                                 }
                             }
-                            if let Some(state) =
-                                payload.get("controlState").and_then(JsonValue::as_str)
+                            if let Some(state) = payload
+                                .get("control_state")
+                                .or_else(|| payload.get("controlState"))
+                                .and_then(JsonValue::as_str)
                             {
                                 connection.control_state = Some(state.to_string());
                             }
@@ -2942,7 +2950,7 @@ impl ConnectionRegistry {
                         if let Some(state) = event
                             .payload
                             .as_ref()
-                            .and_then(|p| p.get("controlState"))
+                            .and_then(|p| p.get("control_state").or_else(|| p.get("controlState")))
                             .and_then(JsonValue::as_str)
                         {
                             connection.control_state = Some(state.to_string());
@@ -3005,33 +3013,57 @@ impl ConnectionRegistry {
         &self,
         device_id: &DeviceId,
         request: RemoteDeviceRpcRequestV2,
+        allow_relay_live_preview: bool,
     ) -> VibexResult<DeviceRpcCallOutcome> {
-        let outbound = {
+        let (outbound, is_relay) = {
             let connections = self.connections.lock().map_err(|_| gateway_state_error())?;
-            let mut fallback = None;
-            let mut preferred = None;
+            let mut direct_preferred = None;
+            let mut relay_preferred = None;
+            let mut direct_fallback = None;
+            let mut relay_fallback = None;
             for conn in connections.values() {
                 if &conn.device_id != device_id {
                     continue;
                 }
-                if conn
+                let has_vscreen = conn
                     .capabilities
                     .iter()
-                    .any(|cap| cap == REMOTE_CAPABILITY_ANDROID_VSCREEN_V1)
-                {
-                    preferred = Some(conn.outbound.clone());
-                    break;
+                    .any(|cap| cap == REMOTE_CAPABILITY_ANDROID_VSCREEN_V1);
+                match (conn.relay, has_vscreen) {
+                    (false, true) => {
+                        direct_preferred = Some((conn.outbound.clone(), false));
+                        break;
+                    }
+                    (true, true) => {
+                        relay_preferred.get_or_insert((conn.outbound.clone(), true));
+                    }
+                    (false, false) => {
+                        direct_fallback.get_or_insert((conn.outbound.clone(), false));
+                    }
+                    (true, false) => {
+                        relay_fallback.get_or_insert((conn.outbound.clone(), true));
+                    }
                 }
-                fallback = Some(conn.outbound.clone());
             }
-            preferred.or(fallback).ok_or_else(|| {
-                VibexError::new(
-                    ErrorCategory::Remote,
-                    "remote_device_offline",
-                    format!("paired device '{}' is not currently connected", device_id),
-                )
-            })?
+            direct_preferred
+                .or(relay_preferred)
+                .or(direct_fallback)
+                .or(relay_fallback)
+                .ok_or_else(|| {
+                    VibexError::new(
+                        ErrorCategory::Remote,
+                        "remote_device_offline",
+                        format!("paired device '{}' is not currently connected", device_id),
+                    )
+                })?
         };
+
+        if request.method == "device.phone.stream_start" && is_relay && !allow_relay_live_preview {
+            return Err(VibexError::capability(
+                "remote_relay_live_preview_disabled",
+                "live phone preview is disabled over the Relay on this runtime",
+            ));
+        }
 
         let request_key = request.request_id.as_str().to_string();
         let timeout_ms = request.timeout_ms.clamp(1_000, 120_000);
@@ -3825,6 +3857,7 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
         outbound_tx.clone(),
         hello.capabilities.clone(),
         state.config.max_connections,
+        false,
     ) {
         Ok(receiver) => receiver,
         Err(error) => {
@@ -5114,6 +5147,12 @@ async fn handle_active_binary(
 ) -> VibexResult<()> {
     let frame = RemoteBinaryFrame::decode(encoded)?;
     let key = (frame.header.stream_id.clone(), frame.header.generation);
+    let is_live_phone_stream = frame.header.kind == RemoteBinaryFrameKind::PhoneScreenFrame
+        && frame.header.request_id.is_none()
+        && frame
+            .header
+            .stream_id
+            .starts_with(REMOTE_PHONE_STREAM_ID_PREFIX);
     if let Some(previous) = sequences.get(&key) {
         if frame.header.sequence <= *previous {
             return Err(VibexError::new(
@@ -5122,7 +5161,10 @@ async fn handle_active_binary(
                 "remote binary frame sequence was already processed",
             ));
         }
-        if frame.header.sequence != previous.saturating_add(1) {
+        // Live phone previews are intentionally lossy (latest-value), so a
+        // dropped intermediate frame advances sequence monotonically without
+        // tearing down the session; ordered streams still enforce +1.
+        if !is_live_phone_stream && frame.header.sequence != previous.saturating_add(1) {
             return Err(VibexError::new(
                 ErrorCategory::Remote,
                 "remote_binary_sequence_gap",
@@ -8561,6 +8603,7 @@ mod tests {
                 tx,
                 vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
                 8,
+                false,
             )
             .unwrap();
 
@@ -8584,12 +8627,29 @@ mod tests {
         assert_eq!(caps.len(), 1);
         assert_eq!(caps[0].control_state.as_deref(), Some("idle"));
 
+        // Android emits snake_case `control_state`; registry must record it too.
+        registry.record_device_event(
+            &phone,
+            RemoteDeviceEventV2::new(
+                "phone.control_state_changed",
+                Some(serde_json::json!({
+                    "control_state": "ai_active",
+                    "epoch": 3
+                })),
+            ),
+        );
+        let _ = events.recv().await.unwrap();
+        let caps = registry.connected_device_capabilities();
+        assert_eq!(caps[0].control_state.as_deref(), Some("ai_active"));
+
         let request = RemoteDeviceRpcRequestV2::new("device.phone.observe", None, 5_000, None);
         let req_id = request.request_id.clone();
         let reg_clone = registry.clone();
         let phone_clone = phone.clone();
         let rpc_task =
-            tokio::spawn(async move { reg_clone.call_device_rpc(&phone_clone, request).await });
+            tokio::spawn(
+                async move { reg_clone.call_device_rpc(&phone_clone, request, true).await },
+            );
 
         let outbound = rx.recv().await.expect("device RPC frame sent");
         let OutboundFrame::Text(text) = outbound else {
@@ -8625,11 +8685,78 @@ mod tests {
         let reg_clone = registry.clone();
         let phone_clone = phone.clone();
         let rpc_task2 =
-            tokio::spawn(async move { reg_clone.call_device_rpc(&phone_clone, req2).await });
+            tokio::spawn(async move { reg_clone.call_device_rpc(&phone_clone, req2, true).await });
         let _ = rx.recv().await.unwrap();
         registry.unregister(&socket_id);
         let err = rpc_task2.await.unwrap().unwrap_err();
         assert_eq!(err.code, "remote_device_disconnected");
+    }
+
+    #[tokio::test]
+    async fn relay_stream_start_fails_before_wire_when_disabled_and_direct_is_preferred() {
+        let registry = ConnectionRegistry::default();
+        let phone = DeviceId::new();
+        let relay_conn = RequestId::new();
+        let (relay_tx, mut relay_rx) = mpsc::channel(4);
+        registry
+            .register_with_outbound(
+                relay_conn.clone(),
+                phone.clone(),
+                relay_tx,
+                vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+                8,
+                true,
+            )
+            .unwrap();
+
+        // Relay-only device with relay live preview disabled must reject before sending.
+        let req = RemoteDeviceRpcRequestV2::new("device.phone.stream_start", None, 5_000, None);
+        let err = registry
+            .call_device_rpc(&phone, req, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "remote_relay_live_preview_disabled");
+        assert!(
+            relay_rx.try_recv().is_err(),
+            "stream_start must not be sent over Relay when disabled"
+        );
+
+        // Once a Direct connection is also present, call_device_rpc prefers Direct
+        // and allows stream_start even when relay live preview is off.
+        let direct_conn = RequestId::new();
+        let (direct_tx, mut direct_rx) = mpsc::channel(4);
+        registry
+            .register_with_outbound(
+                direct_conn,
+                phone.clone(),
+                direct_tx,
+                vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+                8,
+                false,
+            )
+            .unwrap();
+
+        let req2 = RemoteDeviceRpcRequestV2::new("device.phone.stream_start", None, 5_000, None);
+        let req2_id = req2.request_id.clone();
+        let reg_clone = registry.clone();
+        let phone_clone = phone.clone();
+        let task =
+            tokio::spawn(async move { reg_clone.call_device_rpc(&phone_clone, req2, false).await });
+
+        let outbound = direct_rx.recv().await.expect("routed to direct connection");
+        assert!(matches!(outbound, OutboundFrame::Text(_)));
+        assert!(relay_rx.try_recv().is_err());
+
+        registry.complete_device_rpc(
+            &phone,
+            RemoteDeviceRpcResponseV2::success(
+                req2_id,
+                Some(serde_json::json!({"ok": true})),
+                false,
+            ),
+        );
+        let outcome = task.await.unwrap().unwrap();
+        assert!(outcome.response.ok);
     }
 
     fn pair_test_device(
@@ -9570,5 +9697,100 @@ mod tests {
             "a weak handle must not keep the pumps alive"
         );
         assert!(timeline_rx.await.is_err(), "the pump outlived its owner");
+    }
+
+    #[tokio::test]
+    async fn live_phone_screen_frame_tolerates_sequence_gaps_and_rejects_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("phone-live-seq.db");
+        let identity_path = dir.path().join("identity.json");
+        let gateway = RemoteGateway::new(
+            RemoteGatewayConfig::default(),
+            RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled()),
+            &db_path,
+            &identity_path,
+        );
+        let proof = pair_test_device(&db_path, RemoteDevicePermissionLevel::FullControl, None);
+        let state = gateway_state_for_test(&gateway);
+        let connection = open_migrated_database(&db_path).unwrap();
+        let auth = RemoteTrustService::authenticate(&connection, proof.clone()).unwrap();
+        let ticket = WsTicketRecord {
+            proof,
+            auth,
+            expires_at_ms: unix_timestamp_ms() + 60_000,
+            proof_challenge: "challenge".to_string(),
+            relay_authenticated: false,
+        };
+        let (outbound_tx, _outbound_rx) = mpsc::channel(4);
+        let mut sequences = HashMap::new();
+        let mut frames = gateway.subscribe_phone_frames();
+
+        let make_frame = |sequence: u64, payload: Vec<u8>| {
+            RemoteBinaryFrame {
+                header: RemoteBinaryFrameHeader {
+                    protocol_version: RemoteProtocolVersionRange::v2().max,
+                    kind: RemoteBinaryFrameKind::PhoneScreenFrame,
+                    stream_id: format!("{REMOTE_PHONE_STREAM_ID_PREFIX}test-1"),
+                    request_id: None,
+                    generation: 1,
+                    sequence,
+                    offset: 0,
+                    total_size: Some(payload.len() as u64),
+                    snapshot: false,
+                    end_of_stream: false,
+                    checksum_sha256: None,
+                    payload_length: payload.len() as u32,
+                },
+                payload,
+            }
+            .encode()
+            .unwrap()
+        };
+
+        // Sequence 1 -> 5 (dropped intermediate frames 2..4) must succeed for live preview.
+        handle_active_binary(
+            &state,
+            &ticket,
+            &make_frame(1, vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9]),
+            &outbound_tx,
+            &mut sequences,
+        )
+        .await
+        .expect("frame 1 accepted");
+        assert_eq!(frames.recv().await.unwrap().sequence, 1);
+
+        handle_active_binary(
+            &state,
+            &ticket,
+            &make_frame(5, vec![0xFF, 0xD8, 0x05, 0xFF, 0xD9]),
+            &outbound_tx,
+            &mut sequences,
+        )
+        .await
+        .expect("frame 5 with gap accepted for lossy live preview");
+        assert_eq!(frames.recv().await.unwrap().sequence, 5);
+
+        // Replaying sequence 5 or going backwards to 3 must still be rejected.
+        let dup = handle_active_binary(
+            &state,
+            &ticket,
+            &make_frame(5, vec![0xFF, 0xD8, 0x05, 0xFF, 0xD9]),
+            &outbound_tx,
+            &mut sequences,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dup.code, "remote_binary_replay_detected");
+
+        let old = handle_active_binary(
+            &state,
+            &ticket,
+            &make_frame(3, vec![0xFF, 0xD8, 0x03, 0xFF, 0xD9]),
+            &outbound_tx,
+            &mut sequences,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(old.code, "remote_binary_replay_detected");
     }
 }

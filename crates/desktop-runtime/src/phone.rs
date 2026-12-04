@@ -104,6 +104,7 @@ impl RemotePhoneDriver {
                 let code = match err.code.as_str() {
                     "remote_device_offline" | "remote_device_disconnected" => codes::DEVICE_OFFLINE,
                     "remote_device_rpc_timeout" => codes::TIMEOUT,
+                    "remote_relay_live_preview_disabled" => "remote_relay_live_preview_disabled",
                     _ => codes::INTERNAL_ERROR,
                 };
                 PhoneError::new(code, err.message)
@@ -597,7 +598,10 @@ impl PhoneRuntime {
                     if let Some(pkg) = payload.get("foreground_package").and_then(Value::as_str) {
                         entry.foreground_package = Some(pkg.to_string());
                     }
-                    if let Some(label) = payload.get("foreground_app_label").and_then(Value::as_str)
+                    if let Some(label) = payload
+                        .get("foreground_app_label")
+                        .or_else(|| payload.get("foreground_app"))
+                        .and_then(Value::as_str)
                     {
                         entry.foreground_app_label = Some(label.to_string());
                     }

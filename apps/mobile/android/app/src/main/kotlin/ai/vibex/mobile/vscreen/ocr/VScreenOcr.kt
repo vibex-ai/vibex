@@ -2,7 +2,6 @@ package ai.vibex.mobile.vscreen.ocr
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Rect
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -109,20 +108,96 @@ object VScreenOcr {
      * still the honest answer, and a recognition error is not something the
      * reader can act on.
      */
-    fun recognize(context: Context, frame: Bitmap, displayId: Int): JSONArray {
+    fun recognize(
+        context: Context,
+        frame: Bitmap,
+        displayId: Int,
+        startId: Int = 1,
+    ): JSONArray {
         val empty = JSONArray()
         if (!isModelDownloaded(context)) return empty
         // One recognition at a time: this runs on the frame drain, and a second
         // call would compete for the same CPU the stream needs.
         if (!busy.compareAndSet(false, true)) return empty
         return try {
-            recognizeBlocking(context, frame, displayId)
+            recognizeBlocking(context, frame, displayId, startId)
         } catch (t: Throwable) {
             Log.w(TAG, "text recognition failed", t)
             empty
         } finally {
             busy.set(false)
         }
+    }
+
+    internal data class NumberedOcrNode(
+        val id: Int,
+        val text: String,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val clickable: Boolean,
+    )
+
+    /**
+     * Filters empty/degenerate OCR boxes and assigns sequential node IDs starting
+     * at [startId] so merged OCR nodes never collide with accessibility node IDs.
+     */
+    internal fun assignNodeIds(boxes: List<OcrTextBox>, startId: Int = 1): List<NumberedOcrNode> {
+        val result = ArrayList<NumberedOcrNode>(boxes.size)
+        var nextId = startId.coerceAtLeast(1)
+        for (box in boxes) {
+            val text = box.text.trim()
+            if (text.isEmpty()) continue
+            val width = box.right - box.left
+            val height = box.bottom - box.top
+            if (width < 4 || height < 4) continue
+            result.add(
+                NumberedOcrNode(
+                    id = nextId,
+                    text = text.take(240),
+                    left = box.left,
+                    top = box.top,
+                    right = box.right,
+                    bottom = box.bottom,
+                    clickable = box.clickable,
+                ),
+            )
+            nextId += 1
+        }
+        return result
+    }
+
+    /**
+     * Converts recognized text boxes into the observation node JSON shape,
+     * numbering from [startId] so merged nodes never collide with existing
+     * accessibility node IDs.
+     */
+    internal fun buildNodesJson(boxes: List<OcrTextBox>, startId: Int = 1): JSONArray {
+        val nodes = JSONArray()
+        for (entry in assignNodeIds(boxes, startId)) {
+            nodes.put(
+                JSONObject().apply {
+                    put("id", entry.id)
+                    // The marker the transcript relies on to say this was read
+                    // from pixels rather than reported by the platform.
+                    put("source", "ocr")
+                    put("role", "text")
+                    put("text", entry.text)
+                    put("bounds", JSONObject().apply {
+                        put("left", entry.left)
+                        put("top", entry.top)
+                        put("right", entry.right)
+                        put("bottom", entry.bottom)
+                    })
+                    put("clickable", entry.clickable)
+                    put("editable", false)
+                    put("scrollable", false)
+                    put("focused", false)
+                },
+            )
+        }
+        return nodes
     }
 
     /**
@@ -132,38 +207,15 @@ object VScreenOcr {
      * build and run with no recognizer linked at all; when one is linked this is
      * the only place that changes.
      */
-    private fun recognizeBlocking(context: Context, frame: Bitmap, displayId: Int): JSONArray {
+    private fun recognizeBlocking(
+        context: Context,
+        frame: Bitmap,
+        displayId: Int,
+        startId: Int,
+    ): JSONArray {
         val boxes = VScreenOcrEngine.recognize(context, modelFile(context), frame)
         if (boxes.isEmpty()) return JSONArray()
-        val nodes = JSONArray()
-        var nextId = 1
-        for (box in boxes) {
-            val text = box.text.trim()
-            if (text.isEmpty()) continue
-            val rect = Rect(box.left, box.top, box.right, box.bottom)
-            if (rect.isEmpty || rect.width() < 4 || rect.height() < 4) continue
-            nodes.put(
-                JSONObject().apply {
-                    put("id", nextId)
-                    // The marker the transcript relies on to say this was read
-                    // from pixels rather than reported by the platform.
-                    put("source", "ocr")
-                    put("role", "text")
-                    put("text", text.take(240))
-                    put("bounds", JSONObject().apply {
-                        put("left", rect.left)
-                        put("top", rect.top)
-                        put("right", rect.right)
-                        put("bottom", rect.bottom)
-                    })
-                    put("clickable", box.clickable)
-                    put("editable", false)
-                    put("scrollable", false)
-                    put("focused", false)
-                },
-            )
-            nextId += 1
-        }
+        val nodes = buildNodesJson(boxes, startId)
         Log.i(TAG, "recognized ${nodes.length()} text boxes on display $displayId")
         return nodes
     }

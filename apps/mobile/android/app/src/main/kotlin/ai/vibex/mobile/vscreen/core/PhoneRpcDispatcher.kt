@@ -66,7 +66,11 @@ object PhoneRpcDispatcher {
         ) {
             val payload = JSONObject().apply {
                 put("control_state", state.wireValue)
-                if (!foregroundApp.isNullOrBlank()) put("foreground_app", foregroundApp)
+                put("epoch", VScreenEngine.getEpoch())
+                if (!foregroundApp.isNullOrBlank()) {
+                    put("foreground_app", foregroundApp)
+                    put("foreground_app_label", foregroundApp)
+                }
                 VScreenEngine.getForegroundPackage()?.let { put("foreground_package", it) }
                 if (displayId > 0) put("display_id", displayId)
             }
@@ -587,21 +591,15 @@ object PhoneRpcDispatcher {
                 )
                 val restoreAudio = params.optBoolean("restore_audio", true)
                 val reason = params.optString("reason", "agent_session_end")
-                val restoredPackages = org.json.JSONArray()
-                if (restoreAudio) {
-                    try {
-                        val raw = PrivilegeBridge.currentService()?.restoreAllMutedAudioJson()
-                        if (!raw.isNullOrBlank()) {
-                            val parsed = JSONObject(raw)
-                            val arr = parsed.optJSONArray("restored")
-                            if (arr != null) {
-                                for (i in 0 until arr.length()) {
-                                    restoredPackages.put(arr.optString(i))
-                                }
-                            }
-                        }
+                val restoredPackages = if (restoreAudio) {
+                    val raw = try {
+                        PrivilegeBridge.currentService()?.restoreAllMutedAudioJson()
                     } catch (_: Throwable) {
+                        null
                     }
+                    extractRestoredAudioPackages(raw)
+                } else {
+                    org.json.JSONArray()
                 }
                 if (closeDisplay) {
                     VScreenEngine.destroySession(reason)
@@ -640,6 +638,26 @@ object PhoneRpcDispatcher {
             NativeHost.nativeSetPhoneVScreenCapable(capable)
         } catch (_: Throwable) {
         }
+    }
+
+    internal fun extractRestoredAudioPackages(rawJson: String?): org.json.JSONArray {
+        val restoredPackages = org.json.JSONArray()
+        if (rawJson.isNullOrBlank()) return restoredPackages
+        try {
+            val parsed = JSONObject(rawJson)
+            val arr = parsed.optJSONArray("restored_audio_packages")
+                ?: parsed.optJSONArray("restored")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val pkg = arr.optString(i, "").trim()
+                    if (pkg.isNotEmpty()) {
+                        restoredPackages.put(pkg)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return restoredPackages
     }
 
     private fun sendError(requestId: String, code: String, message: String, retryable: Boolean) {

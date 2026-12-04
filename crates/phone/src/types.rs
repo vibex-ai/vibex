@@ -148,6 +148,8 @@ pub struct PhoneAppEntry {
     pub access_mode: PhoneAppAccessMode,
     #[serde(default)]
     pub blocked: bool,
+    #[serde(default, alias = "is_overridden")]
+    pub policy_overridden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_reason: Option<String>,
 }

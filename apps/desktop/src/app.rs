@@ -15886,11 +15886,34 @@ impl VibexWorkbench {
             }
             return;
         }
-        if let Some(handle) = self.phone_panel_window
-            && self.phone_panel_device_id.as_deref() == Some(device_id.as_str())
-        {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-            return;
+        if let Some(handle) = self.phone_panel_window {
+            if self.phone_panel_device_id.as_deref() == Some(device_id.as_str()) {
+                if handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok()
+                {
+                    return;
+                }
+                // Stale handle (window already closed): clear it and open fresh.
+                self.phone_panel_window = None;
+                self.phone_panel_device_id = None;
+            } else {
+                // Switching to a different phone: stop the old stream and close its window.
+                let previous_handle = self.phone_panel_window.take();
+                let previous_device = self.phone_panel_device_id.take();
+                if let Some(prev_id) = previous_device
+                    && let Some(runtime) = self.local_authority()
+                    && let Some(tokio) = self.computer_tokio.clone()
+                {
+                    let phone = runtime.phone();
+                    tokio.spawn(async move {
+                        let _ = phone.stream_stop(&prev_id).await;
+                    });
+                }
+                if let Some(prev_handle) = previous_handle {
+                    let _ = prev_handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
         }
         let (Some(runtime), Some(tokio)) = (self.local_authority(), self.computer_tokio.clone())
         else {

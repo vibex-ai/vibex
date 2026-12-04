@@ -145,6 +145,7 @@ impl MockPhoneDriver {
                     profile_label: None,
                     access_mode: PhoneAppAccessMode::Allowed,
                     blocked: false,
+                    policy_overridden: false,
                     block_reason: None,
                 },
                 PhoneAppEntry {
@@ -154,6 +155,7 @@ impl MockPhoneDriver {
                     profile_label: Some("Work (10)".to_string()),
                     access_mode: PhoneAppAccessMode::Allowed,
                     blocked: false,
+                    policy_overridden: false,
                     block_reason: None,
                 },
                 PhoneAppEntry {
@@ -163,6 +165,7 @@ impl MockPhoneDriver {
                     profile_label: None,
                     access_mode: PhoneAppAccessMode::Allowed,
                     blocked: false,
+                    policy_overridden: false,
                     block_reason: None,
                 },
                 PhoneAppEntry {
@@ -172,6 +175,7 @@ impl MockPhoneDriver {
                     profile_label: None,
                     access_mode: PhoneAppAccessMode::Blocked,
                     blocked: true,
+                    policy_overridden: false,
                     block_reason: Some("self_package".to_string()),
                 },
             ],

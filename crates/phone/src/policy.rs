@@ -58,12 +58,38 @@ const DEFAULT_BLOCKED_PACKAGE_SUBSTRINGS: &[&str] = &[
     "com.google.android.permissioncontroller",
 ];
 
+/// Validates an Android application package name (`a.b`, ASCII letters, digits, `_`).
+///
+/// Rejects shell metacharacters, whitespace, path separators, and malformed identifiers
+/// before any package name is forwarded to the phone or shell commands.
+pub fn is_valid_android_package_name(package_name: &str) -> bool {
+    let trimmed = package_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 || trimmed != package_name {
+        return false;
+    }
+    let mut segments = 0usize;
+    for segment in trimmed.split('.') {
+        let mut chars = segment.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphabetic() {
+            return false;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        segments += 1;
+    }
+    segments >= 2
+}
+
 /// Returns the block reason if `package_name` is blocked by the default safety list.
 pub fn default_package_block_reason(package_name: &str) -> Option<&'static str> {
-    let normalized = package_name.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
+    if !is_valid_android_package_name(package_name) {
         return Some("invalid_package");
     }
+    let normalized = package_name.to_ascii_lowercase();
     if normalized == VIBEX_ANDROID_PACKAGE {
         return Some("self_package_forbidden");
     }
@@ -238,6 +264,9 @@ pub struct PhonePolicy {
     extra_blocked_packages: Mutex<HashSet<String>>,
     /// Per-package access modes reported by the phone's own app policy page.
     package_access_modes: Mutex<HashMap<String, PhoneAppAccessMode>>,
+    /// Packages explicitly overridden by the user on the phone (`Allowed` or `ReadOnly`),
+    /// allowing default-blocked packages to be unlocked on-device (never `ai.vibex.mobile`).
+    phone_policy_overrides: Mutex<HashSet<String>>,
 }
 
 impl PhonePolicy {
@@ -252,12 +281,38 @@ impl PhonePolicy {
             .insert(package_name.into().trim().to_ascii_lowercase());
     }
 
+    /// Records an explicit user override reported by the phone's app policy page.
+    /// `ai.vibex.mobile` can never be overridden.
+    pub fn remember_package_policy_override(&self, package_name: &str, mode: PhoneAppAccessMode) {
+        let normalized = package_name.trim().to_ascii_lowercase();
+        if normalized.is_empty() || normalized == VIBEX_ANDROID_PACKAGE {
+            return;
+        }
+        let mut overrides = self.phone_policy_overrides.lock().unwrap();
+        match mode {
+            PhoneAppAccessMode::Allowed | PhoneAppAccessMode::ReadOnly => {
+                overrides.insert(normalized.clone());
+            }
+            PhoneAppAccessMode::Blocked | PhoneAppAccessMode::Unknown => {
+                overrides.remove(&normalized);
+            }
+        }
+        drop(overrides);
+        self.remember_package_access_mode(&normalized, mode);
+    }
+
     /// Records the access mode the phone reported for `package_name`, so later
     /// actions honour a read-only or blocked decision made on the device.
     pub fn remember_package_access_mode(&self, package_name: &str, mode: PhoneAppAccessMode) {
         let normalized = package_name.trim().to_ascii_lowercase();
         if normalized.is_empty() {
             return;
+        }
+        if mode == PhoneAppAccessMode::Blocked {
+            self.phone_policy_overrides
+                .lock()
+                .unwrap()
+                .remove(&normalized);
         }
         self.package_access_modes
             .lock()
@@ -304,12 +359,6 @@ impl PhonePolicy {
     }
 
     pub fn check_package_allowed(&self, package_name: &str) -> PhoneResult<()> {
-        if let Some(reason) = default_package_block_reason(package_name) {
-            return Err(PhoneError::new(
-                codes::APP_BLOCKED,
-                format!("package '{package_name}' is blocked by phone safety policy ({reason})"),
-            ));
-        }
         let normalized = package_name.trim().to_ascii_lowercase();
         if self
             .extra_blocked_packages
@@ -321,6 +370,22 @@ impl PhonePolicy {
                 codes::APP_BLOCKED,
                 format!("package '{package_name}' is blocked by user policy"),
             ));
+        }
+        if let Some(reason) = default_package_block_reason(package_name) {
+            let allow_override = reason == "sensitive_or_protected_app"
+                && self
+                    .phone_policy_overrides
+                    .lock()
+                    .unwrap()
+                    .contains(&normalized);
+            if !allow_override {
+                return Err(PhoneError::new(
+                    codes::APP_BLOCKED,
+                    format!(
+                        "package '{package_name}' is blocked by phone safety policy ({reason})"
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -712,5 +777,68 @@ mod ocr_provenance_tests {
         );
         assert!(!fenced.contains(" ocr"), "no origin marker: {fenced}");
         assert!(!fenced.contains("note=some nodes"), "no warning: {fenced}");
+    }
+
+    #[test]
+    fn validates_android_package_names_and_rejects_shell_payloads() {
+        assert!(is_valid_android_package_name("com.example.notes"));
+        assert!(is_valid_android_package_name("com.eg.android.AlipayGphone"));
+        assert!(is_valid_android_package_name("org.mozilla.firefox_beta"));
+
+        for bad in [
+            "",
+            "singleword",
+            "com.example;id",
+            "com.example$(whoami)",
+            "com.example/Main",
+            "com.123.app",
+            " com.example.notes",
+            "com.example..notes",
+            "com.example.notes\nid",
+        ] {
+            assert!(
+                !is_valid_android_package_name(bad),
+                "must reject invalid package name: {bad:?}"
+            );
+            assert_eq!(default_package_block_reason(bad), Some("invalid_package"));
+        }
+    }
+
+    #[test]
+    fn phone_policy_override_unlocks_default_blocked_app_but_never_vibex_self() {
+        let policy = PhonePolicy::new();
+
+        // Default sensitive app is blocked before any phone override.
+        assert!(
+            policy
+                .check_package_allowed("com.eg.android.AlipayGphone")
+                .is_err()
+        );
+
+        // Phone reports an explicit user override to Allowed -> PC honors it.
+        policy.remember_package_policy_override(
+            "com.eg.android.AlipayGphone",
+            PhoneAppAccessMode::Allowed,
+        );
+        assert!(
+            policy
+                .check_package_allowed("com.eg.android.AlipayGphone")
+                .is_ok()
+        );
+
+        // Phone reverts to Blocked -> PC blocks again.
+        policy.remember_package_access_mode(
+            "com.eg.android.AlipayGphone",
+            PhoneAppAccessMode::Blocked,
+        );
+        assert!(
+            policy
+                .check_package_allowed("com.eg.android.AlipayGphone")
+                .is_err()
+        );
+
+        // Self package can NEVER be overridden.
+        policy.remember_package_policy_override(VIBEX_ANDROID_PACKAGE, PhoneAppAccessMode::Allowed);
+        assert!(policy.check_package_allowed(VIBEX_ANDROID_PACKAGE).is_err());
     }
 }

@@ -89,6 +89,9 @@ pub struct PhoneSurface {
     message: Option<SharedString>,
     /// The frame on screen. Latest-value: a new frame replaces this one.
     frame: Option<Arc<RenderImage>>,
+    /// Replaced textures waiting for `Window::drop_image` during the next render
+    /// so GPUI's sprite atlas does not grow without bound.
+    pending_drop: Vec<Arc<RenderImage>>,
     /// The frame's dimensions, so the panel can keep the phone's aspect ratio.
     frame_size: (u32, u32),
     /// Detail tier the reader chose.
@@ -100,8 +103,13 @@ pub struct PhoneSurface {
     last_frame_at_ms: i64,
     /// The device-side stream, once opened.
     stream: Option<PhoneStreamResult>,
-    /// The in-flight start or stop, so the panel can show it is working.
+    /// Whether `stream_start` has been requested (including while connecting)
+    /// so closing early still sends `stream_stop`.
+    stream_requested: bool,
+    /// The in-flight stream start task.
     stream_task: Option<Task<()>>,
+    /// Independent task for emergency stop so pressing Stop never cancels `open_stream`.
+    stop_task: Option<Task<()>>,
     frame_task: Task<()>,
     stop_inflight: bool,
 }
@@ -127,13 +135,16 @@ impl PhoneSurface {
             phase: SurfacePhase::Connecting,
             message: None,
             frame: None,
+            pending_drop: Vec::new(),
             frame_size: (0, 0),
             detail: false,
             standard_max_width: standard_max_width.clamp(240, 1080),
             frames_seen: 0,
             last_frame_at_ms: 0,
             stream: None,
+            stream_requested: false,
             stream_task: None,
+            stop_task: None,
             frame_task: Task::ready(()),
             stop_inflight: false,
         };
@@ -177,6 +188,7 @@ impl PhoneSurface {
         let request = self.stream_request();
         self.phase = SurfacePhase::Connecting;
         self.message = None;
+        self.stream_requested = true;
         cx.notify();
         // The RPC runs on the runtime's own executor and reports back, so the
         // panel never blocks the UI thread waiting for a phone to answer — a
@@ -191,8 +203,8 @@ impl PhoneSurface {
                 .spawn(async move { runtime.stream_start(&device_id, request).await })
                 .await;
             let outcome = match outcome {
-                Ok(result) => result.map_err(|err| err.message.clone()),
-                Err(err) => Err(err.to_string()),
+                Ok(result) => result.map_err(|err| (err.code, err.message)),
+                Err(err) => Err(("INTERNAL_ERROR".to_string(), err.to_string())),
             };
             let _ = this.update(cx, |surface, cx| {
                 surface.stream_task = None;
@@ -202,8 +214,11 @@ impl PhoneSurface {
                         surface.phase = SurfacePhase::Live;
                         surface.message = None;
                     }
-                    Err(err) if err.contains("STREAM_UNSUPPORTED") => {
+                    Err((code, err))
+                        if code == "STREAM_UNSUPPORTED" || err.contains("STREAM_UNSUPPORTED") =>
+                    {
                         surface.stream = None;
+                        surface.stream_requested = false;
                         surface.phase = SurfacePhase::Unsupported;
                         surface.message = Some(
                             locale::text(
@@ -214,8 +229,26 @@ impl PhoneSurface {
                             .into(),
                         );
                     }
-                    Err(err) => {
+                    Err((code, err))
+                        if code == "remote_relay_live_preview_disabled"
+                            || err.contains("remote_relay_live_preview_disabled")
+                            || err.contains("disabled over the Relay") =>
+                    {
                         surface.stream = None;
+                        surface.stream_requested = false;
+                        surface.phase = SurfacePhase::Unsupported;
+                        surface.message = Some(
+                            locale::text(
+                                "Live phone preview is disabled over Relay. Switch to LAN or allow Relay live preview in Settings › Phone.",
+                                "当前已禁止通过 Relay 传输手机实时画面。请切换局域网连接或在 设置 › 手机 中开启 Relay 实时画面。",
+                                "目前已禁止透過 Relay 傳輸手機即時畫面。請切換區域網路連線或在 設定 › 手機 中開啟 Relay 即時畫面。",
+                            )
+                            .into(),
+                        );
+                    }
+                    Err((_, err)) => {
+                        surface.stream = None;
+                        surface.stream_requested = false;
                         surface.phase = SurfacePhase::Failed;
                         surface.message = Some(SharedString::from(err));
                     }
@@ -230,12 +263,14 @@ impl PhoneSurface {
     /// Called when the panel closes or hides. Best-effort on purpose: the goal
     /// is no frames in flight, and a device that already stopped has met it.
     pub fn close_stream(&mut self, cx: &mut Context<Self>) {
-        let Some(stream) = self.stream.take() else {
+        let stream = self.stream.take();
+        let was_requested = std::mem::take(&mut self.stream_requested);
+        self.stream_task = None;
+        if stream.is_none() && !was_requested {
             return;
-        };
+        }
         let runtime = self.runtime.clone();
         let device_id = self.device_id.clone();
-        let _ = stream;
         // Fire and forget: the panel is going away, so there is no state left to
         // report a failure to. The device stopping on its own already meets the
         // goal, which is that no frames are in flight.
@@ -264,23 +299,41 @@ impl PhoneSurface {
                 // timer here would panic with "there is no reactor running".
                 // `recv` needs nothing but a waker, and the task itself is
                 // owned by the panel, so dropping the panel ends the loop.
-                let frame = match frames.recv().await {
+                let mut latest = match frames.recv().await {
                     Ok(frame) => frame,
                     // A lagging receiver is normal for a viewer: the next frame
                     // supersedes the ones it missed.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
-                if frame.device_id.as_str() != device_id {
+                // Drain any newer queued frames for this device so we decode only the latest.
+                loop {
+                    match frames.try_recv() {
+                        Ok(newer) => {
+                            if newer.device_id.as_str() == device_id {
+                                latest = newer;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+                if latest.device_id.as_str() != device_id {
                     continue;
                 }
-                let decoded = decode_frame(&frame.jpeg);
+                let jpeg = latest.jpeg;
+                let decoded = cx
+                    .background_executor()
+                    .spawn(async move { decode_frame(&jpeg) })
+                    .await;
                 let alive = this.update(cx, |surface, cx| {
                     let Some(decoded) = decoded else {
                         return;
                     };
                     surface.frame_size = decoded.1;
-                    surface.frame = Some(decoded.0);
+                    if let Some(previous) = surface.frame.replace(decoded.0) {
+                        surface.pending_drop.push(previous);
+                    }
                     surface.frames_seen = surface.frames_seen.saturating_add(1);
                     surface.last_frame_at_ms = unix_timestamp_ms();
                     surface.phase = SurfacePhase::Live;
@@ -305,7 +358,7 @@ impl PhoneSurface {
         // The stop is the one action that must not wait on anything, so it is
         // dispatched and the panel repaints immediately; the button reads as
         // pressed while the phone is being told.
-        self.stream_task = Some(cx.spawn(async move |this, cx| {
+        self.stop_task = Some(cx.spawn(async move |this, cx| {
             let tokio = match this.update(cx, |surface, _| surface.tokio.clone()) {
                 Ok(tokio) => tokio,
                 Err(_) => return,
@@ -319,7 +372,7 @@ impl PhoneSurface {
             };
             let _ = this.update(cx, |surface, cx| {
                 surface.stop_inflight = false;
-                surface.stream_task = None;
+                surface.stop_task = None;
                 // The stream outlives the control session: the reader may still
                 // want to see the phone after stopping the Agent, so frames keep
                 // coming and only the Agent's authority ends.
@@ -491,7 +544,10 @@ impl PhoneSurface {
 }
 
 impl Render for PhoneSurface {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for stale in self.pending_drop.drain(..) {
+            let _ = window.drop_image(stale);
+        }
         let floating = self.mode.is_floating();
         let frames = self.frames_seen;
         let last = self.last_frame_at_ms;
@@ -523,16 +579,19 @@ impl Render for PhoneSurface {
     }
 }
 
-/// Decodes one JPEG into a GPUI image, with the dimensions the panel needs to
-/// keep the phone's aspect ratio.
+/// Decodes one JPEG into a GPUI image (BGRA), with the dimensions the panel
+/// needs to keep the phone's aspect ratio.
 fn decode_frame(jpeg: &[u8]) -> Option<(Arc<RenderImage>, (u32, u32))> {
-    let decoded = image::load_from_memory(jpeg).ok()?.into_rgba8();
-    let (width, height) = decoded.dimensions();
+    let mut rgba = image::load_from_memory(jpeg).ok()?.into_rgba8();
+    let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
         return None;
     }
-    let buffer = image::ImageBuffer::from_raw(width, height, decoded.into_raw())?;
-    let frame = Frame::new(buffer);
+    // GPUI's `RenderImage` expects BGRA channel ordering; convert RGBA -> BGRA in place.
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let frame = Frame::new(rgba);
     Some((Arc::new(RenderImage::new(vec![frame])), (width, height)))
 }
 
@@ -564,6 +623,24 @@ mod tests {
         }
         let (_, (width, height)) = decode_frame(&jpeg).expect("the frame decodes");
         assert_eq!((width, height), (2, 3));
+    }
+
+    #[test]
+    fn decode_frame_converts_rgba_to_bgra_for_gpui_render_image() {
+        // Pure red PNG decoded via `decode_frame` must land in BGRA (`[0, 0, 255, 255]`)
+        // so GPUI does not swap red and blue channels on screen.
+        let mut png = Vec::new();
+        {
+            let image = image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0]));
+            let mut cursor = std::io::Cursor::new(&mut png);
+            image::DynamicImage::ImageRgb8(image)
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .expect("encode the test png");
+        }
+        let (render_image, (w, h)) = decode_frame(&png).expect("png decodes");
+        assert_eq!((w, h), (1, 1));
+        let bytes = render_image.as_bytes(0).expect("frame 0 bytes");
+        assert_eq!(bytes, &[0, 0, 255, 255]);
     }
 
     #[test]

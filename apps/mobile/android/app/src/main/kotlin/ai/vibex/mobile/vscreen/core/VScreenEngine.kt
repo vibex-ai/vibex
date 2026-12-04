@@ -6,6 +6,7 @@ import ai.vibex.mobile.vscreen.ocr.VScreenOcr
 import ai.vibex.mobile.vscreen.adb.AdbKeyStore
 import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
 import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
+import ai.vibex.mobile.vscreen.priv.VScreenPrivilegedService
 import ai.vibex.mobile.vscreen.ui.StrongConfirmCoordinator
 import ai.vibex.mobile.vscreen.ui.VScreenHandoffNotifier
 import android.content.Context
@@ -106,12 +107,19 @@ object VScreenEngine {
     private val currentDpi = AtomicInteger(320)
     private val currentRotation = AtomicInteger(0)
     private val foregroundPackage = AtomicReference<String?>(null)
+    private val foregroundActivity = AtomicReference<String?>(null)
     private val foregroundLabel = AtomicReference<String?>(null)
     private val foregroundUserId = AtomicInteger(0)
     private val selfTestActive = AtomicBoolean(false)
     /// True while the controlled app is sitting on the user's main screen after a
     /// handoff, so returning control has to move it back onto the virtual display.
     private val handedOffToMain = AtomicBoolean(false)
+    /// True when the user explicitly seized manual control on the phone (long-press
+    /// overlay takeover); remote `from_user` RPCs must never override this lock.
+    private val manualTakeoverLocked = AtomicBoolean(false)
+    /// True when the current `USER_TAKEOVER` state began from an Agent-requested
+    /// `to_user` handoff (e.g. SMS/CAPTCHA) rather than unsolicited user takeover.
+    private val agentRequestedHandoff = AtomicBoolean(false)
     /// Last observed top package on the user's main display, used to attribute a
     /// task move to the action that caused it instead of a pre-existing state.
     private val lastMainTopPackage = AtomicReference<String?>(null)
@@ -133,11 +141,125 @@ object VScreenEngine {
     fun getDisplayId(): Int = currentDisplayId.get()
     fun getLatestFrame(): Bitmap? = latestFrame.get()
     fun getForegroundPackage(): String? = foregroundPackage.get()
+    fun getForegroundActivity(): String? = foregroundActivity.get()
     fun getForegroundLabel(): String? = foregroundLabel.get()
     fun getForegroundUserId(): Int = foregroundUserId.get()
     fun isHandedOffToMain(): Boolean = handedOffToMain.get()
     fun getDisplaySize(): Pair<Int, Int> = Pair(currentWidth.get(), currentHeight.get())
     fun isSelfTestActive(): Boolean = selfTestActive.get()
+
+    fun getEpoch(): Long = try {
+        PrivilegeBridge.currentService()?.epoch ?: 0L
+    } catch (_: Throwable) {
+        0L
+    }
+
+    /**
+     * Normalizes either `Surface.ROTATION_*` (`0..3`) or degree values
+     * (`0/90/180/270`) into upright rotation degrees (`0/90/180/270`).
+     */
+    internal fun normalizeRotationDegrees(rawRotation: Int): Int = when (rawRotation) {
+        1, 90 -> 90
+        2, 180 -> 180
+        3, 270 -> 270
+        else -> 0
+    }
+
+    /**
+     * Extracts `[x1, y1, x2, y2]` for a `swipe` action. Accepts the canonical
+     * MCP wire keys (`x`, `y`, `x2`, `y2`) as well as legacy (`x1`, `y1`, `x2`, `y2`).
+     */
+    internal fun parseSwipeCoords(
+        x: Double?,
+        y: Double?,
+        x1: Double?,
+        y1: Double?,
+        x2: Double?,
+        y2: Double?,
+    ): FloatArray? {
+        val sx = x ?: x1 ?: return null
+        val sy = y ?: y1 ?: return null
+        val ex = x2 ?: return null
+        val ey = y2 ?: return null
+        if (sx.isNaN() || sy.isNaN() || ex.isNaN() || ey.isNaN()) return null
+        return floatArrayOf(sx.toFloat(), sy.toFloat(), ex.toFloat(), ey.toFloat())
+    }
+
+    internal fun parseSwipeCoords(params: JSONObject): FloatArray? {
+        fun optFinite(key: String): Double? {
+            if (!params.has(key) || params.isNull(key)) return null
+            val v = params.optDouble(key, Double.NaN)
+            return if (v.isNaN()) null else v
+        }
+        return parseSwipeCoords(
+            x = optFinite("x"),
+            y = optFinite("y"),
+            x1 = optFinite("x1"),
+            y1 = optFinite("y1"),
+            x2 = optFinite("x2"),
+            y2 = optFinite("y2"),
+        )
+    }
+
+    /**
+     * Extracts `(errorCode, errorMessage)` from `IVScreenPrivileged.launchAppOnDisplayJson`,
+     * supporting both `code`/`message` and legacy `error_code`/`error`.
+     */
+    internal fun parseLaunchError(
+        code: String?,
+        legacyCode: String?,
+        message: String?,
+        legacyMessage: String?,
+    ): Pair<String, String> {
+        val resolvedCode = code?.takeIf { it.isNotBlank() }
+            ?: legacyCode?.takeIf { it.isNotBlank() }
+            ?: "LAUNCH_FAILED"
+        val resolvedMsg = message?.takeIf { it.isNotBlank() }
+            ?: legacyMessage?.takeIf { it.isNotBlank() }
+            ?: "Failed to launch app"
+        return resolvedCode to resolvedMsg
+    }
+
+    internal fun parseLaunchError(json: JSONObject): Pair<String, String> = parseLaunchError(
+        code = json.optString("code", ""),
+        legacyCode = json.optString("error_code", ""),
+        message = json.optString("message", ""),
+        legacyMessage = json.optString("error", ""),
+    )
+
+    /**
+     * Whether a remote PC `handoff(direction = "from_user")` RPC is allowed to
+     * resume AI control. Manual on-device user takeover or stop can only be
+     * released locally by the user on the phone.
+     */
+    internal fun canRemoteResumeFromUser(
+        state: ControlState,
+        manualTakeoverLocked: Boolean,
+        agentRequestedHandoff: Boolean,
+    ): Boolean {
+        if (state == ControlState.USER_STOPPED) return false
+        if (manualTakeoverLocked) return false
+        if (state == ControlState.USER_TAKEOVER && !agentRequestedHandoff) return false
+        return true
+    }
+
+    /** Returns the smallest positive node ID strictly greater than every existing node ID. */
+    internal fun nextNodeIdAfter(existingIds: Iterable<Int>): Int {
+        var maxId = 0
+        for (id in existingIds) {
+            if (id > maxId) maxId = id
+        }
+        return maxId + 1
+    }
+
+    internal fun nextNodeIdAfter(nodes: JSONArray): Int {
+        val ids = ArrayList<Int>(nodes.length())
+        for (i in 0 until nodes.length()) {
+            val obj = nodes.optJSONObject(i) ?: continue
+            ids.add(obj.optInt("id", 0))
+        }
+        return nextNodeIdAfter(ids)
+    }
 
     fun isEnabledByUser(context: Context): Boolean =
         context.applicationContext
@@ -355,6 +477,7 @@ object VScreenEngine {
             profileLabel?.let { put("profile_label", it) }
             put("access_mode", decision.mode.wireValue)
             put("blocked", decision.mode == VScreenAppPolicy.AccessMode.BLOCKED)
+            put("is_overridden", decision.isOverridden)
             decision.reason?.let { put("block_reason", it) }
             put("is_system", isSystem)
         }
@@ -434,6 +557,13 @@ object VScreenEngine {
                 retryable = true,
             )
         }
+        if (!VScreenPrivilegedService.isValidPackageName(packageName)) {
+            return RpcResult(
+                ok = false,
+                errorCode = "INVALID_PACKAGE_NAME",
+                errorMessage = "Invalid Android package name: $packageName",
+            )
+        }
         if (packageName == context.packageName) {
             return RpcResult(
                 ok = false,
@@ -465,20 +595,24 @@ object VScreenEngine {
         val json = try {
             JSONObject(raw)
         } catch (_: Throwable) {
-            JSONObject().put("ok", false).put("error", raw)
+            JSONObject().put("ok", false).put("message", raw)
         }
         if (!json.optBoolean("ok", false)) {
+            val (code, message) = parseLaunchError(json)
             return RpcResult(
                 ok = false,
-                errorCode = json.optString("error_code", "LAUNCH_FAILED"),
-                errorMessage = json.optString("error", "Failed to launch app"),
+                errorCode = code,
+                errorMessage = message,
             )
         }
 
         val label = resolveAppLabel(context, packageName)
         foregroundPackage.set(packageName)
+        foregroundActivity.set(json.optString("component", "").ifBlank { null })
         foregroundLabel.set(label)
         foregroundUserId.set(userId)
+        manualTakeoverLocked.set(false)
+        agentRequestedHandoff.set(false)
         lastMainTopPackage.set(mainTopPackage(svc))
         transitionState(ControlState.AI_ACTIVE)
 
@@ -491,6 +625,7 @@ object VScreenEngine {
             put("launched", true)
             put("package_name", packageName)
             put("foreground_package", packageName)
+            foregroundActivity.get()?.let { put("foreground_activity", it) }
             put("app_label", label)
             put("display_id", currentDisplayId.get())
             put("epoch", epoch)
@@ -499,6 +634,29 @@ object VScreenEngine {
             put("control_state", stateRef.get().wireValue)
         }
         return RpcResult(ok = true, payloadJson = out)
+    }
+
+    private fun syncDisplayMeta(context: Context, svc: IVScreenPrivileged): Long {
+        var epoch = 0L
+        try {
+            val meta = JSONObject(svc.displayMetaJson)
+            currentRotation.set(normalizeRotationDegrees(meta.optInt("rotation", 0)))
+            val topPkg = meta.optString("foreground_package", "").trim()
+            if (topPkg.isNotEmpty() && VScreenPrivilegedService.isValidPackageName(topPkg)) {
+                val previous = foregroundPackage.getAndSet(topPkg)
+                if (previous != topPkg || foregroundLabel.get().isNullOrBlank()) {
+                    foregroundLabel.set(resolveAppLabel(context, topPkg))
+                }
+            }
+            val topActivity = meta.optString("foreground_activity", "").trim()
+            if (topActivity.isNotEmpty()) {
+                foregroundActivity.set(topActivity)
+            }
+            epoch = svc.epoch
+        } catch (_: Throwable) {
+            // Keep last known metadata if binder query fails transiently.
+        }
+        return epoch
     }
 
     suspend fun observe(
@@ -531,16 +689,10 @@ object VScreenEngine {
             }
         }
 
-        // Refresh rotation metadata if available
+        // Refresh rotation and real-time foreground app metadata if available.
         var epoch = 0L
         PrivilegeBridge.currentService()?.let { svc ->
-            try {
-                val meta = JSONObject(svc.displayMetaJson)
-                currentRotation.set(meta.optInt("rotation", 0))
-                epoch = svc.epoch
-            } catch (_: Throwable) {
-                // Ignore
-            }
+            epoch = syncDisplayMeta(context, svc)
         }
 
         val jpegBytes = if (includeScreenshot) {
@@ -563,7 +715,8 @@ object VScreenEngine {
         if (includeUiTree && VScreenOcr.shouldRun(context, uiNodes.length())) {
             val frame = latestFrame.get()
             if (frame != null) {
-                val recognized = VScreenOcr.recognize(context, frame, displayId)
+                val startId = nextNodeIdAfter(uiNodes)
+                val recognized = VScreenOcr.recognize(context, frame, displayId, startId = startId)
                 if (recognized.length() > 0) {
                     ocrApplied = true
                     val merged = JSONArray()
@@ -585,6 +738,7 @@ object VScreenEngine {
             put("rotation", currentRotation.get())
             put("control_state", stateRef.get().wireValue)
             foregroundPackage.get()?.let { put("foreground_package", it) }
+            foregroundActivity.get()?.let { put("foreground_activity", it) }
             foregroundLabel.get()?.let { put("foreground_app", it) }
             put("accessibility_available", VScreenAccessibilityService.isConnected())
             put("ocr_applied", ocrApplied)
@@ -644,9 +798,20 @@ object VScreenEngine {
         val action = request.optString("action", "").lowercase()
         val params = request.optJSONObject("params") ?: request
 
+        // Refresh real-time foreground package before enforcing per-app policy
+        // so in-app redirects into a blocked/read-only app are caught immediately.
+        syncDisplayMeta(context, svc)
+
         // Per-app user policy: read-only apps may be observed but never driven.
         val activePackage = foregroundPackage.get()
         if (activePackage != null && action != "wait") {
+            if (activePackage == context.packageName) {
+                return RpcResult(
+                    ok = false,
+                    errorCode = "SELF_PACKAGE_BLOCKED",
+                    errorMessage = "Refusing to control Vibex inside its own virtual display",
+                )
+            }
             val decision = VScreenAppPolicy.resolve(context, activePackage)
             if (decision.mode == VScreenAppPolicy.AccessMode.BLOCKED) {
                 return RpcResult(
@@ -721,17 +886,16 @@ object VScreenEngine {
             }
 
             "swipe" -> {
-                val x1 = params.optDouble("x1", Double.NaN).toFloat()
-                val y1 = params.optDouble("y1", Double.NaN).toFloat()
-                val x2 = params.optDouble("x2", Double.NaN).toFloat()
-                val y2 = params.optDouble("y2", Double.NaN).toFloat()
-                if (x1.isNaN() || y1.isNaN() || x2.isNaN() || y2.isNaN()) {
-                    return RpcResult(
+                val coords = parseSwipeCoords(params)
+                    ?: return RpcResult(
                         ok = false,
                         errorCode = "INVALID_PARAMS",
-                        errorMessage = "swipe requires x1, y1, x2, y2",
+                        errorMessage = "swipe requires (x, y, x2, y2) or (x1, y1, x2, y2)",
                     )
-                }
+                val x1 = coords[0]
+                val y1 = coords[1]
+                val x2 = coords[2]
+                val y2 = coords[3]
                 val duration = params.optInt("duration_ms", 320).coerceIn(80, 2500)
                 emitIndicator(AiIndicator("swipe", x1, y1, x2, y2))
                 svc.injectSwipe(epoch, x1, y1, x2, y2, duration)
@@ -895,6 +1059,7 @@ object VScreenEngine {
         direction: String,
         reason: String,
         moveToMain: Boolean,
+        localUserApproved: Boolean = false,
     ): RpcResult {
         val state = stateRef.get()
         if (state == ControlState.USER_STOPPED) {
@@ -922,6 +1087,19 @@ object VScreenEngine {
 
         val appLabel = foregroundLabel.get() ?: foregroundPackage.get() ?: "当前应用"
         if (direction == "from_user") {
+            if (!localUserApproved &&
+                !canRemoteResumeFromUser(
+                    state = state,
+                    manualTakeoverLocked = manualTakeoverLocked.get(),
+                    agentRequestedHandoff = agentRequestedHandoff.get(),
+                )
+            ) {
+                return RpcResult(
+                    ok = false,
+                    errorCode = "USER_TAKEOVER",
+                    errorMessage = "User took over manual control on the phone; only the user on the phone can return control to AI",
+                )
+            }
             val pkg = foregroundPackage.get()
                 ?: return RpcResult(
                     ok = false,
@@ -932,6 +1110,8 @@ object VScreenEngine {
             // is nothing to move back and relaunching would reset its UI state.
             if (!handedOffToMain.get()) {
                 VScreenHandoffNotifier.cancel(context)
+                manualTakeoverLocked.set(false)
+                agentRequestedHandoff.set(false)
                 transitionState(ControlState.AI_ACTIVE)
                 return RpcResult(
                     ok = true,
@@ -968,6 +1148,8 @@ object VScreenEngine {
             }
             VScreenHandoffNotifier.cancel(context)
             handedOffToMain.set(false)
+            manualTakeoverLocked.set(false)
+            agentRequestedHandoff.set(false)
             transitionState(ControlState.AI_ACTIVE)
             val epoch = try {
                 svc.epoch
@@ -1021,6 +1203,7 @@ object VScreenEngine {
             }
         }
         handedOffToMain.set(moved)
+        agentRequestedHandoff.set(true)
         transitionState(ControlState.USER_TAKEOVER)
         VScreenHandoffNotifier.show(context, appLabel, reason, moved)
         return RpcResult(
@@ -1041,6 +1224,8 @@ object VScreenEngine {
      * Immediate user takeover from overlay or fullscreen viewer.
      */
     fun userTakeover() {
+        manualTakeoverLocked.set(true)
+        agentRequestedHandoff.set(false)
         try {
             PrivilegeBridge.currentService()?.fenceAndCancel("user_takeover")
         } catch (t: Throwable) {
@@ -1069,7 +1254,13 @@ object VScreenEngine {
         }
         scope.launch {
             val result = try {
-                handoff(app, "from_user", "user_returned_control", false)
+                handoff(
+                    context = app,
+                    direction = "from_user",
+                    reason = "user_returned_control",
+                    moveToMain = false,
+                    localUserApproved = true,
+                )
             } catch (t: Throwable) {
                 Log.w(TAG, "handoff(from_user) failed", t)
                 null
@@ -1086,6 +1277,8 @@ object VScreenEngine {
      * Hands virtual-screen control back to the PC Agent.
      */
     fun returnToAi() {
+        manualTakeoverLocked.set(false)
+        agentRequestedHandoff.set(false)
         if (currentDisplayId.get() > 0) {
             transitionState(ControlState.AI_ACTIVE)
         } else {
@@ -1131,6 +1324,7 @@ object VScreenEngine {
     }
 
     fun parkSession() {
+        streamStop()
         synchronized(this) {
             stopImageDrainLocked()
         }
@@ -1143,6 +1337,7 @@ object VScreenEngine {
 
     fun destroySession(reason: String = "session_end") {
         selfTestActive.set(false)
+        streamStop()
         synchronized(this) {
             stopImageDrainLocked()
         }
@@ -1156,8 +1351,11 @@ object VScreenEngine {
         }
         currentDisplayId.set(-1)
         foregroundPackage.set(null)
+        foregroundActivity.set(null)
         foregroundLabel.set(null)
         handedOffToMain.set(false)
+        manualTakeoverLocked.set(false)
+        agentRequestedHandoff.set(false)
         lastMainTopPackage.set(null)
         latestFrame.set(null)
         transitionState(ControlState.IDLE)
@@ -1297,10 +1495,10 @@ object VScreenEngine {
     }
 
     private fun rotateBitmapIfNeeded(src: Bitmap, surfaceRotation: Int): Bitmap {
-        val degrees = when (surfaceRotation) {
-            1 -> 90f
-            2 -> 180f
-            3 -> 270f
+        val degrees = when (normalizeRotationDegrees(surfaceRotation)) {
+            90 -> 90f
+            180 -> 180f
+            270 -> 270f
             else -> return src
         }
         val m = Matrix().apply { postRotate(degrees) }
@@ -1394,6 +1592,26 @@ object VScreenEngine {
         )
         liveStream.set(stream)
         PhoneStreamPump.start()
+        // Static screens do not trigger `OnImageAvailableListener`, so push
+        // the current `latestFrame` immediately onto the drain thread.
+        val handler = drainHandler
+        if (handler != null) {
+            handler.post {
+                try {
+                    pumpLiveFrame(forceFirst = true)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Initial live frame push failed", t)
+                }
+            }
+        } else {
+            scope.launch {
+                try {
+                    pumpLiveFrame(forceFirst = true)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Initial live frame push failed", t)
+                }
+            }
+        }
         return RpcResult(
             ok = true,
             payloadJson = JSONObject().apply {
@@ -1433,25 +1651,28 @@ object VScreenEngine {
      * Called from the frame drain thread, so it must stay cheap: the cadence
      * check and the unchanged-pixel check both run before any encoding.
      */
-    internal fun pumpLiveFrame() {
+    internal fun pumpLiveFrame(forceFirst: Boolean = false) {
         val stream = liveStream.get() ?: return
-        if (stream.stopped) return
-        val now = System.currentTimeMillis()
-        if (now - stream.lastSentAtMs < stream.frameIntervalMs) return
-        val frame = latestFrame.get() ?: return
-        if (stream.skipUnchanged) {
-            val hash = frameHash(frame)
-            if (hash == stream.lastFrameHash) {
-                stream.skippedFrames++
-                return
+        synchronized(stream) {
+            if (stream.stopped) return
+            val isFirstPush = forceFirst && stream.sentFrames == 0L
+            val now = System.currentTimeMillis()
+            if (!isFirstPush && now - stream.lastSentAtMs < stream.frameIntervalMs) return
+            val frame = latestFrame.get() ?: return
+            if (stream.skipUnchanged) {
+                val hash = frameHash(frame)
+                if (!isFirstPush && stream.sentFrames > 0L && hash == stream.lastFrameHash) {
+                    stream.skippedFrames++
+                    return
+                }
+                stream.lastFrameHash = hash
             }
-            stream.lastFrameHash = hash
+            val jpeg = encodeLatestFrameJpeg(stream.maxWidth, stream.jpegQuality) ?: return
+            stream.lastSentAtMs = now
+            stream.sequence++
+            stream.sentFrames++
+            PhoneStreamPump.publish(stream.streamId, stream.sequence, jpeg)
         }
-        val jpeg = encodeLatestFrameJpeg(stream.maxWidth, stream.jpegQuality) ?: return
-        stream.lastSentAtMs = now
-        stream.sequence++
-        stream.sentFrames++
-        PhoneStreamPump.publish(stream.streamId, stream.sequence, jpeg)
     }
 
     private fun encodeLatestFrameJpeg(maxWidth: Int, quality: Int): ByteArray? {

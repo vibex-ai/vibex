@@ -70,6 +70,30 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         private const val DISPLAY_IME_POLICY_HIDE = 2
         // MotionEvent.FLAG_CANCELED = 0x20
         private const val MOTION_FLAG_CANCELED = 0x20
+
+        private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+        private val COMPONENT_CLASS_REGEX = Regex("^\\.?[a-zA-Z0-9_.$]+$")
+
+        /**
+         * Strict Android package name validator. Rejects whitespace, quotes, shell
+         * metacharacters, and malformed single-segment identifiers.
+         */
+        internal fun isValidPackageName(pkg: String): Boolean {
+            if (pkg.isEmpty() || pkg.length > 255) return false
+            return PACKAGE_NAME_REGEX.matches(pkg)
+        }
+
+        /**
+         * Strict Android `pkg/class` component validator.
+         */
+        internal fun isValidComponentName(component: String): Boolean {
+            val slash = component.indexOf('/')
+            if (slash <= 0 || slash >= component.length - 1) return false
+            if (component.indexOf('/', slash + 1) >= 0) return false
+            val pkg = component.substring(0, slash)
+            val cls = component.substring(slash + 1)
+            return isValidPackageName(pkg) && COMPONENT_CLASS_REGEX.matches(cls)
+        }
     }
 
     private val vibexAppUid: Int = resolveVibexUid(context)
@@ -275,13 +299,14 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
     override fun launchAppOnDisplayJson(packageName: String, userId: Int, muteAudio: Boolean): String {
         enforceCallerUid()
         val pkg = packageName.trim()
-        if (pkg.isEmpty() || pkg == VIBEX_PACKAGE) {
+        if (!isValidPackageName(pkg) || pkg == VIBEX_PACKAGE) {
             return JSONObject()
                 .put("ok", false)
-                .put("code", "APP_BLOCKED")
-                .put("message", "Refusing to launch protected or self package $pkg on virtual display")
+                .put("code", if (pkg == VIBEX_PACKAGE) "APP_BLOCKED" else "INVALID_PARAMS")
+                .put("message", "Refusing to launch invalid, protected, or self package $pkg on virtual display")
                 .toString()
         }
+        val safeUserId = userId.coerceAtLeast(0)
         val displayId = currentDisplayId
         if (displayId <= 0) {
             return JSONObject()
@@ -302,15 +327,15 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         }
 
         if (muteAudio) {
-            mutePackageAudio(pkg, userId)
+            mutePackageAudio(pkg, safeUserId)
         }
 
-        val launched = launchViaShellOrOptions(pkg, displayId, userId)
+        val launched = launchViaShellOrOptions(pkg, displayId, safeUserId)
         if (!launched) {
             return JSONObject()
                 .put("ok", false)
                 .put("code", "INTERNAL_ERROR")
-                .put("message", "Failed to launch $pkg (user $userId) on virtual display $displayId")
+                .put("message", "Failed to launch $pkg (user $safeUserId) on virtual display $displayId")
                 .toString()
         }
 
@@ -329,34 +354,61 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
     }
 
     private fun resolveLaunchComponent(pkg: String, userId: Int): String? {
+        if (!isValidPackageName(pkg)) return null
         if (userId <= 0) {
             context.packageManager.getLaunchIntentForPackage(pkg)?.component?.flattenToShortString()?.let {
-                return it
+                if (isValidComponentName(it)) return it
             }
         }
-        val userFlag = if (userId > 0) "--user $userId " else ""
-        val resolved = execShell("pm resolve-activity --brief ${userFlag}-a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg")
+        val cmd = mutableListOf("pm", "resolve-activity", "--brief")
+        if (userId > 0) {
+            cmd += "--user"
+            cmd += userId.toString()
+        }
+        cmd += listOf("-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", pkg)
+        val resolved = execCommand(cmd)
         if (!resolved.isNullOrBlank()) {
             for (line in resolved.lineSequence().map { it.trim() }) {
-                if (line.contains("/") && !line.startsWith("priority=") && !line.contains(" ")) {
+                if (line.contains("/") && !line.startsWith("priority=") && !line.contains(" ") && isValidComponentName(line)) {
                     return line
                 }
             }
         }
         return context.packageManager.getLaunchIntentForPackage(pkg)?.component?.flattenToShortString()
+            ?.takeIf { isValidComponentName(it) }
     }
 
     private fun launchViaShellOrOptions(pkg: String, displayId: Int, userId: Int): Boolean {
+        if (!isValidPackageName(pkg)) return false
         val component = resolveLaunchComponent(pkg, userId)
-        val userFlag = if (userId > 0) "--user $userId " else ""
-        if (component != null) {
-            val out = execShell("am start ${userFlag}--display $displayId -n $component")
+        if (component != null && isValidComponentName(component)) {
+            val cmd = mutableListOf("am", "start")
+            if (userId > 0) {
+                cmd += "--user"
+                cmd += userId.toString()
+            }
+            cmd += listOf("--display", displayId.toString(), "-n", component)
+            val out = execCommand(cmd)
             if (out != null && !out.contains("Error:", ignoreCase = true) && !out.contains("Exception", ignoreCase = true)) {
                 return true
             }
         }
         // Fallback via launcher intent without explicit component
-        val generic = execShell("am start ${userFlag}--display $displayId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg")
+        val genericCmd = mutableListOf("am", "start")
+        if (userId > 0) {
+            genericCmd += "--user"
+            genericCmd += userId.toString()
+        }
+        genericCmd += listOf(
+            "--display",
+            displayId.toString(),
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            pkg,
+        )
+        val generic = execCommand(genericCmd)
         if (generic != null && !generic.contains("Error:", ignoreCase = true) && !generic.contains("Exception", ignoreCase = true)) {
             return true
         }
@@ -568,7 +620,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
 
     override fun listUserProfilesJson(): String {
         enforceCallerUid()
-        val out = execShell("pm list users") ?: ""
+        val out = execCommand(listOf("pm", "list", "users")) ?: ""
         val regex = Regex("""UserInfo\{(\d+):([^:}]*):([^}]*)\}""")
         val profiles = JSONArray()
         for (line in out.lineSequence()) {
@@ -588,12 +640,12 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
             }
             val packages = JSONArray()
             if (uid != 0) {
-                val pkgDump = execShell("pm list packages -3 --user $uid") ?: ""
+                val pkgDump = execCommand(listOf("pm", "list", "packages", "-3", "--user", uid.toString())) ?: ""
                 for (pLine in pkgDump.lineSequence()) {
                     val trimmed = pLine.trim()
                     if (trimmed.startsWith("package:")) {
                         val pkg = trimmed.removePrefix("package:").trim()
-                        if (pkg.isNotEmpty() && pkg != VIBEX_PACKAGE) {
+                        if (isValidPackageName(pkg) && pkg != VIBEX_PACKAGE) {
                             packages.put(pkg)
                         }
                     }
@@ -640,11 +692,11 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         if (taskId > 0) {
             moved = moveRootTaskToDisplayInternal(taskId, 0)
             if (!moved) {
-                val out = execShell("am display move-stack $taskId 0")
+                val out = execCommand(listOf("am", "display", "move-stack", taskId.toString(), "0"))
                 moved = out != null && !out.contains("Error", ignoreCase = true) && !out.contains("Exception", ignoreCase = true)
             }
         }
-        if (!moved && !targetPkg.isNullOrBlank()) {
+        if (!moved && !targetPkg.isNullOrBlank() && isValidPackageName(targetPkg)) {
             moved = launchViaShellOrOptions(targetPkg, 0, 0)
         }
 
@@ -670,13 +722,14 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
     ): String {
         enforceCallerUid()
         val pkg = packageName.trim()
-        if (pkg.isEmpty() || pkg == VIBEX_PACKAGE) {
+        if (!isValidPackageName(pkg) || pkg == VIBEX_PACKAGE) {
             return JSONObject()
                 .put("ok", false)
-                .put("code", "APP_BLOCKED")
-                .put("message", "Refusing to move protected or self package $pkg to virtual display")
+                .put("code", if (pkg == VIBEX_PACKAGE) "APP_BLOCKED" else "INVALID_PARAMS")
+                .put("message", "Refusing to move invalid, protected, or self package $pkg to virtual display")
                 .toString()
         }
+        val safeUserId = userId.coerceAtLeast(0)
         val displayId = currentDisplayId
         if (displayId <= 0) {
             return JSONObject()
@@ -687,7 +740,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         }
 
         if (muteAudio) {
-            mutePackageAudio(pkg, userId)
+            mutePackageAudio(pkg, safeUserId)
         }
 
         var returned = false
@@ -695,12 +748,12 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         if (mainTaskId > 0) {
             returned = moveRootTaskToDisplayInternal(mainTaskId, displayId)
             if (!returned) {
-                val out = execShell("am display move-stack $mainTaskId $displayId")
+                val out = execCommand(listOf("am", "display", "move-stack", mainTaskId.toString(), displayId.toString()))
                 returned = out != null && !out.contains("Error", ignoreCase = true) && !out.contains("Exception", ignoreCase = true)
             }
         }
         if (!returned) {
-            returned = launchViaShellOrOptions(pkg, displayId, userId)
+            returned = launchViaShellOrOptions(pkg, displayId, safeUserId)
         }
 
         val nextEpoch = epoch.incrementAndGet()
@@ -887,21 +940,32 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         return 0 to entry
     }
 
+    private fun setPlayAudioAppOp(pkg: String, userId: Int, mode: String) {
+        if (!isValidPackageName(pkg)) return
+        val cmd = mutableListOf("appops", "set")
+        if (userId > 0) {
+            cmd += "--user"
+            cmd += userId.toString()
+        }
+        cmd += listOf(pkg, "PLAY_AUDIO", mode)
+        execCommand(cmd)
+    }
+
     private fun mutePackageAudio(pkg: String, userId: Int = 0) {
-        val key = audioLedgerKey(pkg, userId)
+        if (!isValidPackageName(pkg)) return
+        val safeUid = userId.coerceAtLeast(0)
+        val key = audioLedgerKey(pkg, safeUid)
         if (mutedPackages.add(key)) {
             saveAudioLedger()
         }
-        val userFlag = if (userId > 0) "--user $userId " else ""
-        execShell("appops set ${userFlag}$pkg PLAY_AUDIO ignore")
+        setPlayAudioAppOp(pkg, safeUid, "ignore")
     }
 
     private fun unmutePackageAudioAllUsers(pkg: String) {
         val matches = mutedPackages.filter { parseAudioLedgerKey(it).second == pkg }
         for (entry in matches) {
             val (uid, p) = parseAudioLedgerKey(entry)
-            val userFlag = if (uid > 0) "--user $uid " else ""
-            execShell("appops set ${userFlag}$p PLAY_AUDIO allow")
+            setPlayAudioAppOp(p, uid, "allow")
             mutedPackages.remove(entry)
         }
         if (matches.isNotEmpty()) {
@@ -914,10 +978,11 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         val restoredPkgs = mutableListOf<String>()
         for (entry in snapshot) {
             val (uid, pkg) = parseAudioLedgerKey(entry)
-            val userFlag = if (uid > 0) "--user $uid " else ""
-            execShell("appops set ${userFlag}$pkg PLAY_AUDIO allow")
+            setPlayAudioAppOp(pkg, uid, "allow")
             mutedPackages.remove(entry)
-            restoredPkgs.add(pkg)
+            if (isValidPackageName(pkg)) {
+                restoredPkgs.add(pkg)
+            }
         }
         saveAudioLedger()
         return restoredPkgs
@@ -927,8 +992,11 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         try {
             val f = File(LEDGER_PATH)
             if (f.exists()) {
-                f.readLines().map { it.trim() }.filter { it.isNotEmpty() }.forEach {
-                    mutedPackages.add(it)
+                f.readLines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { entry ->
+                    val (_, pkg) = parseAudioLedgerKey(entry)
+                    if (isValidPackageName(pkg)) {
+                        mutedPackages.add(entry)
+                    }
                 }
             }
         } catch (_: Throwable) {
@@ -949,9 +1017,10 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
 
     private fun queryTopAppOnDisplay(displayId: Int): Pair<String?, String?> {
         if (displayId < 0) return null to null
-        val dump = execShell("dumpsys activity activities | grep -E 'Display #|topResumedActivity|mResumedActivity'")
+        val dump = execCommand(listOf("dumpsys", "activity", "activities"))
             ?: return null to null
         var inDisplay = false
+        val regex = Regex("""([a-zA-Z0-9_.]+)/([a-zA-Z0-9_.$]+)""")
         for (line in dump.lineSequence()) {
             val trimmed = line.trim()
             if (trimmed.startsWith("Display #")) {
@@ -959,7 +1028,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
                 continue
             }
             if (!inDisplay) continue
-            val regex = Regex("""([a-zA-Z0-9_.]+)/([a-zA-Z0-9_.$]+)""")
+            if (!trimmed.contains("topResumedActivity") && !trimmed.contains("mResumedActivity")) continue
             val match = regex.find(trimmed) ?: continue
             val pkg = match.groupValues[1]
             val act = "${match.groupValues[1]}/${match.groupValues[2]}"
@@ -970,7 +1039,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
 
     private fun queryTopTaskOnDisplay(displayId: Int): Pair<Int, String>? {
         if (displayId < 0) return null
-        val dump = execShell("dumpsys activity activities | grep -E 'Display #|\\* Task\\{'")
+        val dump = execCommand(listOf("dumpsys", "activity", "activities"))
             ?: return null
         val taskRegex = Regex("""Task\{[0-9a-fA-F]+\s+#(\d+)\s+type=standard\s+A=\d+:([a-zA-Z0-9_.]+)""")
         val fallbackRegex = Regex("""Task\{[0-9a-fA-F]+\s+#(\d+).*?(?:A=\d+:|affinity=)([a-zA-Z0-9_.]+)""")
@@ -982,6 +1051,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
                 continue
             }
             if (!inDisplay) continue
+            if (!trimmed.contains("* Task{")) continue
             val match = taskRegex.find(trimmed) ?: fallbackRegex.find(trimmed) ?: continue
             val tid = match.groupValues[1].toIntOrNull() ?: continue
             val pkg = match.groupValues[2]
@@ -994,7 +1064,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
 
     private fun queryTaskIdForPackageOnDisplay(displayId: Int, targetPkg: String): Int {
         if (displayId < 0 || targetPkg.isBlank()) return -1
-        val dump = execShell("dumpsys activity activities | grep -E 'Display #|\\* Task\\{'")
+        val dump = execCommand(listOf("dumpsys", "activity", "activities"))
             ?: return -1
         val taskRegex = Regex("""Task\{[0-9a-fA-F]+\s+#(\d+).*""")
         var inDisplay = false
@@ -1005,6 +1075,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
                 continue
             }
             if (!inDisplay) continue
+            if (!trimmed.contains("* Task{")) continue
             if (!trimmed.contains(targetPkg)) continue
             val match = taskRegex.find(trimmed) ?: continue
             val tid = match.groupValues[1].toIntOrNull()
@@ -1013,9 +1084,10 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         return -1
     }
 
-    private fun execShell(command: String): String? {
+    private fun execCommand(args: List<String>): String? {
+        if (args.isEmpty()) return null
         return try {
-            val proc = ProcessBuilder("sh", "-c", command).redirectErrorStream(true).start()
+            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
             val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
             proc.waitFor()
             out
