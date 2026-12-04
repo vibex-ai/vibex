@@ -261,6 +261,68 @@ impl OperatorAccessView {
         }
     }
 
+    pub(crate) fn sync_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.allowed_origins_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "Empty rejects browser Origin headers",
+                    "留空将拒绝所有浏览器 Origin 头",
+                    "留空將拒絕所有瀏覽器 Origin 標頭",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.token_name_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "e.g. Claude Desktop, CI bot",
+                    "例如 Claude Desktop、CI 机器人",
+                    "例如 Claude Desktop、CI 機器人",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.token_rate_limit_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text("Inherit default", "继承默认值", "繼承預設值"),
+                window,
+                cx,
+            );
+        });
+        self.edit_workspaces_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "Empty = all workspaces",
+                    "留空表示全部工作区",
+                    "留空表示全部工作區",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.edit_agents_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "Empty = all agents",
+                    "留空表示全部 Agent",
+                    "留空表示全部 Agent",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.edit_rate_limit_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text("Inherit default", "继承默认值", "繼承預設值"),
+                window,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
     fn backend(&self, cx: &App) -> Option<vibex_backend::BackendFacade> {
         self.workbench
             .read_with(cx, |workbench, _| workbench.backend_facade())

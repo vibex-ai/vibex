@@ -109,10 +109,21 @@ impl ImChannelsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Telegram team bot"));
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Telegram team bot",
+                "Telegram 团队机器人",
+                "Telegram 團隊機器人",
+            ))
+        });
         let token_input = cx.new(|cx| InputState::new(window, cx).placeholder("123456:ABC-DEF..."));
-        let chat_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("-1001234567890 or @channel"));
+        let chat_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "-1001234567890 or @channel",
+                "-1001234567890 或 @channel",
+                "-1001234567890 或 @channel",
+            ))
+        });
         Self {
             workbench,
             name_input,
@@ -134,6 +145,32 @@ impl ImChannelsView {
             busy: false,
             task: None,
         }
+    }
+
+    pub(crate) fn sync_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.name_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "Telegram team bot",
+                    "Telegram 团队机器人",
+                    "Telegram 團隊機器人",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.chat_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "-1001234567890 or @channel",
+                    "-1001234567890 或 @channel",
+                    "-1001234567890 或 @channel",
+                ),
+                window,
+                cx,
+            );
+        });
+        cx.notify();
     }
 
     /// Returns the work area to the top when it starts showing another subject.
@@ -210,7 +247,12 @@ impl ImChannelsView {
             self.loaded = true;
             self.hint(
                 NotificationType::Error,
-                "The runtime has no active backend.".to_string(),
+                locale::text(
+                    "The runtime has no active backend.",
+                    "当前运行时没有活动后端。",
+                    "目前執行階段沒有作用中的後端。",
+                )
+                .to_string(),
             );
             cx.notify();
             return;
@@ -346,7 +388,12 @@ impl ImChannelsView {
         let Some(backend) = self.backend(cx) else {
             self.hint(
                 NotificationType::Error,
-                "The runtime has no active backend.".to_string(),
+                locale::text(
+                    "The runtime has no active backend.",
+                    "当前运行时没有活动后端。",
+                    "目前執行階段沒有作用中的後端。",
+                )
+                .to_string(),
             );
             cx.notify();
             return;
@@ -584,17 +631,36 @@ impl ImChannelsView {
                     this.busy = false;
                     match result {
                         Ok(report) => {
-                            this.hint(
-                                NotificationType::Success,
-                                format!(
-                                    "Connected to {}{}.",
-                                    report.bot_name.unwrap_or_else(|| "Telegram".to_string()),
-                                    report
-                                        .chat_title
-                                        .map(|title| format!(" in {title}"))
-                                        .unwrap_or_default()
-                                ),
-                            );
+                            let bot = report.bot_name.unwrap_or_else(|| "Telegram".to_string());
+                            let message = match report.chat_title {
+                                Some(title) => match locale::current_locale() {
+                                    locale::ResolvedLocale::ZhCn => {
+                                        format!("已连接到 {bot}（{title}）。")
+                                    }
+                                    locale::ResolvedLocale::ZhTw => {
+                                        format!("已連線到 {bot}（{title}）。")
+                                    }
+                                    locale::ResolvedLocale::En => {
+                                        format!("Connected to {bot} in {title}.")
+                                    }
+                                    other => vibex_ui::locale_copy::fill(
+                                        other.shared(),
+                                        "Connected to {bot} in {title}.",
+                                        &[("bot", bot), ("title", title)],
+                                    ),
+                                },
+                                None => match locale::current_locale() {
+                                    locale::ResolvedLocale::ZhCn => format!("已连接到 {bot}。"),
+                                    locale::ResolvedLocale::ZhTw => format!("已連線到 {bot}。"),
+                                    locale::ResolvedLocale::En => format!("Connected to {bot}."),
+                                    other => vibex_ui::locale_copy::fill(
+                                        other.shared(),
+                                        "Connected to {bot}.",
+                                        &[("bot", bot)],
+                                    ),
+                                },
+                            };
+                            this.hint(NotificationType::Success, message);
                         }
                         Err(error) => this.hint(NotificationType::Error, error),
                     }
@@ -1729,7 +1795,8 @@ impl ImChannelsView {
                     .filter(|title| !title.trim().is_empty())
                     .unwrap_or_else(|| {
                         format!(
-                            "session {}",
+                            "{} {}",
+                            locale::text("Session", "会话", "工作階段"),
                             &binding.session_id.as_str()
                                 [..8.min(binding.session_id.as_str().len())]
                         )
@@ -1737,7 +1804,11 @@ impl ImChannelsView {
                 let thread = if binding.thread_key.is_empty() {
                     String::new()
                 } else {
-                    format!(" · thread {}", binding.thread_key)
+                    format!(
+                        " · {} {}",
+                        locale::text("Thread", "话题", "話題"),
+                        binding.thread_key
+                    )
                 };
                 binding_rows.push(
                     h_flex()
@@ -1749,8 +1820,10 @@ impl ImChannelsView {
                         .child(row_text(
                             title,
                             Some(format!(
-                                "chat {} · {:?}{thread}",
-                                binding.external_chat_id, binding.status
+                                "{} {} · {:?}{thread}",
+                                locale::text("Chat", "聊天", "聊天"),
+                                binding.external_chat_id,
+                                binding.status
                             )),
                             cx,
                         ))

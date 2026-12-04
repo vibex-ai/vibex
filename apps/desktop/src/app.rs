@@ -57955,6 +57955,8 @@ impl VibexWorkbench {
         });
         self.settings_open = true;
         let settings = self.settings_view.clone();
+        let settings_focus_handle = settings.read(cx).focus_handle.clone();
+        let initial_focus = std::cell::Cell::new(true);
         let workbench = cx.weak_entity();
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
@@ -57962,7 +57964,13 @@ impl VibexWorkbench {
         let dialog_width = (viewport_width - 32.0).clamp(1.0, SETTINGS_DIALOG_MAX_WIDTH);
         let dialog_height = (viewport_height - 32.0).clamp(1.0, SETTINGS_DIALOG_MAX_HEIGHT);
         let dialog_margin_top = ((viewport_height - dialog_height) / 2.0).max(8.0);
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            // Claim initial focus on the settings surface once per opening so
+            // the dialog shell does not jump into the top-left search input
+            // and start blinking its caret before the user focuses it.
+            if initial_focus.replace(false) {
+                settings_focus_handle.focus(window, cx);
+            }
             let on_close = workbench.clone();
             let is_dark = cx.theme().is_dark();
             let popover = theme::semantic_color("popover", is_dark);
@@ -101820,6 +101828,7 @@ impl SearchableListItem for FontChoice {
 
 struct FoundationSettings {
     workbench: WeakEntity<VibexWorkbench>,
+    focus_handle: FocusHandle,
     /// The runtime home a stored background image resolves against, for the
     /// appearance page's preview. Held here rather than read back from the
     /// workbench because the page renders inside the workbench's own update.
@@ -102477,6 +102486,7 @@ impl FoundationSettings {
             });
             Self {
                 workbench,
+                focus_handle: cx.focus_handle(),
                 home_dir,
                 font_families: families,
                 language_modes,
@@ -103857,6 +103867,57 @@ impl FoundationSettings {
             select.set_items(session_content_width_choices, window, cx);
             select.set_selected_value(&session.content_width, window, cx)
         });
+        let reasoning_display_choices = reasoning_display_choices(strings);
+        self.reasoning_display_modes.update(cx, |select, cx| {
+            select.set_items(reasoning_display_choices, window, cx);
+            select.set_selected_value(&session.reasoning_display_mode, window, cx)
+        });
+        let reasoning_expansion_choices = reasoning_expansion_choices(strings);
+        self.reasoning_expansion_modes.update(cx, |select, cx| {
+            select.set_items(reasoning_expansion_choices, window, cx);
+            select.set_selected_value(&session.reasoning_expansion_mode, window, cx)
+        });
+        self.search.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text("Search settings", "搜索设置", "搜尋設定"),
+                window,
+                cx,
+            );
+        });
+        self.archived_search_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "Search archived folders, groups, sessions…",
+                    "搜索已归档的文件夹、会话组、会话…",
+                    "搜尋已封存的資料夾、會話組、會話…",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.connections_manual_host_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "user@host or host:22",
+                    "user@host 或 host:22",
+                    "user@host 或 host:22",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.connections_pairing_entry_input
+            .update(cx, |input, cx| {
+                input.set_placeholder(
+                    locale::text(
+                        "vibex://pair#/code/… or 123-456-789",
+                        "vibex://pair#/code/… 或 123-456-789",
+                        "vibex://pair#/code/… 或 123-456-789",
+                    ),
+                    window,
+                    cx,
+                );
+            });
         self.proxy_input.update(cx, |input, cx| {
             input.set_placeholder(strings.network_proxy_placeholder, window, cx);
             input.set_value(
@@ -103869,6 +103930,10 @@ impl FoundationSettings {
             input.set_placeholder(DEFAULT_NETWORK_PROXY_BYPASS, window, cx);
             input.set_value(network_proxy.bypass.clone(), window, cx);
         });
+        self.operator_access_view
+            .update(cx, |view, cx| view.sync_locale(window, cx));
+        self.im_channels_view
+            .update(cx, |view, cx| view.sync_locale(window, cx));
         cx.notify();
     }
 
@@ -104833,7 +104898,9 @@ impl FoundationSettings {
                             .label(label)
                             .child(div().flex_1())
                             .tooltip(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .debug_selector(move || format!("settings-{section:?}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_handle.focus(window, cx);
                                 this.activate_settings_section(section, cx);
                                 cx.notify();
                             }))
@@ -115033,6 +115100,7 @@ impl Render for FoundationSettings {
 
         div()
             .id("foundation-settings")
+            .track_focus(&self.focus_handle)
             .flex()
             .h_full()
             .w_full()
@@ -143211,6 +143279,196 @@ mod tests {
             Some(area),
             "the column itself must stay put while its groups scroll"
         );
+    }
+
+    #[gpui::test]
+    fn clicking_settings_navigation_releases_focus_from_active_input(cx: &mut TestAppContext) {
+        struct FocusProbe {
+            _workbench: Entity<VibexWorkbench>,
+            settings: Entity<FoundationSettings>,
+        }
+
+        impl Render for FocusProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                v_flex()
+                    .w(px(962.0))
+                    .h(px(640.0))
+                    .overflow_hidden()
+                    .child(self.settings.clone())
+            }
+        }
+
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            let settings = workbench.read(cx).settings_view.clone();
+            FocusProbe {
+                _workbench: workbench,
+                settings,
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (search_focus, settings_focus) = probe.update_in(cx, |probe, window, cx| {
+            let settings = probe.settings.read(cx);
+            let search = settings.search.clone();
+            let settings_focus = settings.focus_handle.clone();
+            search.update(cx, |input, cx| input.focus(window, cx));
+            (search.read(cx).focus_handle(cx), settings_focus)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.update(|window, _| search_focus.is_focused(window)),
+            "the search input should start focused before switching sections"
+        );
+
+        let nav_button = cx
+            .debug_bounds("settings-Appearance")
+            .expect("the Appearance navigation button should be laid out");
+        cx.simulate_click(nav_button.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let active = probe.read_with(cx, |probe, cx| probe.settings.read(cx).active_section);
+        assert_eq!(active, SettingsSection::Appearance);
+        assert!(
+            !cx.update(|window, _| search_focus.is_focused(window)),
+            "clicking a navigation tab must release focus from the previously focused input"
+        );
+        assert!(
+            cx.update(|window, _| settings_focus.is_focused(window)),
+            "clicking a navigation tab should move focus to the settings container"
+        );
+    }
+
+    #[gpui::test]
+    fn switching_settings_locale_syncs_localized_controls(cx: &mut TestAppContext) {
+        struct LocaleResetGuard;
+        impl Drop for LocaleResetGuard {
+            fn drop(&mut self) {
+                locale::apply_locale(LocaleMode::En);
+            }
+        }
+        let _reset = LocaleResetGuard;
+
+        struct LocaleProbe {
+            _workbench: Entity<VibexWorkbench>,
+            settings: Entity<FoundationSettings>,
+        }
+
+        impl Render for LocaleProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                v_flex()
+                    .w(px(962.0))
+                    .h(px(640.0))
+                    .overflow_hidden()
+                    .child(self.settings.clone())
+            }
+        }
+
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let mut probe_handle = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            let settings = workbench.read(cx).settings_view.clone();
+            let probe = cx.new(|_| LocaleProbe {
+                _workbench: workbench,
+                settings,
+            });
+            probe_handle = Some(probe.clone());
+            Root::new(probe, window, cx)
+        });
+        let probe = probe_handle.expect("locale probe should be initialized");
+        cx.run_until_parked();
+
+        probe.update_in(cx, |probe, window, cx| {
+            probe.settings.update(cx, |settings, cx| {
+                settings.set_locale(LocaleMode::ZhCn, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        for section in [
+            SettingsSection::General,
+            SettingsSection::Session,
+            SettingsSection::Archived,
+            SettingsSection::Connections,
+            SettingsSection::OperatorAccess,
+            SettingsSection::Channels,
+        ] {
+            probe.update_in(cx, |probe, _, cx| {
+                probe.settings.update(cx, |settings, cx| {
+                    settings.activate_settings_section(section, cx)
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+
+        let (display_mode, expansion_mode) = probe.read_with(cx, |probe, cx| {
+            let settings = probe.settings.read(cx);
+            (
+                settings
+                    .reasoning_display_modes
+                    .read(cx)
+                    .selected_value()
+                    .copied(),
+                settings
+                    .reasoning_expansion_modes
+                    .read(cx)
+                    .selected_value()
+                    .copied(),
+            )
+        });
+        assert!(
+            display_mode.is_some(),
+            "reasoning display select must retain its selected value after locale refresh"
+        );
+        assert!(
+            expansion_mode.is_some(),
+            "reasoning expansion select must retain its selected value after locale refresh"
+        );
+
+        let source = include_str!("app.rs");
+        let sync_controls = source
+            .split_once("    fn sync_controls(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn set_theme("))
+            .map(|(body, _)| body)
+            .expect("settings control synchronization should remain inspectable");
+        for required in [
+            "reasoning_display_modes",
+            "reasoning_expansion_modes",
+            "self.search.update",
+            "self.archived_search_input.update",
+            "self.connections_manual_host_input.update",
+            "self.connections_pairing_entry_input",
+            "self.operator_access_view",
+            "self.im_channels_view",
+            ".sync_locale(window, cx)",
+        ] {
+            assert!(
+                sync_controls.contains(required),
+                "sync_controls must refresh {required} on locale change"
+            );
+        }
     }
 
     /// The settings sidebar search field holds its real height and shares the
