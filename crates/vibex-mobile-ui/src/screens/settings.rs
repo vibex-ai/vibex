@@ -1045,6 +1045,28 @@ fn status_warn_ink() -> Hsla {
 fn friendly_adb_status_message(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
+    if lower.contains("authorization was cancelled") {
+        return (
+            copy::text(
+                "USB debugging authorization was cancelled or timed out. Tap again and choose \"Always allow\".",
+                "USB 调试授权已取消或超时，请重试并勾选「始终允许」",
+                "USB 除錯授權已取消或逾時，請重試並勾選「一律允許」",
+            )
+            .to_owned(),
+            true,
+        );
+    }
+    if lower.contains("failed to connect to local adb port") {
+        return (
+            copy::text(
+                "Failed to connect to local ADB port :5555. Check USB debugging and retry.",
+                "无法连接本机 ADB 5555 端口，请确认已开启「USB 调试」后重试",
+                "無法連線本機 ADB 5555 連接埠，請確認已開啟「USB 除錯」後重試",
+            )
+            .to_owned(),
+            true,
+        );
+    }
     if lower.contains("econnrefused")
         || lower.contains("connection refused")
         || lower.contains("failed to connect")
@@ -1176,17 +1198,6 @@ fn friendly_adb_status_message(raw: &str) -> (String, bool) {
                 "Port :5555 is closed. Connect Wi-Fi and tap Enable, or run `adb tcpip 5555` from a computer over USB.",
                 "本机 5555 端口未开启：请连 Wi-Fi 后点击「开启」，或插电脑执行 adb tcpip 5555",
                 "本機 5555 連接埠未開啟：請連 Wi-Fi 後點擊「開啟」，或插電腦執行 adb tcpip 5555",
-            )
-            .to_owned(),
-            true,
-        );
-    }
-    if lower.contains("authorization was cancelled") {
-        return (
-            copy::text(
-                "USB debugging authorization was cancelled or timed out. Tap again and choose \"Always allow\".",
-                "USB 调试授权已取消或超时，请重试并勾选「始终允许」",
-                "USB 除錯授權已取消或逾時，請重試並勾選「一律允許」",
             )
             .to_owned(),
             true,
@@ -3941,6 +3952,19 @@ mod tests {
         assert!(is_local_adb_status_message(
             "Local ADB port :5555 is not open. Connect Wi-Fi to activate on-device, or run 'adb tcpip 5555' from a computer over USB."
         ));
+
+        let cancelled_raw = "Local ADB authorization was cancelled or timed out. Tap again and choose 'Always allow'.";
+        let (cancelled, cancelled_err) = friendly_adb_status_message(cancelled_raw);
+        assert!(cancelled_err);
+        assert!(cancelled.contains("USB 调试授权"));
+        assert!(is_local_adb_status_message(cancelled_raw));
+
+        let local_connect_raw =
+            "Failed to connect to local ADB port :5555. Check USB debugging and retry.";
+        let (local_connect, local_connect_err) = friendly_adb_status_message(local_connect_raw);
+        assert!(local_connect_err);
+        assert!(local_connect.contains("USB 调试"));
+        assert!(is_local_adb_status_message(local_connect_raw));
 
         copy::set_preference(previous);
     }

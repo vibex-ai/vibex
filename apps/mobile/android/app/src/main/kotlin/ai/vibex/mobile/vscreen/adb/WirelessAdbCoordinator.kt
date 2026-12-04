@@ -290,6 +290,7 @@ object WirelessAdbCoordinator {
                     port = port,
                     allowPrompt = true,
                     forceWirelessAdb = true,
+                    requireLocalAuth = true,
                     onAwaitingUserApproval = {
                         setStatusMessage("Check 'Always allow' and tap Allow on the USB debugging dialog")
                     },

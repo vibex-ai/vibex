@@ -228,15 +228,20 @@ class AdbTlsClient private constructor(
         ): AdbTlsClient {
             val app = context.applicationContext
             val identity = AdbKeyStore.getOrCreateIdentity(app)
-            val client = connectLocalTcpWithIdentity(
-                identity = identity,
-                host = "127.0.0.1",
-                port = port,
-                allowPrompt = allowPrompt,
-                connectTimeoutMs = connectTimeoutMs,
-                authPromptTimeoutMs = authPromptTimeoutMs,
-                onAwaitingUserApproval = onAwaitingUserApproval,
-            )
+            val client = try {
+                connectLocalTcpWithIdentity(
+                    identity = identity,
+                    host = "127.0.0.1",
+                    port = port,
+                    allowPrompt = allowPrompt,
+                    connectTimeoutMs = connectTimeoutMs,
+                    authPromptTimeoutMs = authPromptTimeoutMs,
+                    onAwaitingUserApproval = onAwaitingUserApproval,
+                )
+            } catch (auth: AdbAuthRequiredException) {
+                AdbKeyStore.setLocalTcpAuthorized(app, false)
+                throw auth
+            }
             AdbKeyStore.setLocalTcpAuthorized(app, true)
             AdbKeyStore.setLocalTcpPort(app, port)
             return client

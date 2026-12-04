@@ -1,10 +1,43 @@
 package ai.vibex.mobile.vscreen.priv
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VScreenPrivilegedValidationTest {
+
+    @Test
+    fun localTcpActionAuthorizesEvenWhenDaemonAlreadyActive() {
+        assertEquals(
+            PrivilegeBridge.LocalTcpAction.REUSE_EXISTING,
+            PrivilegeBridge.decideLocalTcpAction(
+                hasExistingService = true,
+                requireLocalAuth = false,
+            ),
+        )
+        assertEquals(
+            PrivilegeBridge.LocalTcpAction.AUTHORIZE_ONLY,
+            PrivilegeBridge.decideLocalTcpAction(
+                hasExistingService = true,
+                requireLocalAuth = true,
+            ),
+        )
+        assertEquals(
+            PrivilegeBridge.LocalTcpAction.BOOTSTRAP_DAEMON,
+            PrivilegeBridge.decideLocalTcpAction(
+                hasExistingService = false,
+                requireLocalAuth = false,
+            ),
+        )
+        assertEquals(
+            PrivilegeBridge.LocalTcpAction.BOOTSTRAP_DAEMON,
+            PrivilegeBridge.decideLocalTcpAction(
+                hasExistingService = false,
+                requireLocalAuth = true,
+            ),
+        )
+    }
 
     @Test
     fun acceptsValidAndroidPackageNames() {

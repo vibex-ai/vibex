@@ -319,6 +319,24 @@ object PrivilegeBridge {
         awaitBootstrapDelivery(app, token, deferred, forceWirelessAdb)
     }
 
+    internal enum class LocalTcpAction {
+        /** Reuse the already-bound service without touching loopback ADB. */
+        REUSE_EXISTING,
+        /** Complete local TCP RSA authorization only, then reuse the active daemon. */
+        AUTHORIZE_ONLY,
+        /** Authorize over local TCP and launch the shell daemon. */
+        BOOTSTRAP_DAEMON,
+    }
+
+    internal fun decideLocalTcpAction(
+        hasExistingService: Boolean,
+        requireLocalAuth: Boolean,
+    ): LocalTcpAction = when {
+        !hasExistingService -> LocalTcpAction.BOOTSTRAP_DAEMON
+        requireLocalAuth -> LocalTcpAction.AUTHORIZE_ONLY
+        else -> LocalTcpAction.REUSE_EXISTING
+    }
+
     /**
      * Connects to `adbd` listening on local loopback TCP (`127.0.0.1:[port]`) via classic
      * ADB RSA authentication and launches [VScreenShellMain] at `uid=2000`.
@@ -326,22 +344,50 @@ object PrivilegeBridge {
      * Because loopback TCP does not depend on Wi-Fi or Wireless Debugging mDNS, this lets
      * the virtual-screen service start and self-heal on cellular-only connections until the
      * next device reboot.
+     *
+     * When [requireLocalAuth] is `true` and a privileged daemon is already active, this still
+     * completes the loopback RSA handshake (prompting if [allowPrompt] is `true`) and persists
+     * `local_adb_authorized = true` without restarting the running daemon.
      */
     suspend fun bootstrapViaLocalTcp(
         context: Context,
         port: Int = AdbKeyStore.getLocalTcpPort(context),
         allowPrompt: Boolean = false,
         forceWirelessAdb: Boolean = false,
+        requireLocalAuth: Boolean = false,
         onAwaitingUserApproval: (() -> Unit)? = null,
     ): Pair<IVScreenPrivileged?, String?> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
         lastAppContext = app
-        if (forceWirelessAdb) {
-            if (isWirelessAdbActive()) {
-                currentService()?.let { return@withContext Pair(it, null) }
-            }
+        val existingService = if (forceWirelessAdb) {
+            if (isWirelessAdbActive()) currentService() else null
         } else {
-            currentService()?.let { return@withContext Pair(it, null) }
+            currentService()
+        }
+        when (decideLocalTcpAction(existingService != null, requireLocalAuth)) {
+            LocalTcpAction.REUSE_EXISTING -> {
+                return@withContext Pair(existingService, null)
+            }
+
+            LocalTcpAction.AUTHORIZE_ONLY -> {
+                return@withContext try {
+                    AdbTlsClient.connectLocalTcp(
+                        context = app,
+                        port = port,
+                        allowPrompt = allowPrompt,
+                        onAwaitingUserApproval = onAwaitingUserApproval,
+                    ).use { adb ->
+                        Log.i(TAG, "Local TCP ADB (:$port) authorized while daemon active (${adb.banner})")
+                    }
+                    Pair(existingService, null)
+                } catch (auth: AdbAuthRequiredException) {
+                    Pair(null, auth.message ?: "Local ADB authorization required")
+                } catch (t: Throwable) {
+                    Pair(null, t.message ?: "Local TCP ADB connection failed")
+                }
+            }
+
+            LocalTcpAction.BOOTSTRAP_DAEMON -> Unit
         }
 
         val apkPath = app.applicationInfo.sourceDir
