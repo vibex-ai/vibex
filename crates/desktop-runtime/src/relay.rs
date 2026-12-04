@@ -219,6 +219,7 @@ impl Drop for ActiveRelaySession {
 }
 
 struct SessionOutbound {
+    session_id: RelaySessionId,
     recipient_peer_id: RelayPeerId,
     message: RelayRemoteOutbound,
 }
@@ -923,7 +924,7 @@ impl RelayClientRuntime {
                                 message,
                                 &session.subscriptions,
                                 session.remote_auth.as_ref(),
-                                session.outbound_sender.as_ref(),
+                                None,
                                 &mut session.attachment_tasks,
                             )
                             .await
@@ -1206,10 +1207,11 @@ impl RelayClientRuntime {
         sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
         sender: &mpsc::Sender<SessionOutbound>,
     ) {
-        for session in sessions.values_mut() {
+        for (session_id, session) in sessions.iter_mut() {
             let Some(mut receiver) = session.outbound.take() else {
                 continue;
             };
+            let session_id = session_id.clone();
             let recipient_peer_id = session.crypto.remote_peer_id().clone();
             let sender = sender.clone();
             // Replacing a forwarder aborts the previous one: it was still
@@ -1222,6 +1224,7 @@ impl RelayClientRuntime {
                 while let Some(message) = receiver.recv().await {
                     if sender
                         .send(SessionOutbound {
+                            session_id: session_id.clone(),
                             recipient_peer_id: recipient_peer_id.clone(),
                             message,
                         })
@@ -1241,9 +1244,7 @@ impl RelayClientRuntime {
         sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
     ) -> Option<RelayPeerMessage> {
         let settings = self.get_settings().await;
-        let session = sessions
-            .values_mut()
-            .find(|session| session.crypto.remote_peer_id() == &outbound.recipient_peer_id)?;
+        let session = sessions.get_mut(&outbound.session_id)?;
         seal_peer_outbound(
             &settings,
             &outbound.recipient_peer_id,

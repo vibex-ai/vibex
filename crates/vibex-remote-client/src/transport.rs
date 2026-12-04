@@ -5127,7 +5127,11 @@ where
                 break;
             }
             match incoming {
-                Ok(Some(WireMessage::Text(text))) => dispatch_text(&inner, &text),
+                Ok(Some(WireMessage::Text(text))) => {
+                    if dispatch_text(&inner, &text) {
+                        break;
+                    }
+                }
                 Ok(Some(WireMessage::Binary(bytes))) => dispatch_binary(&inner, &bytes),
                 #[cfg(not(target_family = "wasm"))]
                 Ok(Some(WireMessage::Ping(payload))) => {
@@ -5175,9 +5179,9 @@ where
     });
 }
 
-fn dispatch_text(inner: &Shared<TransportInner>, text: &str) {
+fn dispatch_text(inner: &Shared<TransportInner>, text: &str) -> bool {
     let Ok(message) = serde_json::from_str::<RemoteJsonMessageV2>(text) else {
-        return;
+        return false;
     };
     match message {
         RemoteJsonMessageV2::RpcResponse(response) => {
@@ -5217,7 +5221,7 @@ fn dispatch_text(inner: &Shared<TransportInner>, text: &str) {
                 RemoteTransportEvent::Event(RemoteInboundEvent { event, decision }),
             );
         }
-        RemoteJsonMessageV2::Control(control) => dispatch_control(inner, control),
+        RemoteJsonMessageV2::Control(control) => return dispatch_control(inner, control),
         RemoteJsonMessageV2::DeviceRpcRequest(request) => {
             if request.method == "device.phone.stream_start"
                 && !inner
@@ -5241,7 +5245,7 @@ fn dispatch_text(inner: &Shared<TransportInner>, text: &str) {
                         .await;
                     }
                 });
-                return;
+                return false;
             }
             let handler = inner
                 .device_rpc_handler
@@ -5275,6 +5279,7 @@ fn dispatch_text(inner: &Shared<TransportInner>, text: &str) {
         | RemoteJsonMessageV2::DeviceRpcResponse(_)
         | RemoteJsonMessageV2::DeviceEvent(_) => {}
     }
+    false
 }
 
 fn is_projection_invalidation_channel(channel: &str) -> bool {
@@ -5445,7 +5450,7 @@ fn binary_event_matches(stream_id: Option<&str>, event: &RemoteTransportEvent) -
     }
 }
 
-fn dispatch_control(inner: &Shared<TransportInner>, control: RemoteControlMessageV2) {
+fn dispatch_control(inner: &Shared<TransportInner>, control: RemoteControlMessageV2) -> bool {
     if let RemoteControlMessageV2::Ping(ping) = &control {
         let writer = inner.writer.clone();
         let pong = RemoteJsonMessageV2::Control(RemoteControlMessageV2::Pong(RemotePing {
@@ -5458,16 +5463,17 @@ fn dispatch_control(inner: &Shared<TransportInner>, control: RemoteControlMessag
                 let _ = send_transport_json(writer, &pong).await;
             }
         });
-        return;
+        return false;
     }
     if deliver_control_to_waiter(inner, &control) {
-        return;
+        return false;
     }
     // A Pong is meaningful only to a matching heartbeat waiter.  Unsolicited
     // pongs are liveness noise and must not occupy the bounded control queue.
     if matches!(control, RemoteControlMessageV2::Pong(_)) {
-        return;
+        return false;
     }
+    let is_close = matches!(control, RemoteControlMessageV2::Close(_));
     if let RemoteControlMessageV2::Close(reason) = &control {
         if matches!(
             reason.code,
@@ -5493,6 +5499,7 @@ fn dispatch_control(inner: &Shared<TransportInner>, control: RemoteControlMessag
         }
         queue.push_back(control);
     }
+    is_close
 }
 
 fn deliver_control_to_waiter(
@@ -7693,5 +7700,90 @@ mod tests {
         );
         result.unwrap().unwrap();
         assert_eq!(transport.reselection_active_id.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn server_control_close_breaks_dispatcher_and_closes_socket_without_tcp_eof() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer_closed_tx, peer_closed_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let close_frame = serde_json::to_string(&RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::Close(vibex_core::RemoteCloseReason {
+                    code: RemoteCloseCode::Normal,
+                    message: "remote session timed out after inactivity".to_string(),
+                    retry: vibex_core::RemoteRetryClass::Reconnect,
+                }),
+            ))
+            .unwrap();
+            // Send Control(Close) while intentionally keeping the TCP socket open
+            // (matching Relay, where PC's Encrypted(Close) does not close the
+            // client<->Relay WebSocket).
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                close_frame.into(),
+            ))
+            .await
+            .unwrap();
+            while let Some(frame) = ws.next().await {
+                match frame {
+                    Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = peer_closed_tx.send(());
+        });
+
+        let mut config = test_config(&format!("http://{addr}"));
+        config.allow_insecure_local_dev = true;
+        let transport = DirectWebSocketTransport::new(config).unwrap();
+        let ws_url = Url::parse(&format!("ws://{addr}")).unwrap();
+        let (writer, reader) = open_socket(&ws_url, "", 32, None).await.unwrap();
+
+        let (rpc_tx, rpc_rx) = oneshot::channel();
+        transport
+            .inner
+            .pending
+            .lock()
+            .unwrap()
+            .insert("req-inflight".to_string(), rpc_tx);
+        set_state(&transport.inner.state, RemoteConnectionState::Online, None);
+        install_socket(
+            &transport.inner,
+            TransportSocketWriter::Direct(writer),
+            reader,
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(2), peer_closed_rx)
+            .await
+            .expect("client must close its socket promptly upon Control(Close) without waiting for TCP EOF")
+            .unwrap();
+
+        let rpc_err = tokio::time::timeout(Duration::from_secs(1), rpc_rx)
+            .await
+            .expect("in-flight RPC must fail promptly after Control(Close)")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(rpc_err.code, "remote_rpc_result_unknown");
+        assert_eq!(transport.state().state, RemoteConnectionState::Offline);
+
+        let domain_event =
+            tokio::time::timeout(Duration::from_secs(1), transport.next_domain_event())
+                .await
+                .expect("Control(Close) must be delivered to domain event consumers")
+                .unwrap();
+        assert!(matches!(
+            domain_event,
+            Some(RemoteTransportEvent::Control(
+                RemoteControlMessageV2::Close(reason)
+            )) if reason.code == RemoteCloseCode::Normal
+        ));
+
+        let _ = server.await;
     }
 }

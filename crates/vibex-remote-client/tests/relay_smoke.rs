@@ -1034,3 +1034,276 @@ impl FileChunkSink for CollectingFileSink {
 
     fn cancel(&mut self) {}
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_inflight_rpc_can_invoke_reverse_device_rpc_without_deadlocking() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, OnceLock};
+
+    struct ReverseDeviceRpcComposerSource {
+        gateway: Arc<OnceLock<RemoteGateway>>,
+        target_device: Arc<OnceLock<DeviceId>>,
+    }
+
+    impl vibex_remote::RemoteAgentCommandDiscoverySource for ReverseDeviceRpcComposerSource {
+        fn discover_commands<'life0, 'async_trait>(
+            &'life0 self,
+            _request: vibex_core::AgentCommandDiscoverRequest,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = vibex_core::VibexResult<vibex_core::AgentCommandDiscovery>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let gateway = self
+                    .gateway
+                    .get()
+                    .expect("gateway must be initialized")
+                    .clone();
+                let device_id = self
+                    .target_device
+                    .get()
+                    .expect("target device must be initialized")
+                    .clone();
+                let outcome = gateway
+                    .call_device_rpc(
+                        &device_id,
+                        vibex_core::RemoteDeviceRpcRequestV2::new(
+                            "device.phone.status",
+                            None,
+                            3_000,
+                            None,
+                        ),
+                    )
+                    .await?;
+                let ready = outcome
+                    .response
+                    .result
+                    .as_ref()
+                    .and_then(|value| value.get("ready"))
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                Ok(vibex_core::AgentCommandDiscovery {
+                    response: vibex_core::AgentCommandDiscoverResponse {
+                        entries: Vec::new(),
+                        diagnostics: Vec::new(),
+                    },
+                    slash_commands: ready,
+                    skills: false,
+                    quick_phrases: Vec::new(),
+                    delegation_entries: Vec::new(),
+                    session_entries: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "vibex-relay-reverse-rpc-smoke-{}-{}",
+        std::process::id(),
+        vibex_core::RequestId::new().as_str()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create smoke root");
+    let db_path = root.join("vibex.db");
+    let identity_path = root.join("desktop-identity.json");
+
+    let mut connection = open_database(&db_path).expect("open smoke database");
+    apply_migrations(&mut connection).expect("apply smoke migrations");
+    drop(connection);
+
+    let manager = Arc::new(vibex_agent::AgentManager::new(&db_path).unwrap());
+    let gateway_slot = Arc::new(OnceLock::new());
+    let target_device_slot = Arc::new(OnceLock::new());
+    let source = Arc::new(ReverseDeviceRpcComposerSource {
+        gateway: gateway_slot.clone(),
+        target_device: target_device_slot.clone(),
+    });
+
+    let gateway_config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:0");
+    let dispatcher = RemoteDispatcher::with_agent_manager(gateway_config.service.clone(), manager)
+        .with_composer_command_source(source);
+    let gateway = RemoteGateway::new(gateway_config, dispatcher.clone(), &db_path, identity_path);
+    let _ = gateway_slot.set(gateway.clone());
+    let desktop_identity = gateway.identity().unwrap();
+    let relay_runtime =
+        RelayClientRuntime::with_remote_gateway(dispatcher, gateway.clone()).unwrap();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_address = relay_listener.local_addr().unwrap();
+    let relay_url = format!("http://{relay_address}");
+    let relay_server = tokio::spawn(async move {
+        axum::serve(
+            relay_listener,
+            build_router(RelayServerConfig::default())
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let settings = relay_runtime.get_settings().await;
+    relay_runtime
+        .update_settings(RelayClientSettingsUpdate {
+            enabled: Some(true),
+            relay_url: Some(Some(relay_url.clone())),
+            ..RelayClientSettingsUpdate::default()
+        })
+        .await
+        .unwrap();
+    relay_runtime.start().await.unwrap();
+    wait_for_pc(&relay_url, &relay_runtime).await;
+
+    let pc_status = relay_runtime.get_status().await;
+    let device_seed = ClientDeviceIdentity::generate(DeviceId::new()).unwrap();
+    let connection = open_database(&db_path).unwrap();
+    let offer = RemoteTrustService::create_pairing_offer(
+        &connection,
+        &desktop_identity,
+        RemoteCreatePairingOfferRequest {
+            permission_level: RemoteDevicePermissionLevel::FullControl,
+            ttl_ms: Some(60_000),
+            direct_candidates: Vec::new(),
+            relay_candidate: Some(RemotePairingCandidate {
+                transport: RemotePairingTransport::SelfHostedRelay,
+                url: relay_url.clone(),
+                relay_room_id: Some(settings.room_id.clone()),
+                relay_pc_peer_id: Some(settings.pc_peer_id.clone()),
+                relay_pc_public_key: Some(pc_status.pc_public_key.clone()),
+            }),
+        },
+    )
+    .unwrap()
+    .offer;
+    drop(connection);
+
+    let claim_request = pairing_claim_request(
+        &offer,
+        "Relay phone device",
+        device_seed.public_key_base64(),
+        vibex_core::RequestId::new().into_string(),
+    )
+    .unwrap();
+    let claimed = claim_pairing_offer_via_relay(
+        relay_url.clone(),
+        settings.room_id.clone(),
+        RelayPeerId::new(),
+        settings.pc_peer_id.clone(),
+        pc_status.pc_public_key.clone(),
+        claim_request,
+        device_seed.clone(),
+        true,
+    )
+    .await
+    .expect("Relay-only pairing claim");
+
+    let device = claimed.device;
+    let _ = target_device_slot.set(device.device_id.clone());
+    let grant_token = claimed.device_grant_token;
+    let device_identity = ClientDeviceIdentity::from_private_key_base64(
+        device.device_id.clone(),
+        &device_seed.private_key_base64(),
+    )
+    .unwrap();
+
+    vibex_remote_client::set_extra_client_capability(
+        vibex_core::REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
+        true,
+    );
+
+    let auth = RemoteAuthProof {
+        device_id: device.device_id.clone(),
+        auth_token: grant_token,
+    };
+    let mut remote =
+        RemoteClientConfig::new(&relay_url, auth.clone()).with_device_identity(device_identity);
+    remote.allow_insecure_local_dev = true;
+    remote.expected_server_id = Some(desktop_identity.server_id().to_string());
+    remote.expected_server_identity_public_key = Some(desktop_identity.public_key_base64());
+
+    let transport = Arc::new(
+        vibex_remote_client::RelayE2eeTransport::new(RelayClientConfig {
+            relay_url: relay_url.clone(),
+            room_id: settings.room_id,
+            local_peer_id: RelayPeerId::new(),
+            pc_peer_id: settings.pc_peer_id,
+            pc_public_key: Some(pc_status.pc_public_key),
+            remote,
+        })
+        .unwrap(),
+    );
+
+    let (device_rpc_seen_tx, device_rpc_seen_rx) = tokio::sync::oneshot::channel::<String>();
+    let device_rpc_seen_tx = Arc::new(std::sync::Mutex::new(Some(device_rpc_seen_tx)));
+    let handler_transport = transport.clone();
+    transport.set_device_rpc_handler(Some(Arc::new(move |request| {
+        if let Some(tx) = device_rpc_seen_tx.lock().unwrap().take() {
+            let _ = tx.send(request.method.clone());
+        }
+        let responder = handler_transport.clone();
+        tokio::spawn(async move {
+            let _ = responder
+                .send_device_rpc_response(vibex_core::RemoteDeviceRpcResponseV2::success(
+                    request.request_id,
+                    Some(serde_json::json!({ "ready": true })),
+                    false,
+                ))
+                .await;
+        });
+    })));
+
+    transport
+        .connect()
+        .await
+        .expect("Relay transport handshake");
+
+    let rpc = RemoteRpcRequestV2::new(
+        RemoteOperationKind::AgentSession,
+        Some(
+            serde_json::to_value(RemoteAgentRequest::DiscoverCommands(
+                vibex_core::RemoteAgentDiscoverCommandsRequest {
+                    auth,
+                    request: vibex_core::AgentCommandDiscoverRequest {
+                        agent_id: None,
+                        provider_profile_id: None,
+                        session_id: None,
+                        workspace_id: None,
+                        trigger: Some(vibex_core::AgentCommandTrigger::Slash),
+                        query: Some("/".to_string()),
+                        limit: Some(5),
+                    },
+                },
+            ))
+            .unwrap(),
+        ),
+    );
+
+    let response = tokio::time::timeout(Duration::from_secs(5), transport.request(rpc))
+        .await
+        .expect("in-flight Relay RPC invoking reverse DeviceRpc must not deadlock")
+        .expect("Relay RPC should succeed");
+    assert!(response.error.is_none());
+    let decoded: vibex_core::RemoteAgentDiscoverCommandsResponse =
+        serde_json::from_value(response.payload.expect("payload")).unwrap();
+    assert!(
+        decoded.discovery.slash_commands,
+        "outer RPC should observe ready=true from reverse DeviceRpcResponse"
+    );
+    let seen_method = tokio::time::timeout(Duration::from_secs(1), device_rpc_seen_rx)
+        .await
+        .expect("mobile device RPC handler must have received reverse call")
+        .unwrap();
+    assert_eq!(seen_method, "device.phone.status");
+
+    let _ = transport.disconnect().await;
+    let _ = relay_runtime.stop().await;
+    relay_server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

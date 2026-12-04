@@ -885,7 +885,11 @@ impl BackendEventSubscription for RemoteEventSubscription {
                     Some(RemoteTransportEvent::Control(
                         vibex_core::RemoteControlMessageV2::ResyncRequired(resync),
                     )) => return Ok(Some(lagged_for_domain(&resync.domain, 0, false))),
-                    Some(RemoteTransportEvent::Closed) | None => {
+                    Some(RemoteTransportEvent::Closed)
+                    | Some(RemoteTransportEvent::Control(
+                        vibex_core::RemoteControlMessageV2::Close(_),
+                    ))
+                    | None => {
                         if matches!(
                             transport.state().state,
                             crate::transport::RemoteConnectionState::Revoked
@@ -9243,6 +9247,26 @@ mod tests {
             })),
             inbound(SyncDecision::IgnoreDuplicate),
             RemoteTransportEvent::Closed,
+        ]));
+        let mut subscription = RemoteEventSubscription { transport };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            runtime.block_on(subscription.next()).unwrap(),
+            Some(BackendEvent::Disconnected)
+        );
+    }
+
+    #[test]
+    fn event_subscription_surfaces_server_close_as_disconnected() {
+        let transport: Arc<dyn RemoteTransport> = Arc::new(MockTransport::new([
+            RemoteTransportEvent::Control(vibex_core::RemoteControlMessageV2::Close(
+                vibex_core::RemoteCloseReason {
+                    code: vibex_core::RemoteCloseCode::Normal,
+                    message: "idle timeout".to_string(),
+                    retry: vibex_core::RemoteRetryClass::Reconnect,
+                },
+            )),
+            inbound(SyncDecision::Apply),
         ]));
         let mut subscription = RemoteEventSubscription { transport };
         let runtime = tokio::runtime::Runtime::new().unwrap();

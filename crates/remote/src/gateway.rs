@@ -1756,9 +1756,34 @@ impl RemoteGateway {
             }
             RemoteJsonMessageV2::RpcRequest(request) => {
                 let proof = self.relay_authenticated_proof(context, authenticated_proof)?;
-                Ok(vec![RemoteJsonMessageV2::RpcResponse(
-                    run_rpc_isolated(state.clone(), proof.clone(), request).await,
-                )])
+                if let Some(outbound) = session_outbound {
+                    let permit = match acquire_rpc_slot(
+                        attachment_tasks.rpc_slots(state.config.max_in_flight_rpcs_per_connection),
+                        &request,
+                    ) {
+                        Ok(permit) => permit,
+                        Err(response) => {
+                            return Ok(vec![RemoteJsonMessageV2::RpcResponse(response)]);
+                        }
+                    };
+                    let state = state.clone();
+                    let proof = proof.clone();
+                    let outbound = outbound.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let response = run_rpc_isolated(state, proof, request).await;
+                        let _ = outbound
+                            .send(RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(
+                                response,
+                            )))
+                            .await;
+                    });
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![RemoteJsonMessageV2::RpcResponse(
+                        run_rpc_isolated(state.clone(), proof.clone(), request).await,
+                    )])
+                }
             }
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Ping(ping)) => {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
@@ -2535,6 +2560,7 @@ pub enum RelayRemoteOutbound {
 #[derive(Default)]
 pub struct RelayAttachmentTasks {
     tasks: HashMap<String, JoinHandle<()>>,
+    rpc_slots: Option<Arc<Semaphore>>,
 }
 
 impl std::fmt::Debug for RelayAttachmentTasks {
@@ -2547,6 +2573,11 @@ impl std::fmt::Debug for RelayAttachmentTasks {
 }
 
 impl RelayAttachmentTasks {
+    fn rpc_slots(&mut self, max_in_flight: usize) -> &Arc<Semaphore> {
+        self.rpc_slots
+            .get_or_insert_with(|| Arc::new(Semaphore::new(max_in_flight.max(1))))
+    }
+
     fn insert(&mut self, attachment_id: String, task: JoinHandle<()>) -> VibexResult<()> {
         self.tasks.retain(|_, task| !task.is_finished());
         if self.tasks.len() >= MAX_RELAY_ATTACHMENT_TASKS {
@@ -10871,5 +10902,264 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(err.code, "remote_device_disconnected");
+    }
+
+    #[tokio::test]
+    async fn relay_rpc_executes_asynchronously_without_blocking_device_rpc_and_enforces_slots() {
+        struct GatedComposerSource {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::RemoteAgentCommandDiscoverySource for GatedComposerSource {
+            async fn discover_commands(
+                &self,
+                _request: vibex_core::AgentCommandDiscoverRequest,
+            ) -> VibexResult<vibex_core::AgentCommandDiscovery> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(vibex_core::AgentCommandDiscovery {
+                    response: vibex_core::AgentCommandDiscoverResponse {
+                        entries: Vec::new(),
+                        diagnostics: Vec::new(),
+                    },
+                    slash_commands: true,
+                    skills: false,
+                    quick_phrases: Vec::new(),
+                    delegation_entries: Vec::new(),
+                    session_entries: Vec::new(),
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("gateway.db");
+        let mut connection = open_migrated_database(&db_path).unwrap();
+        apply_migrations(&mut connection).unwrap();
+        drop(connection);
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let source = Arc::new(GatedComposerSource {
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let manager = Arc::new(vibex_agent::AgentManager::new(&db_path).unwrap());
+
+        let mut config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:0");
+        config.service.enabled = true;
+        config.max_in_flight_rpcs_per_connection = 1;
+        let dispatcher = RemoteDispatcher::with_agent_manager(config.service.clone(), manager)
+            .with_composer_command_source(source);
+        let gateway = RemoteGateway::new(
+            config,
+            dispatcher,
+            &db_path,
+            directory.path().join("identity.json"),
+        );
+
+        let device_identity = StaticSecret::random_from_rng(OsRng);
+        let device_public_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(PublicKey::from(&device_identity).as_bytes());
+        let auth = pair_test_device(
+            &db_path,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(device_public_b64.clone()),
+        );
+
+        let subs = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let ctx = gateway
+            .relay_handshake_context(&auth.device_id, &device_public_b64, "https://relay.example")
+            .unwrap();
+        let (outbound_tx, mut outbound_rx, _event_tasks) =
+            gateway.relay_outbound(&ctx, subs.clone()).unwrap();
+
+        let mut attachments = RelayAttachmentTasks::default();
+        let hello = signed_relay_hello(
+            &gateway,
+            &ctx,
+            &auth,
+            &device_identity,
+            vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+        );
+        gateway
+            .relay_process_json(
+                &ctx,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(hello)),
+                &subs,
+                None,
+                Some(&outbound_tx),
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+
+        let make_discover_rpc = |request_id: RequestId| {
+            let mut request = RemoteRpcRequestV2::new(
+                RemoteOperationKind::AgentSession,
+                Some(
+                    serde_json::to_value(vibex_core::RemoteAgentRequest::DiscoverCommands(
+                        vibex_core::RemoteAgentDiscoverCommandsRequest {
+                            auth: auth.clone(),
+                            request: vibex_core::AgentCommandDiscoverRequest {
+                                agent_id: None,
+                                provider_profile_id: None,
+                                session_id: None,
+                                workspace_id: None,
+                                trigger: Some(vibex_core::AgentCommandTrigger::Slash),
+                                query: Some("/".to_string()),
+                                limit: Some(5),
+                            },
+                        },
+                    ))
+                    .unwrap(),
+                ),
+            );
+            request.request_id = request_id;
+            RemoteJsonMessageV2::RpcRequest(request)
+        };
+
+        // 1. Long-running Relay RPC must return immediately from relay_process_json
+        //    so the Relay peer loop is never blocked.
+        let first_id = RequestId::new();
+        let immediate = tokio::time::timeout(
+            Duration::from_millis(500),
+            gateway.relay_process_json(
+                &ctx,
+                make_discover_rpc(first_id.clone()),
+                &subs,
+                Some(&auth),
+                Some(&outbound_tx),
+                &mut attachments,
+            ),
+        )
+        .await
+        .expect("Relay RpcRequest must dispatch asynchronously instead of blocking")
+        .unwrap();
+        assert!(
+            immediate.is_empty(),
+            "async Relay RpcRequest sends its response on session_outbound"
+        );
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("spawned Relay RPC should enter handler");
+
+        // 2. While the single concurrency slot is held, a second RPC is rejected
+        //    immediately with remote_rpc_concurrency_limit.
+        let second_id = RequestId::new();
+        let saturated = gateway
+            .relay_process_json(
+                &ctx,
+                make_discover_rpc(second_id.clone()),
+                &subs,
+                Some(&auth),
+                Some(&outbound_tx),
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+        assert_eq!(saturated.len(), 1);
+        match &saturated[0] {
+            RemoteJsonMessageV2::RpcResponse(resp) => {
+                assert_eq!(resp.request_id, second_id);
+                assert_eq!(
+                    resp.error.as_ref().unwrap().error.code,
+                    "remote_rpc_concurrency_limit"
+                );
+            }
+            other => panic!("expected RpcResponse concurrency error, got {other:?}"),
+        }
+
+        // 3. While the first RPC is STILL blocked in flight, a reverse DeviceRpc
+        //    round-trip on the same Relay session must complete promptly.
+        let gateway_for_device_rpc = gateway.clone();
+        let phone_id = auth.device_id.clone();
+        let device_rpc_task = tokio::spawn(async move {
+            gateway_for_device_rpc
+                .call_device_rpc(
+                    &phone_id,
+                    RemoteDeviceRpcRequestV2::new("device.phone.status", None, 2_000, None),
+                )
+                .await
+        });
+
+        let device_req = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(frame) = outbound_rx.recv().await {
+                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::DeviceRpcRequest(req)) = frame
+                {
+                    return req;
+                }
+            }
+            panic!("session_outbound closed before DeviceRpcRequest arrived");
+        })
+        .await
+        .expect("DeviceRpcRequest must be delivered while an RPC is in flight");
+
+        gateway
+            .relay_process_json(
+                &ctx,
+                RemoteJsonMessageV2::DeviceRpcResponse(RemoteDeviceRpcResponseV2::success(
+                    device_req.request_id,
+                    Some(serde_json::json!({ "ready": true })),
+                    false,
+                )),
+                &subs,
+                Some(&auth),
+                Some(&outbound_tx),
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+
+        let device_outcome = tokio::time::timeout(Duration::from_secs(1), device_rpc_task)
+            .await
+            .expect("reverse DeviceRpc must finish while outer RPC is blocked")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            device_outcome.response.result,
+            Some(serde_json::json!({ "ready": true }))
+        );
+
+        // 4. Release the blocked RPC and confirm its RpcResponse arrives over
+        //    session_outbound.
+        release.notify_one();
+        let first_resp = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(frame) = outbound_rx.recv().await {
+                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(resp)) = frame {
+                    return resp;
+                }
+            }
+            panic!("session_outbound closed before RpcResponse arrived");
+        })
+        .await
+        .expect("completed async Relay RPC must deliver RpcResponse on session_outbound");
+        assert_eq!(first_resp.request_id, first_id);
+        assert!(first_resp.error.is_none());
+
+        // 5. Legacy HTTP bridge path (session_outbound = None) stays synchronous
+        //    and returns the single RpcResponse directly.
+        release.notify_one();
+        let bridge_id = RequestId::new();
+        let sync_responses = gateway
+            .relay_process_json(
+                &ctx,
+                make_discover_rpc(bridge_id.clone()),
+                &subs,
+                Some(&auth),
+                None,
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync_responses.len(), 1);
+        match &sync_responses[0] {
+            RemoteJsonMessageV2::RpcResponse(resp) => {
+                assert_eq!(resp.request_id, bridge_id);
+                assert!(resp.error.is_none());
+            }
+            other => panic!("expected synchronous RpcResponse, got {other:?}"),
+        }
     }
 }
