@@ -71840,12 +71840,6 @@ impl VibexWorkbench {
             .cached(StyleRefinement::default().flex_1().min_h_0())
             .into_any_element();
         let runtime_controls = self.render_runtime_controls(live_session_id.as_ref(), cx);
-        let phone_control_strip = self.render_active_phone_control_strip(
-            live_session_id.as_ref(),
-            content_max_width,
-            content_insets,
-            cx,
-        );
         let conversation_find = include_composer
             .then(|| self.render_conversation_find(cx))
             .flatten();
@@ -71949,7 +71943,6 @@ impl VibexWorkbench {
                     .min_w_0()
                     .overflow_hidden()
                     .child(runtime_controls)
-                    .when_some(phone_control_strip, |this, strip| this.child(strip))
                     .when(pending_permission, |this| {
                         // Tauri parity: "Permission waiting for review" alert above the timeline.
                         // The alert doubles as the jump affordance: the request
@@ -75026,13 +75019,12 @@ impl VibexWorkbench {
         )
     }
 
-    /// Compact control strip shown above the timeline ONLY while this session
+    /// Compact control strip shown above the composer ONLY while this session
     /// holds an active virtual-screen lease on a paired Android phone.
     fn render_active_phone_control_strip(
         &self,
         session_id: Option<&VibexSessionId>,
         content_max_width: Option<f32>,
-        content_insets: SessionContentInsets,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let session_id = session_id?;
@@ -75094,101 +75086,94 @@ impl VibexWorkbench {
 
         Some(
             h_flex()
+                .id("active-phone-control-strip")
                 .w_full()
+                .flex_wrap()
                 .flex_none()
-                .justify_center()
-                .px(px(content_insets.horizontal))
-                .pt_2()
+                .when_some(content_max_width, |this, max_width| {
+                    this.max_w(px(max_width))
+                })
+                .min_h(px(40.0))
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(accent.opacity(0.45))
+                .bg(accent.opacity(0.08))
+                .px_3()
+                .py_1p5()
                 .child(
                     h_flex()
-                        .id("active-phone-control-strip")
-                        .w_full()
-                        .when_some(content_max_width, |this, max_width| {
-                            this.max_w(px(max_width))
-                        })
-                        .min_h(px(40.0))
+                        .min_w(px(160.0))
+                        .flex_1()
                         .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(accent.opacity(0.45))
-                        .bg(accent.opacity(0.08))
-                        .px_3()
-                        .py_1p5()
+                        .gap_2()
                         .child(
-                            h_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Icon::default()
-                                        .path("icons/vibex/smartphone.svg")
-                                        .size(px(15.0))
-                                        .text_color(accent),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().foreground)
-                                        .child(status_line),
-                                ),
+                            Icon::default()
+                                .path("icons/vibex/smartphone.svg")
+                                .size(px(15.0))
+                                .text_color(accent),
                         )
                         .child(
-                            h_flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("active-phone-preview")
-                                        .xsmall()
-                                        .label(locale::text("Live view", "实时画面", "即時畫面"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_phone_panel(preview_device_id.clone(), cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("active-phone-release")
-                                        .xsmall()
-                                        .label(locale::text("Release", "释放手机", "釋放手機"))
-                                        .on_click(move |_, _, cx| {
-                                            let phone = Arc::clone(&release_phone);
-                                            let device_id = release_device_id.clone();
-                                            let entity = entity.clone();
-                                            let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                                                let _ =
-                                                    phone.release_device(&device_id, false).await;
-                                            });
-                                            cx.spawn(async move |cx| {
-                                                let _ = runner.await;
-                                                let _ = entity.update(cx, |_, cx| cx.notify());
-                                            })
-                                            .detach();
-                                        }),
-                                )
-                                .child(
-                                    Button::new("active-phone-stop")
-                                        .xsmall()
-                                        .danger()
-                                        .label(locale::text("Stop control", "急停控制", "急停控制"))
-                                        .on_click(move |_, _, cx| {
-                                            let phone = Arc::clone(&stop_phone);
-                                            let device_id = stop_device_id.clone();
-                                            let entity = stop_entity.clone();
-                                            let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                                                let _ = phone.stop_device_control(&device_id).await;
-                                            });
-                                            cx.spawn(async move |cx| {
-                                                let _ = runner.await;
-                                                let _ = entity.update(cx, |_, cx| cx.notify());
-                                            })
-                                            .detach();
-                                        }),
-                                ),
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(status_line),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("active-phone-preview")
+                                .xsmall()
+                                .label(locale::text("Live view", "实时画面", "即時畫面"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_phone_panel(preview_device_id.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("active-phone-release")
+                                .xsmall()
+                                .label(locale::text("Release", "释放手机", "釋放手機"))
+                                .on_click(move |_, _, cx| {
+                                    let phone = Arc::clone(&release_phone);
+                                    let device_id = release_device_id.clone();
+                                    let entity = entity.clone();
+                                    let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                                        let _ = phone.release_device(&device_id, false).await;
+                                    });
+                                    cx.spawn(async move |cx| {
+                                        let _ = runner.await;
+                                        let _ = entity.update(cx, |_, cx| cx.notify());
+                                    })
+                                    .detach();
+                                }),
+                        )
+                        .child(
+                            Button::new("active-phone-stop")
+                                .xsmall()
+                                .danger()
+                                .label(locale::text("Stop control", "急停控制", "急停控制"))
+                                .on_click(move |_, _, cx| {
+                                    let phone = Arc::clone(&stop_phone);
+                                    let device_id = stop_device_id.clone();
+                                    let entity = stop_entity.clone();
+                                    let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                                        let _ = phone.stop_device_control(&device_id).await;
+                                    });
+                                    cx.spawn(async move |cx| {
+                                        let _ = runner.await;
+                                        let _ = entity.update(cx, |_, cx| cx.notify());
+                                    })
+                                    .detach();
+                                }),
                         ),
                 )
                 .into_any_element(),
@@ -86657,6 +86642,11 @@ impl VibexWorkbench {
             .unwrap_or(self.last_visibility.layout.viewport_width as f32);
         let compact_runtime_controls = composer_runtime_controls_are_compact(composer_width);
         let content_max_width = session_content_max_width(self.ui_state.session.content_width);
+        let phone_control_strip = self.render_active_phone_control_strip(
+            self.view_session_id.as_ref(),
+            content_max_width,
+            cx,
+        );
         // The composer shares the content spine with the timeline above it.
         let content_insets = self.session_content_insets();
         let is_dark = cx.theme().is_dark();
@@ -87192,6 +87182,7 @@ impl VibexWorkbench {
                         }),
                 )
             })
+            .when_some(phone_control_strip, |this, strip| this.child(strip))
             .when_some(self.render_submission_statuses(cx), |this, statuses| {
                 this.child(
                     div()
@@ -133643,6 +133634,37 @@ mod tests {
             .find(".when(continuation_available")
             .expect("composer should keep the interrupted-turn continuation row");
         assert!(error_position < interrupted_position);
+    }
+
+    #[test]
+    fn phone_control_strip_renders_above_composer_not_timeline_top() {
+        let source = include_str!("app.rs");
+        let workbench = source
+            .split_once("    fn render_agent_workbench_for(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_controls("))
+            .map(|(body, _)| body)
+            .expect("agent workbench renderer should remain inspectable");
+        let composer = source
+            .split_once("    fn render_composer(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_failure("))
+            .map(|(body, _)| body)
+            .expect("composer renderer should remain inspectable");
+
+        assert!(
+            !workbench.contains("render_active_phone_control_strip"),
+            "phone control strip should live above the composer, not above the timeline"
+        );
+        let continuation_pos = composer
+            .find(".when(continuation_available")
+            .expect("composer should keep the continuation banner");
+        let phone_pos = composer
+            .find(".when_some(phone_control_strip")
+            .expect("composer should render the active phone control strip");
+        let generation_pos = composer
+            .find(".when_some(generation_status")
+            .expect("composer should render generation status above the input");
+        assert!(continuation_pos < phone_pos);
+        assert!(phone_pos < generation_pos);
     }
 
     #[test]
