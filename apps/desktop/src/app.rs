@@ -117792,7 +117792,6 @@ fn about_brand_wordmark(cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let border = theme::semantic_color("border", is_dark);
     let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
-    let card_border = border.opacity(if is_dark { 0.65 } else { 0.85 });
     let pill_border = border.opacity(if is_dark { 0.55 } else { 0.75 });
 
     v_flex()
@@ -117801,23 +117800,22 @@ fn about_brand_wordmark(cx: &App) -> AnyElement {
         .min_w_0()
         .items_center()
         .gap_2()
-        .px_6()
-        .py_6()
-        .rounded(px(12.0))
-        .border_1()
-        .border_color(card_border)
-        .bg(theme::module_surface(is_dark))
+        .pt_2()
+        .pb_2()
         // The lockup is the one the new-session page leads with, so the two
         // surfaces that introduce the product wear the same mark.
         .child(startup_loading_wordmark(false, cx))
         .child(
             div()
+                .max_w(px(520.0))
+                .text_center()
+                .whitespace_normal()
                 .text_xs()
                 .text_color(muted_foreground)
                 .child(locale::text(
-                    "Local-first AI coding workbench",
-                    "本地优先的 AI 编程工作台",
-                    "本機優先的 AI 程式設計工作台",
+                    "Your Agents, your workspace, your control — from prompt to commit, desktop to mobile",
+                    "你的 Agent, 你的工作区, 你来掌控——从提示词到提交, 从桌面到移动端",
+                    "你的 Agent，你的工作區，你來掌控——從提示詞到提交，從桌面到行動端",
                 )),
         )
         .child(
@@ -117826,7 +117824,7 @@ fn about_brand_wordmark(cx: &App) -> AnyElement {
                 .rounded_full()
                 .border_1()
                 .border_color(pill_border)
-                .bg(theme::semantic_color("background", is_dark))
+                .bg(theme::module_surface(is_dark))
                 .px_3()
                 .py_0p5()
                 .text_xs()
@@ -147770,10 +147768,10 @@ mod tests {
         let strings = locale::strings(locale::ResolvedLocale::En);
         let candidates = settings_search_candidates(strings);
         for title in [
-            "Automatic updates",
-            "Update prompts",
-            "Issues & feedback",
-            "Contact us",
+            locale::text("Automatic updates", "自动更新", "自動更新"),
+            locale::text("Update prompts", "更新提示", "更新提示"),
+            locale::text("Issues & feedback", "问题与反馈", "問題與意見回饋"),
+            locale::text("Contact us", "联系我们", "聯絡我們"),
         ] {
             let candidate = candidates
                 .iter()
@@ -147781,6 +147779,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected settings search candidate {title:?}"));
             assert_eq!(candidate.section, SettingsSection::About);
         }
+
+        let brand = source
+            .split_once("fn about_brand_wordmark(")
+            .and_then(|(_, tail)| tail.split_once("\nfn settings_page("))
+            .map(|(body, _)| body)
+            .expect("about brand block should remain inspectable");
+        assert!(!brand.contains(".rounded(px(12.0))"));
+        assert!(brand.contains("你的 Agent, 你的工作区, 你来掌控——从提示词到提交, 从桌面到移动端"));
     }
 
     #[test]
