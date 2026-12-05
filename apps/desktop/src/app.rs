@@ -57998,7 +57998,7 @@ impl VibexWorkbench {
                 .rounded(px(SETTINGS_DIALOG_RADIUS))
                 .bg(popover)
                 .text_color(popover_foreground)
-                .border_color(border)
+                .border_color(border.opacity(if is_dark { 0.35 } else { 0.65 }))
                 .close_button(false)
                 .overlay(true)
                 .overlay_closable(true)
@@ -104894,7 +104894,7 @@ impl FoundationSettings {
             .px_6()
             .bg(background)
             .border_b_1()
-            .border_color(border.opacity(if is_dark { 0.55 } else { 0.72 }))
+            .border_color(border.opacity(if is_dark { 0.35 } else { 0.55 }))
             .when(vertical_tabs, |this| {
                 this.rounded_tr(px(SETTINGS_DIALOG_CONTENT_RADIUS))
             })
@@ -105006,7 +105006,6 @@ impl FoundationSettings {
         let sidebar = theme::semantic_color("sidebar", is_dark);
         let foreground = theme::semantic_color("foreground", is_dark);
         let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
-        let border = theme::semantic_color("border", is_dark);
         let sidebar_accent = theme::semantic_color("sidebar-accent", is_dark);
         // The IM channel surface is a beta: its entry only exists once the
         // Developer page's switch is on, and the search lists answer to the
@@ -105132,6 +105131,8 @@ impl FoundationSettings {
             })
             .collect::<Vec<_>>();
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        let search_hover = sidebar.blend(theme::hover_wash(is_dark));
+        let search_active = sidebar.blend(theme::active_wash(is_dark));
         let search = div()
             .w_full()
             // The field keeps its height when the column runs out of room: the
@@ -105141,16 +105142,24 @@ impl FoundationSettings {
             .capture_key_down(cx.listener(Self::on_settings_search_key_down))
             .child(
                 // Single-line `Input::h` is ignored by gpui-component, so the
-                // outer frame owns the height and the borderless `Input` fills
-                // it cleanly on the same flat sidebar surface.
+                // outer frame owns the height and the borderless `Input` blends
+                // into the sidebar surface at rest while lifting on hover/focus.
                 h_flex()
                     .id("settings-navigation-search")
                     .debug_selector(|| "settings-navigation-search".to_string())
                     .w_full()
                     .h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))
                     .items_center()
+                    .cursor_text()
                     .rounded(px(7.0))
-                    .bg(sidebar)
+                    .bg(if search_focused {
+                        search_active
+                    } else {
+                        sidebar
+                    })
+                    .when(!search_focused, |this| {
+                        this.hover(|style| style.bg(search_hover))
+                    })
                     .child(
                         Input::new(&self.search)
                             .appearance(false)
@@ -105179,8 +105188,6 @@ impl FoundationSettings {
                 .px_3()
                 .pt_2()
                 .pb_2()
-                .border_b_1()
-                .border_color(border.opacity(0.65))
                 .bg(sidebar)
                 .child(search)
                 .when_some(search_results, |this, results| this.child(results))
@@ -105222,8 +105229,6 @@ impl FoundationSettings {
             .h_full()
             .flex_none()
             .overflow_hidden()
-            .border_r_1()
-            .border_color(border.opacity(0.72))
             .bg(sidebar)
             .rounded_tl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
             .rounded_bl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
@@ -146235,10 +146240,12 @@ mod tests {
             .expect("the search field should remain inspectable");
         assert!(search_field.contains(".flex_none()"));
         assert!(search_field.contains(".h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))"));
-        assert!(search_field.contains(".bg(sidebar)"));
+        assert!(search_field.contains("hover(|style| style.bg(search_hover))"));
         assert!(search_field.contains(".appearance(false)"));
         assert!(search_field.contains(".cleanable(true)"));
         assert!(!search_field.contains("Keystroke::parse(\"/\")"));
+        assert!(!navigation.contains(".border_r_1()"));
+        assert!(navigation.contains("theme::hover_wash(is_dark)"));
         assert!(navigation.contains("let label = settings_section_label(section)"));
         // Sections with dedicated Vibex/Lucide glyphs resolve explicitly
         // bundled asset paths rather than unbundled gpui_kit_assets variants.
