@@ -2,10 +2,12 @@ package ai.vibex.mobile.vscreen.ui
 
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.DockSide
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.ResizeEdge
+import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.SavedPlacement
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.ScreenBounds
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.WindowMode
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.WindowRect
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -258,5 +260,130 @@ class VScreenOverlayGeometryTest {
         )
         assertTrue(x >= 0 && x + menuW <= tallPhone.width)
         assertTrue(y >= tallPhone.topInset && y + menuH <= tallPhone.height - tallPhone.bottomInset)
+    }
+
+    @Test
+    fun fullscreenCoordinatorHidesOverlayAndRestoresOnCollapseIdempotently() {
+        val coordinator = FullscreenOverlayCoordinator()
+        val placement = SavedPlacement(
+            x = 96,
+            y = 420,
+            widthPx = 460,
+            lastNormalWidthPx = 460,
+            dockSide = DockSide.LEFT,
+        )
+
+        // Opening fullscreen from a visible floating overlay detaches it and remembers placement.
+        assertTrue(
+            coordinator.onFullscreenStarted(
+                token = 1L,
+                overlayCurrentlyShown = true,
+                placement = placement,
+            ),
+        )
+        assertTrue(coordinator.isFullscreenActive)
+
+        // Clicking "收起浮窗" restores the floating overlay immediately and preserves placement.
+        assertTrue(
+            coordinator.onFullscreenStopped(
+                token = 1L,
+                displayActive = true,
+                forceRestoreOverlay = true,
+            ),
+        )
+        assertFalse(coordinator.isFullscreenActive)
+        assertEquals(placement, coordinator.consumeSavedPlacement())
+        assertNull(coordinator.consumeSavedPlacement())
+
+        // Subsequent onPause / onStop / onDestroy callbacks for the same token are no-ops.
+        assertFalse(
+            coordinator.onFullscreenStopped(
+                token = 1L,
+                displayActive = true,
+                forceRestoreOverlay = false,
+            ),
+        )
+    }
+
+    @Test
+    fun fullscreenCoordinatorDoesNotRestoreWhenDisplayClosedOrOverlappingInstanceActive() {
+        val coordinator = FullscreenOverlayCoordinator()
+        val placement = SavedPlacement(80, 300, 440, 440, DockSide.RIGHT)
+
+        // Overlapping fullscreen instances (e.g. recreation): old onStop must not restore early.
+        assertTrue(coordinator.onFullscreenStarted(token = 1L, overlayCurrentlyShown = true, placement = placement))
+        assertFalse(coordinator.onFullscreenStarted(token = 2L, overlayCurrentlyShown = false, placement = null))
+        assertFalse(coordinator.onFullscreenStopped(token = 1L, displayActive = true, forceRestoreOverlay = false))
+        assertTrue(coordinator.isFullscreenActive)
+        assertTrue(coordinator.onFullscreenStopped(token = 2L, displayActive = true, forceRestoreOverlay = false))
+        assertFalse(coordinator.isFullscreenActive)
+        assertEquals(placement, coordinator.consumeSavedPlacement())
+
+        // Display closing while fullscreen is active clears restore state and suppresses re-show.
+        assertTrue(coordinator.onFullscreenStarted(token = 3L, overlayCurrentlyShown = true, placement = placement))
+        coordinator.onOverlayHidden()
+        assertFalse(coordinator.onFullscreenStopped(token = 3L, displayActive = false, forceRestoreOverlay = false))
+        assertFalse(coordinator.isFullscreenActive)
+        assertNull(coordinator.consumeSavedPlacement())
+    }
+
+    @Test
+    fun fullscreenCoordinatorRestoresWhenForceCollapsedOrShowSuppressedDuringFullscreen() {
+        val coordinator = FullscreenOverlayCoordinator()
+
+        // Fullscreen opened directly without an overlay: explicit collapse button still opens overlay.
+        assertFalse(coordinator.onFullscreenStarted(token = 10L, overlayCurrentlyShown = false))
+        assertTrue(
+            coordinator.onFullscreenStopped(
+                token = 10L,
+                displayActive = true,
+                forceRestoreOverlay = true,
+            ),
+        )
+
+        // If an overlay show request arrived during fullscreen (e.g. launch_app), exiting restores it.
+        assertFalse(coordinator.onFullscreenStarted(token = 11L, overlayCurrentlyShown = false))
+        coordinator.onOverlayShowSuppressed()
+        assertTrue(
+            coordinator.onFullscreenStopped(
+                token = 11L,
+                displayActive = true,
+                forceRestoreOverlay = false,
+            ),
+        )
+    }
+
+    @Test
+    fun resolveInitialNormalRectRestoresAndClampsSavedPlacement() {
+        val spec = VScreenOverlayGeometry.computeSizeSpec(tallPhone, 720, 1584)
+
+        val defaultRect = VScreenOverlayGeometry.resolveInitialNormalRect(null, spec, tallPhone)
+        assertEquals(spec.defaultNormalWidth, defaultRect.width)
+        assertTrue(defaultRect.x + defaultRect.width <= tallPhone.width)
+
+        val saved = SavedPlacement(
+            x = 120,
+            y = 540,
+            widthPx = spec.defaultNormalWidth + 60,
+            lastNormalWidthPx = spec.defaultNormalWidth + 60,
+            dockSide = DockSide.LEFT,
+        )
+        val restored = VScreenOverlayGeometry.resolveInitialNormalRect(saved, spec, tallPhone)
+        assertEquals(120, restored.x)
+        assertEquals(540, restored.y)
+        assertEquals(spec.defaultNormalWidth + 60, restored.width)
+
+        // Out-of-bounds saved placement (e.g. after orientation change) clamps cleanly.
+        val offscreen = SavedPlacement(
+            x = 9999,
+            y = 9999,
+            widthPx = 9999,
+            lastNormalWidthPx = 9999,
+            dockSide = DockSide.RIGHT,
+        )
+        val clamped = VScreenOverlayGeometry.resolveInitialNormalRect(offscreen, spec, tallPhone)
+        assertEquals(spec.maxWidth, clamped.width)
+        assertTrue(clamped.x >= 0 && clamped.x + clamped.width <= tallPhone.width)
+        assertTrue(clamped.y >= tallPhone.topInset && clamped.y + clamped.height <= tallPhone.height - tallPhone.bottomInset)
     }
 }

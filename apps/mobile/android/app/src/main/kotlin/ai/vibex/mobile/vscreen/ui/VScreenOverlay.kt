@@ -4,6 +4,7 @@ import ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService
 import ai.vibex.mobile.vscreen.core.VScreenEngine
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.DockSide
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.ResizeEdge
+import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.SavedPlacement
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.ScreenBounds
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.SizeSpec
 import ai.vibex.mobile.vscreen.ui.VScreenOverlayGeometry.WindowMode
@@ -97,6 +98,7 @@ object VScreenOverlay {
     private var menuBackdrop: FrameLayout? = null
     private var activeAnimator: ValueAnimator? = null
 
+    private val fullscreenCoordinator = FullscreenOverlayCoordinator()
     private var isShown = false
     private var currentMode = WindowMode.NORMAL
     private var preBubbleMode = WindowMode.NORMAL
@@ -147,7 +149,10 @@ object VScreenOverlay {
 
     fun detach() {
         VScreenEngine.removeListener(engineListener)
-        mainHandler.post { hide() }
+        mainHandler.post {
+            fullscreenCoordinator.reset()
+            detachOverlayViews()
+        }
     }
 
     fun show(context: Context) {
@@ -158,6 +163,14 @@ object VScreenOverlay {
         appContext = context.applicationContext
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { ensureShown(context, restoreIfBubbled) }
+            return
+        }
+        if (fullscreenCoordinator.isFullscreenActive) {
+            fullscreenCoordinator.onOverlayShowSuppressed()
+            applyVisualState(
+                VScreenEngine.getControlState(),
+                VScreenEngine.getForegroundLabel() ?: VScreenEngine.getForegroundPackage(),
+            )
             return
         }
         if (isShown) {
@@ -175,6 +188,7 @@ object VScreenOverlay {
             return
         }
 
+        val saved = fullscreenCoordinator.consumeSavedPlacement()
         val (hostCtx, windowType) = resolveWindowHost(context.applicationContext) ?: run {
             Log.w(TAG, "Overlay permission unavailable; skipping floating preview")
             return
@@ -187,12 +201,13 @@ object VScreenOverlay {
         val screen = readScreenBounds(hostCtx)
         val (dw, dh) = VScreenEngine.getDisplaySize()
         val spec = VScreenOverlayGeometry.computeSizeSpec(screen, dw, dh)
+        val initialRect = VScreenOverlayGeometry.resolveInitialNormalRect(saved, spec, screen)
         sizeSpec = spec
-        cardWidthPx = spec.defaultNormalWidth
-        lastNormalWidthPx = spec.defaultNormalWidth
+        cardWidthPx = initialRect.width
+        lastNormalWidthPx = saved?.lastNormalWidthPx?.coerceIn(spec.minWidth, spec.maxWidth) ?: initialRect.width
         currentMode = WindowMode.NORMAL
         preBubbleMode = WindowMode.NORMAL
-        dockSide = DockSide.RIGHT
+        dockSide = saved?.dockSide ?: DockSide.RIGHT
 
         // 1×1 transparent keep-alive window so process stays foreground-visible on OEMs
         val keepAlive = View(hostCtx)
@@ -217,11 +232,9 @@ object VScreenOverlay {
         }
 
         val container = buildOverlayViews(hostCtx, wm, spec)
-        val initialHeight = spec.totalHeightFor(cardWidthPx, WindowMode.NORMAL)
-        val initialMarginX = dp(hostCtx, 12)
         val lp = WindowManager.LayoutParams(
-            cardWidthPx,
-            initialHeight,
+            initialRect.width,
+            initialRect.height,
             windowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
@@ -229,8 +242,8 @@ object VScreenOverlay {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = max(initialMarginX, screen.width - cardWidthPx - initialMarginX)
-            y = VScreenOverlayGeometry.clampY(screen.topInset + dp(hostCtx, 64), initialHeight, screen)
+            x = initialRect.x
+            y = initialRect.y
         }
 
         try {
@@ -245,7 +258,7 @@ object VScreenOverlay {
             )
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to attach floating overlay", t)
-            hide()
+            detachOverlayViews()
         }
     }
 
@@ -254,6 +267,11 @@ object VScreenOverlay {
             mainHandler.post { hide() }
             return
         }
+        fullscreenCoordinator.onOverlayHidden()
+        detachOverlayViews()
+    }
+
+    private fun detachOverlayViews() {
         cancelAnimator()
         dismissMenu()
         val wm = windowManager
@@ -299,13 +317,73 @@ object VScreenOverlay {
         }
         if (!isShown || hostContext !== service) return
         Log.i(TAG, "Accessibility overlay host disconnected; detaching overlay")
-        hide()
+        detachOverlayViews()
         val app = appContext ?: return
         if (VScreenEngine.getDisplayId() > 0 &&
             VScreenEngine.getControlState() != VScreenEngine.ControlState.IDLE &&
             Settings.canDrawOverlays(app)
         ) {
             ensureShown(app, restoreIfBubbled = false)
+        }
+    }
+
+    /**
+     * Called by [VScreenFullscreenActivity] when the fullscreen viewer becomes
+     * visible, hiding the floating overlay so it does not obstruct fullscreen.
+     */
+    internal fun onFullscreenStarted(token: Long, context: Context) {
+        appContext = context.applicationContext
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onFullscreenStarted(token, context) }
+            return
+        }
+        val placement = if (isShown && currentMode == WindowMode.NORMAL) {
+            layoutParams?.let { lp ->
+                SavedPlacement(
+                    x = lp.x,
+                    y = lp.y,
+                    widthPx = cardWidthPx,
+                    lastNormalWidthPx = lastNormalWidthPx,
+                    dockSide = dockSide,
+                )
+            }
+        } else {
+            null
+        }
+        val shouldDetach = fullscreenCoordinator.onFullscreenStarted(
+            token = token,
+            overlayCurrentlyShown = isShown,
+            placement = placement,
+        )
+        if (shouldDetach) {
+            detachOverlayViews()
+        }
+    }
+
+    /**
+     * Called by [VScreenFullscreenActivity] when collapsing back to the floating
+     * window or exiting fullscreen. Restores the floating overlay while the
+     * virtual display remains active.
+     */
+    internal fun onFullscreenStopped(
+        token: Long,
+        context: Context,
+        forceRestoreOverlay: Boolean = false,
+    ) {
+        appContext = context.applicationContext
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onFullscreenStopped(token, context, forceRestoreOverlay) }
+            return
+        }
+        val displayActive = VScreenEngine.getDisplayId() > 0 &&
+            VScreenEngine.getControlState() != VScreenEngine.ControlState.IDLE
+        val shouldRestore = fullscreenCoordinator.onFullscreenStopped(
+            token = token,
+            displayActive = displayActive,
+            forceRestoreOverlay = forceRestoreOverlay,
+        )
+        if (shouldRestore) {
+            ensureShown(context.applicationContext, restoreIfBubbled = true)
         }
     }
 

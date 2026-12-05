@@ -71,6 +71,42 @@ internal object VScreenOverlayGeometry {
         val height: Int,
     )
 
+    data class SavedPlacement(
+        val x: Int,
+        val y: Int,
+        val widthPx: Int,
+        val lastNormalWidthPx: Int,
+        val dockSide: DockSide,
+    )
+
+    /**
+     * Resolves the initial [WindowMode.NORMAL] window rect when attaching the overlay,
+     * restoring [saved] placement (clamped to current screen bounds) when available, or
+     * falling back to the compact top-right default placement.
+     */
+    fun resolveInitialNormalRect(
+        saved: SavedPlacement?,
+        spec: SizeSpec,
+        screen: ScreenBounds,
+    ): WindowRect {
+        if (saved == null) {
+            val width = spec.defaultNormalWidth
+            val height = spec.totalHeightFor(width, WindowMode.NORMAL)
+            val marginX = screen.dp(12)
+            val x = max(marginX, screen.width - width - marginX)
+            val y = clampY(screen.topInset + screen.dp(64), height, screen)
+            return WindowRect(x, y, width, height)
+        }
+        val minNormalWidth = min(spec.maxWidth, spec.miniSnapWidth + 1)
+        val width = saved.widthPx.coerceIn(minNormalWidth, spec.maxWidth)
+        val height = spec.totalHeightFor(width, WindowMode.NORMAL)
+        return clampWindowPosition(
+            WindowRect(saved.x, saved.y, width, height),
+            screen = screen,
+            marginX = screen.dp(8),
+        )
+    }
+
     /**
      * Computes compact, balanced window sizing bounds for the given physical screen
      * and virtual-display aspect ratio (`displayHeight / displayWidth`).
@@ -375,4 +411,100 @@ internal object VScreenOverlayGeometry {
 
     private fun dominantSignedDelta(a: Float, b: Float): Float =
         if (abs(a) >= abs(b)) a else b
+}
+
+/**
+ * Pure-Kotlin state machine coordinating floating-overlay suppression while
+ * [VScreenFullscreenActivity] is visible.
+ *
+ * Tracks active fullscreen viewer instances by unique token so overlapping
+ * Activity lifecycles (e.g. recreation) never flicker the overlay back on
+ * prematurely, and repeated exit signals (collapse button + `onPause` + `onStop`)
+ * are idempotent.
+ */
+internal class FullscreenOverlayCoordinator {
+    private val activeTokens = LinkedHashSet<Long>()
+    private var restoreOverlayOnExit = false
+    private var savedPlacement: VScreenOverlayGeometry.SavedPlacement? = null
+
+    val isFullscreenActive: Boolean
+        get() = activeTokens.isNotEmpty()
+
+    /**
+     * Marks a fullscreen viewer instance as active.
+     *
+     * @return `true` if the floating overlay was visible and should now be detached.
+     */
+    fun onFullscreenStarted(
+        token: Long,
+        overlayCurrentlyShown: Boolean,
+        placement: VScreenOverlayGeometry.SavedPlacement? = null,
+    ): Boolean {
+        activeTokens.add(token)
+        if (overlayCurrentlyShown) {
+            restoreOverlayOnExit = true
+            if (placement != null) {
+                savedPlacement = placement
+            }
+        }
+        return overlayCurrentlyShown
+    }
+
+    /**
+     * Records that a show request arrived while fullscreen was active so the
+     * floating overlay appears once fullscreen closes.
+     */
+    fun onOverlayShowSuppressed() {
+        if (isFullscreenActive) {
+            restoreOverlayOnExit = true
+        }
+    }
+
+    /**
+     * Marks a fullscreen viewer instance as stopped/closed.
+     *
+     * @return `true` when the last fullscreen instance exits and the floating
+     *   overlay should be restored now.
+     */
+    fun onFullscreenStopped(
+        token: Long,
+        displayActive: Boolean,
+        forceRestoreOverlay: Boolean = false,
+    ): Boolean {
+        if (!activeTokens.remove(token)) {
+            return false
+        }
+        if (activeTokens.isNotEmpty()) {
+            if (forceRestoreOverlay) {
+                restoreOverlayOnExit = true
+            }
+            return false
+        }
+        val shouldRestore = displayActive && (restoreOverlayOnExit || forceRestoreOverlay)
+        restoreOverlayOnExit = false
+        if (!shouldRestore) {
+            savedPlacement = null
+        }
+        return shouldRestore
+    }
+
+    /** Consumes any saved placement captured when hiding the overlay for fullscreen. */
+    fun consumeSavedPlacement(): VScreenOverlayGeometry.SavedPlacement? {
+        val placement = savedPlacement
+        savedPlacement = null
+        return placement
+    }
+
+    /** Clears pending restore state when the overlay is explicitly hidden (e.g. session closed). */
+    fun onOverlayHidden() {
+        restoreOverlayOnExit = false
+        savedPlacement = null
+    }
+
+    /** Full reset when [VScreenOverlay] detaches. */
+    fun reset() {
+        activeTokens.clear()
+        restoreOverlayOnExit = false
+        savedPlacement = null
+    }
 }

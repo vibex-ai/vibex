@@ -17,12 +17,18 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
  * Fullscreen live viewer and direct-manipulation surface for the AI virtual display.
  */
 class VScreenFullscreenActivity : Activity() {
+    companion object {
+        private val nextToken = AtomicLong(0L)
+    }
+
+    private val fullscreenToken = nextToken.incrementAndGet()
     private lateinit var canvasView: FullscreenCanvasView
     private lateinit var statusLabel: TextView
     private lateinit var takeoverBtn: TextView
@@ -96,7 +102,14 @@ class VScreenFullscreenActivity : Activity() {
             setPadding(dp(12), dp(36), dp(12), dp(10))
         }
 
-        val minimizeBtn = buildPillButton("收起浮窗", "#334155") { finish() }
+        val minimizeBtn = buildPillButton("收起浮窗", "#334155") {
+            finish()
+            VScreenOverlay.onFullscreenStopped(
+                token = fullscreenToken,
+                context = this@VScreenFullscreenActivity,
+                forceRestoreOverlay = true,
+            )
+        }
         bar.addView(minimizeBtn)
 
         statusLabel = TextView(this).apply {
@@ -145,12 +158,49 @@ class VScreenFullscreenActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        if (VScreenEngine.getDisplayId() <= 0 ||
+            VScreenEngine.getControlState() == VScreenEngine.ControlState.IDLE
+        ) {
+            finish()
+            return
+        }
+        VScreenOverlay.onFullscreenStarted(fullscreenToken, this)
         VScreenEngine.addListener(engineListener)
+        VScreenEngine.getLatestFrame()?.let { canvasView.updateFrame(it) }
+        refreshControls(
+            VScreenEngine.getControlState(),
+            VScreenEngine.getForegroundLabel() ?: VScreenEngine.getForegroundPackage(),
+        )
+    }
+
+    override fun onPause() {
+        if (isFinishing) {
+            VScreenOverlay.onFullscreenStopped(
+                token = fullscreenToken,
+                context = this,
+                forceRestoreOverlay = false,
+            )
+        }
+        super.onPause()
     }
 
     override fun onStop() {
         VScreenEngine.removeListener(engineListener)
+        VScreenOverlay.onFullscreenStopped(
+            token = fullscreenToken,
+            context = this,
+            forceRestoreOverlay = false,
+        )
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        VScreenOverlay.onFullscreenStopped(
+            token = fullscreenToken,
+            context = this,
+            forceRestoreOverlay = false,
+        )
+        super.onDestroy()
     }
 
     private fun refreshControls(state: VScreenEngine.ControlState, fg: String?) {
