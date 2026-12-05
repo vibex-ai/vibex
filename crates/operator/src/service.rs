@@ -403,9 +403,9 @@ impl OperatorService {
             }
         };
 
-        self.call_as_principal_with_audit(
+        Box::pin(self.call_as_principal_with_audit(
             surface, principal, audit_id, started, tool_name, arguments,
-        )
+        ))
         .await
     }
 
@@ -416,14 +416,14 @@ impl OperatorService {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> OperatorToolInvocationOutcome {
-        self.call_as_principal_with_audit(
+        Box::pin(self.call_as_principal_with_audit(
             surface,
             principal,
             OperatorAuditId::new(),
             Instant::now(),
             tool_name,
             arguments,
-        )
+        ))
         .await
     }
 
@@ -613,7 +613,7 @@ impl OperatorService {
             idempotency_key: idempotency_key.clone(),
         };
 
-        let dispatch_result = self.dispatch_tool(&ctx, tool_name, args).await;
+        let dispatch_result = Box::pin(self.dispatch_tool(&ctx, tool_name, args)).await;
 
         match &dispatch_result {
             Ok(val) => {

@@ -22662,39 +22662,28 @@ impl VibexWorkbench {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     };
-                    match event {
+                    let update_result = match event {
                         ComputerServiceEvent::AgentSessionStarted {
                             agent_session_id, ..
-                        } => {
-                            if entity
-                                .update(cx, |this, cx| {
-                                    this.open_computer_panel_for_agent(agent_session_id, cx)
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
+                        } => entity.update(cx, |this, cx| {
+                            this.open_computer_panel_for_agent(agent_session_id, cx);
+                        }),
                         ComputerServiceEvent::AgentControlChanged {
                             agent_session_id,
                             active,
-                        } => {
-                            if entity
-                                .update(cx, |this, cx| {
-                                    if this.set_session_active_control(
-                                        agent_session_id.as_str(),
-                                        AgentBuiltinTool::Computer,
-                                        active,
-                                    ) {
-                                        cx.notify();
-                                    }
-                                })
-                                .is_err()
-                            {
-                                return;
+                        } => entity.update(cx, |this, cx| {
+                            if this.set_session_active_control(
+                                agent_session_id.as_str(),
+                                AgentBuiltinTool::Computer,
+                                active,
+                            ) {
+                                cx.notify();
                             }
-                        }
-                        _ => {}
+                        }),
+                        _ => Ok(()),
+                    };
+                    if update_result.is_err() {
+                        return;
                     }
                 }
             },
@@ -22783,11 +22772,7 @@ impl VibexWorkbench {
     }
 
     /// Tracks which Agent sessions currently hold an active phone virtual-screen lease.
-    fn start_phone_control_bridge(
-        &mut self,
-        runtime: Arc<DesktopRuntime>,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_phone_control_bridge(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
         self.phone_control_task = None;
         let phone = runtime.phone();
         let initial_ids = phone.active_control_session_ids();
@@ -133646,12 +133631,13 @@ mod tests {
         );
         assert!(status_column.contains("format!(\"{prefix}-status-{session_id}\")"));
         // Every mark the column mounts keeps an id scoped to the row that paints
-        // it: the debug selector, the paused icon and the unread dot are the
-        // column's own, and the attention and activity marks take theirs from
-        // the gate, which scopes them by the same `prefix`.
+        // it: the debug selector, the active-control container and icon marks,
+        // the paused icon and the unread dot are the column's own, and the
+        // attention and activity marks take theirs from the gate, which scopes
+        // them by the same `prefix`.
         assert_eq!(
             status_column.matches("format!(\"{prefix}-").count(),
-            3,
+            5,
             "the column's own ids should all be scoped to the row that paints them"
         );
         assert_eq!(
@@ -137217,8 +137203,7 @@ mod tests {
             &terminal_session,
             AgentSessionState::Idle
         ));
-        terminal_session.terminal.as_mut().unwrap().activity =
-            vibex_core::TerminalActivity::Idle;
+        terminal_session.terminal.as_mut().unwrap().activity = vibex_core::TerminalActivity::Idle;
         assert!(!session_can_hold_turn_scoped_control(
             &terminal_session,
             AgentSessionState::Idle
@@ -147840,13 +147825,19 @@ mod tests {
             .expect("the close action should live in the fixed header");
         assert!(undo_pos < close_pos);
 
+        let finish_settings_close = source
+            .split_once("    fn finish_settings_close(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn toggle_settings("))
+            .map(|(body, _)| body)
+            .expect("settings close flow should remain inspectable");
         let open_settings = source
             .split_once("    fn open_settings(")
             .and_then(|(_, tail)| tail.split_once("\n    fn strings("))
             .map(|(body, _)| body)
             .expect("settings open flow should remain inspectable");
         assert!(open_settings.contains("settings_snapshot = Some(self.ui_state.clone())"));
-        assert!(open_settings.contains("settings_snapshot = None"));
+        assert!(open_settings.contains("this.finish_settings_close(cx)"));
+        assert!(finish_settings_close.contains("self.settings_snapshot = None"));
     }
 
     #[test]
@@ -147990,10 +147981,14 @@ mod tests {
         cx.run_until_parked();
         let probe = window.root(cx).expect("probe root");
         let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
-        // The runtime never comes up in a test, and the failure page draws the
-        // shell not at all; the columns are only measurable on the live shell.
+        // The runtime never comes up in a test, and opaque full-screen covers
+        // (startup loading, first-launch onboarding, or the failure page) skip
+        // mounting the shell underneath; the columns are only measurable on the
+        // live shell.
         workbench.update(cx, |workbench, cx| {
             workbench.runtime_status = RuntimeStatus::Ready;
+            workbench.startup_loading = false;
+            workbench.onboarding.open = false;
             cx.notify();
         });
         cx.run_until_parked();
