@@ -15644,6 +15644,7 @@ impl VibexWorkbench {
         if this.ui_state.developer.show_fps_monitor {
             this.start_fps_monitor_recording(window.window_handle().window_id(), cx);
         }
+        this.sync_onboarding_welcome_carousel(cx);
         this
     }
 
@@ -17871,6 +17872,7 @@ impl VibexWorkbench {
                 self.onboarding.step =
                     onboarding::OnboardingStep::from_index(self.ui_state.onboarding.last_step);
             }
+            self.sync_onboarding_welcome_carousel(cx);
         }
         // The window is only known once the saved state is in memory, and the
         // overview load that applies it can already have finished — a remote
@@ -116938,10 +116940,81 @@ impl VibexWorkbench {
         self.remote_client.is_none() && self.local_authority().is_some()
     }
 
+    pub(crate) fn sync_onboarding_welcome_carousel(&mut self, cx: &mut Context<Self>) {
+        let should_run = self.onboarding.open
+            && self.onboarding.step == onboarding::OnboardingStep::Welcome
+            && !cx.reduce_motion()
+            && self.onboarding.welcome_showcase_hovered.is_none();
+        if !should_run {
+            self.onboarding.welcome_carousel_task = None;
+            return;
+        }
+        if self.onboarding.welcome_carousel_task.is_some() {
+            return;
+        }
+        self.onboarding.welcome_carousel_task = Some(cx.spawn(async move |workbench, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(onboarding::WELCOME_CAROUSEL_INTERVAL)
+                    .await;
+                let keep_running = workbench.update(cx, |this, cx| {
+                    let active = this.onboarding.open
+                        && this.onboarding.step == onboarding::OnboardingStep::Welcome
+                        && !cx.reduce_motion();
+                    if !active {
+                        this.onboarding.welcome_carousel_task = None;
+                        return false;
+                    }
+                    if this.onboarding.welcome_showcase_hovered.is_none() {
+                        this.onboarding.welcome_showcase_surface =
+                            this.onboarding.welcome_showcase_surface.next();
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep_running, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn onboarding_hover_welcome_surface(
+        &mut self,
+        surface: onboarding::WelcomeShowcaseSurface,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            self.onboarding.welcome_showcase_hovered = Some(surface);
+            self.onboarding.welcome_showcase_surface = surface;
+            self.onboarding.welcome_carousel_task = None;
+            cx.notify();
+        } else if self.onboarding.welcome_showcase_hovered == Some(surface) {
+            self.onboarding.welcome_showcase_hovered = None;
+            self.sync_onboarding_welcome_carousel(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn onboarding_select_welcome_surface(
+        &mut self,
+        surface: onboarding::WelcomeShowcaseSurface,
+        cx: &mut Context<Self>,
+    ) {
+        self.onboarding.welcome_showcase_surface = surface;
+        self.onboarding.welcome_carousel_task = None;
+        self.sync_onboarding_welcome_carousel(cx);
+        cx.notify();
+    }
+
     pub(crate) fn open_onboarding_reentry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.onboarding.open = true;
         self.onboarding.reentry = true;
         self.onboarding.step = onboarding::OnboardingStep::Welcome;
+        self.onboarding.welcome_showcase_surface = onboarding::WelcomeShowcaseSurface::Desktop;
+        self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.welcome_carousel_task = None;
         self.onboarding
             .scroll_handle
             .set_offset(point(px(0.0), px(0.0)));
@@ -116952,6 +117025,7 @@ impl VibexWorkbench {
         ) {
             self.start_onboarding_history_scan(cx);
         }
+        self.sync_onboarding_welcome_carousel(cx);
         cx.notify();
     }
 
@@ -116961,6 +117035,9 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.onboarding.step = step;
+        if step != onboarding::OnboardingStep::Welcome {
+            self.onboarding.welcome_showcase_hovered = None;
+        }
         self.onboarding
             .scroll_handle
             .set_offset(point(px(0.0), px(0.0)));
@@ -116976,6 +117053,7 @@ impl VibexWorkbench {
         {
             self.start_onboarding_history_scan(cx);
         }
+        self.sync_onboarding_welcome_carousel(cx);
         cx.notify();
     }
 
@@ -116986,6 +117064,8 @@ impl VibexWorkbench {
         }
         self.onboarding.open = false;
         self.onboarding.reentry = false;
+        self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.welcome_carousel_task = None;
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -117003,6 +117083,8 @@ impl VibexWorkbench {
         }
         self.onboarding.open = false;
         self.onboarding.reentry = false;
+        self.onboarding.welcome_showcase_hovered = None;
+        self.onboarding.welcome_carousel_task = None;
         let selected_workspace_path = self.onboarding.selected_workspace_path.take();
         let open_pairing_after_finish =
             std::mem::take(&mut self.onboarding.open_pairing_after_finish);
@@ -117035,9 +117117,6 @@ impl VibexWorkbench {
                     onboarding::OnboardingPostAction::OpenPairing => {
                         this.open_pairing(window, cx);
                     }
-                    onboarding::OnboardingPostAction::OpenConnectionsSettings => {
-                        this.open_settings_section(SettingsSection::Connections, window, cx);
-                    }
                     onboarding::OnboardingPostAction::OpenAgentAuth(agent_id) => {
                         this.open_agent_auth_management(agent_id, cx);
                     }
@@ -117060,6 +117139,8 @@ impl VibexWorkbench {
                 .onboarding
                 .mark_auto_skipped(Some(unix_timestamp_ms()));
             self.onboarding.open = false;
+            self.onboarding.welcome_showcase_hovered = None;
+            self.onboarding.welcome_carousel_task = None;
             self.queue_ui_state();
             return;
         }
@@ -157075,9 +157156,26 @@ mod route_picker_tests {
                     assert_eq!(this.ui_state.onboarding.last_step, step.index());
                     assert!(this.is_first_run_onboarding_open());
                 });
-                cx.update(|window, cx| {
-                    let _ = window.draw(cx);
-                });
+                if step == onboarding::OnboardingStep::Welcome {
+                    for surface in onboarding::WelcomeShowcaseSurface::ALL {
+                        workbench.update(cx, |this, cx| {
+                            this.onboarding_hover_welcome_surface(surface, true, cx);
+                            assert_eq!(this.onboarding.welcome_showcase_surface, surface);
+                            assert_eq!(this.onboarding.welcome_showcase_hovered, Some(surface));
+                        });
+                        cx.update(|window, cx| {
+                            let _ = window.draw(cx);
+                        });
+                        workbench.update(cx, |this, cx| {
+                            this.onboarding_hover_welcome_surface(surface, false, cx);
+                            assert_eq!(this.onboarding.welcome_showcase_hovered, None);
+                        });
+                    }
+                } else {
+                    cx.update(|window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                }
                 cx.run_until_parked();
             }
         }

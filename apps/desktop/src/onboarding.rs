@@ -14,11 +14,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use gpui::{
-    Anchor, AnyElement, App, Context, Decorations, Entity, FocusHandle, Hsla, IntoElement,
-    KeyDownEvent, MouseButton, Render, Role, ScrollHandle, SharedString, Task, WeakEntity, Window,
-    WindowControlArea, div, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, Context, Decorations, Entity,
+    FocusHandle, Hsla, IntoElement, KeyDownEvent, MouseButton, Render, Role, ScrollHandle,
+    SharedString, Task, WeakEntity, Window, WindowControlArea, div, linear_color_stop,
+    linear_gradient, prelude::*, px, relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -37,7 +39,7 @@ use gpui_component::{
 use vibex_core::{
     AgentConfigStatus, AgentId, AgentInstallStatus, AgentManagedInstallStatus, AgentRuntimeStatus,
     AgentSnapshotEntry, LocalHistoryImportStatus, LocalHistoryScanResult, LocalHistorySelection,
-    agent_install_url,
+    USER_VISIBLE_AGENT_IDS, agent_install_url,
 };
 use vibex_desktop_model::{
     CloseBehavior, DEFAULT_NETWORK_PROXY_BYPASS, LocaleMode, NetworkProxyMode, NetworkProxyUiState,
@@ -63,12 +65,63 @@ const ECOSYSTEM_AGENT_IDS: &[&str] = &["claude", "codex", "gemini", "opencode", 
 const HISTORY_PREVIEW_FOLDER_LIMIT: usize = 3;
 const PALETTE_COLLAPSED_ROWS: usize = 2;
 
+pub(crate) const WELCOME_CAROUSEL_INTERVAL: Duration = Duration::from_secs(4);
+const WELCOME_SHOWCASE_HEIGHT: f32 = 268.0;
+const WELCOME_MARQUEE_SLOT_WIDTH: f32 = 34.0;
+const WELCOME_MARQUEE_MAX_FPS: f32 = 30.0;
+
 const SPLIT_STAGE_BREAKPOINT: f32 = 860.0;
 const STAGE_SPLIT_MAX_WIDTH: f32 = 960.0;
 const STAGE_COMPACT_MAX_WIDTH: f32 = 560.0;
 const STAGE_MAX_HEIGHT: f32 = 620.0;
 const STAGE_MIN_HEIGHT: f32 = 300.0;
 const CLOSE_BEHAVIOR_GRID_BREAKPOINT: f32 = 390.0;
+const WELCOME_FEATURE_GRID_BREAKPOINT: f32 = 340.0;
+
+/// Interactive showcase surface displayed on Step 1 (Welcome).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WelcomeShowcaseSurface {
+    #[default]
+    Desktop,
+    Mobile,
+    Tui,
+}
+
+impl WelcomeShowcaseSurface {
+    pub const ALL: [Self; 3] = [Self::Desktop, Self::Mobile, Self::Tui];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Desktop => Self::Mobile,
+            Self::Mobile => Self::Tui,
+            Self::Tui => Self::Desktop,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Mobile => "mobile",
+            Self::Tui => "tui",
+        }
+    }
+
+    pub const fn icon_path(self) -> &'static str {
+        match self {
+            Self::Desktop => "icons/vibex/monitor.svg",
+            Self::Mobile => "icons/vibex/smartphone.svg",
+            Self::Tui => "icons/vibex/square-terminal.svg",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => locale::text("Desktop", "桌面端", "桌面端"),
+            Self::Mobile => locale::text("Mobile", "移动端", "行動端"),
+            Self::Tui => locale::text("TUI", "TUI 端", "TUI 端"),
+        }
+    }
+}
 
 /// Steps in the first-launch onboarding flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,7 +186,6 @@ impl OnboardingStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnboardingPostAction {
     OpenPairing,
-    OpenConnectionsSettings,
     OpenAgentAuth(AgentId),
 }
 
@@ -163,6 +215,9 @@ pub struct OnboardingState {
     pub open: bool,
     pub reentry: bool,
     pub step: OnboardingStep,
+    pub welcome_showcase_surface: WelcomeShowcaseSurface,
+    pub welcome_showcase_hovered: Option<WelcomeShowcaseSurface>,
+    pub welcome_carousel_task: Option<Task<()>>,
     pub show_all_agents: bool,
     pub show_all_palettes: bool,
     pub installing_agent_ids: BTreeSet<String>,
@@ -184,6 +239,9 @@ impl OnboardingState {
             open,
             reentry: false,
             step: OnboardingStep::from_index(initial_step),
+            welcome_showcase_surface: WelcomeShowcaseSurface::Desktop,
+            welcome_showcase_hovered: None,
+            welcome_carousel_task: None,
             show_all_agents: false,
             show_all_palettes: false,
             installing_agent_ids: BTreeSet::new(),
@@ -513,9 +571,11 @@ fn render_wizard_stage(
         if is_dark { 0.28 } else { 0.42 },
     );
 
-    let head = render_wizard_header(step, reentry, cx);
+    let head = render_wizard_header(step, cx);
     let body = match step {
-        OnboardingStep::Welcome => render_welcome_step(metrics.show_showcase, cx),
+        OnboardingStep::Welcome => {
+            render_welcome_step(metrics.show_showcase, metrics.content_width, cx)
+        }
         OnboardingStep::Appearance => render_appearance_step(workbench, metrics.content_width, cx),
         OnboardingStep::Agents => render_agents_step(workbench, cx),
         OnboardingStep::Workspace => render_workspace_step(workbench, metrics.show_showcase, cx),
@@ -605,16 +665,8 @@ fn render_wizard_stage(
 }
 
 /// Preserved top step progress bar + quiet top-right dismiss action.
-fn render_wizard_header(
-    step: OnboardingStep,
-    reentry: bool,
-    cx: &mut Context<VibexWorkbench>,
-) -> AnyElement {
-    let skip_label = if reentry {
-        locale::text("Close", "关闭", "關閉")
-    } else {
-        locale::text("Skip", "跳过", "略過")
-    };
+fn render_wizard_header(step: OnboardingStep, cx: &mut Context<VibexWorkbench>) -> AnyElement {
+    let skip_label = locale::text("Skip", "跳过", "略過");
 
     h_flex()
         .w_full()
@@ -709,33 +761,14 @@ fn render_wizard_footer(
             .gap(px(10.0))
             .child(render_language_dropdown(workbench, cx))
             .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        Button::new("onboarding-welcome-remote")
-                            .small()
-                            .ghost()
-                            .icon(Icon::default().path("icons/vibex/server.svg"))
-                            .label(locale::text("Connect remote", "连接远程", "連線遠端"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.complete_onboarding_with_action(
-                                    Some(OnboardingPostAction::OpenConnectionsSettings),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        primary_forward_button(
-                            "onboarding-welcome-start",
-                            locale::text("Get started", "开始设置", "開始設定"),
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_onboarding_step(OnboardingStep::Appearance, cx);
-                        })),
-                    ),
+                primary_forward_button(
+                    "onboarding-welcome-start",
+                    locale::text("Get started", "开始设置", "開始設定"),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_onboarding_step(OnboardingStep::Appearance, cx);
+                })),
             )
             .into_any_element();
     }
@@ -892,107 +925,203 @@ fn render_step_heading(
 // Step 1: Welcome
 // ============================================================================
 
-fn render_welcome_step(show_showcase: bool, cx: &App) -> AnyElement {
+fn render_welcome_wordmark(cx: &App) -> AnyElement {
+    // Same geometric lockup as `startup_loading_wordmark` on the new-session
+    // screen (`42px` type with `46x45` mark offset `mt=2, top=-6`), scaled to
+    // sit cleanly above the onboarding headline.
+    let scale = 30.0_f32 / 42.0_f32;
+    let color = cx.theme().foreground;
+    h_flex()
+        .items_center()
+        .gap(px(1.0 * scale))
+        .text_size(px(30.0))
+        .font_semibold()
+        .text_color(color)
+        .child(
+            Icon::default()
+                .path("icons/vibex/vibex-mark.svg")
+                .w(px(46.0 * scale))
+                .h(px(45.0 * scale))
+                .mt(px(2.0 * scale))
+                .relative()
+                .top(px(-6.0 * scale))
+                .text_color(color),
+        )
+        .child(div().flex_none().child("ibex"))
+        .into_any_element()
+}
+
+fn render_welcome_step(show_showcase: bool, content_width: f32, cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
+    let page_plate = theme::page_plate(is_dark);
     let module_bg = theme::module_surface(is_dark);
     let tile_bg = theme::module_tile_surface(is_dark);
     let tile_border = cx.theme().border.opacity(if is_dark { 0.45 } else { 0.65 });
 
-    let pillars: [(&str, &str, &str); 3] = [
+    enum WelcomeFeatureIcon {
+        Path(&'static str),
+        Named(IconName),
+    }
+
+    let features: [(WelcomeFeatureIcon, &str); 12] = [
         (
-            "icons/vibex/sparkles.svg",
+            WelcomeFeatureIcon::Path("icons/vibex/sparkles.svg"),
             locale::text(
-                "Multi-Agent Timeline",
-                "多 Agent 协同时间线",
-                "多 Agent 協作時間線",
-            ),
-            locale::text(
-                "Orchestrate Claude, Codex, Gemini and more side by side in one thread.",
-                "在同一时间线里并行调度 Claude、Codex、Gemini 等编程 Agent。",
-                "在同一時間線中並行調度 Claude、Codex、Gemini 等程式 Agent。",
+                "Multi-Agent Collaboration",
+                "多 Agent 协同",
+                "多 Agent 協同",
             ),
         ),
         (
-            "icons/vibex/file-terminal.svg",
+            WelcomeFeatureIcon::Named(IconName::Bot),
+            locale::text("Build a Bot Team", "组建 Bot 团队", "組建 Bot 團隊"),
+        ),
+        (
+            WelcomeFeatureIcon::Path("icons/vibex/file-terminal.svg"),
             locale::text(
-                "Code, Diff & Terminal",
-                "代码审阅与终端集成",
-                "程式碼與終端機整合",
-            ),
-            locale::text(
-                "Review diffs, edit files, and run shell commands beside every turn.",
-                "在每次对话旁直接审阅 Diff、编辑文件并运行终端命令。",
-                "在每次對話旁直接檢視 Diff、編輯檔案並執行終端機命令。",
+                "Files / Diff / Terminal",
+                "文件/变更/终端",
+                "檔案/變更/終端機",
             ),
         ),
         (
-            "icons/vibex/smartphone.svg",
+            WelcomeFeatureIcon::Path("icons/vibex/smartphone.svg"),
             locale::text(
-                "Encrypted Mobile Control",
-                "端到端加密移动端衔接",
-                "端對端加密行動端銜接",
+                "Seamless Mobile Pairing",
+                "移动端无缝配对",
+                "行動端無縫配對",
             ),
+        ),
+        (
+            WelcomeFeatureIcon::Path("icons/vibex/git-branch.svg"),
             locale::text(
-                "Pair your phone to track long runs and approve tool calls anywhere.",
-                "安全配对手机，随时跟踪任务进度并审批工具调用。",
-                "安全配對手機，隨時追蹤任務進度並審批工具呼叫。",
+                "Parallel Worktree Workspaces",
+                "并行 Worktree 工作区",
+                "並行 Worktree 工作區",
             ),
+        ),
+        (
+            WelcomeFeatureIcon::Path("icons/vibex/directions.svg"),
+            locale::text(
+                "Shared Providers & Local Gateway",
+                "共享供应商与本地网关",
+                "共用供應商與本機閘道",
+            ),
+        ),
+        (
+            WelcomeFeatureIcon::Path("icons/vibex/monitor.svg"),
+            locale::text(
+                "Browser / Desktop / Phone Control",
+                "浏览器/电脑/手机控制",
+                "瀏覽器/電腦/手機控制",
+            ),
+        ),
+        (
+            WelcomeFeatureIcon::Path("icons/vibex/square-terminal.svg"),
+            locale::text("Vibex TUI", "Vibex TUI 端", "Vibex TUI 端"),
+        ),
+        (
+            WelcomeFeatureIcon::Path("icons/vibex/server.svg"),
+            locale::text(
+                "Remote Instances & Multi-Host",
+                "远程实例与多机互联",
+                "遠端執行個體與多機互連",
+            ),
+        ),
+        (
+            WelcomeFeatureIcon::Path("icons/vibex/puzzle.svg"),
+            locale::text(
+                "MCP / Skill / Prompt Hub",
+                "MCP/Skill/Prompt 管理与市场",
+                "MCP/Skill/Prompt 管理與市場",
+            ),
+        ),
+        (
+            WelcomeFeatureIcon::Path("icons/vibex/workflow.svg"),
+            locale::text(
+                "External Control · AI Drives AI",
+                "外部控制实现AI控制AI",
+                "外部控制實現AI控制AI",
+            ),
+        ),
+        (
+            WelcomeFeatureIcon::Path("icons/vibex/chart-column.svg"),
+            locale::text("Usage Analytics", "用量统计", "用量統計"),
         ),
     ];
 
+    let columns: usize = if content_width >= WELCOME_FEATURE_GRID_BREAKPOINT {
+        2
+    } else {
+        1
+    };
+
+    let mut feature_rows: Vec<AnyElement> = Vec::new();
+    for chunk in features.chunks(columns) {
+        let mut row = h_flex().w_full().items_stretch().gap(px(7.0));
+        for (icon, title) in chunk {
+            let feature_icon = match icon {
+                WelcomeFeatureIcon::Path(path) => Icon::default().path(*path),
+                WelcomeFeatureIcon::Named(name) => Icon::new(name.clone()),
+            };
+            row = row.child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(38.0))
+                    .items_center()
+                    .gap(px(9.0))
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(10.0))
+                    .bg(module_bg)
+                    .child(
+                        div()
+                            .size(px(24.0))
+                            .rounded(px(6.5))
+                            .flex_none()
+                            .bg(tile_bg)
+                            .border_1()
+                            .border_color(tile_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(feature_icon.size(px(13.0)).text_color(cx.theme().primary)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(*title),
+                    ),
+            );
+        }
+        for _ in chunk.len()..columns {
+            row = row.child(div().flex_1().min_w_0());
+        }
+        feature_rows.push(row.into_any_element());
+    }
+
     v_flex()
         .w_full()
-        .gap(px(20.0))
+        .gap(px(16.0))
         .child(
             v_flex()
                 .w_full()
-                .gap(px(14.0))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .size(px(40.0))
-                                .rounded(px(11.0))
-                                .bg(module_bg)
-                                .border_1()
-                                .border_color(tile_border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::default()
-                                        .path("icons/vibex/vibex-mark.svg")
-                                        .w(px(21.0))
-                                        .h(px(20.0))
-                                        .text_color(cx.theme().foreground),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(9.0))
-                                .py(px(3.5))
-                                .rounded_full()
-                                .bg(cx.theme().primary.opacity(if is_dark { 0.16 } else { 0.10 }))
-                                .text_size(px(11.0))
-                                .font_semibold()
-                                .text_color(cx.theme().primary)
-                                .child(locale::text(
-                                    "LOCAL-FIRST WORKBENCH",
-                                    "本地优先 AI 工作台",
-                                    "本機優先 AI 工作台",
-                                )),
-                        ),
-                )
+                .gap(px(10.0))
+                .child(render_welcome_wordmark(cx))
                 .child(
                     v_flex()
                         .w_full()
-                        .gap(px(6.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .text_size(px(26.0))
-                                .line_height(px(32.0))
+                                .text_size(px(24.0))
+                                .line_height(px(30.0))
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
                                 .child(locale::text(
@@ -1004,8 +1133,8 @@ fn render_welcome_step(show_showcase: bool, cx: &App) -> AnyElement {
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(13.5))
-                                .line_height(px(20.5))
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(locale::text(
                                     "A native coding workbench designed for multi-agent workflows across desktop and mobile.",
@@ -1015,114 +1144,26 @@ fn render_welcome_step(show_showcase: bool, cx: &App) -> AnyElement {
                         ),
                 ),
         )
-        .child(
-            v_flex()
-                .w_full()
-                .gap(px(8.0))
-                .children(pillars.into_iter().map(|(icon_path, title, desc)| {
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .gap(px(12.0))
-                        .px(px(13.0))
-                        .py(px(12.0))
-                        .rounded(px(12.0))
-                        .bg(module_bg)
-                        .child(
-                            div()
-                                .size(px(32.0))
-                                .rounded(px(8.0))
-                                .flex_none()
-                                .bg(tile_bg)
-                                .border_1()
-                                .border_color(tile_border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::default()
-                                        .path(icon_path)
-                                        .size(px(15.5))
-                                        .text_color(cx.theme().primary),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_semibold()
-                                        .text_color(cx.theme().foreground)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .line_height(px(17.5))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(desc),
-                                ),
-                        )
-                        .into_any_element()
-                })),
-        )
+        .child(v_flex().w_full().gap(px(7.0)).children(feature_rows))
         .when(!show_showcase, |this| {
             this.child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .rounded(px(10.0))
-                    .bg(module_bg)
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .font_medium()
                             .text_color(cx.theme().muted_foreground)
                             .child(locale::text(
-                                "Built for leading Agents",
-                                "兼容主流编程 Agent",
-                                "相容主流程式 Agent",
+                                "16+ Agents Supported",
+                                "16+ Agent 支持",
+                                "16+ Agent 支援",
                             )),
                     )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .children(ECOSYSTEM_AGENT_IDS.iter().map(|agent_id| {
-                                assets::agent_brand_icon(
-                                    agent_id,
-                                    px(14.0),
-                                    Some(cx.theme().foreground.opacity(0.85)),
-                                )
-                            })),
-                    ),
+                    .child(render_agent_icon_marquee(page_plate, true, cx)),
             )
         })
-        .child(
-            h_flex()
-                .items_center()
-                .gap(px(7.0))
-                .text_size(px(11.5))
-                .text_color(cx.theme().muted_foreground)
-                .child(
-                    Icon::new(IconName::CircleCheck)
-                        .size(px(13.0))
-                        .flex_none()
-                        .text_color(cx.theme().success),
-                )
-                .child(locale::text(
-                    "Local by default · Every step is optional and editable anytime in Settings.",
-                    "默认全程本地运行 · 每一步均可跳过，之后可随时在设置中修改。",
-                    "預設全程本機執行 · 每一步皆可略過，之後可隨時於設定中修改。",
-                )),
-        )
         .into_any_element()
 }
 
@@ -1489,7 +1530,12 @@ fn render_palette_grid(
                 match locale::current_locale() {
                     locale::ResolvedLocale::ZhCn => format!("展开其余 {hidden_count} 套配色"),
                     locale::ResolvedLocale::ZhTw => format!("展開其餘 {hidden_count} 套配色"),
-                    _ => format!("Show {hidden_count} more palettes"),
+                    locale::ResolvedLocale::En => format!("Show {hidden_count} more palettes"),
+                    other => vibex_ui::locale_copy::fill(
+                        other.shared(),
+                        "Show {count} more palettes",
+                        &[("count", hidden_count.to_string())],
+                    ),
                 }
             };
             this.child(
@@ -1648,12 +1694,7 @@ fn render_agents_step(workbench: &VibexWorkbench, cx: &mut Context<VibexWorkbenc
             .font_medium()
             .text_color(cx.theme().success)
             .child(div().size(px(6.0)).rounded_full().bg(cx.theme().success))
-            .child(match locale::current_locale() {
-                locale::ResolvedLocale::ZhCn => format!("{ready_count} 个已就绪"),
-                locale::ResolvedLocale::ZhTw => format!("{ready_count} 個已就緒"),
-                _ if ready_count == 1 => "1 ready".to_string(),
-                _ => format!("{ready_count} ready"),
-            })
+            .child(format_ready_agents_count(ready_count))
     } else {
         h_flex()
             .items_center()
@@ -1782,7 +1823,14 @@ fn render_agents_step(workbench: &VibexWorkbench, cx: &mut Context<VibexWorkbenc
                                     locale::ResolvedLocale::ZhTw => {
                                         format!("展開更多 Agent（{count}）")
                                     }
-                                    _ => format!("Show {count} more Agents"),
+                                    locale::ResolvedLocale::En => {
+                                        format!("Show {count} more Agents")
+                                    }
+                                    other => vibex_ui::locale_copy::fill(
+                                        other.shared(),
+                                        "Show {count} more Agents",
+                                        &[("count", count.to_string())],
+                                    ),
                                 }
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1857,15 +1905,11 @@ fn render_agent_card(
         if matches!(status, OnboardingAgentStatus::Ready) {
             format!("v{}", version.trim_start_matches('v'))
         } else {
-            match locale::current_locale() {
-                locale::ResolvedLocale::ZhCn => {
-                    format!("v{} · 需登录或配置", version.trim_start_matches('v'))
-                }
-                locale::ResolvedLocale::ZhTw => {
-                    format!("v{} · 需登入或設定", version.trim_start_matches('v'))
-                }
-                _ => format!("v{} · Sign in to use", version.trim_start_matches('v')),
-            }
+            format!(
+                "v{} · {}",
+                version.trim_start_matches('v'),
+                locale::text("Sign in to use", "需登录或配置", "需登入或設定")
+            )
         }
     } else {
         match status {
@@ -2359,8 +2403,13 @@ fn render_compact_history_card(
                                                 locale::ResolvedLocale::ZhTw => {
                                                     format!("匯入本機歷史（發現 {total_new} 筆）")
                                                 }
-                                                _ => format!(
+                                                locale::ResolvedLocale::En => format!(
                                                     "Import local history ({total_new} found)"
+                                                ),
+                                                other => vibex_ui::locale_copy::fill(
+                                                    other.shared(),
+                                                    "Import local history ({count} found)",
+                                                    &[("count", total_new.to_string())],
                                                 ),
                                             }),
                                     ),
@@ -2442,6 +2491,8 @@ fn render_compact_history_card(
                                         .child(match locale::current_locale() {
                                             locale::ResolvedLocale::ZhCn => format!("{count} 条"),
                                             locale::ResolvedLocale::ZhTw => format!("{count} 筆"),
+                                            locale::ResolvedLocale::Ja => format!("{count} 件"),
+                                            locale::ResolvedLocale::Ko => format!("{count}개"),
                                             _ => format!("{count}"),
                                         }),
                                 )
@@ -2664,7 +2715,7 @@ fn render_showcase_pane(
     let glow_clear = cx.theme().primary.opacity(0.0);
 
     let content = match step {
-        OnboardingStep::Welcome => render_welcome_showcase(cx),
+        OnboardingStep::Welcome => render_welcome_showcase(workbench, pane_bg, cx),
         OnboardingStep::Appearance => render_appearance_showcase(workbench, cx),
         OnboardingStep::Agents => render_agents_showcase(workbench, cx),
         OnboardingStep::Workspace => render_workspace_showcase(workbench, cx),
@@ -2699,9 +2750,139 @@ fn render_showcase_pane(
         .into_any_element()
 }
 
-/// Step 1 showcase: miniature live Vibex desktop workbench + mobile companion
-/// card + supported Agent ecosystem tiles.
-fn render_welcome_showcase(cx: &App) -> AnyElement {
+/// Step 1 showcase: rotating Desktop / Mobile / TUI surface preview +
+/// icon-only switcher bar + borderless scrolling marquee of all 16 Agents.
+fn render_welcome_showcase(
+    workbench: &VibexWorkbench,
+    pane_bg: Hsla,
+    cx: &mut Context<VibexWorkbench>,
+) -> AnyElement {
+    let active_surface = workbench.onboarding.welcome_showcase_surface;
+    let muted_fg = cx.theme().muted_foreground;
+
+    let preview = match active_surface {
+        WelcomeShowcaseSurface::Desktop => render_welcome_desktop_preview(cx),
+        WelcomeShowcaseSurface::Mobile => render_welcome_mobile_preview(cx),
+        WelcomeShowcaseSurface::Tui => render_welcome_tui_preview(cx),
+    };
+
+    let surface_switcher = render_welcome_surface_switcher(active_surface, cx);
+
+    let ecosystem_strip = v_flex()
+        .w_full()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_medium()
+                .text_color(muted_fg)
+                .child(locale::text(
+                    "16+ Agents Supported",
+                    "16+ Agent 支持",
+                    "16+ Agent 支援",
+                )),
+        )
+        .child(render_agent_icon_marquee(pane_bg, false, cx));
+
+    v_flex()
+        .size_full()
+        .gap(px(16.0))
+        .child(
+            v_flex()
+                .w_full()
+                .flex_1()
+                .justify_center()
+                .gap(px(14.0))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(WELCOME_SHOWCASE_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(preview),
+                )
+                .child(surface_switcher),
+        )
+        .child(ecosystem_strip)
+        .into_any_element()
+}
+
+fn render_welcome_surface_switcher(
+    active_surface: WelcomeShowcaseSurface,
+    cx: &mut Context<VibexWorkbench>,
+) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let active_mode = if is_dark {
+        GpuiThemeMode::Dark
+    } else {
+        GpuiThemeMode::Light
+    };
+    let palette = theme::active_theme(active_mode);
+    let card = theme::semantic_color_for(palette, "card");
+    let muted = theme::semantic_color_for(palette, "muted");
+    let border = theme::semantic_color_for(palette, "border");
+    let primary = cx.theme().primary;
+    let muted_fg = cx.theme().muted_foreground;
+
+    h_flex()
+        .id("onboarding-welcome-surface-switcher")
+        .w_full()
+        .items_center()
+        .gap(px(6.0))
+        .p(px(5.0))
+        .rounded(px(12.0))
+        .bg(card)
+        .border_1()
+        .border_color(border.opacity(if is_dark { 0.60 } else { 0.80 }))
+        .children(WelcomeShowcaseSurface::ALL.into_iter().map(|surface| {
+            let active = surface == active_surface;
+            let label = SharedString::from(surface.label());
+            let icon_color = if active { primary } else { muted_fg };
+            let active_bg = primary.opacity(if is_dark { 0.18 } else { 0.12 });
+            let active_border = primary.opacity(if is_dark { 0.42 } else { 0.34 });
+            let hover_bg = muted.opacity(if is_dark { 0.72 } else { 0.85 });
+
+            div()
+                .id(SharedString::from(format!(
+                    "onboarding-welcome-surface-{}",
+                    surface.id()
+                )))
+                .flex_1()
+                .h(px(34.0))
+                .rounded(px(8.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .aria_label(label.clone())
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                .when(active, |this| {
+                    this.bg(active_bg).border_1().border_color(active_border)
+                })
+                .when(!active, |this| {
+                    this.border_1()
+                        .border_color(border.opacity(0.0))
+                        .hover(move |style| style.bg(hover_bg))
+                })
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.onboarding_hover_welcome_surface(surface, *hovered, cx);
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.onboarding_select_welcome_surface(surface, cx);
+                }))
+                .child(
+                    Icon::default()
+                        .path(surface.icon_path())
+                        .size(px(16.0))
+                        .text_color(icon_color),
+                )
+                .into_any_element()
+        }))
+        .into_any_element()
+}
+
+fn render_welcome_desktop_preview(cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let active_mode = if is_dark {
         GpuiThemeMode::Dark
@@ -2730,8 +2911,9 @@ fn render_welcome_showcase(cx: &App) -> AnyElement {
             .bg(color)
     };
 
-    let mini_window = v_flex()
+    v_flex()
         .w_full()
+        .h_full()
         .rounded(px(14.0))
         .bg(bg)
         .border_1()
@@ -2743,6 +2925,7 @@ fn render_welcome_showcase(cx: &App) -> AnyElement {
             h_flex()
                 .w_full()
                 .h(px(28.0))
+                .flex_none()
                 .px(px(10.0))
                 .items_center()
                 .justify_between()
@@ -2809,7 +2992,8 @@ fn render_welcome_showcase(cx: &App) -> AnyElement {
             // Mini split body: sidebar + multi-agent timeline + composer.
             h_flex()
                 .w_full()
-                .h(px(238.0))
+                .flex_1()
+                .min_h_0()
                 .child(
                     v_flex()
                         .w(px(86.0))
@@ -3064,125 +3248,796 @@ fn render_welcome_showcase(cx: &App) -> AnyElement {
                                 ),
                         ),
                 ),
-        );
+        )
+        .into_any_element()
+}
 
-    let mobile_companion_card = h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(12.0))
-        .bg(card)
-        .border_1()
-        .border_color(border.opacity(if is_dark { 0.60 } else { 0.80 }))
+fn render_welcome_mobile_preview(cx: &App) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let active_mode = if is_dark {
+        GpuiThemeMode::Dark
+    } else {
+        GpuiThemeMode::Light
+    };
+    let palette = theme::active_theme(active_mode);
+    let bg = theme::semantic_color_for(palette, "background");
+    let sidebar = theme::semantic_color_for(palette, "sidebar");
+    let sidebar_accent = theme::semantic_color_for(palette, "sidebar-accent");
+    let card = theme::semantic_color_for(palette, "card");
+    let muted = theme::semantic_color_for(palette, "muted");
+    let border = theme::semantic_color_for(palette, "border");
+    let primary = cx.theme().primary;
+    let primary_fg = cx.theme().primary_foreground;
+    let fg = cx.theme().foreground;
+    let muted_fg = cx.theme().muted_foreground;
+    let success = cx.theme().success;
+    let danger = cx.theme().danger;
+
+    let bar = |width_ratio: f32, height: f32, color: Hsla| {
+        div()
+            .w(relative(width_ratio))
+            .h(px(height))
+            .rounded_full()
+            .bg(color)
+    };
+
+    v_flex()
+        .w(px(174.0))
+        .h_full()
+        .rounded(px(24.0))
+        .bg(bg)
+        .border_2()
+        .border_color(border.opacity(if is_dark { 0.85 } else { 0.95 }))
+        .shadow_md()
+        .overflow_hidden()
         .child(
+            // Status bar + Dynamic Island pill.
             h_flex()
+                .w_full()
+                .flex_none()
+                .px(px(12.0))
+                .pt(px(7.0))
+                .pb(px(5.0))
                 .items_center()
-                .gap(px(10.0))
-                .min_w_0()
+                .justify_between()
+                .bg(sidebar)
                 .child(
                     div()
-                        .size(px(28.0))
-                        .rounded(px(8.0))
-                        .flex_none()
-                        .bg(primary.opacity(if is_dark { 0.18 } else { 0.12 }))
-                        .flex()
+                        .text_size(px(8.5))
+                        .font_semibold()
+                        .text_color(muted_fg)
+                        .child("9:41"),
+                )
+                .child(
+                    div()
+                        .w(px(40.0))
+                        .h(px(10.0))
+                        .rounded_full()
+                        .bg(fg.opacity(if is_dark { 0.16 } else { 0.18 })),
+                )
+                .child(
+                    h_flex()
                         .items_center()
-                        .justify_center()
+                        .gap(px(3.0))
+                        .child(div().size(px(4.5)).rounded_full().bg(success))
+                        .child(
+                            div()
+                                .text_size(px(8.0))
+                                .font_semibold()
+                                .text_color(success)
+                                .child("E2E"),
+                        ),
+                ),
+        )
+        .child(
+            // Compact mobile session top bar.
+            h_flex()
+                .w_full()
+                .flex_none()
+                .px(px(10.0))
+                .py(px(6.0))
+                .items_center()
+                .justify_between()
+                .bg(sidebar)
+                .border_b_1()
+                .border_color(border.opacity(0.65))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(assets::agent_brand_icon("claude", px(10.5), Some(fg)))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_semibold()
+                                .text_color(fg)
+                                .child("Claude"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(3.0))
                         .child(
                             Icon::default()
-                                .path("icons/vibex/smartphone.svg")
-                                .size(px(14.0))
-                                .text_color(primary),
+                                .path("icons/vibex/git-branch.svg")
+                                .size(px(8.5))
+                                .text_color(muted_fg),
+                        )
+                        .child(div().text_size(px(8.5)).text_color(muted_fg).child("main")),
+                ),
+        )
+        .child(
+            // Compact mobile session stream + approval card.
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .justify_between()
+                .p(px(9.0))
+                .gap(px(6.0))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.0))
+                        .child(
+                            // User prompt bubble.
+                            h_flex().w_full().justify_end().child(
+                                v_flex()
+                                    .w(relative(0.76))
+                                    .gap(px(3.5))
+                                    .px(px(7.0))
+                                    .py(px(5.5))
+                                    .rounded(px(8.0))
+                                    .bg(sidebar_accent)
+                                    .child(bar(0.90, 3.0, fg.opacity(0.55)))
+                                    .child(bar(0.58, 2.5, muted_fg.opacity(0.45))),
+                            ),
+                        )
+                        .child(
+                            // Agent summary + diff badge.
+                            v_flex()
+                                .w_full()
+                                .gap(px(5.0))
+                                .p(px(7.5))
+                                .rounded(px(9.0))
+                                .bg(card)
+                                .border_1()
+                                .border_color(border.opacity(0.72))
+                                .child(bar(0.92, 3.0, fg.opacity(0.42)))
+                                .child(bar(0.68, 2.5, muted_fg.opacity(0.38)))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .px(px(5.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.5))
+                                                .bg(success.opacity(0.12))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .font_semibold()
+                                                        .text_color(success)
+                                                        .child("+48"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .font_semibold()
+                                                        .text_color(danger)
+                                                        .child("-12"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.5))
+                                                .bg(muted)
+                                                .text_size(px(8.0))
+                                                .text_color(muted_fg)
+                                                .child("2 files"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            // Mobile tool-approval card.
+                            v_flex()
+                                .w_full()
+                                .gap(px(5.0))
+                                .p(px(7.5))
+                                .rounded(px(9.0))
+                                .bg(card)
+                                .border_1()
+                                .border_color(primary.opacity(if is_dark { 0.42 } else { 0.34 }))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Icon::default()
+                                                .path("icons/vibex/square-terminal.svg")
+                                                .size(px(9.5))
+                                                .text_color(primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(8.5))
+                                                .font_medium()
+                                                .font_family(assets::BUNDLED_CODE_FAMILY)
+                                                .text_color(fg)
+                                                .truncate()
+                                                .child("cargo test"),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .bg(primary)
+                                                .text_center()
+                                                .text_size(px(8.5))
+                                                .font_semibold()
+                                                .text_color(primary_fg)
+                                                .child(locale::text("Allow", "允许", "允許")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .bg(muted)
+                                                .text_center()
+                                                .text_size(px(8.5))
+                                                .font_medium()
+                                                .text_color(muted_fg)
+                                                .child(locale::text("Deny", "拒绝", "拒絕")),
+                                        ),
+                                ),
                         ),
                 )
                 .child(
                     v_flex()
-                        .min_w_0()
-                        .gap(px(1.0))
+                        .w_full()
+                        .items_center()
+                        .gap(px(5.0))
                         .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_semibold()
-                                .text_color(fg)
-                                .truncate()
-                                .child("Vibex Mobile"),
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .px(px(7.0))
+                                .py(px(4.5))
+                                .rounded_full()
+                                .bg(card)
+                                .border_1()
+                                .border_color(border.opacity(0.8))
+                                .child(bar(0.58, 3.0, muted_fg.opacity(0.35)))
+                                .child(
+                                    div()
+                                        .size(px(15.0))
+                                        .rounded_full()
+                                        .bg(primary)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::default()
+                                                .path("icons/vibex/send.svg")
+                                                .size(px(8.0))
+                                                .text_color(primary_fg),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .text_color(muted_fg)
+                                .w(px(46.0))
+                                .h(px(3.0))
+                                .rounded_full()
+                                .bg(muted_fg.opacity(0.32)),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_welcome_tui_preview(cx: &App) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let active_mode = if is_dark {
+        GpuiThemeMode::Dark
+    } else {
+        GpuiThemeMode::Light
+    };
+    let palette = theme::active_theme(active_mode);
+    let bg = theme::semantic_color_for(palette, "background");
+    let sidebar = theme::semantic_color_for(palette, "sidebar");
+    let sidebar_accent = theme::semantic_color_for(palette, "sidebar-accent");
+    let card = theme::semantic_color_for(palette, "card");
+    let border = theme::semantic_color_for(palette, "border");
+    let primary = cx.theme().primary;
+    let fg = cx.theme().foreground;
+    let muted_fg = cx.theme().muted_foreground;
+    let success = cx.theme().success;
+    let danger = cx.theme().danger;
+
+    v_flex()
+        .w_full()
+        .h_full()
+        .rounded(px(14.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border.opacity(if is_dark { 0.72 } else { 0.90 }))
+        .shadow_md()
+        .overflow_hidden()
+        .font_family(assets::BUNDLED_CODE_FAMILY)
+        .child(
+            // Terminal title bar.
+            h_flex()
+                .w_full()
+                .h(px(26.0))
+                .flex_none()
+                .px(px(10.0))
+                .items_center()
+                .justify_between()
+                .bg(sidebar)
+                .border_b_1()
+                .border_color(border.opacity(0.65))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.5))
+                        .child(
+                            div()
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(muted_fg.opacity(0.32)),
+                        )
+                        .child(
+                            div()
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(muted_fg.opacity(0.24)),
+                        )
+                        .child(
+                            div()
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(muted_fg.opacity(0.18)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_medium()
+                        .text_color(muted_fg)
+                        .child("vibex-tui — main"),
+                )
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .font_semibold()
+                        .text_color(success)
+                        .child("[ACP]"),
+                ),
+        )
+        .child(
+            // Split terminal grid: left session rail + right transcript & prompt.
+            h_flex()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    v_flex()
+                        .w(px(86.0))
+                        .h_full()
+                        .flex_none()
+                        .justify_between()
+                        .p(px(7.0))
+                        .bg(sidebar.opacity(0.65))
+                        .border_r_1()
+                        .border_color(border.opacity(0.65))
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(8.0))
+                                        .font_semibold()
+                                        .text_color(muted_fg.opacity(0.75))
+                                        .child("SESSIONS"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(5.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(sidebar_accent)
+                                        .text_size(px(8.5))
+                                        .font_semibold()
+                                        .text_color(primary)
+                                        .truncate()
+                                        .child("▸ claude"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(5.0))
+                                        .py(px(2.5))
+                                        .text_size(px(8.5))
+                                        .text_color(muted_fg)
+                                        .truncate()
+                                        .child("  codex"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(5.0))
+                                        .py(px(2.5))
+                                        .text_size(px(8.5))
+                                        .text_color(muted_fg)
+                                        .truncate()
+                                        .child("  gemini"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.0))
+                                .text_color(muted_fg.opacity(0.8))
                                 .truncate()
-                                .child(locale::text(
-                                    "End-to-end encrypted relay",
-                                    "端到端加密同步与审批",
-                                    "端對端加密同步與審批",
-                                )),
+                                .child("⎇ main"),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .justify_between()
+                        .p(px(9.0))
+                        .gap(px(6.0))
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(6.0))
+                                .child(
+                                    // User prompt block with left accent rail.
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(6.0))
+                                        .py(px(4.0))
+                                        .bg(card)
+                                        .border_l_2()
+                                        .border_color(primary)
+                                        .child(
+                                            div()
+                                                .text_size(px(9.0))
+                                                .text_color(fg)
+                                                .truncate()
+                                                .child("> fix auth middleware"),
+                                        ),
+                                )
+                                .child(
+                                    // Agent turn + structured tool output lines.
+                                    v_flex()
+                                        .w_full()
+                                        .gap(px(3.5))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.0))
+                                                        .font_semibold()
+                                                        .text_color(primary)
+                                                        .child("◆ Claude"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .text_color(muted_fg)
+                                                        .child("3 tools · 1.8s"),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(4.5))
+                                                .pl(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .text_color(success)
+                                                        .child("✓"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .text_color(muted_fg)
+                                                        .truncate()
+                                                        .child("read src/auth.rs"),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(4.5))
+                                                .pl(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .text_color(success)
+                                                        .child("✓"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .text_color(muted_fg)
+                                                        .child("edit"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .font_semibold()
+                                                        .text_color(success)
+                                                        .child("+48"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .font_semibold()
+                                                        .text_color(danger)
+                                                        .child("-12"),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(4.5))
+                                                .pl(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .text_color(success)
+                                                        .child("✓"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(8.5))
+                                                        .text_color(fg.opacity(0.85))
+                                                        .truncate()
+                                                        .child("cargo test ok"),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            // Bordered TUI composer box.
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(7.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .bg(card)
+                                .border_1()
+                                .border_color(border.opacity(0.8))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_semibold()
+                                        .text_color(primary)
+                                        .child("❯"),
+                                )
+                                .child(div().w(px(5.0)).h(px(10.0)).bg(fg.opacity(0.7))),
                         ),
                 ),
         )
         .child(
+            // Always-visible TUI keybinding footer bar.
             h_flex()
+                .w_full()
+                .h(px(22.0))
                 .flex_none()
+                .px(px(9.0))
                 .items_center()
-                .gap(px(4.5))
-                .px(px(7.5))
-                .py(px(3.0))
-                .rounded_full()
-                .bg(success.opacity(0.14))
-                .child(div().size(px(5.0)).rounded_full().bg(success))
+                .justify_between()
+                .bg(sidebar)
+                .border_t_1()
+                .border_color(border.opacity(0.65))
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .font_semibold()
-                        .text_color(success)
-                        .child("E2E"),
+                        .text_size(px(8.0))
+                        .text_color(muted_fg)
+                        .truncate()
+                        .child("^P Sessions  ^T Tools  ^K Cmds"),
+                )
+                .child(
+                    div()
+                        .text_size(px(8.0))
+                        .text_color(muted_fg.opacity(0.85))
+                        .child("? Help"),
                 ),
-        );
+        )
+        .into_any_element()
+}
 
-    let ecosystem_strip = v_flex()
+/// Deterministic ordering of all 16 user-visible built-in Agents for one
+/// marquee row, matching `vibex-site`'s staggered multi-row showcase.
+fn marquee_agent_row_order(
+    offset: usize,
+    stride: usize,
+    reversed_order: bool,
+) -> Vec<&'static str> {
+    let count = USER_VISIBLE_AGENT_IDS.len();
+    let mut ordered: Vec<&'static str> = (0..count)
+        .map(|index| USER_VISIBLE_AGENT_IDS[(offset + index * stride) % count])
+        .collect();
+    if reversed_order {
+        ordered.reverse();
+    }
+    ordered
+}
+
+fn render_agent_icon_marquee(fade_bg: Hsla, compact: bool, cx: &App) -> AnyElement {
+    let fg = cx.theme().foreground;
+    let set_width = (USER_VISIBLE_AGENT_IDS.len() as f32) * WELCOME_MARQUEE_SLOT_WIDTH;
+
+    struct RowSpec {
+        id: &'static str,
+        offset: usize,
+        stride: usize,
+        reversed_order: bool,
+        reverse_motion: bool,
+        duration_secs: u64,
+        opacity: f32,
+    }
+
+    const SHOWCASE_ROWS: &[RowSpec] = &[
+        RowSpec {
+            id: "onboarding-agent-marquee-row-0",
+            offset: 0,
+            stride: 1,
+            reversed_order: false,
+            reverse_motion: false,
+            duration_secs: 28,
+            opacity: 0.56,
+        },
+        RowSpec {
+            id: "onboarding-agent-marquee-row-1",
+            offset: 6,
+            stride: 1,
+            reversed_order: true,
+            reverse_motion: true,
+            duration_secs: 36,
+            opacity: 0.94,
+        },
+        RowSpec {
+            id: "onboarding-agent-marquee-row-2",
+            offset: 11,
+            stride: 5,
+            reversed_order: true,
+            reverse_motion: false,
+            duration_secs: 32,
+            opacity: 0.56,
+        },
+    ];
+    const COMPACT_ROWS: &[RowSpec] = &[RowSpec {
+        id: "onboarding-agent-marquee-compact",
+        offset: 0,
+        stride: 1,
+        reversed_order: false,
+        reverse_motion: false,
+        duration_secs: 30,
+        opacity: 0.88,
+    }];
+
+    let rows = if compact { COMPACT_ROWS } else { SHOWCASE_ROWS };
+    let icon_size = if compact { px(16.0) } else { px(18.0) };
+    let row_height = if compact { px(24.0) } else { px(26.0) };
+
+    let marquee_rows = v_flex()
         .w_full()
         .gap(px(8.0))
+        .children(rows.iter().map(|spec| {
+            let ordered = marquee_agent_row_order(spec.offset, spec.stride, spec.reversed_order);
+            let tiles = ordered
+                .iter()
+                .chain(ordered.iter())
+                .map(|agent_id| {
+                    div()
+                        .w(px(WELCOME_MARQUEE_SLOT_WIDTH))
+                        .h(row_height)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(assets::agent_brand_icon(agent_id, icon_size, Some(fg)))
+                        .into_any_element()
+                })
+                .collect::<Vec<AnyElement>>();
+
+            let reverse = spec.reverse_motion;
+            div()
+                .w_full()
+                .h(row_height)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .relative()
+                        .flex_none()
+                        .w(px(set_width * 2.0))
+                        .h(row_height)
+                        .items_center()
+                        .opacity(spec.opacity)
+                        .children(tiles)
+                        .with_animation(
+                            spec.id,
+                            Animation::new(Duration::from_secs(spec.duration_secs))
+                                .repeat()
+                                .with_max_fps(WELCOME_MARQUEE_MAX_FPS),
+                            move |el, delta| {
+                                let offset = if reverse {
+                                    -(1.0 - delta) * set_width
+                                } else {
+                                    -delta * set_width
+                                };
+                                el.left(px(offset))
+                            },
+                        ),
+                )
+                .into_any_element()
+        }));
+
+    let fade_clear = fade_bg.opacity(0.0);
+    div()
+        .relative()
+        .w_full()
+        .overflow_hidden()
+        .py(px(2.0))
+        .child(marquee_rows)
         .child(
             div()
-                .text_size(px(11.0))
-                .font_medium()
-                .text_color(muted_fg)
-                .child(locale::text(
-                    "Native support for your coding stack",
-                    "原生支持主流编程 Agent 生态",
-                    "原生支援主流程式 Agent 生態",
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(28.0))
+                .bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(fade_bg, 0.0),
+                    linear_color_stop(fade_clear, 1.0),
                 )),
         )
-        .child(h_flex().w_full().items_center().gap(px(8.0)).children(
-            ECOSYSTEM_AGENT_IDS.iter().map(|agent_id| {
-                div()
-                    .flex_1()
-                    .h(px(36.0))
-                    .rounded(px(9.0))
-                    .bg(card)
-                    .border_1()
-                    .border_color(border.opacity(if is_dark { 0.48 } else { 0.70 }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(assets::agent_brand_icon(
-                        agent_id,
-                        px(16.0),
-                        Some(fg.opacity(0.88)),
-                    ))
-                    .into_any_element()
-            }),
-        ));
-
-    v_flex()
-        .w_full()
-        .gap(px(14.0))
-        .child(mini_window)
-        .child(mobile_companion_card)
-        .child(ecosystem_strip)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(28.0))
+                .bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(fade_clear, 0.0),
+                    linear_color_stop(fade_bg, 1.0),
+                )),
+        )
         .into_any_element()
 }
 
@@ -4042,7 +4897,7 @@ fn render_workspace_showcase(
                         div()
                             .text_size(px(12.0))
                             .text_color(cx.theme().muted_foreground)
-                            .child("Agents"),
+                            .child(locale::text("Agents", "Agents", "Agents")),
                     ),
             )
             .child(
@@ -4193,7 +5048,14 @@ fn render_workspace_showcase(
                                             locale::ResolvedLocale::ZhTw => {
                                                 format!("匯入 {import_count} 筆歷史")
                                             }
-                                            _ => format!("Import {import_count}"),
+                                            locale::ResolvedLocale::En => {
+                                                format!("Import {import_count}")
+                                            }
+                                            other => vibex_ui::locale_copy::fill(
+                                                other.shared(),
+                                                "Import {count}",
+                                                &[("count", import_count.to_string())],
+                                            ),
                                         }),
                                 )
                             })
@@ -4239,14 +5101,22 @@ fn render_workspace_showcase(
         .into_any_element()
 }
 
+fn format_ready_agents_count(ready_count: usize) -> String {
+    match locale::current_locale() {
+        locale::ResolvedLocale::ZhCn => format!("{ready_count} 个已就绪"),
+        locale::ResolvedLocale::ZhTw => format!("{ready_count} 個已就緒"),
+        locale::ResolvedLocale::En => format!("{ready_count} ready"),
+        other => vibex_ui::locale_copy::fill(
+            other.shared(),
+            "{count} ready",
+            &[("count", ready_count.to_string())],
+        ),
+    }
+}
+
 fn format_ready_agents_label(ready_count: usize) -> String {
     if ready_count > 0 {
-        match locale::current_locale() {
-            locale::ResolvedLocale::ZhCn => format!("{ready_count} 个已就绪"),
-            locale::ResolvedLocale::ZhTw => format!("{ready_count} 個已就緒"),
-            _ if ready_count == 1 => "1 ready".to_string(),
-            _ => format!("{ready_count} ready"),
-        }
+        format_ready_agents_count(ready_count)
     } else {
         locale::text("Configure later", "稍后配置", "稍後設定").to_string()
     }
@@ -4789,5 +5659,91 @@ mod tests {
         assert!(!narrow.show_showcase);
         assert_eq!(narrow.stage_width, 260.0);
         assert!(narrow.stage_height >= STAGE_MIN_HEIGHT);
+    }
+
+    #[test]
+    fn welcome_showcase_surfaces_rotate_in_desktop_mobile_tui_order() {
+        assert_eq!(
+            WelcomeShowcaseSurface::ALL,
+            [
+                WelcomeShowcaseSurface::Desktop,
+                WelcomeShowcaseSurface::Mobile,
+                WelcomeShowcaseSurface::Tui,
+            ]
+        );
+        assert_eq!(
+            WelcomeShowcaseSurface::Desktop.next(),
+            WelcomeShowcaseSurface::Mobile
+        );
+        assert_eq!(
+            WelcomeShowcaseSurface::Mobile.next(),
+            WelcomeShowcaseSurface::Tui
+        );
+        assert_eq!(
+            WelcomeShowcaseSurface::Tui.next(),
+            WelcomeShowcaseSurface::Desktop
+        );
+    }
+
+    #[test]
+    fn welcome_agent_marquee_rows_include_all_sixteen_visible_agents_with_brand_icons() {
+        assert_eq!(USER_VISIBLE_AGENT_IDS.len(), 16);
+        let expected: BTreeSet<&str> = USER_VISIBLE_AGENT_IDS.iter().copied().collect();
+
+        for &(offset, stride, reversed) in &[(0, 1, false), (6, 1, true), (11, 5, true)] {
+            let row = marquee_agent_row_order(offset, stride, reversed);
+            assert_eq!(row.len(), 16);
+            let unique: BTreeSet<&str> = row.iter().copied().collect();
+            assert_eq!(unique, expected);
+        }
+
+        for agent_id in USER_VISIBLE_AGENT_IDS {
+            assert!(
+                assets::agent_brand_asset(agent_id).is_some(),
+                "expected bundled brand icon for visible agent `{agent_id}`"
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_copy_covers_all_shipped_languages() {
+        let added_locales = [
+            vibex_ui::locale::Locale::Ja,
+            vibex_ui::locale::Locale::Ko,
+            vibex_ui::locale::Locale::De,
+            vibex_ui::locale::Locale::Fr,
+            vibex_ui::locale::Locale::Es,
+            vibex_ui::locale::Locale::PtBr,
+            vibex_ui::locale::Locale::Ru,
+        ];
+        for key in [
+            "Welcome to Vibex",
+            "Multi-Agent Collaboration",
+            "Build a Bot Team",
+            "16+ Agents Supported",
+            "Get started",
+            "Make Vibex yours",
+            "Show {count} more palettes",
+            "Connect your Agents",
+            "Show {count} more Agents",
+            "{count} ready",
+            "Sign in to use",
+            "Ready to launch",
+            "Import local history ({count} found)",
+            "Import {count}",
+            "Pair Vibex Mobile after setup",
+            "Start using Vibex",
+            "Setup guide",
+        ] {
+            let row = vibex_ui::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for onboarding key `{key}`"));
+            for locale in added_locales {
+                assert_ne!(
+                    row.get(locale),
+                    key,
+                    "onboarding key `{key}` must be translated for {locale:?}"
+                );
+            }
+        }
     }
 }
