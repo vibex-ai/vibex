@@ -271,6 +271,7 @@ impl BrowserLaunchInterceptor {
         let browser_shim = install_browser_shims(&bin_dir)?;
         let path_value = prepend_to_current_path(&bin_dir);
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut extra_env = vec![
             (
                 VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV.to_string(),
@@ -1087,7 +1088,9 @@ async fn read_bounded_response_body(mut response: reqwest::Response) -> VibexRes
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(unix)]
     use tokio::net::TcpListener;
 
     #[test]

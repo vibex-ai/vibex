@@ -2,7 +2,9 @@
 
 #[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
@@ -12,11 +14,13 @@ use std::sync::{Mutex, MutexGuard};
 /// Executing a path that is still open for writing returns `ETXTBSY`; under a
 /// parallel test binary that can race even after `fs::write` returns on some
 /// filesystems. Renaming a fully written file avoids that class of flake.
+#[cfg(unix)]
 static NEXT_SCRIPT: AtomicU64 = AtomicU64::new(0);
 
 /// Returns a process-unique filename inside `dir`. Tests that rewrite the same
 /// executable path can race a still-executing child and hit `ETXTBSY`; one
 /// filename per fixture avoids that.
+#[cfg(unix)]
 pub fn unique_path(dir: &Path, stem: &str) -> PathBuf {
     dir.join(format!(
         "{stem}-{}",

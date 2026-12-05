@@ -659,6 +659,7 @@ pub fn localhost_forwarded(port: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::ssh_connection::test_support;
 
     /// A fake `wsl.exe` written and executed the way the rest of the SSH tests

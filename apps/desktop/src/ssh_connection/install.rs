@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::fs;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::path::Path;
 use std::time::Duration;
 

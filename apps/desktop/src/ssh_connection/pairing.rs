@@ -334,7 +334,9 @@ set +a
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::ssh_connection::launch::LaunchConfig;
+    #[cfg(unix)]
     use crate::ssh_connection::test_support;
 
     fn payload_json() -> String {
@@ -351,6 +353,7 @@ mod tests {
         .to_string()
     }
 
+    #[cfg(unix)]
     fn config() -> LaunchConfig {
         LaunchConfig::new(
             "/home/dev",

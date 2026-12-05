@@ -64,6 +64,7 @@ fn validate_host(host: &str) -> Result<(), SshFailure> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::path::PathBuf;
 
     use super::*;

@@ -425,9 +425,12 @@ fi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::ssh_connection::command::SshCommand;
+    #[cfg(unix)]
     use crate::ssh_connection::launch::LaunchConfig;
 
+    #[cfg(unix)]
     fn config() -> LaunchConfig {
         LaunchConfig::new(
             "/home/dev",

@@ -721,6 +721,7 @@ fn pick(mut types: Vec<(String, Vec<u8>)>, wanted: Wanted) -> TerminalClipboard 
 }
 
 /// Whether the terminal has bytes for us.
+#[cfg_attr(not(unix), allow(dead_code))]
 enum Ready {
     Yes,
     No,
@@ -752,6 +753,7 @@ fn ready(_wait: Duration) -> Ready {
 }
 
 /// What one read of the terminal's input queue produced.
+#[cfg_attr(not(unix), allow(dead_code))]
 enum Read {
     Bytes(usize),
     /// Nothing to read after all, or nothing that can be read now.

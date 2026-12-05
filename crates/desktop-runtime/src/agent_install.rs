@@ -5795,6 +5795,7 @@ fn check_archive_budget(entry_count: usize, unpacked_bytes: u64) -> VibexResult<
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn make_executable(path: &Path) -> VibexResult<()> {
     #[cfg(unix)]
     {
@@ -7747,6 +7748,7 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
         assert!(validate_https_url("https://:secret@example.com/agent", "Agent").is_err());
     }
 
+    #[cfg(unix)]
     fn record_managed_install(
         db_path: &Path,
         agent_id: &AgentId,

@@ -338,8 +338,11 @@ async fn upgrade_preserves_the_home_and_rolls_back_a_bad_artifact() {
 
     let bad_binary = dir.path().join("vibex-server");
     std::fs::write(&bad_binary, b"#!/bin/sh\nexit 1\n").unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&bad_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bad_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let bad_path = dir.path().join("bad.tar.gz");
     assert!(
         Command::new("tar")

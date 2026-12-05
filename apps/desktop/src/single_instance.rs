@@ -437,6 +437,7 @@ fn create_private(path: &Path) -> io::Result<File> {
     open_private_with(options, path)
 }
 
+#[cfg_attr(not(unix), allow(unused_mut))]
 fn open_private_with(mut options: OpenOptions, path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
