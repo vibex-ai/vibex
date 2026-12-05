@@ -122,6 +122,7 @@ impl<T: Styled> ScrollGutter for T {}
 /// resolves against a definite parent. That matters for content-sized panels:
 /// a plain block whose only child is `h_full` collapses to zero, which is how
 /// the previous attempts at this fix lost their height.
+#[track_caller]
 pub fn pinned_scrollbar<E>(
     scroller: E,
     handle: &(impl gpui_base::ScrollbarHandle + Clone),
@@ -198,10 +199,19 @@ where
             ..Default::default()
         };
 
-        // One id per call site, so two pinned regions under the same parent do
-        // not share element state.
-        let site = std::panic::Location::caller();
-        let id = gpui::ElementId::CodeLocation(*site);
+        // Prefer the scroller's own element id when it already has one, so a
+        // helper or loop that pins multiple regions from one source line still
+        // gives each region its own viewport and overlay entity. Fall back to
+        // the caller's code location (propagated via `#[track_caller]` through
+        // `PinnedScrollbar::pinned_scrollbar` and `pinned_scrollbar`) when the
+        // scroller is unkeyed.
+        let id = match scroller.interactivity().element_id.clone() {
+            Some(scroller_id) => gpui::ElementId::NamedChild(
+                std::sync::Arc::new(scroller_id),
+                gpui::SharedString::new_static("pinned-scrollbar"),
+            ),
+            None => gpui::ElementId::CodeLocation(*std::panic::Location::caller()),
+        };
         let overlay_key = scrollbar_overlay_key(&id);
         let outer = div()
             .id(id.clone())
@@ -343,6 +353,7 @@ impl gpui::Render for ScrollbarOverlay {
 /// region the bar tracks.
 pub trait PinnedScrollbar: InteractiveElement + Styled + ParentElement + Sized {
     /// The same bar [`pinned_scrollbar`] draws, pinned to this element's box.
+    #[track_caller]
     fn pinned_scrollbar<H>(self, handle: &H, axis: ScrollbarAxis) -> PinnedScrollbarBox<Self>
     where
         H: gpui_base::ScrollbarHandle + Clone,
@@ -493,25 +504,36 @@ mod tests {
     ///
     /// Keyed state is global to the window, so one shared key meant one overlay
     /// entity: the first region to render owned the bar and every other region's
-    /// bar was dropped — the transcript and the sidebar both lost theirs.
+    /// bar was dropped or painted in the wrong pane (such as the Settings page
+    /// scrollbar appearing on the trailing edge of the left navigation column
+    /// when `PinnedScrollbar::pinned_scrollbar` lacked `#[track_caller]`).
     #[test]
     fn each_pinned_region_keys_its_own_scrollbar_overlay() {
-        let first = overlay_key_at_call_site();
-        let second = overlay_key_at_call_site();
-        assert_ne!(first, second);
-        // The key is also distinct from the region's own element id, so the bar's
-        // view cannot collide with the viewport's element state.
-        assert_ne!(
-            first,
-            gpui::ElementId::CodeLocation(*std::panic::Location::caller())
-        );
-    }
+        let handle = gpui::ScrollHandle::new();
 
-    #[track_caller]
-    fn overlay_key_at_call_site() -> gpui::ElementId {
-        scrollbar_overlay_key(&gpui::ElementId::CodeLocation(
-            *std::panic::Location::caller(),
-        ))
+        // Two unkeyed `.pinned_scrollbar(...)` call sites must still receive
+        // distinct overlay keys via `#[track_caller]` propagation.
+        let first_unkeyed = div().pinned_scrollbar(&handle, ScrollbarAxis::Vertical);
+        let second_unkeyed = div().pinned_scrollbar(&handle, ScrollbarAxis::Vertical);
+        assert_ne!(first_unkeyed.overlay_key, second_unkeyed.overlay_key);
+
+        // Two keyed regions constructed through a single helper call site must
+        // also receive distinct overlay keys from their own element ids.
+        fn pin_with_id(
+            id: &'static str,
+            handle: &gpui::ScrollHandle,
+        ) -> PinnedScrollbarBox<gpui::Stateful<gpui::Div>> {
+            div()
+                .id(id)
+                .pinned_scrollbar(handle, ScrollbarAxis::Vertical)
+        }
+        let first_keyed = pin_with_id("settings-navigation-groups", &handle);
+        let second_keyed = pin_with_id("foundation-settings-page-scroll", &handle);
+        assert_ne!(first_keyed.overlay_key, second_keyed.overlay_key);
+        assert_ne!(
+            first_keyed.overlay_key,
+            gpui::ElementId::from("settings-navigation-groups")
+        );
     }
 
     /// An icon path that is not in the asset bundle resolves to nothing, with
@@ -1104,6 +1126,149 @@ mod tests {
                 f32::from(region.right() - trailing.right()) >= 12.0,
                 "the row must stop before the bar's lane: region={region:?} \
                  trailing={trailing:?}"
+            );
+        }
+
+        /// Two sibling scroll regions inside one view — the exact shape of the
+        /// Settings dialog (a navigation rail beside a scrollable page).
+        struct TwoColumnProbe {
+            left_scroll: ScrollHandle,
+            right_scroll: ScrollHandle,
+        }
+
+        impl Render for TwoColumnProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                h_flex()
+                    .id("two-col-root")
+                    .w(px(520.0))
+                    .h(px(200.0))
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .w(px(160.0))
+                            .h_full()
+                            .flex_none()
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .id("two-col-left")
+                                    .debug_selector(|| "two-col-left".to_string())
+                                    .w_full()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .track_scroll(&self.left_scroll)
+                                    .overflow_y_scroll()
+                                    .pinned_scrollbar(
+                                        &self.left_scroll,
+                                        gpui_component::scroll::ScrollbarAxis::Vertical,
+                                    )
+                                    .scroll_gutter()
+                                    .children((0..3).map(|_| div().h(px(20.0)).flex_none())),
+                            ),
+                    )
+                    .child(
+                        v_flex().h_full().flex_1().min_w_0().min_h_0().child(
+                            div()
+                                .id("two-col-right")
+                                .debug_selector(|| "two-col-right".to_string())
+                                .w_full()
+                                .h_full()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .track_scroll(&self.right_scroll)
+                                .overflow_y_scroll()
+                                .pinned_scrollbar(
+                                    &self.right_scroll,
+                                    gpui_component::scroll::ScrollbarAxis::Vertical,
+                                )
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .children((0..40).map(|_| div().h(px(20.0)).flex_none())),
+                                ),
+                        ),
+                    )
+            }
+        }
+
+        /// The right pane's scrollbar must stay on the right pane's trailing
+        /// edge instead of being stolen by the left navigation column's overlay.
+        #[gpui::test]
+        fn two_pinned_regions_in_one_view_keep_their_own_scrollbars(cx: &mut TestAppContext) {
+            cx.update(gpui_component::init);
+            let (probe, cx) = cx.add_window_view(|_, _| TwoColumnProbe {
+                left_scroll: ScrollHandle::new(),
+                right_scroll: ScrollHandle::new(),
+            });
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+
+            let left = cx
+                .debug_bounds("two-col-left")
+                .expect("left column should be laid out");
+            let right = cx
+                .debug_bounds("two-col-right")
+                .expect("right column should be laid out");
+            assert!(
+                right.right() > left.right(),
+                "right column must sit to the right of left column: left={left:?} right={right:?}"
+            );
+
+            // Scroll the right column slightly so its overlay scrollbar is active.
+            cx.simulate_event(gpui::ScrollEvent {
+                position: right.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-20.0))),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let after_wheel = probe.read_with(cx, |probe, _| probe.right_scroll.offset().y);
+            assert!(
+                after_wheel < px(0.0),
+                "wheel should scroll the right column: offset={after_wheel:?}"
+            );
+
+            // Clicking the trailing edge of the left column must not drive the
+            // right column's scrollbar.
+            let left_track = gpui::point(left.right() - px(6.0), left.bottom() - px(16.0));
+            cx.simulate_mouse_move(left_track, None, Default::default());
+            cx.simulate_mouse_down(left_track, gpui::MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(left_track, gpui::MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let after_left_click = probe.read_with(cx, |probe, _| probe.right_scroll.offset().y);
+            assert_eq!(
+                after_left_click, after_wheel,
+                "clicking the left column's trailing edge must not move the right column's scroll"
+            );
+
+            // Clicking the trailing edge of the right column must hit the right
+            // column's own scrollbar track and jump further down.
+            let right_track = gpui::point(right.right() - px(6.0), right.bottom() - px(16.0));
+            cx.simulate_mouse_move(right_track, None, Default::default());
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.simulate_mouse_down(right_track, gpui::MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(right_track, gpui::MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let after_right_click = probe.read_with(cx, |probe, _| probe.right_scroll.offset().y);
+            assert!(
+                after_right_click < after_wheel,
+                "clicking the right column's trailing edge should scroll the right column: \
+                 before={after_wheel:?} after={after_right_click:?}"
             );
         }
     }
