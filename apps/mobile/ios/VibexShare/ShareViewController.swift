@@ -49,6 +49,13 @@ final class ShareViewController: UIViewController {
             return
         }
         if let providers = item.attachments {
+            let imageProviders = providers.filter {
+                $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+            }
+            if !imageProviders.isEmpty {
+                loadImages(Array(imageProviders.prefix(9)))
+                return
+            }
             if let provider = providers.first(where: {
                 $0.hasItemConformingToTypeIdentifier(UTType.url.identifier)
             }) {
@@ -76,6 +83,51 @@ final class ShareViewController: UIViewController {
             }
         }
         finish()
+    }
+
+    private func loadImages(_ providers: [NSItemProvider]) {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var images: [UIImage] = []
+        for provider in providers {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { value, _ in
+                let loaded: UIImage?
+                if let image = value as? UIImage {
+                    loaded = image
+                } else if let url = value as? URL, let data = try? Data(contentsOf: url) {
+                    loaded = UIImage(data: data)
+                } else if let data = value as? Data {
+                    loaded = UIImage(data: data)
+                } else {
+                    loaded = nil
+                }
+                if let loaded {
+                    lock.lock()
+                    images.append(loaded)
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            MainActor.assumeIsolated {
+                guard !images.isEmpty else {
+                    self.finish()
+                    return
+                }
+                UIPasteboard.general.images = images
+                var components = URLComponents()
+                components.scheme = "vibex"
+                components.host = "share"
+                components.queryItems = [URLQueryItem(name: "pasteboard_images", value: "1")]
+                guard let url = components.url else {
+                    self.finish()
+                    return
+                }
+                self.open(url)
+            }
+        }
     }
 
     /// Loads one attachment and turns it into the text to share.

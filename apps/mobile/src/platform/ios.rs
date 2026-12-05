@@ -176,6 +176,71 @@ pub extern "C" fn vibex_mobile_share_text(value: *const c_char) {
     host::share_text(&value);
 }
 
+/// Reports staged files (JSON array of `{path, label, mimeType}`) shared into
+/// Vibex.
+///
+/// # Safety
+///
+/// `json` must be a valid NUL-terminated C string, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_share_files(json: *const c_char) {
+    let Some(json) = c_string(json) else {
+        return;
+    };
+    host::share_attachments_json(&json);
+}
+
+/// Tells the app whether on-device speech recognition is available.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_set_voice_available(available: i32) {
+    host::set_voice_available(available != 0);
+}
+
+/// Reports an interim speech transcript while listening.
+///
+/// # Safety
+///
+/// `value` must be a valid NUL-terminated C string, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_voice_partial(value: *const c_char) {
+    let Some(value) = c_string(value) else {
+        return;
+    };
+    host::push_voice_partial(&value);
+}
+
+/// Reports the finalized speech transcript.
+///
+/// # Safety
+///
+/// `value` must be a valid NUL-terminated C string, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_voice_final(value: *const c_char) {
+    let Some(value) = c_string(value) else {
+        return;
+    };
+    host::push_voice_final(&value);
+}
+
+/// Reports a speech recognition error message.
+///
+/// # Safety
+///
+/// `reason` must be a valid NUL-terminated C string, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_voice_error(reason: *const c_char) {
+    let Some(reason) = c_string(reason) else {
+        return;
+    };
+    host::push_voice_error(&reason);
+}
+
+/// Reports that speech recognition stopped cleanly with no further results.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_voice_ended() {
+    host::push_voice_ended();
+}
+
 /// Reports the Home Screen's "New session" quick action.
 #[unsafe(no_mangle)]
 pub extern "C" fn vibex_mobile_new_session() {

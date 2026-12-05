@@ -468,6 +468,9 @@ fn settings_host(
             on_reset_app_policies: Rc::new(move || {
                 state.set(phone_control::perform_action("reset_app_policies", ""));
             }),
+            on_capsule_action: Rc::new(move |action, arg| {
+                state.set(phone_control::perform_action(action, arg));
+            }),
         })
     } else {
         None
@@ -581,6 +584,7 @@ fn start_host_poller(
 ) {
     spawn(async move {
         let mut last_phone_rev = 0u64;
+        let mut last_capsule_status: (&'static str, String) = ("idle", String::new());
         loop {
             timer(Duration::from_millis(100)).await;
             let rev = phone_control::revision();
@@ -592,6 +596,47 @@ fn start_host_poller(
                 && let Some(service) = services.get_untracked()
             {
                 service.receive_shared_text(text);
+            }
+            let shared_files = host::take_shared_attachments();
+            if !shared_files.is_empty()
+                && let Some(service) = services.get_untracked()
+            {
+                service.receive_shared_attachments(shared_files);
+            }
+            let quick_asks = host::take_capsule_quick_asks();
+            if !quick_asks.is_empty()
+                && let Some(service) = services.get_untracked()
+            {
+                for ask in quick_asks {
+                    service.receive_capsule_quick_ask(ask.text, ask.new_session);
+                }
+            }
+            if host::take_capsule_voice_request()
+                && let Some(service) = services.get_untracked()
+            {
+                service.start_voice_input();
+            }
+            if let Some(service) = services.get_untracked() {
+                service.sync_voice_available(host::voice_available());
+                for event in host::take_voice_events() {
+                    service.handle_voice_event(event);
+                }
+                let next_status = service.capsule_status();
+                if next_status != last_capsule_status {
+                    // When transitioning from running -> idle, briefly report
+                    // "completed" so the capsule pulses green before auto-idling.
+                    let (wire_state, summary) =
+                        if last_capsule_status.0 == "running" && next_status.0 == "idle" {
+                            ("completed", last_capsule_status.1.clone())
+                        } else {
+                            (next_status.0, next_status.1.clone())
+                        };
+                    phone_control::update_capsule_status(wire_state, &summary);
+                    last_capsule_status = next_status;
+                }
+            } else if last_capsule_status.0 != "idle" {
+                last_capsule_status = ("idle", String::new());
+                phone_control::update_capsule_status("idle", "");
             }
             if let Some(path) = host::take_camera_photo()
                 && let Some(service) = services.get_untracked()

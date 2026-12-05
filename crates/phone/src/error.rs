@@ -13,6 +13,7 @@ pub mod codes {
     pub const OPENED_ELSEWHERE: &str = "OPENED_ELSEWHERE";
     pub const STRONG_CONFIRM_DENIED: &str = "STRONG_CONFIRM_DENIED";
     pub const HANDOFF_FAILED: &str = "HANDOFF_FAILED";
+    pub const NO_USER_APP: &str = "NO_USER_APP";
     /// The device cannot push a live screen stream. Not a user-facing failure:
     /// the caller falls back to still images.
     pub const STREAM_UNSUPPORTED: &str = "STREAM_UNSUPPORTED";

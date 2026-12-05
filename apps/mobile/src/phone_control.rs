@@ -96,6 +96,19 @@ pub fn perform_action(action: &str, arg: &str) -> PhoneControlUiState {
     snapshot()
 }
 
+/// Pushes the latest Agent/session status into the Android floating capsule
+/// and Quick Settings tile. No-op on non-Android platforms.
+pub fn update_capsule_status(state: &str, summary: &str) {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::update_capsule_status(state, summary);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (state, summary);
+    }
+}
+
 /// Whether this build can push a live screen stream.
 ///
 /// The stream rides the same `ImageReader` drain the virtual screen already
@@ -972,6 +985,26 @@ fn update_cached_from_value(v: &Value) {
                 .get("streaming")
                 .and_then(Value::as_bool)
                 .unwrap_or(guard.streaming),
+            capsule_enabled: v
+                .get("capsule_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.capsule_enabled),
+            capsule_auto_dock: v
+                .get("capsule_auto_dock")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.capsule_auto_dock),
+            capsule_hide_fullscreen: v
+                .get("capsule_hide_fullscreen")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.capsule_hide_fullscreen),
+            capsule_long_press_voice: v
+                .get("capsule_long_press_voice")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.capsule_long_press_voice),
+            capsule_tile_enabled: v
+                .get("capsule_tile_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.capsule_tile_enabled),
         };
         if *guard != next {
             *guard = next;
@@ -1090,6 +1123,29 @@ pub(crate) mod android_jni {
             Ok(Some(jstr.to_string()))
         });
         result.ok().flatten()
+    }
+
+    pub fn update_capsule_status(state: &str, summary: &str) {
+        let Ok(guard) = slot().lock() else {
+            return;
+        };
+        let Some(handle) = guard.as_ref() else {
+            return;
+        };
+        let result: jni::errors::Result<()> = handle.vm.attach_current_thread(|env| {
+            let j_state = env.new_string(state)?;
+            let j_summary = env.new_string(summary)?;
+            env.call_static_method(
+                &handle.native_host_class,
+                jni_str!("updateCapsuleStatus"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                &[JValue::Object(&j_state), JValue::Object(&j_summary)],
+            )?;
+            Ok(())
+        });
+        if let Err(err) = result {
+            log::debug!("JNI updateCapsuleStatus skipped: {err}");
+        }
     }
 }
 

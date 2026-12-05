@@ -67,11 +67,30 @@ void vibex_mobile_camera_failed(const char *reason);
 /// Text another app shared into Vibex.
 void vibex_mobile_share_text(const char *value);
 
+/// Staged files (JSON array of `{path, label, mimeType}`) shared into Vibex.
+void vibex_mobile_share_files(const char *json);
+
+/// Tells the app whether on-device speech recognition is available.
+void vibex_mobile_set_voice_available(int available);
+
+/// Reports an interim speech transcript while listening.
+void vibex_mobile_voice_partial(const char *value);
+
+/// Reports the finalized speech transcript.
+void vibex_mobile_voice_final(const char *value);
+
+/// Reports a speech recognition error message.
+void vibex_mobile_voice_error(const char *reason);
+
+/// Reports that speech recognition stopped cleanly with no further results.
+void vibex_mobile_voice_ended(void);
+
 /// A quick action asked for a new session.
 void vibex_mobile_new_session(void);
 
 /// The next thing the app asks the shell to do: 0 none, 1 scan, 2 start
-/// discovery, 3 stop discovery, 4 camera, 5 app settings.
+/// discovery, 3 stop discovery, 4 camera, 5 app settings, 6 voice start,
+/// 7 voice stop, 8 voice cancel.
 int32_t vibex_mobile_take_host_request(void);
 
 /// The pending screen-awake change: -1 none, 0 off, 1 on.

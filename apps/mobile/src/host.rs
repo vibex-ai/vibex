@@ -122,6 +122,51 @@ static UPDATE_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 /// Text another app shared into Vibex, waiting for the engine to take it.
 static SHARED_TEXT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
+/// Maximum number of files accepted from a single system share batch.
+pub const MAX_SHARED_ATTACHMENTS: usize = 9;
+
+/// Maximum byte size accepted per shared attachment file (20 MiB).
+pub const MAX_SHARED_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+/// A file staged by the platform host from a system share or screen capture,
+/// ready for the session service to attach to the active draft.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct SharedAttachment {
+    pub path: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, alias = "mimeType")]
+    pub mime_type: String,
+}
+
+/// Files another app shared (or the capture tool staged) into Vibex.
+static SHARED_ATTACHMENTS: OnceLock<Mutex<Vec<SharedAttachment>>> = OnceLock::new();
+
+/// Whether the host has an on-device speech recognizer available.
+static VOICE_AVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Speech recognition updates reported by the platform host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoiceEvent {
+    Partial(String),
+    Final(String),
+    Error(String),
+    Ended,
+}
+
+static VOICE_EVENTS: OnceLock<Mutex<VecDeque<VoiceEvent>>> = OnceLock::new();
+
+/// A prompt submitted from the Android global floating quick-ask overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapsuleQuickAsk {
+    pub text: String,
+    pub new_session: bool,
+}
+
+static CAPSULE_QUICK_ASKS: OnceLock<Mutex<VecDeque<CapsuleQuickAsk>>> = OnceLock::new();
+static CAPSULE_VOICE_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The name the platform reports for this phone, once the host sets it.
 static DEVICE_NAME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -491,6 +536,103 @@ pub fn take_network_changed() -> bool {
     NETWORK_CHANGED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// Records files a system share or capture flow staged for Vibex.
+///
+/// Expects a JSON array of objects with `path`, optional `label`, and optional
+/// `mime_type` (or `mimeType`). Entries with empty paths or parent-directory
+/// traversal components (`..`) are dropped, and each batch is capped at
+/// [`MAX_SHARED_ATTACHMENTS`].
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "the phone hosts receive system shares")
+)]
+pub fn share_attachments_json(json: &str) {
+    let Ok(raw) = serde_json::from_str::<Vec<SharedAttachment>>(json) else {
+        return;
+    };
+    let mut accepted = Vec::new();
+    for item in raw {
+        if accepted.len() >= MAX_SHARED_ATTACHMENTS {
+            break;
+        }
+        let path = item.path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let parsed = std::path::Path::new(path);
+        if parsed
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let label = item.label.trim();
+        let label = if label.is_empty() {
+            parsed
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("attachment")
+                .to_owned()
+        } else {
+            label.to_owned()
+        };
+        let mime_type = item.mime_type.trim();
+        let mime_type = if mime_type.is_empty() {
+            infer_mime_from_path(path).to_owned()
+        } else {
+            mime_type.to_owned()
+        };
+        accepted.push(SharedAttachment {
+            path: path.to_owned(),
+            label,
+            mime_type,
+        });
+    }
+    if accepted.is_empty() {
+        return;
+    }
+    let slot = SHARED_ATTACHMENTS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+    let remaining = MAX_SHARED_ATTACHMENTS.saturating_sub(guard.len());
+    guard.extend(accepted.into_iter().take(remaining));
+}
+
+fn infer_mime_from_path(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("heic" | "heif") => "image/heic",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "log") => "text/plain",
+        Some("md" | "markdown") => "text/markdown",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("wav") => "audio/wav",
+        Some("mp4") => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Takes any staged shared attachments waiting for the session composer.
+pub fn take_shared_attachments() -> Vec<SharedAttachment> {
+    SHARED_ATTACHMENTS
+        .get()
+        .and_then(|slot| {
+            slot.lock()
+                .ok()
+                .map(|mut items| std::mem::take(&mut *items))
+        })
+        .unwrap_or_default()
+}
+
 /// Takes the shared text, if one is waiting.
 pub fn take_shared_text() -> Option<String> {
     SHARED_TEXT
@@ -522,6 +664,12 @@ pub enum HostRequest {
     Camera,
     /// Open this app's system settings page (a denied local-network grant).
     AppSettings,
+    /// Begin listening with the platform speech recognizer.
+    VoiceStart,
+    /// Finish listening and deliver the final transcript.
+    VoiceStop,
+    /// Abort listening and discard partial results.
+    VoiceCancel,
 }
 
 impl HostRequest {
@@ -533,8 +681,154 @@ impl HostRequest {
             HostRequest::DiscoveryStop => 3,
             HostRequest::Camera => 4,
             HostRequest::AppSettings => 5,
+            HostRequest::VoiceStart => 6,
+            HostRequest::VoiceStop => 7,
+            HostRequest::VoiceCancel => 8,
         }
     }
+}
+
+/// Records whether the host can run speech recognition.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "the phone hosts set this")
+)]
+pub fn set_voice_available(available: bool) {
+    VOICE_AVAILABLE.store(available, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the composer should expose the hold-to-talk voice button.
+pub fn voice_available() -> bool {
+    VOICE_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn push_voice_event(event: VoiceEvent) {
+    VOICE_EVENTS
+        .get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(event);
+}
+
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "called by the platform hosts")
+)]
+pub fn push_voice_partial(text: &str) {
+    push_voice_event(VoiceEvent::Partial(text.trim().to_owned()));
+}
+
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "called by the platform hosts")
+)]
+pub fn push_voice_final(text: &str) {
+    push_voice_event(VoiceEvent::Final(text.trim().to_owned()));
+}
+
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "called by the platform hosts")
+)]
+pub fn push_voice_error(reason: &str) {
+    let trimmed = reason.trim();
+    if !trimmed.is_empty() {
+        push_voice_event(VoiceEvent::Error(trimmed.to_owned()));
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "called by the platform hosts")
+)]
+pub fn push_voice_ended() {
+    push_voice_event(VoiceEvent::Ended);
+}
+
+/// Drains all queued voice recognition events in order.
+pub fn take_voice_events() -> Vec<VoiceEvent> {
+    VOICE_EVENTS
+        .get()
+        .and_then(|slot| {
+            slot.lock()
+                .ok()
+                .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
+        })
+        .unwrap_or_default()
+}
+
+/// Asks the host to start speech recognition.
+pub fn request_voice_start() -> bool {
+    if !voice_available() {
+        return false;
+    }
+    requests()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(HostRequest::VoiceStart);
+    true
+}
+
+/// Asks the host to stop listening and deliver final recognition text.
+pub fn request_voice_stop() {
+    requests()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(HostRequest::VoiceStop);
+}
+
+/// Asks the host to cancel speech recognition and discard audio.
+pub fn request_voice_cancel() {
+    requests()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(HostRequest::VoiceCancel);
+}
+
+/// Queues a prompt submitted from the Android floating capsule quick-ask overlay.
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(dead_code, reason = "called by the Android capsule overlay")
+)]
+pub fn push_capsule_quick_ask(text: &str, new_session: bool) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    CAPSULE_QUICK_ASKS
+        .get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(CapsuleQuickAsk {
+            text: trimmed.to_owned(),
+            new_session,
+        });
+}
+
+/// Drains queued prompts submitted from the floating quick-ask overlay.
+pub fn take_capsule_quick_asks() -> Vec<CapsuleQuickAsk> {
+    CAPSULE_QUICK_ASKS
+        .get()
+        .and_then(|slot| {
+            slot.lock()
+                .ok()
+                .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
+        })
+        .unwrap_or_default()
+}
+
+/// Signals that the user triggered voice input from the Android floating capsule.
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(dead_code, reason = "called by the Android capsule overlay")
+)]
+pub fn request_capsule_voice() {
+    CAPSULE_VOICE_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns true once if the floating capsule requested immediate voice input.
+pub fn take_capsule_voice_request() -> bool {
+    CAPSULE_VOICE_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// Requests the host has not taken yet. The shells poll them: a request is a
@@ -834,6 +1128,82 @@ mod shared_text_tests {
         share_text("  hello  ");
         assert_eq!(take_shared_text().as_deref(), Some("hello"));
         assert_eq!(take_shared_text(), None);
+    }
+
+    #[test]
+    fn shared_attachments_filter_traversal_and_infer_metadata() {
+        let _ = take_shared_attachments();
+        share_attachments_json(
+            r#"[
+                {"path":"/cache/shared/shot.png","label":"","mimeType":""},
+                {"path":"/cache/../etc/passwd","label":"bad","mimeType":"text/plain"},
+                {"path":"   ","label":"empty"},
+                {"path":"/cache/shared/report.pdf","label":"Q4.pdf","mime_type":"application/pdf"}
+            ]"#,
+        );
+        let items = take_shared_attachments();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label, "shot.png");
+        assert_eq!(items[0].mime_type, "image/png");
+        assert_eq!(items[1].label, "Q4.pdf");
+        assert_eq!(items[1].mime_type, "application/pdf");
+        assert!(take_shared_attachments().is_empty());
+    }
+
+    #[test]
+    fn voice_events_and_requests_preserve_order() {
+        let _ = take_voice_events();
+        set_voice_available(true);
+        assert!(voice_available());
+        while take_request_code() != 0 {}
+        assert!(request_voice_start());
+        request_voice_stop();
+        request_voice_cancel();
+        assert_eq!(take_request_code(), 6);
+        assert_eq!(take_request_code(), 7);
+        assert_eq!(take_request_code(), 8);
+
+        push_voice_partial("hello");
+        push_voice_final("hello world");
+        push_voice_ended();
+        assert_eq!(
+            take_voice_events(),
+            vec![
+                VoiceEvent::Partial("hello".to_owned()),
+                VoiceEvent::Final("hello world".to_owned()),
+                VoiceEvent::Ended,
+            ]
+        );
+        assert!(take_voice_events().is_empty());
+    }
+
+    #[test]
+    fn capsule_quick_ask_and_voice_request_preserve_order() {
+        let _ = take_capsule_quick_asks();
+        let _ = take_capsule_voice_request();
+
+        push_capsule_quick_ask("   ", false);
+        push_capsule_quick_ask(" summarize this ", false);
+        push_capsule_quick_ask("new topic", true);
+        assert_eq!(
+            take_capsule_quick_asks(),
+            vec![
+                CapsuleQuickAsk {
+                    text: "summarize this".to_owned(),
+                    new_session: false,
+                },
+                CapsuleQuickAsk {
+                    text: "new topic".to_owned(),
+                    new_session: true,
+                },
+            ]
+        );
+        assert!(take_capsule_quick_asks().is_empty());
+
+        assert!(!take_capsule_voice_request());
+        request_capsule_voice();
+        assert!(take_capsule_voice_request());
+        assert!(!take_capsule_voice_request());
     }
 }
 

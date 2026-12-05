@@ -112,6 +112,7 @@ object PhoneRpcDispatcher {
         appContext = app
         if (initialized.compareAndSet(false, true)) {
             VScreenOverlay.attach(app)
+            ai.vibex.mobile.capsule.CapsuleOverlayController.init(app)
             VScreenEngine.addListener(engineListener)
             WirelessAdbCoordinator.init(app)
             try {
@@ -147,6 +148,7 @@ object PhoneRpcDispatcher {
     fun onActivityResumed() {
         emitReadinessChanged()
         val ctx = appContext ?: return
+        ai.vibex.mobile.capsule.CapsuleOverlayController.syncVisibility(ctx)
         if (VScreenAccessibilityRecovery.isMalfunctioning(ctx)) {
             scheduleAccessibilityRecovery(ctx, delayMs = 300L)
         }
@@ -223,7 +225,9 @@ object PhoneRpcDispatcher {
             .put("api_supported", PrivilegeBridge.isApiSupported())
             .put("ready", false)
             .toString()
-        return VScreenEngine.buildStatusJson(ctx).toString()
+        val json = VScreenEngine.buildStatusJson(ctx)
+        ai.vibex.mobile.capsule.CapsulePrefs.writeToStatusJson(ctx, json)
+        return json.toString()
     }
 
     @JvmStatic
@@ -428,6 +432,50 @@ object PhoneRpcDispatcher {
                 }
             }
 
+            "set_capsule_enabled" -> {
+                val enabled = arg == "true" || arg == "1"
+                ai.vibex.mobile.capsule.CapsulePrefs.setEnabled(ctx, enabled)
+                if (enabled && !ai.vibex.mobile.capsule.CapsuleOverlayController.canRenderOverlay(ctx)) {
+                    try {
+                        ctx.startActivity(
+                            ai.vibex.mobile.capsule.CapsuleOverlayController.overlayPermissionIntent(ctx),
+                        )
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Failed to open overlay permission settings", t)
+                    }
+                }
+                ai.vibex.mobile.capsule.CapsuleOverlayController.syncVisibility(ctx)
+            }
+
+            "set_capsule_auto_dock" -> {
+                val enabled = arg == "true" || arg == "1"
+                ai.vibex.mobile.capsule.CapsulePrefs.setAutoDockEdge(ctx, enabled)
+                ai.vibex.mobile.capsule.CapsuleOverlayController.syncVisibility(ctx)
+            }
+
+            "set_capsule_hide_fullscreen" -> {
+                val enabled = arg == "true" || arg == "1"
+                ai.vibex.mobile.capsule.CapsulePrefs.setHideInFullscreen(ctx, enabled)
+                ai.vibex.mobile.capsule.CapsuleOverlayController.syncVisibility(ctx)
+            }
+
+            "set_capsule_long_press_voice" -> {
+                val enabled = arg == "true" || arg == "1"
+                ai.vibex.mobile.capsule.CapsulePrefs.setLongPressVoice(ctx, enabled)
+            }
+
+            "set_capsule_quick_tile" -> {
+                val enabled = arg == "true" || arg == "1"
+                ai.vibex.mobile.capsule.CapsulePrefs.setQuickTileEnabled(ctx, enabled)
+            }
+
+            "trigger_ask_screen" -> {
+                ai.vibex.mobile.capsule.CapsuleOverlayController.triggerAskScreen(
+                    ctx,
+                    arg == "annotate",
+                )
+            }
+
             "list_app_policies" -> {
                 VScreenAppPolicy.refreshCounts(ctx)
             }
@@ -453,6 +501,7 @@ object PhoneRpcDispatcher {
             return getStatusJson()
         }
         val status = VScreenEngine.buildStatusJson(ctx)
+        ai.vibex.mobile.capsule.CapsulePrefs.writeToStatusJson(ctx, status)
         return try {
             val policies = VScreenAppPolicy.listPoliciesJson(ctx)
             status.put("app_policies", policies.optJSONArray("apps") ?: org.json.JSONArray())
@@ -512,6 +561,21 @@ object PhoneRpcDispatcher {
                     VScreenOverlay.show(ctx)
                 }
                 res
+            }
+
+            "device.phone.take_user_app" -> {
+                val muteOverride = if (params.has("mute_audio")) params.optBoolean("mute_audio") else null
+                val res = VScreenEngine.takeUserApp(ctx, muteOverride)
+                if (res.ok) {
+                    VScreenOverlay.show(ctx)
+                }
+                res
+            }
+
+            "device.phone.present_to_user" -> {
+                val restoreAudio = params.optBoolean("restore_audio", true)
+                val parkDisplay = params.optBoolean("park_display", true)
+                VScreenEngine.presentToUser(ctx, restoreAudio, parkDisplay)
             }
 
             "device.phone.observe" -> {

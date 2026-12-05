@@ -10,9 +10,10 @@ use crate::types::{
     PhoneActRequest, PhoneActResult, PhoneAppAccessMode, PhoneAppEntry, PhoneControlState,
     PhoneDeviceInfo, PhoneHandoffDirection, PhoneHandoffRequest, PhoneHandoffResult,
     PhoneLaunchAppRequest, PhoneLaunchAppResult, PhoneListAppsRequest, PhoneObserveRequest,
-    PhoneObserveResult, PhoneOcrStatus, PhonePrivilegeMode, PhoneRect, PhoneScreenshotFrame,
-    PhoneSessionEndRequest, PhoneSessionEndResult, PhoneStatusSnapshot, PhoneStreamResult,
-    PhoneStreamStartRequest, PhoneUiNode,
+    PhoneObserveResult, PhoneOcrStatus, PhonePresentToUserRequest, PhonePresentToUserResult,
+    PhonePrivilegeMode, PhoneRect, PhoneScreenshotFrame, PhoneSessionEndRequest,
+    PhoneSessionEndResult, PhoneStatusSnapshot, PhoneStreamResult, PhoneStreamStartRequest,
+    PhoneTakeUserAppRequest, PhoneTakeUserAppResult, PhoneUiNode,
 };
 
 #[async_trait]
@@ -29,6 +30,16 @@ pub trait PhoneDriver: Send + Sync + 'static {
         device_id: &str,
         request: PhoneLaunchAppRequest,
     ) -> PhoneResult<PhoneLaunchAppResult>;
+    async fn take_user_app(
+        &self,
+        device_id: &str,
+        request: PhoneTakeUserAppRequest,
+    ) -> PhoneResult<PhoneTakeUserAppResult>;
+    async fn present_to_user(
+        &self,
+        device_id: &str,
+        request: PhonePresentToUserRequest,
+    ) -> PhoneResult<PhonePresentToUserResult>;
     async fn observe(
         &self,
         device_id: &str,
@@ -386,6 +397,98 @@ impl PhoneDriver for MockPhoneDriver {
             height: device.status.height,
             screen_on: device.status.screen_on,
             device_locked: device.status.device_locked,
+        })
+    }
+
+    async fn take_user_app(
+        &self,
+        device_id: &str,
+        _request: PhoneTakeUserAppRequest,
+    ) -> PhoneResult<PhoneTakeUserAppResult> {
+        let mut guard = self.state.lock().unwrap();
+        let device = guard
+            .devices
+            .get_mut(device_id)
+            .ok_or_else(|| PhoneError::new(codes::DEVICE_NOT_FOUND, "device not found"))?;
+        if device.status.control_state == PhoneControlState::UserStopped {
+            return Err(PhoneError::new(
+                codes::USER_STOPPED,
+                "user emergency-stopped phone control on device",
+            ));
+        }
+        let target_app = device
+            .apps
+            .iter()
+            .find(|app| !app.blocked)
+            .cloned()
+            .ok_or_else(|| {
+                PhoneError::new(
+                    codes::NO_USER_APP,
+                    "no user app is currently open on the main screen",
+                )
+            })?;
+        device.status.display_active = true;
+        device.status.display_id = Some(42);
+        device.status.control_state = PhoneControlState::AiActive;
+        device.status.foreground_package = Some(target_app.package_name.clone());
+        device.status.foreground_activity =
+            Some(format!("{}/.MainActivity", target_app.package_name));
+        device.status.epoch += 1;
+        device.info.control_state = PhoneControlState::AiActive;
+        device.info.foreground_package = Some(target_app.package_name.clone());
+        device.info.foreground_app_label = Some(target_app.label.clone());
+        Ok(PhoneTakeUserAppResult {
+            display_id: 42,
+            epoch: device.status.epoch,
+            foreground_package: target_app.package_name,
+            foreground_activity: device.status.foreground_activity.clone(),
+            app_label: Some(target_app.label),
+            width: device.status.width,
+            height: device.status.height,
+            moved_existing_task: true,
+            fell_back_to_launch: false,
+            screen_on: device.status.screen_on,
+            device_locked: device.status.device_locked,
+        })
+    }
+
+    async fn present_to_user(
+        &self,
+        device_id: &str,
+        request: PhonePresentToUserRequest,
+    ) -> PhoneResult<PhonePresentToUserResult> {
+        let mut guard = self.state.lock().unwrap();
+        let device = guard
+            .devices
+            .get_mut(device_id)
+            .ok_or_else(|| PhoneError::new(codes::DEVICE_NOT_FOUND, "device not found"))?;
+        if !device.status.display_active {
+            return Err(PhoneError::new(
+                codes::DISPLAY_NOT_ACTIVE,
+                "virtual display is not active",
+            ));
+        }
+        let pkg = device.status.foreground_package.clone();
+        device.status.epoch += 1;
+        let control_state = if request.park_display {
+            device.status.display_active = false;
+            device.status.control_state = PhoneControlState::Idle;
+            device.info.control_state = PhoneControlState::Idle;
+            device.status.foreground_package = None;
+            device.info.foreground_package = None;
+            PhoneControlState::Idle
+        } else {
+            device.status.control_state = PhoneControlState::UserTakeover;
+            device.info.control_state = PhoneControlState::UserTakeover;
+            PhoneControlState::UserTakeover
+        };
+        Ok(PhonePresentToUserResult {
+            ok: true,
+            moved_to_main: true,
+            package_name: pkg,
+            epoch: device.status.epoch,
+            parked: request.park_display,
+            control_state,
         })
     }
 

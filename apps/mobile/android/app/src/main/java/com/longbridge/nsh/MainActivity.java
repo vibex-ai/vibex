@@ -38,6 +38,7 @@ public final class MainActivity extends Activity {
 
     private NshView view;
     private LanDiscovery lanDiscovery;
+    private ai.vibex.mobile.VoiceInputController voiceInput;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean scanning;
     private String cameraPath;
@@ -55,18 +56,26 @@ public final class MainActivity extends Activity {
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
-            int request = NativeHost.nativeTakeHostRequest();
-            if (request == 1 && !scanning) {
-                scanning = true;
-                openScanner();
-            } else if (request == 2) {
-                lanDiscovery.start();
-            } else if (request == 3) {
-                lanDiscovery.stop();
-            } else if (request == 4) {
-                openCamera();
-            } else if (request == 5) {
-                openAppSettings();
+            int request;
+            while ((request = NativeHost.nativeTakeHostRequest()) != 0) {
+                if (request == 1 && !scanning) {
+                    scanning = true;
+                    openScanner();
+                } else if (request == 2) {
+                    lanDiscovery.start();
+                } else if (request == 3) {
+                    lanDiscovery.stop();
+                } else if (request == 4) {
+                    openCamera();
+                } else if (request == 5) {
+                    openAppSettings();
+                } else if (request == 6 && voiceInput != null) {
+                    voiceInput.start(MainActivity.this);
+                } else if (request == 7 && voiceInput != null) {
+                    voiceInput.stop();
+                } else if (request == 8 && voiceInput != null) {
+                    voiceInput.cancel();
+                }
             }
             String updateUrl = NativeHost.nativeTakeUpdateUrl();
             if (updateUrl != null) {
@@ -88,7 +97,7 @@ public final class MainActivity extends Activity {
             } else if (awake == 0) {
                 getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
-            handler.postDelayed(this, 200);
+            handler.postDelayed(this, 80);
         }
     };
 
@@ -100,6 +109,8 @@ public final class MainActivity extends Activity {
         NativeHost.nativeSetScannerAvailable(true);
         NativeHost.nativeSetCameraAvailable(true);
         NativeHost.nativeSetDiscoveryAvailable(true);
+        voiceInput = new ai.vibex.mobile.VoiceInputController(this);
+        NativeHost.nativeSetVoiceAvailable(voiceInput.isAvailable());
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(getApplicationContext());
         lanDiscovery = new LanDiscovery(this, NativeHost::nativeDiscoveryEvent);
@@ -393,6 +404,14 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == ai.vibex.mobile.VoiceInputController.AUDIO_PERMISSION_REQUEST) {
+            boolean granted = results.length > 0
+                    && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            if (voiceInput != null) {
+                voiceInput.onPermissionResult(granted);
+            }
+            return;
+        }
         lanDiscovery.onRequestPermissionsResult(requestCode, results);
     }
 
@@ -435,13 +454,7 @@ public final class MainActivity extends Activity {
     }
 
     private void readSharedText(Intent intent) {
-        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) {
-            return;
-        }
-        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
-        if (text != null && !text.trim().isEmpty()) {
-            NativeHost.nativeShareText(text);
-        }
+        ai.vibex.mobile.ShareIntakeHelper.handleIntent(this, intent);
     }
 
     @Override
@@ -470,6 +483,10 @@ public final class MainActivity extends Activity {
         }
         if (lanDiscovery != null) {
             lanDiscovery.stop();
+        }
+        if (voiceInput != null) {
+            voiceInput.destroy();
+            voiceInput = null;
         }
         // The activity goes, the app does not: the system is making this one
         // again for a configuration change, and `onCreate` will take the view

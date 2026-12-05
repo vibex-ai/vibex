@@ -27,8 +27,9 @@ use vibex_phone::{
     PhoneHandoffRequest, PhoneHandoffResult, PhoneLaunchAppRequest, PhoneLaunchAppResult,
     PhoneListAppsRequest, PhoneMcpEndpoint, PhoneMcpHandler, PhoneMcpHost, PhoneMcpSession,
     PhoneObserveRequest, PhoneObserveResult, PhoneOcrStatus, PhonePermissionDecision, PhonePolicy,
-    PhonePrivilegeMode, PhoneResult, PhoneScreenshotFrame, PhoneSessionEndRequest,
-    PhoneSessionEndResult, PhoneStatusSnapshot, PhoneStreamResult, PhoneStreamStartRequest,
+    PhonePresentToUserRequest, PhonePresentToUserResult, PhonePrivilegeMode, PhoneResult,
+    PhoneScreenshotFrame, PhoneSessionEndRequest, PhoneSessionEndResult, PhoneStatusSnapshot,
+    PhoneStreamResult, PhoneStreamStartRequest, PhoneTakeUserAppRequest, PhoneTakeUserAppResult,
     PhoneUiNode, codes,
 };
 use vibex_remote::{InboundDeviceEvent, InboundPhoneFrame, RemoteGateway};
@@ -299,6 +300,68 @@ impl PhoneDriver for RemotePhoneDriver {
             entry.epoch = launched.epoch;
         }
         Ok(launched)
+    }
+
+    async fn take_user_app(
+        &self,
+        device_id: &str,
+        request: PhoneTakeUserAppRequest,
+    ) -> PhoneResult<PhoneTakeUserAppResult> {
+        let session_id = Some(request.session_id.clone());
+        let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
+        let (result, _) = self
+            .rpc(
+                device_id,
+                "device.phone.take_user_app",
+                params,
+                25_000,
+                session_id,
+            )
+            .await?;
+        let taken: PhoneTakeUserAppResult = serde_json::from_value(result).map_err(|err| {
+            PhoneError::internal(format!("invalid take_user_app response: {err}"))
+        })?;
+        if let Ok(mut map) = self.readiness.lock() {
+            let entry = map.entry(device_id.to_string()).or_default();
+            entry.control_state = PhoneControlState::AiActive;
+            entry.foreground_package = Some(taken.foreground_package.clone());
+            entry.foreground_app_label = taken.app_label.clone();
+            entry.epoch = taken.epoch;
+        }
+        Ok(taken)
+    }
+
+    async fn present_to_user(
+        &self,
+        device_id: &str,
+        request: PhonePresentToUserRequest,
+    ) -> PhoneResult<PhonePresentToUserResult> {
+        let params = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
+        let (result, _) = self
+            .rpc(
+                device_id,
+                "device.phone.present_to_user",
+                params,
+                20_000,
+                None,
+            )
+            .await?;
+        let presented: PhonePresentToUserResult =
+            serde_json::from_value(result).map_err(|err| {
+                PhoneError::internal(format!("invalid present_to_user response: {err}"))
+            })?;
+        if let Ok(mut map) = self.readiness.lock() {
+            let entry = map.entry(device_id.to_string()).or_default();
+            entry.control_state = presented.control_state;
+            if presented.epoch > 0 {
+                entry.epoch = entry.epoch.max(presented.epoch);
+            }
+            if presented.parked {
+                entry.foreground_package = None;
+                entry.foreground_app_label = None;
+            }
+        }
+        Ok(presented)
     }
 
     async fn observe(

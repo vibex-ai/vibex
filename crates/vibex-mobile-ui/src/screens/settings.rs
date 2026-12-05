@@ -102,6 +102,16 @@ pub struct PhoneControlUiState {
     pub stream_capable: bool,
     /// Whether a live stream is open right now.
     pub streaming: bool,
+    /// Whether the global floating status capsule is enabled.
+    pub capsule_enabled: bool,
+    /// Whether the capsule shrinks into an edge half-pill after idle.
+    pub capsule_auto_dock: bool,
+    /// Whether the capsule hides automatically during immersive fullscreen apps.
+    pub capsule_hide_fullscreen: bool,
+    /// Whether long-pressing the capsule triggers voice input directly.
+    pub capsule_long_press_voice: bool,
+    /// Whether the Android Quick Settings tile is enabled.
+    pub capsule_tile_enabled: bool,
 }
 
 /// One app row on the phone-side app access policy page.
@@ -137,6 +147,8 @@ pub struct PhoneControlSettingsHost {
     pub on_open_app_policy: Rc<dyn Fn()>,
     pub on_set_app_access_mode: AppAccessModeHandler,
     pub on_reset_app_policies: Rc<dyn Fn()>,
+    /// Dispatches a floating-capsule or Quick Settings tile action (`action`, `arg`).
+    pub on_capsule_action: AppAccessModeHandler,
 }
 
 /// The page's outer gutter.
@@ -1308,6 +1320,11 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
     let state = pc.state;
     let enabled_sig = signal(state.with_untracked(|s| s.enabled_by_user));
     let auto_mute_sig = signal(state.with_untracked(|s| s.auto_mute));
+    let capsule_enabled_sig = signal(state.with_untracked(|s| s.capsule_enabled));
+    let capsule_auto_dock_sig = signal(state.with_untracked(|s| s.capsule_auto_dock));
+    let capsule_hide_fs_sig = signal(state.with_untracked(|s| s.capsule_hide_fullscreen));
+    let capsule_lp_voice_sig = signal(state.with_untracked(|s| s.capsule_long_press_voice));
+    let capsule_tile_sig = signal(state.with_untracked(|s| s.capsule_tile_enabled));
     effect(move || {
         let snap = state.get();
         if enabled_sig.get_untracked() != snap.enabled_by_user {
@@ -1315,6 +1332,21 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
         }
         if auto_mute_sig.get_untracked() != snap.auto_mute {
             auto_mute_sig.set(snap.auto_mute);
+        }
+        if capsule_enabled_sig.get_untracked() != snap.capsule_enabled {
+            capsule_enabled_sig.set(snap.capsule_enabled);
+        }
+        if capsule_auto_dock_sig.get_untracked() != snap.capsule_auto_dock {
+            capsule_auto_dock_sig.set(snap.capsule_auto_dock);
+        }
+        if capsule_hide_fs_sig.get_untracked() != snap.capsule_hide_fullscreen {
+            capsule_hide_fs_sig.set(snap.capsule_hide_fullscreen);
+        }
+        if capsule_lp_voice_sig.get_untracked() != snap.capsule_long_press_voice {
+            capsule_lp_voice_sig.set(snap.capsule_long_press_voice);
+        }
+        if capsule_tile_sig.get_untracked() != snap.capsule_tile_enabled {
+            capsule_tile_sig.set(snap.capsule_tile_enabled);
         }
     });
 
@@ -2479,6 +2511,142 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
         }
     });
 
+    let capsule_action = pc.on_capsule_action.clone();
+    let capsule_rows: Vec<AnyElement> = vec![
+        toggle_row(
+            copy::text("Floating status capsule", "全局悬浮状态胶囊", "全域懸浮狀態膠囊"),
+            copy::text(
+                "Shows Agent status over other apps with a fan menu for screen capture, voice, and quick ask",
+                "跨应用展示 Agent 运行状态，点按展开扇形菜单进行问这一屏、语音或快捷提问",
+                "跨應用顯示 Agent 執行狀態，點按展開扇形選單進行問這一屏、語音或快速提問",
+            ),
+            capsule_enabled_sig,
+            {
+                let act = capsule_action.clone();
+                Rc::new(move |enabled| {
+                    act("set_capsule_enabled", if enabled { "true" } else { "false" });
+                })
+            },
+            None,
+        )
+        .into_element(),
+        divider().into_element(),
+        toggle_row(
+            copy::text("Auto-dock to edge", "闲置贴边收缩", "閒置貼邊收縮"),
+            copy::text(
+                "Shrinks into a low-profile edge pill after 3 seconds of inactivity",
+                "闲置 3 秒后自动贴边缩成半隐藏提示条，减少遮挡",
+                "閒置 3 秒後自動貼邊縮成半隱藏提示條，減少遮擋",
+            ),
+            capsule_auto_dock_sig,
+            {
+                let act = capsule_action.clone();
+                Rc::new(move |enabled| {
+                    act("set_capsule_auto_dock", if enabled { "true" } else { "false" });
+                })
+            },
+            None,
+        )
+        .into_element(),
+        divider().into_element(),
+        toggle_row(
+            copy::text("Hide in fullscreen", "全屏自动隐藏", "全螢幕自動隱藏"),
+            copy::text(
+                "Hides the capsule while watching video or playing fullscreen games",
+                "看视频或全屏游戏时自动隐藏胶囊，退出后恢复",
+                "看影片或全螢幕遊戲時自動隱藏膠囊，退出後恢復",
+            ),
+            capsule_hide_fs_sig,
+            {
+                let act = capsule_action.clone();
+                Rc::new(move |enabled| {
+                    act(
+                        "set_capsule_hide_fullscreen",
+                        if enabled { "true" } else { "false" },
+                    );
+                })
+            },
+            None,
+        )
+        .into_element(),
+        divider().into_element(),
+        toggle_row(
+            copy::text("Long-press for voice", "长按胶囊语音提问", "長按膠囊語音提問"),
+            copy::text(
+                "Long-press the floating capsule to jump straight into voice input",
+                "长按悬浮胶囊直接返回 Vibex 并开始语音输入",
+                "長按懸浮膠囊直接返回 Vibex 並開始語音輸入",
+            ),
+            capsule_lp_voice_sig,
+            {
+                let act = capsule_action.clone();
+                Rc::new(move |enabled| {
+                    act(
+                        "set_capsule_long_press_voice",
+                        if enabled { "true" } else { "false" },
+                    );
+                })
+            },
+            None,
+        )
+        .into_element(),
+        divider().into_element(),
+        toggle_row(
+            copy::text("Quick Settings tile", "快捷设置磁贴", "快速設定方塊"),
+            copy::text(
+                "Adds a Vibex status tile in the system control center to toggle the capsule",
+                "在系统下拉控制中心启用 Vibex 状态磁贴，一键显示或隐藏胶囊",
+                "在系統下拉控制中心啟用 Vibex 狀態方塊，一鍵顯示或隱藏膠囊",
+            ),
+            capsule_tile_sig,
+            {
+                let act = capsule_action.clone();
+                Rc::new(move |enabled| {
+                    act(
+                        "set_capsule_quick_tile",
+                        if enabled { "true" } else { "false" },
+                    );
+                })
+            },
+            None,
+        )
+        .into_element(),
+        divider().into_element(),
+        action_row(
+            icon(include_str!("../../assets/icons/scan-line.svg")),
+            copy::text("Ask this screen", "问这一屏", "問這一屏"),
+            copy::text(
+                "Capture the current screen and attach it straight to the composer draft",
+                "截取当前屏幕并直接附加到会话草稿中",
+                "擷取目前螢幕並直接附加到工作階段草稿中",
+            ),
+            false,
+            true,
+            {
+                let act = capsule_action.clone();
+                move || act("trigger_ask_screen", "full")
+            },
+        )
+        .into_element(),
+        divider().into_element(),
+        action_row(
+            icon(include_str!("../../assets/icons/pencil.svg")),
+            copy::text("Crop & annotate screen", "框选截图标注", "框選截圖標註"),
+            copy::text(
+                "Capture, crop, highlight, mosaic, or label a region before attaching",
+                "截屏后进行框选裁剪、画框、箭头、马赛克或文字标注再发送",
+                "截圖後進行框選裁剪、畫框、箭頭、馬賽克或文字標註再傳送",
+            ),
+            false,
+            true,
+            {
+                let act = capsule_action;
+                move || act("trigger_ask_screen", "annotate")
+            },
+        )
+        .into_element(),
+    ];
+
     view()
         .w_full()
         .flex_col()
@@ -2487,6 +2655,12 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
         .child(master_card)
         .child(readiness_header)
         .child(plain_card(checklist_rows))
+        .child(section_label(copy::text(
+            "Floating capsule",
+            "全局悬浮胶囊",
+            "全域懸浮膠囊",
+        )))
+        .child(plain_card(capsule_rows))
         .child(section_label(copy::text(
             "System keep-alive",
             "系统保活",

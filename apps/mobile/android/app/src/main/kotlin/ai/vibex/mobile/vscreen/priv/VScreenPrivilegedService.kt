@@ -811,17 +811,20 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         }
 
         ensureVirtualDisplayInteractive(displayId, USER_ACTIVITY_EVENT_OTHER)
-        var returned = false
+        var movedExistingTask = false
+        var fellBackToLaunch = false
         val mainTaskId = queryTaskIdForPackageOnDisplay(0, pkg)
         if (mainTaskId > 0) {
-            returned = moveRootTaskToDisplayInternal(mainTaskId, displayId)
-            if (!returned) {
+            movedExistingTask = moveRootTaskToDisplayInternal(mainTaskId, displayId)
+            if (!movedExistingTask) {
                 val out = execCommand(listOf("am", "display", "move-stack", mainTaskId.toString(), displayId.toString()))
-                returned = out != null && !out.contains("Error", ignoreCase = true) && !out.contains("Exception", ignoreCase = true)
+                movedExistingTask = out != null && !out.contains("Error", ignoreCase = true) && !out.contains("Exception", ignoreCase = true)
             }
         }
+        var returned = movedExistingTask
         if (!returned) {
             returned = launchViaShellOrOptions(pkg, displayId, safeUserId)
+            fellBackToLaunch = returned
         }
 
         val nextEpoch = epoch.incrementAndGet()
@@ -832,6 +835,8 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         return JSONObject()
             .put("ok", returned)
             .put("returned_to_virtual", returned)
+            .put("moved_existing_task", movedExistingTask)
+            .put("fell_back_to_launch", fellBackToLaunch)
             .put("display_id", displayId)
             .put("package_name", fgPkg ?: pkg)
             .put("foreground_activity", fgAct ?: JSONObject.NULL)
@@ -839,7 +844,7 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
             .apply {
                 if (!returned) {
                     put("code", "HANDOFF_FAILED")
-                    put("message", "Unable to return $pkg to virtual display $displayId")
+                    put("message", "Unable to move $pkg to virtual display $displayId")
                 }
             }
             .toString()

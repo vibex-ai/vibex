@@ -201,6 +201,74 @@ pub struct PhoneLaunchAppResult {
     pub device_locked: Option<bool>,
 }
 
+/// Request parameters for `device.phone.take_user_app`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneTakeUserAppRequest {
+    #[serde(default = "default_true")]
+    pub mute_audio: bool,
+    pub session_id: String,
+}
+
+/// Result of `device.phone.take_user_app`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhoneTakeUserAppResult {
+    pub display_id: i32,
+    pub epoch: u64,
+    pub foreground_package: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_label: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub moved_existing_task: bool,
+    #[serde(default)]
+    pub fell_back_to_launch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_locked: Option<bool>,
+}
+
+/// Request parameters for `device.phone.present_to_user`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhonePresentToUserRequest {
+    #[serde(default = "default_true")]
+    pub restore_audio: bool,
+    #[serde(default = "default_true")]
+    pub park_display: bool,
+}
+
+impl Default for PhonePresentToUserRequest {
+    fn default() -> Self {
+        Self {
+            restore_audio: true,
+            park_display: true,
+        }
+    }
+}
+
+/// Result of `device.phone.present_to_user`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PhonePresentToUserResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub moved_to_main: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub parked: bool,
+    #[serde(default)]
+    pub control_state: PhoneControlState,
+}
+
 /// Bounds in upright logical pixels on the virtual display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PhoneRect {

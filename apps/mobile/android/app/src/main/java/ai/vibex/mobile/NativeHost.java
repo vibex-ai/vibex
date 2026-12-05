@@ -37,6 +37,24 @@ public final class NativeHost {
     /** Text another app shared into Vibex. */
     public static native void nativeShareText(String value);
 
+    /** Staged files (JSON array of {path, label, mimeType}) shared into Vibex. */
+    public static native void nativeShareFiles(String json);
+
+    /** Tells the app whether on-device speech recognition is available. */
+    public static native void nativeSetVoiceAvailable(boolean available);
+
+    /** Reports an interim speech transcript while listening. */
+    public static native void nativeVoicePartial(String value);
+
+    /** Reports the finalized speech transcript. */
+    public static native void nativeVoiceFinal(String value);
+
+    /** Reports a speech recognition error message. */
+    public static native void nativeVoiceError(String reason);
+
+    /** Reports that speech recognition stopped cleanly with no further results. */
+    public static native void nativeVoiceEnded();
+
     /** One local-network discovery event, as the JSON contract describes. */
     public static native void nativeDiscoveryEvent(String value);
 
@@ -63,7 +81,8 @@ public final class NativeHost {
 
     /**
      * The next thing the app asks the host to do: 0 none, 1 scan, 2 find
-     * start, 3 find stop, 4 camera, 5 app settings.
+     * start, 3 find stop, 4 camera, 5 app settings, 6 voice start,
+     * 7 voice stop, 8 voice cancel.
      */
     public static native int nativeTakeHostRequest();
 
@@ -118,5 +137,20 @@ public final class NativeHost {
     /** Invoked by Rust via JNI for immediate Mobile UI settings and emergency-stop actions. */
     public static String handlePhoneLocalAction(String action, String arg) {
         return ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.handleLocalAction(action, arg);
+    }
+
+    // -------------------------------------------------------------------------
+    // Global floating status capsule (Android-only)
+    // -------------------------------------------------------------------------
+
+    /** Sends a prompt from the floating quick-ask composer into Vibex. */
+    public static native void nativeCapsuleQuickAsk(String text, boolean newSession);
+
+    /** Requests immediate voice input activation when returning from the capsule. */
+    public static native void nativeCapsuleRequestVoice();
+
+    /** Invoked by Rust via JNI whenever the agent/session capsule status changes. */
+    public static void updateCapsuleStatus(String state, String summary) {
+        ai.vibex.mobile.capsule.CapsuleOverlayController.updateStatus(state, summary);
     }
 }

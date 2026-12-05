@@ -13,7 +13,7 @@ use crate::tools;
 use crate::types::{
     PhoneActRequest, PhoneActionKind, PhoneAppAccessMode, PhoneDeviceInfo, PhoneHandoffDirection,
     PhoneHandoffRequest, PhoneLaunchAppRequest, PhoneListAppsRequest, PhoneObserveRequest,
-    PhoneSessionEndRequest,
+    PhonePresentToUserRequest, PhoneSessionEndRequest, PhoneTakeUserAppRequest,
 };
 
 /// Stable id of the built-in phone virtual-screen MCP server.
@@ -184,6 +184,8 @@ impl PhoneMcpHandler {
             "phone_status" => self.tool_status(&args).await,
             "phone_list_apps" => self.tool_list_apps(&args).await,
             "phone_launch_app" => self.tool_launch_app(session, &args).await,
+            "phone_take_user_app" => self.tool_take_user_app(session, &args).await,
+            "phone_present_to_user" => self.tool_present_to_user(session, &args).await,
             "phone_observe" => self.tool_observe(session, &args).await,
             "phone_act" => self.tool_act(session, &args).await,
             "phone_handoff" => self.tool_handoff(session, &args).await,
@@ -413,6 +415,141 @@ impl PhoneMcpHandler {
                 "device_id": device.device_id,
                 "device_name": device.display_name,
                 "launched": launched,
+            }))
+            .unwrap_or_else(|_| "{}".to_string()),
+        ))
+    }
+
+    async fn tool_take_user_app(
+        &self,
+        session: &PhoneMcpSession,
+        args: &Value,
+    ) -> PhoneResult<Value> {
+        let device = self.resolve_target_device(args).await?;
+        self.policy.ensure_lease(
+            &device.device_id,
+            &device.display_name,
+            &session.agent_session_id,
+        )?;
+        let mute_audio = args
+            .get("mute_audio")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let taken = self
+            .driver
+            .take_user_app(
+                &device.device_id,
+                PhoneTakeUserAppRequest {
+                    mute_audio,
+                    session_id: session.agent_session_id.clone(),
+                },
+            )
+            .await?;
+
+        self.policy.update_after_launch(
+            &device.device_id,
+            &session.agent_session_id,
+            taken.epoch,
+            &taken.foreground_package,
+            taken.app_label.clone(),
+        );
+        self.policy
+            .reset_loop_guard(&session.agent_session_id, &device.device_id);
+
+        if let Some(host) = self.host.as_ref() {
+            host.report_event(
+                session,
+                "phone.taken_user_app",
+                json!({
+                    "device_id": device.device_id,
+                    "device_name": device.display_name,
+                    "package_name": taken.foreground_package,
+                    "app_label": taken.app_label,
+                    "display_id": taken.display_id,
+                    "epoch": taken.epoch,
+                    "moved_existing_task": taken.moved_existing_task,
+                    "fell_back_to_launch": taken.fell_back_to_launch,
+                }),
+            )
+            .await;
+        }
+
+        Ok(text_tool_result(
+            serde_json::to_string_pretty(&json!({
+                "device_id": device.device_id,
+                "device_name": device.display_name,
+                "taken": taken,
+            }))
+            .unwrap_or_else(|_| "{}".to_string()),
+        ))
+    }
+
+    async fn tool_present_to_user(
+        &self,
+        session: &PhoneMcpSession,
+        args: &Value,
+    ) -> PhoneResult<Value> {
+        let device = self.resolve_target_device(args).await?;
+        self.policy.ensure_lease(
+            &device.device_id,
+            &device.display_name,
+            &session.agent_session_id,
+        )?;
+        let restore_audio = args
+            .get("restore_audio")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let park_display = args
+            .get("park_display")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let result = self
+            .driver
+            .present_to_user(
+                &device.device_id,
+                PhonePresentToUserRequest {
+                    restore_audio,
+                    park_display,
+                },
+            )
+            .await?;
+
+        if result.parked {
+            self.policy
+                .release_lease(&device.device_id, Some(&session.agent_session_id));
+        } else {
+            self.policy.update_control_state_from_event(
+                &device.device_id,
+                result.control_state,
+                (result.epoch > 0).then_some(result.epoch),
+            );
+        }
+        self.policy
+            .reset_loop_guard(&session.agent_session_id, &device.device_id);
+
+        if let Some(host) = self.host.as_ref() {
+            host.report_event(
+                session,
+                "phone.presented_to_user",
+                json!({
+                    "device_id": device.device_id,
+                    "device_name": device.display_name,
+                    "package_name": result.package_name,
+                    "moved_to_main": result.moved_to_main,
+                    "parked": result.parked,
+                    "control_state": result.control_state.as_str(),
+                }),
+            )
+            .await;
+        }
+
+        Ok(text_tool_result(
+            serde_json::to_string_pretty(&json!({
+                "device_id": device.device_id,
+                "device_name": device.display_name,
+                "presented": result,
             }))
             .unwrap_or_else(|_| "{}".to_string()),
         ))
@@ -1136,8 +1273,8 @@ mod tests {
             )
             .await
             .unwrap();
-        // Seven control tools plus the OCR capability question.
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+        // Nine control/handoff tools plus take-user-app and present-to-user.
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
 
         // 2. phone_list_devices & phone_list_apps marks Alipay/Vibex blocked and includes work profile
         let apps = handler
@@ -1979,5 +2116,63 @@ mod tests {
         let obs_text = obs_res["result"]["content"][0]["text"].as_str().unwrap();
         assert!(obs_text.contains("screen_on=false"));
         assert!(obs_text.contains("device_locked=true"));
+    }
+
+    #[tokio::test]
+    async fn take_user_app_and_present_to_user_round_trip() {
+        let driver = Arc::new(MockPhoneDriver::with_default_device("dev-1", "Pixel 9"));
+        let policy = Arc::new(PhonePolicy::new());
+        let host = Arc::new(TestHost {
+            decision: PhonePermissionDecision::AllowForSession,
+            prompts: AtomicUsize::new(0),
+        });
+        let handler = PhoneMcpHandler::new(driver.clone(), policy.clone()).with_host(host);
+        let s1 = session("agent-take-present");
+
+        let taken = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_take_user_app",
+                        "arguments": { "reason": "continue user task" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(taken["result"]["isError"], json!(true));
+        let taken_json: Value =
+            serde_json::from_str(taken["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(taken_json["taken"]["moved_existing_task"], json!(true));
+        assert_eq!(
+            taken_json["taken"]["foreground_package"],
+            json!("com.example.notes")
+        );
+
+        let presented = handler
+            .handle_message(
+                &s1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "phone_present_to_user",
+                        "arguments": { "reason": "task complete", "end_session": true }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(presented["result"]["isError"], json!(true));
+        let presented_json: Value =
+            serde_json::from_str(presented["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(presented_json["presented"]["moved_to_main"], json!(true));
+        assert_eq!(presented_json["presented"]["parked"], json!(true));
     }
 }

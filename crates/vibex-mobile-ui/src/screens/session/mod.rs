@@ -963,6 +963,8 @@ pub struct SessionHost {
     pub on_refresh_git: Action,
     /// Optional Android virtual-screen active control banner state & actions.
     pub phone_control: Option<PhoneControlBannerHost>,
+    /// Optional hold-to-talk voice input host state & actions.
+    pub voice: Option<VoiceComposerHost>,
 }
 
 /// Active Android virtual-screen banner controls rendered below the session top bar.
@@ -973,6 +975,45 @@ pub struct PhoneControlBannerHost {
     pub on_stop_ai: Action,
     /// Returns control to the Agent after the user finished a handoff step.
     pub on_return_to_ai: Action,
+}
+
+/// Host bindings for hold-to-talk voice input in the composer.
+#[derive(Clone)]
+pub struct VoiceComposerHost {
+    pub available: Signal<bool>,
+    pub listening: Signal<bool>,
+    pub partial: Signal<String>,
+    pub on_start: Action,
+    /// Stops recognition; when `true`, submits the transcript immediately.
+    pub on_stop: Rc<dyn Fn(bool)>,
+    pub on_cancel: Action,
+}
+
+/// Release action determined by how far the finger slid upward while holding
+/// the composer microphone button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceGestureZone {
+    /// Finger stayed near the mic button: release fills the draft box.
+    FillDraft,
+    /// Finger slid up past the send threshold: release sends immediately.
+    Send,
+    /// Finger slid further up into the cancel zone: release discards audio.
+    Cancel,
+}
+
+const VOICE_SEND_UP_THRESHOLD: f32 = 56.0;
+const VOICE_CANCEL_UP_THRESHOLD: f32 = 132.0;
+
+/// Classifies upward vertical drag distance (`up_dy = -delta_y`) into a voice
+/// gesture release action.
+pub fn classify_voice_gesture(up_dy: f32) -> VoiceGestureZone {
+    if up_dy >= VOICE_CANCEL_UP_THRESHOLD {
+        VoiceGestureZone::Cancel
+    } else if up_dy >= VOICE_SEND_UP_THRESHOLD {
+        VoiceGestureZone::Send
+    } else {
+        VoiceGestureZone::FillDraft
+    }
 }
 
 /// The session shell, or the terminal or files surface over it.
@@ -5372,6 +5413,9 @@ fn composer(
     let on_goal_control = host.on_goal_control.clone();
     let needs_continue = host.needs_continue;
     let on_continue_turn = host.on_continue_turn.clone();
+    let voice = host.voice.clone();
+    let voice_holding = signal(false);
+    let voice_zone = signal(VoiceGestureZone::FillDraft);
     let plan_open = signal(false);
     let on_open_runtime: Rc<dyn Fn(RuntimePanel)> = {
         let open = host.on_open_runtime.clone();
@@ -5429,6 +5473,8 @@ fn composer(
         !draft.with(|draft| draft.trim().is_empty()) || !attachments.with(Vec::is_empty)
     });
     let can_send = move || !composer_busy() && active.with(Option::is_some) && has_content.get();
+    let voice_for_overlay = voice.clone();
+    let voice_for_button = voice.clone();
     // The notices, the cards and the prompt card stand in one column. The
     // sheets the card raises are kept out of it: they take no room, and a gap
     // beside one would still be a gap.
@@ -5436,6 +5482,16 @@ fn composer(
         .w_full()
         .flex_col()
         .gap(px(theme::SPACING_SM))
+        .child(when(
+            {
+                let v = voice_for_overlay.clone();
+                move || voice_holding.get() || v.as_ref().is_some_and(|host| host.listening.get())
+            },
+            move || {
+                let v = voice_for_overlay.clone();
+                voice_listening_overlay(v, voice_holding, voice_zone)
+            },
+        ))
         .child(when(move || needs_continue.get(), {
             let on_continue_turn = on_continue_turn.clone();
             move || {
@@ -5567,6 +5623,20 @@ fn composer(
                             move || show_token_usage.get(),
                             move || token_chip(token_usage),
                         ))
+                        .child(when(
+                            {
+                                let v = voice_for_button.clone();
+                                move || {
+                                    v.as_ref().is_some_and(|host| host.available.get())
+                                        && !composer_busy()
+                                        && active.with(Option::is_some)
+                                }
+                            },
+                            move || {
+                                let v = voice_for_button.clone();
+                                voice_hold_button(v, voice_holding, voice_zone)
+                            },
+                        ))
                         .child(dynamic(move || {
                             if running.get() && !has_content.get() {
                                 let stop = on_interrupt.clone();
@@ -5628,6 +5698,264 @@ fn composer(
             move || keyboard_height().0 == 0.0,
             || view().h(safe_area().bottom),
         ))
+}
+
+/// Hold-to-talk microphone control with vertical swipe-up Send / Cancel gesture.
+fn voice_hold_button(
+    voice: Option<VoiceComposerHost>,
+    holding: Signal<bool>,
+    zone: Signal<VoiceGestureZone>,
+) -> impl IntoElement {
+    let Some(voice) = voice else {
+        return view().w(px(0.0)).h(px(0.0)).into_element();
+    };
+    let on_start = voice.on_start.clone();
+    let on_stop = voice.on_stop.clone();
+    let on_cancel = voice.on_cancel.clone();
+    let on_terminate_cancel = voice.on_cancel.clone();
+    let listening = voice.listening;
+
+    view()
+        .role(AccessibilityRole::Button)
+        .label(copy::text("Hold to talk", "按住说话", "按住說話"))
+        .focusable(true)
+        .size(px(theme::COMPOSER_OPTION_SIZE))
+        .flex_shrink_0()
+        .rounded_full()
+        .items_center()
+        .justify_center()
+        .bg(move || {
+            if holding.get() || listening.get() {
+                match zone.get() {
+                    VoiceGestureZone::Cancel => theme::accent_red(),
+                    VoiceGestureZone::Send => theme::accent_success(),
+                    VoiceGestureZone::FillDraft => theme::action_primary(),
+                }
+            } else {
+                theme::fill()
+            }
+        })
+        .claim_touches(TouchClaim::on_start())
+        .keep_touches(true)
+        .on_responder_grant(move |_: &ResponderEvent| {
+            dismiss_keyboard();
+            holding.set(true);
+            zone.set(VoiceGestureZone::FillDraft);
+            on_start();
+        })
+        .on_responder_move(move |event: &ResponderEvent| {
+            if !holding.get_untracked() {
+                return;
+            }
+            let up_dy = -event.gesture.delta.y.0;
+            zone.set(classify_voice_gesture(up_dy));
+        })
+        .on_responder_release(move |_: &ResponderEvent| {
+            if !holding.get_untracked() {
+                return;
+            }
+            holding.set(false);
+            let final_zone = zone.get_untracked();
+            zone.set(VoiceGestureZone::FillDraft);
+            match final_zone {
+                VoiceGestureZone::Cancel => on_cancel(),
+                VoiceGestureZone::Send => on_stop(true),
+                VoiceGestureZone::FillDraft => on_stop(false),
+            }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            if holding.get_untracked() {
+                holding.set(false);
+                zone.set(VoiceGestureZone::FillDraft);
+                on_terminate_cancel();
+            }
+        })
+        .child(
+            svg(icon!("mic"))
+                .size(px(theme::ICON_MD))
+                .text_color(move || {
+                    if holding.get() || listening.get() {
+                        theme::action_primary_label()
+                    } else {
+                        theme::foreground()
+                    }
+                }),
+        )
+        .into_element()
+}
+
+/// Floating feedback card shown above the composer while voice recognition is
+/// active, indicating live partial text and the swipe-up Send / Cancel zones.
+fn voice_listening_overlay(
+    voice: Option<VoiceComposerHost>,
+    holding: Signal<bool>,
+    zone: Signal<VoiceGestureZone>,
+) -> impl IntoElement {
+    let Some(voice) = voice else {
+        return view().w(px(0.0)).h(px(0.0)).into_element();
+    };
+    let partial = voice.partial;
+    let on_stop_send = voice.on_stop.clone();
+    let on_stop_fill = voice.on_stop.clone();
+    let on_cancel = voice.on_cancel.clone();
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(theme::SPACING_XS))
+        .rounded(px(theme::RADIUS_COMPOSER))
+        .p(px(theme::SPACING_SM))
+        .shadow_sm()
+        .bg(move || match zone.get() {
+            VoiceGestureZone::Cancel => theme::accent_red(),
+            VoiceGestureZone::Send => theme::accent_success(),
+            VoiceGestureZone::FillDraft => theme::composer_surface(),
+        })
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(svg(icon!("mic")).size(px(14.0)).text_color(
+                            move || match zone.get() {
+                                VoiceGestureZone::FillDraft => theme::action_primary(),
+                                VoiceGestureZone::Send | VoiceGestureZone::Cancel => {
+                                    theme::action_primary_label()
+                                }
+                            },
+                        ))
+                        .child(
+                            text(move || match zone.get() {
+                                VoiceGestureZone::Cancel => {
+                                    copy::text("Release to cancel", "松开取消", "放開取消")
+                                }
+                                VoiceGestureZone::Send => {
+                                    copy::text("Release to send", "松开发送", "放開發送")
+                                }
+                                VoiceGestureZone::FillDraft => {
+                                    if holding.get() {
+                                        copy::text(
+                                            "Release to fill draft",
+                                            "松开填入输入框",
+                                            "放開填入輸入框",
+                                        )
+                                    } else {
+                                        copy::text("Listening…", "正在聆听…", "正在聆聽…")
+                                    }
+                                }
+                            })
+                            .text_size(px(theme::font_caption()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || match zone.get() {
+                                VoiceGestureZone::FillDraft => theme::foreground(),
+                                VoiceGestureZone::Send | VoiceGestureZone::Cancel => {
+                                    theme::action_primary_label()
+                                }
+                            }),
+                        ),
+                )
+                .child(when(
+                    move || holding.get(),
+                    move || {
+                        text(move || match zone.get() {
+                            VoiceGestureZone::FillDraft => copy::text(
+                                "↑ Send  ↑↑ Cancel",
+                                "上滑发送 · 继续上滑取消",
+                                "上滑傳送 · 繼續上滑取消",
+                            ),
+                            VoiceGestureZone::Send => {
+                                copy::text("↑↑ Cancel", "继续上滑取消", "繼續上滑取消")
+                            }
+                            VoiceGestureZone::Cancel => copy::text("Cancel", "取消", "取消"),
+                        })
+                        .text_size(px(theme::font_micro()))
+                        .text_color(move || match zone.get() {
+                            VoiceGestureZone::FillDraft => theme::text_muted(),
+                            VoiceGestureZone::Send | VoiceGestureZone::Cancel => {
+                                theme::action_primary_label()
+                            }
+                        })
+                    },
+                )),
+        )
+        .child(
+            text(move || {
+                let text = partial.get();
+                if text.trim().is_empty() {
+                    SharedString::from(copy::text("Speak now…", "请开始说话…", "請開始說話…"))
+                } else {
+                    SharedString::from(text)
+                }
+            })
+            .text_size(px(theme::font_body()))
+            .text_color(move || match zone.get() {
+                VoiceGestureZone::FillDraft => theme::text_secondary(),
+                VoiceGestureZone::Send | VoiceGestureZone::Cancel => theme::action_primary_label(),
+            }),
+        )
+        .child(when(
+            move || !holding.get(),
+            move || {
+                let on_cancel = on_cancel.clone();
+                let on_stop_fill = on_stop_fill.clone();
+                let on_stop_send = on_stop_send.clone();
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(theme::SPACING_SM))
+                    .pt(px(2.0))
+                    .child(
+                        button()
+                            .on_press(move || on_cancel())
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(theme::fill)
+                            .child(
+                                text(copy::text("Cancel", "取消", "取消"))
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_secondary),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .on_press(move || on_stop_fill(false))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(theme::fill)
+                            .child(
+                                text(copy::text("Insert", "填入", "填入"))
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::foreground),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .on_press(move || on_stop_send(true))
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(theme::action_primary)
+                            .child(
+                                text(copy::text("Send", "发送", "傳送"))
+                                    .text_size(px(theme::font_caption()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::action_primary_label),
+                            ),
+                    )
+            },
+        ))
+        .into_element()
 }
 
 /// The prompts written ahead of the running turn.
@@ -9546,5 +9874,19 @@ mod tests {
         };
         assert!(super::palette_entry_matches(&file, "mobile"));
         assert!(!super::palette_entry_matches(&file, "nonexistent"));
+    }
+
+    #[test]
+    fn voice_gesture_zones_classify_vertical_drag_thresholds() {
+        use super::{VoiceGestureZone, classify_voice_gesture};
+
+        assert_eq!(classify_voice_gesture(0.0), VoiceGestureZone::FillDraft);
+        assert_eq!(classify_voice_gesture(-20.0), VoiceGestureZone::FillDraft);
+        assert_eq!(classify_voice_gesture(55.9), VoiceGestureZone::FillDraft);
+        assert_eq!(classify_voice_gesture(56.0), VoiceGestureZone::Send);
+        assert_eq!(classify_voice_gesture(100.0), VoiceGestureZone::Send);
+        assert_eq!(classify_voice_gesture(131.9), VoiceGestureZone::Send);
+        assert_eq!(classify_voice_gesture(132.0), VoiceGestureZone::Cancel);
+        assert_eq!(classify_voice_gesture(240.0), VoiceGestureZone::Cancel);
     }
 }

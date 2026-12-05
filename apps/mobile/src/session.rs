@@ -88,6 +88,7 @@ use vibex_mobile_ui::{
         SessionState, SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView,
         SidebarSectionKind, SidebarSectionView, SidebarSessionFilter, SidebarSessionFilters,
         SidebarSessionSortMode, SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange,
+        VoiceComposerHost,
     },
     screens::team::TeamTaskView,
     screens::terminal::TerminalChoice,
@@ -623,6 +624,13 @@ pub struct SessionService {
     on_device_renamed: Rc<dyn Fn(&str)>,
     /// Tells the pairing store what kind of runtime the peer reported.
     on_server_kind: Rc<dyn Fn(RemoteServerKind)>,
+    /// Hold-to-talk voice recognition state bridged from the platform host.
+    voice_available: Signal<bool>,
+    voice_listening: Signal<bool>,
+    voice_partial: Signal<String>,
+    voice_auto_send: Rc<Cell<bool>>,
+    voice_cancelled: Rc<Cell<bool>>,
+    voice_last_partial: Rc<RefCell<String>>,
 }
 
 type ActivityDetailsCache = BTreeMap<String, (i64, Vec<ActivityDetail>)>;
@@ -936,6 +944,12 @@ impl SessionService {
             on_runtime_renamed,
             on_device_renamed,
             on_server_kind,
+            voice_available: signal(crate::host::voice_available()),
+            voice_listening: signal(false),
+            voice_partial: signal(String::new()),
+            voice_auto_send: Rc::new(Cell::new(false)),
+            voice_cancelled: Rc::new(Cell::new(false)),
+            voice_last_partial: Rc::new(RefCell::new(String::new())),
         };
         Ok(service)
     }
@@ -1900,6 +1914,23 @@ impl SessionService {
                 Rc::new(move || service.force_refresh_git())
             },
             phone_control: None,
+            voice: Some(VoiceComposerHost {
+                available: self.voice_available,
+                listening: self.voice_listening,
+                partial: self.voice_partial,
+                on_start: {
+                    let service = self.clone();
+                    Rc::new(move || service.start_voice_input())
+                },
+                on_stop: {
+                    let service = self.clone();
+                    Rc::new(move |auto_send: bool| service.stop_voice_input(auto_send))
+                },
+                on_cancel: {
+                    let service = self.clone();
+                    Rc::new(move || service.cancel_voice_input())
+                },
+            }),
         }
     }
 
@@ -3638,14 +3669,297 @@ impl SessionService {
     /// Puts text another app shared into the composer, or starts a session
     /// with it when none is open.
     pub fn receive_shared_text(&self, text: String) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
         if self.active.get_untracked().is_some() {
-            self.draft.set(text);
+            let current = self.draft.get_untracked();
+            let next = if current.trim().is_empty() {
+                trimmed.to_owned()
+            } else {
+                format!("{current}\n{trimmed}")
+            };
+            self.draft.set(next);
         } else {
             // Opening the page clears what a session before it left behind,
-            // so the shared text is written after.
-            self.open_new_session();
-            self.new_prompt.set(text);
+            // so the shared text is written after unless the composer is already open.
+            if !self.new_session_open.get_untracked() {
+                self.open_new_session();
+            }
+            let current = self.new_prompt.get_untracked();
+            let next = if current.trim().is_empty() {
+                trimmed.to_owned()
+            } else {
+                format!("{current}\n{trimmed}")
+            };
+            self.new_prompt.set(next);
         }
+    }
+
+    /// Reads staged files (images, screenshots, documents) shared from another
+    /// app or captured by the screen overlay and attaches them to the active
+    /// composer draft.
+    pub fn receive_shared_attachments(&self, items: Vec<crate::host::SharedAttachment>) {
+        if items.is_empty() {
+            return;
+        }
+        let target_active = self.active.get_untracked().is_some();
+        if !target_active && !self.new_session_open.get_untracked() {
+            self.open_new_session();
+        }
+        let mut too_large: Option<String> = None;
+        let mut read_error: Option<String> = None;
+        for item in items.into_iter().take(crate::host::MAX_SHARED_ATTACHMENTS) {
+            let meta = std::fs::metadata(&item.path);
+            let bytes = match meta {
+                Ok(m) if m.len() as usize > crate::host::MAX_SHARED_ATTACHMENT_BYTES => {
+                    too_large = Some(item.label.clone());
+                    let _ = std::fs::remove_file(&item.path);
+                    continue;
+                }
+                Ok(_) => match std::fs::read(&item.path) {
+                    Ok(bytes) => {
+                        let _ = std::fs::remove_file(&item.path);
+                        bytes
+                    }
+                    Err(error) => {
+                        read_error = Some(format!("{}: {error}", item.label));
+                        continue;
+                    }
+                },
+                Err(error) => {
+                    read_error = Some(format!("{}: {error}", item.label));
+                    continue;
+                }
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let seq = self.attachment_seq.get().wrapping_add(1);
+            self.attachment_seq.set(seq);
+            let uri = format!(
+                "data:{};base64,{}",
+                item.mime_type,
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            );
+            let attachment = AttachmentItem {
+                id: if target_active {
+                    format!("attachment-{seq}")
+                } else {
+                    format!("new-attachment-{seq}")
+                },
+                label: item.label,
+                mime_type: item.mime_type,
+                uri,
+            };
+            if target_active {
+                self.attachments.update(|list| list.push(attachment));
+            } else {
+                self.new_attachments.update(|list| list.push(attachment));
+            }
+        }
+        let err_msg = if let Some(name) = too_large {
+            Some(format!(
+                "{name}: {}",
+                copy::text(
+                    "too large to attach",
+                    "文件太大，无法附加",
+                    "檔案太大，無法附加",
+                )
+            ))
+        } else {
+            read_error.map(|detail| {
+                format!(
+                    "{}: {detail}",
+                    copy::text(
+                        "reading shared file failed",
+                        "读取分享文件失败",
+                        "讀取分享檔案失敗"
+                    )
+                )
+            })
+        };
+        if let Some(msg) = err_msg {
+            if target_active {
+                self.error.set(Some(msg.into()));
+            } else {
+                self.new_error.set(Some(msg.into()));
+            }
+        }
+    }
+
+    pub fn sync_voice_available(&self, available: bool) {
+        if self.voice_available.get_untracked() != available {
+            self.voice_available.set(available);
+        }
+    }
+
+    pub fn start_voice_input(&self) {
+        self.error.set(None);
+        self.voice_cancelled.set(false);
+        self.voice_auto_send.set(false);
+        self.voice_partial.set(String::new());
+        self.voice_last_partial.borrow_mut().clear();
+        if crate::host::request_voice_start() {
+            self.voice_listening.set(true);
+        } else {
+            self.voice_listening.set(false);
+            self.fail_text(copy::text(
+                "Voice input is unavailable on this device.",
+                "当前设备暂不支持语音输入。",
+                "目前裝置暫不支援語音輸入。",
+            ));
+        }
+    }
+
+    pub fn stop_voice_input(&self, auto_send: bool) {
+        self.voice_auto_send.set(auto_send);
+        self.voice_listening.set(false);
+        crate::host::request_voice_stop();
+    }
+
+    pub fn cancel_voice_input(&self) {
+        self.voice_cancelled.set(true);
+        self.voice_auto_send.set(false);
+        self.voice_listening.set(false);
+        self.voice_partial.set(String::new());
+        self.voice_last_partial.borrow_mut().clear();
+        crate::host::request_voice_cancel();
+    }
+
+    pub fn handle_voice_event(&self, event: crate::host::VoiceEvent) {
+        match event {
+            crate::host::VoiceEvent::Partial(text) => {
+                if self.voice_cancelled.get() {
+                    return;
+                }
+                if !text.is_empty() {
+                    *self.voice_last_partial.borrow_mut() = text.clone();
+                    self.voice_partial.set(text);
+                }
+            }
+            crate::host::VoiceEvent::Final(text) => {
+                self.voice_listening.set(false);
+                self.voice_partial.set(String::new());
+                let fallback = std::mem::take(&mut *self.voice_last_partial.borrow_mut());
+                let auto_send = self.voice_auto_send.replace(false);
+                if self.voice_cancelled.replace(false) {
+                    return;
+                }
+                let resolved = if text.trim().is_empty() {
+                    fallback.trim().to_owned()
+                } else {
+                    text.trim().to_owned()
+                };
+                if !resolved.is_empty() {
+                    self.apply_voice_transcript(&resolved, auto_send);
+                }
+            }
+            crate::host::VoiceEvent::Error(reason) => {
+                self.voice_listening.set(false);
+                self.voice_partial.set(String::new());
+                self.voice_last_partial.borrow_mut().clear();
+                self.voice_auto_send.set(false);
+                if !self.voice_cancelled.replace(false) {
+                    self.fail_text(&reason);
+                }
+            }
+            crate::host::VoiceEvent::Ended => {
+                self.voice_listening.set(false);
+                self.voice_partial.set(String::new());
+                let fallback = std::mem::take(&mut *self.voice_last_partial.borrow_mut());
+                let auto_send = self.voice_auto_send.replace(false);
+                if self.voice_cancelled.replace(false) {
+                    return;
+                }
+                let trimmed = fallback.trim();
+                if !trimmed.is_empty() {
+                    self.apply_voice_transcript(trimmed, auto_send);
+                }
+            }
+        }
+    }
+
+    fn apply_voice_transcript(&self, text: &str, auto_send: bool) {
+        if self.active.get_untracked().is_some() {
+            let current = self.draft.get_untracked();
+            let combined = if current.trim().is_empty() {
+                text.to_owned()
+            } else {
+                format!("{current} {text}")
+            };
+            self.draft.set(combined.clone());
+            if auto_send && !self.editing.get_untracked() && !self.sending.get_untracked() {
+                self.send(&combined);
+            }
+        } else {
+            if !self.new_session_open.get_untracked() {
+                self.open_new_session();
+            }
+            let current = self.new_prompt.get_untracked();
+            let combined = if current.trim().is_empty() {
+                text.to_owned()
+            } else {
+                format!("{current} {text}")
+            };
+            self.new_prompt.set(combined);
+        }
+    }
+
+    /// Handles a prompt submitted from the Android floating quick-ask overlay.
+    pub fn receive_capsule_quick_ask(&self, text: String, new_session: bool) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !new_session && self.active.get_untracked().is_some() {
+            if !self.editing.get_untracked() && !self.sending.get_untracked() {
+                self.draft.set(trimmed.to_owned());
+                self.send(trimmed);
+            } else {
+                self.receive_shared_text(trimmed.to_owned());
+            }
+        } else {
+            if !self.new_session_open.get_untracked() {
+                self.open_new_session();
+            }
+            self.new_prompt.set(trimmed.to_owned());
+        }
+    }
+
+    /// Summarizes the current Agent/session state for the floating status capsule.
+    pub fn capsule_status(&self) -> (&'static str, String) {
+        if let Some(pending) = self.pending.get_untracked() {
+            return ("approval_needed", pending.title);
+        }
+        if let Some(question) = self.question.get_untracked() {
+            let summary = if question.title.trim().is_empty() {
+                question.message
+            } else {
+                question.title
+            };
+            return ("question_needed", summary);
+        }
+        let active_id = self.active.get_untracked();
+        let sessions = self.sessions.get_untracked();
+        if let Some(active_id) = active_id.as_deref()
+            && let Some(active) = sessions.iter().find(|s| s.id == active_id)
+        {
+            match active.state {
+                SessionState::Running => return ("running", active.title.clone()),
+                SessionState::Waiting => return ("approval_needed", active.title.clone()),
+                SessionState::Failed => return ("failed", active.title.clone()),
+                SessionState::Idle => {}
+            }
+        }
+        if let Some(running) = sessions.iter().find(|s| s.state == SessionState::Running) {
+            return ("running", running.title.clone());
+        }
+        if let Some(waiting) = sessions.iter().find(|s| s.state == SessionState::Waiting) {
+            return ("approval_needed", waiting.title.clone());
+        }
+        ("idle", String::new())
     }
 
     pub fn set_show_token_usage(&self, enabled: bool) {

@@ -759,6 +759,204 @@ object VScreenEngine {
         return RpcResult(ok = true, payloadJson = out)
     }
 
+    private fun isHomeOrSystemSurface(context: Context, packageName: String): Boolean {
+        if (packageName == context.packageName) return true
+        if (packageName == "com.android.systemui" || packageName == "android") return true
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val homeMatches = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.queryIntentActivities(
+                    homeIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        return homeMatches.any { it.activityInfo?.packageName == packageName }
+    }
+
+    /**
+     * Moves the foreground user app on the phone's main screen (display 0)
+     * into the virtual display while preserving its live activity stack.
+     * Falls back to launching the same package on the virtual display when
+     * Android refuses cross-display task reparenting.
+     */
+    suspend fun takeUserApp(
+        context: Context,
+        muteAudioOverride: Boolean? = null,
+    ): RpcResult {
+        val (svc, err) = ensureDisplayActive(context)
+        if (svc == null) {
+            return RpcResult(
+                ok = false,
+                errorCode = "PRIVILEGE_UNAVAILABLE",
+                errorMessage = err ?: "Privileged virtual-screen service is unavailable",
+            )
+        }
+        val topPkg = mainTopPackage(svc)?.trim().orEmpty()
+        if (topPkg.isEmpty() || isHomeOrSystemSurface(context, topPkg)) {
+            return RpcResult(
+                ok = false,
+                errorCode = "NO_USER_APP",
+                errorMessage = "No user app is currently open on the main screen",
+            )
+        }
+        val decision = VScreenAppPolicy.resolve(context, topPkg)
+        if (decision.mode == VScreenAppPolicy.AccessMode.BLOCKED) {
+            return RpcResult(
+                ok = false,
+                errorCode = "APP_BLOCKED",
+                errorMessage = "App $topPkg is blocked by device policy",
+            )
+        }
+
+        val mute = muteAudioOverride ?: isAutoMuteEnabled(context)
+        val raw = try {
+            svc.movePackageToVirtualDisplayJson(topPkg, 0, mute)
+        } catch (t: Throwable) {
+            return RpcResult(
+                ok = false,
+                errorCode = "HANDOFF_FAILED",
+                errorMessage = "Failed to move main-screen app $topPkg: ${t.message}",
+            )
+        }
+        val json = try {
+            JSONObject(raw)
+        } catch (_: Throwable) {
+            JSONObject().put("ok", false)
+        }
+        val ok = json.optBoolean("ok", false)
+        if (!ok) {
+            return RpcResult(
+                ok = false,
+                errorCode = json.optString("code", "HANDOFF_FAILED"),
+                errorMessage = json.optString("message", "Unable to move $topPkg to the virtual display"),
+            )
+        }
+
+        val effectivePkg = json.optString("package_name", topPkg).ifBlank { topPkg }
+        val label = resolveAppLabel(context, effectivePkg)
+        foregroundPackage.set(effectivePkg)
+        foregroundLabel.set(label)
+        foregroundUserId.set(0)
+        foregroundActivity.set(json.optString("foreground_activity", "").ifBlank { null })
+        handedOffToMain.set(false)
+        manualTakeoverLocked.set(false)
+        agentRequestedHandoff.set(false)
+        lastMainTopPackage.set(mainTopPackage(svc))
+        VScreenHandoffNotifier.cancel(context)
+        transitionState(ControlState.AI_ACTIVE)
+
+        val epoch = syncDisplayMeta(context, svc).takeIf { it > 0L } ?: json.optLong("epoch", 0L)
+        val out = JSONObject().apply {
+            put("display_id", currentDisplayId.get())
+            put("epoch", epoch)
+            put("foreground_package", effectivePkg)
+            foregroundActivity.get()?.let { put("foreground_activity", it) }
+            put("app_label", label)
+            put("width", currentWidth.get())
+            put("height", currentHeight.get())
+            put("moved_existing_task", json.optBoolean("moved_existing_task", false))
+            put("fell_back_to_launch", json.optBoolean("fell_back_to_launch", false))
+            put("control_state", stateRef.get().wireValue)
+            put("screen_on", isScreenInteractive(context))
+            put("device_locked", isDeviceLocked(context))
+        }
+        return RpcResult(ok = true, payloadJson = out)
+    }
+
+    /**
+     * Moves the active app on the virtual display back to the user's main
+     * screen, restores audio if requested, and optionally parks the display.
+     */
+    suspend fun presentToUser(
+        context: Context,
+        restoreAudio: Boolean = true,
+        parkDisplay: Boolean = true,
+    ): RpcResult {
+        val displayId = currentDisplayId.get()
+        if (displayId <= 0) {
+            return RpcResult(
+                ok = false,
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Virtual display is not active",
+            )
+        }
+        val svc = PrivilegeBridge.currentService()
+            ?: PrivilegeBridge.ensureBound(context)
+            ?: run {
+                onPrivilegedServiceLost("privileged_service_unavailable")
+                return RpcResult(
+                    ok = false,
+                    errorCode = "PRIVILEGE_UNAVAILABLE",
+                    errorMessage = "Privileged virtual-screen service is disconnected",
+                )
+            }
+        if (!reconcileDisplayWithService(svc, "privileged_display_lost")) {
+            return RpcResult(
+                ok = false,
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Virtual display was closed or the privileged service restarted",
+            )
+        }
+
+        val raw = try {
+            svc.moveTopTaskToMainJson()
+        } catch (t: Throwable) {
+            return RpcResult(
+                ok = false,
+                errorCode = "HANDOFF_FAILED",
+                errorMessage = "Unable to return app to main screen: ${t.message}",
+            )
+        }
+        val json = try {
+            JSONObject(raw)
+        } catch (_: Throwable) {
+            JSONObject().put("ok", false)
+        }
+        val moved = json.optBoolean("moved_to_main", json.optBoolean("ok", false))
+        if (!moved) {
+            return RpcResult(
+                ok = false,
+                errorCode = json.optString("code", "HANDOFF_FAILED"),
+                errorMessage = json.optString("message", "Unable to return app to main screen"),
+            )
+        }
+
+        if (restoreAudio) {
+            try {
+                svc.restoreAllMutedAudioJson()
+            } catch (_: Throwable) {
+            }
+        }
+        val pkg = json.optString("package_name", "").ifBlank { foregroundPackage.get() }
+        val epoch = json.optLong("epoch", 0L).takeIf { it > 0L } ?: epochOf(svc)
+        VScreenHandoffNotifier.cancel(context)
+        if (parkDisplay) {
+            parkSession()
+        } else {
+            handedOffToMain.set(true)
+            manualTakeoverLocked.set(false)
+            agentRequestedHandoff.set(true)
+            transitionState(ControlState.USER_TAKEOVER)
+        }
+        return RpcResult(
+            ok = true,
+            payloadJson = JSONObject().apply {
+                put("ok", true)
+                put("moved_to_main", true)
+                if (!pkg.isNullOrBlank()) put("package_name", pkg)
+                put("epoch", epoch)
+                put("parked", parkDisplay)
+                put("control_state", stateRef.get().wireValue)
+            },
+        )
+    }
+
     private fun syncDisplayMeta(context: Context, svc: IVScreenPrivileged): Long {
         var epoch = 0L
         try {

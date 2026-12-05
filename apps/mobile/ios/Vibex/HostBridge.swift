@@ -26,6 +26,9 @@ enum HostRequest: Int32 {
     case discoveryStop = 3
     case camera = 4
     case appSettings = 5
+    case voiceStart = 6
+    case voiceStop = 7
+    case voiceCancel = 8
 }
 
 @MainActor
@@ -106,6 +109,12 @@ final class HostBridge {
             openCamera()
         case .appSettings:
             openAppSettings()
+        case .voiceStart:
+            vibex_mobile_voice_ended()
+        case .voiceStop:
+            vibex_mobile_voice_ended()
+        case .voiceCancel:
+            vibex_mobile_voice_ended()
         case .none:
             break
         }

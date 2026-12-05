@@ -159,6 +159,81 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeShareText(
     .resolve::<jni::errors::LogErrorAndDefault>()
 }
 
+/// Reports staged files (JSON array of `{path, label, mimeType}`) shared into Vibex.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeShareFiles(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    value: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        host::share_attachments_json(&value.to_string());
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Tells the app whether on-device speech recognition is available.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeSetVoiceAvailable(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    available: jni::sys::jboolean,
+) {
+    host::set_voice_available(available);
+}
+
+/// Reports an interim speech transcript while listening.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeVoicePartial(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    value: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        host::push_voice_partial(&value.to_string());
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Reports the finalized speech transcript.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeVoiceFinal(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    value: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        host::push_voice_final(&value.to_string());
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Reports a speech recognition error message.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeVoiceError(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    value: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        host::push_voice_error(&value.to_string());
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Reports that speech recognition stopped cleanly with no further results.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeVoiceEnded(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) {
+    host::push_voice_ended();
+}
+
 /// Reports one local-network discovery event as the bridge's JSON contract.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeDiscoveryEvent(
@@ -373,4 +448,28 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeOnPhoneDeviceEvent(
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Receives a prompt submitted from the Android floating capsule quick-ask overlay.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeCapsuleQuickAsk(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    text: JString<'_>,
+    new_session: jni::sys::jboolean,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        host::push_capsule_quick_ask(&text.to_string(), new_session);
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+/// Signals that the user triggered voice input from the Android floating capsule.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeCapsuleRequestVoice(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) {
+    host::request_capsule_voice();
 }

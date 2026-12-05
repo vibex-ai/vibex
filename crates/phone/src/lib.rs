@@ -25,7 +25,9 @@ pub use types::{
     PhoneActRequest, PhoneActResult, PhoneActionKind, PhoneActiveLeaseSnapshot, PhoneAppAccessMode,
     PhoneAppEntry, PhoneControlState, PhoneDeviceInfo, PhoneHandoffDirection, PhoneHandoffRequest,
     PhoneHandoffResult, PhoneLaunchAppRequest, PhoneLaunchAppResult, PhoneListAppsRequest,
-    PhoneLiveFrame, PhoneObserveRequest, PhoneObserveResult, PhoneOcrStatus, PhonePrivilegeMode,
-    PhoneRect, PhoneScreenshotFrame, PhoneSessionEndRequest, PhoneSessionEndResult,
-    PhoneStatusSnapshot, PhoneStreamResult, PhoneStreamStartRequest, PhoneUiNode,
+    PhoneLiveFrame, PhoneObserveRequest, PhoneObserveResult, PhoneOcrStatus,
+    PhonePresentToUserRequest, PhonePresentToUserResult, PhonePrivilegeMode, PhoneRect,
+    PhoneScreenshotFrame, PhoneSessionEndRequest, PhoneSessionEndResult, PhoneStatusSnapshot,
+    PhoneStreamResult, PhoneStreamStartRequest, PhoneTakeUserAppRequest, PhoneTakeUserAppResult,
+    PhoneUiNode,
 };

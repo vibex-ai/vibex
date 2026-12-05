@@ -157,6 +157,9 @@ fn the_host_answers_every_request_the_app_makes() {
         (3, "discoveryStop"),
         (4, "camera"),
         (5, "appSettings"),
+        (6, "voiceStart"),
+        (7, "voiceStop"),
+        (8, "voiceCancel"),
     ] {
         let arm = format!("case .{name}:");
         assert!(

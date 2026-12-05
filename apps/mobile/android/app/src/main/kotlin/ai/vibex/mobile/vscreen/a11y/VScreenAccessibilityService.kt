@@ -1,13 +1,16 @@
 package ai.vibex.mobile.vscreen.a11y
 
+import ai.vibex.mobile.capsule.CapsuleOverlayController
 import ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher
 import ai.vibex.mobile.vscreen.ui.VScreenOverlay
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -22,8 +25,10 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * 1. Extracting a compact numbered UI tree of windows belonging ONLY to the
  *    virtual display (`window.displayId == displayId`). Never reads display 0.
- * 2. Hosting `TYPE_ACCESSIBILITY_OVERLAY` previews when enabled and providing
- *    `ACTION_SET_TEXT` / `ACTION_CLICK` fallback for targeted virtual-display nodes.
+ * 2. Hosting `TYPE_ACCESSIBILITY_OVERLAY` previews when enabled, supporting
+ *    explicit user-triggered main-screen capture for the floating capsule, and
+ *    providing `ACTION_SET_TEXT` / `ACTION_CLICK` fallback for targeted
+ *    virtual-display nodes.
  */
 class VScreenAccessibilityService : AccessibilityService() {
 
@@ -65,6 +70,10 @@ class VScreenAccessibilityService : AccessibilityService() {
         setCacheEnabledSafely(false)
         activeInstance.set(this)
         Log.i(TAG, "VScreenAccessibilityService connected")
+        try {
+            CapsuleOverlayController.onAccessibilityChanged(this)
+        } catch (_: Throwable) {
+        }
         notifyReadinessSafely()
     }
 
@@ -94,6 +103,10 @@ class VScreenAccessibilityService : AccessibilityService() {
         }
         try {
             VScreenOverlay.onAccessibilityServiceDisconnected(this)
+        } catch (_: Throwable) {
+        }
+        try {
+            CapsuleOverlayController.onAccessibilityChanged(this)
         } catch (_: Throwable) {
         }
         if (cleared) {
@@ -415,6 +428,52 @@ class VScreenAccessibilityService : AccessibilityService() {
                 simple.contains("ScrollView", ignoreCase = true) -> "scroll"
             simple.isNotEmpty() -> simple.lowercase()
             else -> "view"
+        }
+    }
+
+    /**
+     * Captures the user's main display (`Display.DEFAULT_DISPLAY`) strictly on
+     * explicit user action (for example the floating capsule's "Ask this screen"
+     * button). Requires Android 11+ (`takeScreenshot`).
+     */
+    fun captureMainScreenBitmap(onResult: (Bitmap?) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            onResult(null)
+            return
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hb = screenshot.hardwareBuffer
+                        val copy = try {
+                            val wrapped = Bitmap.wrapHardwareBuffer(hb, screenshot.colorSpace)
+                            val software = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                            wrapped?.recycle()
+                            software
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "captureMainScreenBitmap wrap failed", t)
+                            null
+                        } finally {
+                            try {
+                                hb.close()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        onResult(copy)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        Log.w(TAG, "takeScreenshot failed with errorCode=$errorCode")
+                        onResult(null)
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "takeScreenshot threw", t)
+            onResult(null)
         }
     }
 
