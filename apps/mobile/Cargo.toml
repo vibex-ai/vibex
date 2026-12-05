@@ -11,6 +11,10 @@ description = "The Vibex mobile client, rebuilt on Native Shell (nsh)."
 name = "vibex_mobile"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = ["phone-control"]
+phone-control = ["vibex-mobile-ui/phone-control"]
+
 [dependencies]
 nsh-base.workspace = true
 nsh-core.workspace = true
@@ -32,7 +36,7 @@ futures-channel.workspace = true
 futures-util.workspace = true
 # One pairing address attempt is bounded; `background` work is a Tokio task.
 tokio = { workspace = true, features = ["time"] }
-vibex-mobile-ui = { path = "../../crates/vibex-mobile-ui" }
+vibex-mobile-ui = { path = "../../crates/vibex-mobile-ui", default-features = false }
 vibex-ui = { path = "../../crates/vibex-ui", default-features = false }
 
 [target.'cfg(target_os = "ios")'.dependencies]

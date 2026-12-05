@@ -157,13 +157,16 @@ pub enum VoiceEvent {
 static VOICE_EVENTS: OnceLock<Mutex<VecDeque<VoiceEvent>>> = OnceLock::new();
 
 /// A prompt submitted from the Android global floating quick-ask overlay.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapsuleQuickAsk {
     pub text: String,
     pub new_session: bool,
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 static CAPSULE_QUICK_ASKS: OnceLock<Mutex<VecDeque<CapsuleQuickAsk>>> = OnceLock::new();
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 static CAPSULE_VOICE_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -786,6 +789,7 @@ pub fn request_voice_cancel() {
 }
 
 /// Queues a prompt submitted from the Android floating capsule quick-ask overlay.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[cfg_attr(
     not(target_os = "android"),
     allow(dead_code, reason = "called by the Android capsule overlay")
@@ -806,6 +810,7 @@ pub fn push_capsule_quick_ask(text: &str, new_session: bool) {
 }
 
 /// Drains queued prompts submitted from the floating quick-ask overlay.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 pub fn take_capsule_quick_asks() -> Vec<CapsuleQuickAsk> {
     CAPSULE_QUICK_ASKS
         .get()
@@ -818,6 +823,7 @@ pub fn take_capsule_quick_asks() -> Vec<CapsuleQuickAsk> {
 }
 
 /// Signals that the user triggered voice input from the Android floating capsule.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[cfg_attr(
     not(target_os = "android"),
     allow(dead_code, reason = "called by the Android capsule overlay")
@@ -827,6 +833,7 @@ pub fn request_capsule_voice() {
 }
 
 /// Returns true once if the floating capsule requested immediate voice input.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 pub fn take_capsule_voice_request() -> bool {
     CAPSULE_VOICE_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
@@ -1177,6 +1184,7 @@ mod shared_text_tests {
         assert!(take_voice_events().is_empty());
     }
 
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     #[test]
     fn capsule_quick_ask_and_voice_request_preserve_order() {
         let _ = take_capsule_quick_asks();

@@ -11,11 +11,9 @@ use std::rc::Rc;
 use nsh_base::button;
 use nsh_core::{element::ImageSrc, platform::Appearance, prelude::*};
 
-use crate::{
-    copy, theme,
-    ui::{action, field, surface},
-    update,
-};
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+use crate::ui::{field, surface};
+use crate::{copy, theme, ui::action, update};
 
 /// The page the settings centre is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,7 +27,9 @@ pub enum SettingsPage {
     Conversation,
     Notifications,
     Device,
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     PhoneControl,
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     PhoneAppPolicy,
     About,
 }
@@ -40,6 +40,7 @@ impl SettingsPage {
     pub fn parent(self) -> Option<SettingsPage> {
         match self {
             SettingsPage::Root => None,
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             SettingsPage::PhoneAppPolicy => Some(SettingsPage::PhoneControl),
             _ => Some(SettingsPage::Root),
         }
@@ -54,7 +55,9 @@ impl SettingsPage {
             SettingsPage::Conversation => copy::text("Conversation", "会话", "工作階段"),
             SettingsPage::Notifications => copy::text("Notifications", "通知", "通知"),
             SettingsPage::Device => copy::text("This device", "本机", "本機"),
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             SettingsPage::PhoneControl => copy::text("Phone control", "手机控制", "手機控制"),
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             SettingsPage::PhoneAppPolicy => {
                 copy::text("App access policy", "应用访问策略", "應用存取策略")
             }
@@ -64,9 +67,11 @@ impl SettingsPage {
 }
 
 /// Sets one Android app's access mode (`allowed` / `read_only` / `blocked`).
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 pub type AppAccessModeHandler = Rc<dyn Fn(&str, &str)>;
 
 /// Live readiness and control state of Android virtual-screen phone control.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhoneControlUiState {
     pub api_level: u32,
@@ -115,6 +120,7 @@ pub struct PhoneControlUiState {
 }
 
 /// One app row on the phone-side app access policy page.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhoneAppPolicyEntry {
     pub package_name: String,
@@ -127,6 +133,7 @@ pub struct PhoneAppPolicyEntry {
 }
 
 /// Callbacks and reactive state for the Android virtual-screen settings page.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[derive(Clone)]
 pub struct PhoneControlSettingsHost {
     pub state: Signal<PhoneControlUiState>,
@@ -199,6 +206,7 @@ pub struct SettingsHost {
     /// The runtimes this phone saved.
     pub saved: Signal<Vec<crate::screens::pairing::SavedRuntime>>,
     /// Android virtual-screen phone control host (present on Android API >= 30).
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     pub phone_control: Option<PhoneControlSettingsHost>,
     pub on_appearance: Rc<dyn Fn(Appearance)>,
     pub on_language: Rc<dyn Fn(copy::LanguagePreference)>,
@@ -239,8 +247,9 @@ pub fn settings(host: SettingsHost) -> impl IntoElement {
 
 fn page_shell(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
     let confirm_clear = signal(false);
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let confirm_reset_policies = signal(false);
-    view()
+    let shell = view()
         .absolute()
         .inset(px(0.0))
         .z_index(30)
@@ -261,20 +270,25 @@ fn page_shell(host: SettingsHost, page: SettingsPage) -> impl IntoElement {
                             host.clone(),
                             page,
                             confirm_clear,
+                            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                             confirm_reset_policies,
                         )),
                 ),
             ),
         )
-        .child(clear_dialog(host.clone(), confirm_clear))
-        .child(reset_policy_dialog(host, confirm_reset_policies))
+        .child(clear_dialog(host.clone(), confirm_clear));
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    let shell = shell.child(reset_policy_dialog(host, confirm_reset_policies));
+    shell
 }
 
 fn body(
     host: SettingsHost,
     page: SettingsPage,
     confirm_clear: Signal<bool>,
-    confirm_reset_policies: Signal<bool>,
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))] confirm_reset_policies: Signal<
+        bool,
+    >,
 ) -> AnyElement {
     match page {
         SettingsPage::Root => root_page(host, confirm_clear).into_element(),
@@ -284,7 +298,9 @@ fn body(
         SettingsPage::Conversation => conversation_page(host).into_element(),
         SettingsPage::Notifications => notifications_page(host).into_element(),
         SettingsPage::Device => device_page(host).into_element(),
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         SettingsPage::PhoneControl => phone_control_page(host).into_element(),
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         SettingsPage::PhoneAppPolicy => {
             phone_app_policy_page(host, confirm_reset_policies).into_element()
         }
@@ -396,7 +412,12 @@ fn root_page(host: SettingsHost, confirm_clear: Signal<bool>) -> impl IntoElemen
         String::new,
         navigate(host.page, SettingsPage::Device),
     );
+    #[cfg_attr(
+        not(all(feature = "phone-control", not(target_os = "ios"))),
+        allow(unused_mut)
+    )]
     let mut device_rows: Vec<AnyElement> = vec![device_row.into_element()];
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     if let Some(phone_control) = host.phone_control.clone() {
         let pc_state = phone_control.state;
         device_rows.push(divider_from(60.0).into_element());
@@ -1019,6 +1040,7 @@ fn device_page(host: SettingsHost) -> impl IntoElement {
         .child(plain_card(rows))
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChecklistTone {
     Ready,
@@ -1028,6 +1050,7 @@ enum ChecklistTone {
     Optional,
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PolicyFilter {
     All,
@@ -1036,6 +1059,7 @@ enum PolicyFilter {
     Allowed,
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AppPolicyRowIdentity {
     package_name: String,
@@ -1046,6 +1070,7 @@ struct AppPolicyRowIdentity {
 
 /// Readable amber ink for light and dark surfaces (bright amber on dark, deeper
 /// amber on light so small labels maintain clear contrast).
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn status_warn_ink() -> Hsla {
     if nsh_core::element::dark() {
         theme::accent_yellow()
@@ -1056,6 +1081,7 @@ fn status_warn_ink() -> Hsla {
 
 /// Converts raw Wireless ADB status / exception strings into concise,
 /// localized user-facing copy and indicates whether the message is an error.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn friendly_adb_status_message(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
@@ -1235,6 +1261,7 @@ fn friendly_adb_status_message(raw: &str) -> (String, bool) {
     (trimmed.to_owned(), is_error)
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn is_local_adb_status_message(raw: &str) -> bool {
     let lower = raw.to_lowercase();
     lower.contains("local adb")
@@ -1243,6 +1270,7 @@ fn is_local_adb_status_message(raw: &str) -> bool {
         || lower.contains("usb debugging dialog")
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn filter_and_sort_app_policies(
     entries: &[PhoneAppPolicyEntry],
     filter: PolicyFilter,
@@ -1292,6 +1320,7 @@ fn filter_and_sort_app_policies(
     rows
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn app_policy_summary_text(blocked: u32, read_only: u32) -> String {
     match (blocked, read_only) {
         (0, 0) => String::new(),
@@ -1305,6 +1334,7 @@ fn app_policy_summary_text(blocked: u32, read_only: u32) -> String {
     }
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn phone_control_page(host: SettingsHost) -> impl IntoElement {
     let Some(pc) = host.phone_control else {
         return view()
@@ -2680,6 +2710,7 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
         .into_element()
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn phone_app_policy_page(
     host: SettingsHost,
     confirm_reset_policies: Signal<bool>,
@@ -2948,6 +2979,7 @@ fn phone_app_policy_page(
         .into_element()
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn policy_filter_segment(
     choice: PolicyFilter,
     active: Signal<PolicyFilter>,
@@ -2987,6 +3019,7 @@ fn policy_filter_segment(
         )
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn policy_app_row(
     item: AppPolicyRowIdentity,
     state: Signal<PhoneControlUiState>,
@@ -3101,6 +3134,7 @@ fn policy_app_row(
         .child(trailing)
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[allow(clippy::too_many_arguments)]
 fn policy_mode_segment(
     package_name: String,
@@ -3159,6 +3193,7 @@ fn policy_mode_segment(
         )
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn phone_checklist_row(
     title: &'static str,
     detail: impl Fn() -> String + 'static,
@@ -3268,6 +3303,7 @@ fn phone_checklist_row(
         }))
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn reset_policy_dialog(host: SettingsHost, open: Signal<bool>) -> impl IntoElement {
     let on_reset = host.phone_control.map(|pc| pc.on_reset_app_policies);
     view().child(when(move || open.get(), {
@@ -4155,7 +4191,7 @@ fn icon(markup: &'static str) -> ImageSrc {
     ImageSrc::svg_markup(markup)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "phone-control", not(target_os = "ios")))]
 mod tests {
     use super::*;
 

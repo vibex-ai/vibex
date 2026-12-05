@@ -659,6 +659,7 @@ impl SessionService {
             on_device_renamed,
             on_server_kind,
         )?;
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         crate::phone_control::attach_transport(Arc::clone(service.web.transport()));
         service.start_connection();
         service.start_draft_saver();
@@ -1913,6 +1914,7 @@ impl SessionService {
                 let service = self.clone();
                 Rc::new(move || service.force_refresh_git())
             },
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             phone_control: None,
             voice: Some(VoiceComposerHost {
                 available: self.voice_available,
@@ -2146,6 +2148,7 @@ impl SessionService {
                 break;
             }
             let Some(listed) = listed else {
+                #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                 crate::phone_control::on_transport_disconnected();
                 let web = self.web.clone();
                 let _ = crate::runtime::handle()
@@ -2158,6 +2161,7 @@ impl SessionService {
                 // Do not enter the idle stream loop stuck in `Offline` when the
                 // initial session listing failed with a non-transient transport
                 // error; tear down the broken socket and reconnect.
+                #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                 crate::phone_control::on_transport_disconnected();
                 let web = self.web.clone();
                 let _ = crate::runtime::handle()
@@ -2278,6 +2282,7 @@ impl SessionService {
                 }
                 heartbeat = timer(HEARTBEAT_INTERVAL);
             }
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             crate::phone_control::on_transport_disconnected();
             if !self.alive.get() {
                 break;
@@ -3908,6 +3913,7 @@ impl SessionService {
     }
 
     /// Handles a prompt submitted from the Android floating quick-ask overlay.
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     pub fn receive_capsule_quick_ask(&self, text: String, new_session: bool) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -3929,6 +3935,7 @@ impl SessionService {
     }
 
     /// Summarizes the current Agent/session state for the floating status capsule.
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     pub fn capsule_status(&self) -> (&'static str, String) {
         if let Some(pending) = self.pending.get_untracked() {
             return ("approval_needed", pending.title);

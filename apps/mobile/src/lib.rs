@@ -21,6 +21,7 @@ mod discovery;
 mod host;
 mod migration;
 mod pairing;
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 mod phone_control;
 mod platform;
 mod runtime;
@@ -40,13 +41,14 @@ use nsh_core::{
 use pairing::PairingService;
 use session::SessionService;
 use settings::SettingsState;
-use vibex_mobile_ui::screens::settings::{
-    PhoneControlSettingsHost, PhoneControlUiState, SettingsPage,
-};
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+use vibex_mobile_ui::screens::session::PhoneControlBannerHost;
+use vibex_mobile_ui::screens::settings::SettingsPage;
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+use vibex_mobile_ui::screens::settings::{PhoneControlSettingsHost, PhoneControlUiState};
 use vibex_mobile_ui::screens::{
     connecting::{self as connecting_screen, ConnectingHost, ConnectionState},
-    pairing as pairing_screen,
-    session::{self as session_screen, PhoneControlBannerHost},
+    pairing as pairing_screen, session as session_screen,
     settings::{self as settings_screen, SettingsHost},
 };
 
@@ -149,6 +151,7 @@ pub fn App() -> impl IntoElement {
     let service_error = signal(None::<SharedString>);
     let boot_connection = signal(ConnectionState::Connecting);
     let attempt = signal(0u64);
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control_state = signal(phone_control::snapshot());
 
     install_service_effect(
@@ -160,7 +163,11 @@ pub fn App() -> impl IntoElement {
         boot_connection,
         attempt,
     );
-    start_host_poller(services, phone_control_state);
+    start_host_poller(
+        services,
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+        phone_control_state,
+    );
     on_back_press({
         let pairing = pairing.clone();
         move || {
@@ -194,6 +201,7 @@ pub fn App() -> impl IntoElement {
         settings_open,
         settings_page,
         services,
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control_state,
     );
 
@@ -237,6 +245,7 @@ pub fn App() -> impl IntoElement {
                         boot_connection,
                         attempt,
                         settings_host.clone(),
+                        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                         phone_control_state,
                     )
                 }
@@ -254,7 +263,9 @@ fn root_view(
     boot_connection: Signal<ConnectionState>,
     attempt: Signal<u64>,
     settings_host: SettingsHost,
-    phone_control_state: Signal<PhoneControlUiState>,
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))] phone_control_state: Signal<
+        PhoneControlUiState,
+    >,
 ) -> AnyElement {
     let connected = pairing.connected();
     let switcher = pairing.switcher();
@@ -295,7 +306,12 @@ fn root_view(
                 let service = services.get();
                 match service {
                     Some(service) if service.host_id() == runtime.bundle.host_id() => {
+                        #[cfg_attr(
+                            not(all(feature = "phone-control", not(target_os = "ios"))),
+                            allow(unused_mut)
+                        )]
                         let mut host = service.host();
+                        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
                         if phone_control::is_supported() {
                             let state = phone_control_state;
                             host.phone_control = Some(PhoneControlBannerHost {
@@ -349,7 +365,9 @@ fn settings_host(
     open: Signal<bool>,
     page: Signal<SettingsPage>,
     services: Signal<Option<Rc<SessionService>>>,
-    phone_control_state: Signal<PhoneControlUiState>,
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))] phone_control_state: Signal<
+        PhoneControlUiState,
+    >,
 ) -> SettingsHost {
     let appearance = settings.appearance;
     let language = settings.language;
@@ -388,6 +406,7 @@ fn settings_host(
     let services_for_auto_continue = services;
     let pairing_for_disconnect = pairing.clone();
     let pairing_for_clear = pairing.clone();
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control = if phone_control::is_supported() {
         let state = phone_control_state;
         Some(PhoneControlSettingsHost {
@@ -495,6 +514,7 @@ fn settings_host(
         auto_continue,
         runtime: pairing.connected_label(),
         saved: pairing.saved(),
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control,
         on_appearance: Rc::new(move |appearance| {
             settings_for_appearance.set_appearance(appearance);
@@ -558,6 +578,7 @@ fn settings_host(
             }
         }),
         on_disconnect: Rc::new(move || {
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             phone_control::detach_transport();
             pairing_for_disconnect.disconnect();
         }),
@@ -580,17 +601,24 @@ fn settings_host(
 
 fn start_host_poller(
     services: Signal<Option<Rc<SessionService>>>,
-    phone_control_state: Signal<PhoneControlUiState>,
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))] phone_control_state: Signal<
+        PhoneControlUiState,
+    >,
 ) {
     spawn(async move {
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         let mut last_phone_rev = 0u64;
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         let mut last_capsule_status: (&'static str, String) = ("idle", String::new());
         loop {
             timer(Duration::from_millis(100)).await;
-            let rev = phone_control::revision();
-            if rev != last_phone_rev {
-                last_phone_rev = rev;
-                phone_control_state.set(phone_control::snapshot());
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+            {
+                let rev = phone_control::revision();
+                if rev != last_phone_rev {
+                    last_phone_rev = rev;
+                    phone_control_state.set(phone_control::snapshot());
+                }
             }
             if let Some(text) = host::take_shared_text()
                 && let Some(service) = services.get_untracked()
@@ -603,40 +631,49 @@ fn start_host_poller(
             {
                 service.receive_shared_attachments(shared_files);
             }
-            let quick_asks = host::take_capsule_quick_asks();
-            if !quick_asks.is_empty()
-                && let Some(service) = services.get_untracked()
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             {
-                for ask in quick_asks {
-                    service.receive_capsule_quick_ask(ask.text, ask.new_session);
+                let quick_asks = host::take_capsule_quick_asks();
+                if !quick_asks.is_empty()
+                    && let Some(service) = services.get_untracked()
+                {
+                    for ask in quick_asks {
+                        service.receive_capsule_quick_ask(ask.text, ask.new_session);
+                    }
                 }
-            }
-            if host::take_capsule_voice_request()
-                && let Some(service) = services.get_untracked()
-            {
-                service.start_voice_input();
+                if host::take_capsule_voice_request()
+                    && let Some(service) = services.get_untracked()
+                {
+                    service.start_voice_input();
+                }
             }
             if let Some(service) = services.get_untracked() {
                 service.sync_voice_available(host::voice_available());
                 for event in host::take_voice_events() {
                     service.handle_voice_event(event);
                 }
-                let next_status = service.capsule_status();
-                if next_status != last_capsule_status {
-                    // When transitioning from running -> idle, briefly report
-                    // "completed" so the capsule pulses green before auto-idling.
-                    let (wire_state, summary) =
-                        if last_capsule_status.0 == "running" && next_status.0 == "idle" {
-                            ("completed", last_capsule_status.1.clone())
-                        } else {
-                            (next_status.0, next_status.1.clone())
-                        };
-                    phone_control::update_capsule_status(wire_state, &summary);
-                    last_capsule_status = next_status;
+                #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+                {
+                    let next_status = service.capsule_status();
+                    if next_status != last_capsule_status {
+                        // When transitioning from running -> idle, briefly report
+                        // "completed" so the capsule pulses green before auto-idling.
+                        let (wire_state, summary) =
+                            if last_capsule_status.0 == "running" && next_status.0 == "idle" {
+                                ("completed", last_capsule_status.1.clone())
+                            } else {
+                                (next_status.0, next_status.1.clone())
+                            };
+                        phone_control::update_capsule_status(wire_state, &summary);
+                        last_capsule_status = next_status;
+                    }
                 }
-            } else if last_capsule_status.0 != "idle" {
-                last_capsule_status = ("idle", String::new());
-                phone_control::update_capsule_status("idle", "");
+            } else {
+                #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+                if last_capsule_status.0 != "idle" {
+                    last_capsule_status = ("idle", String::new());
+                    phone_control::update_capsule_status("idle", "");
+                }
             }
             if let Some(path) = host::take_camera_photo()
                 && let Some(service) = services.get_untracked()

@@ -1688,6 +1688,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_revert_git,
         on_git_back,
         on_refresh_git: Rc::new(|| {}),
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control: None,
         voice: None,
         session_actions,

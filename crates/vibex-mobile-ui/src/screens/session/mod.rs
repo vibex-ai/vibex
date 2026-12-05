@@ -962,12 +962,14 @@ pub struct SessionHost {
     pub on_git_back: Action,
     pub on_refresh_git: Action,
     /// Optional Android virtual-screen active control banner state & actions.
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     pub phone_control: Option<PhoneControlBannerHost>,
     /// Optional hold-to-talk voice input host state & actions.
     pub voice: Option<VoiceComposerHost>,
 }
 
 /// Active Android virtual-screen banner controls rendered below the session top bar.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 #[derive(Clone)]
 pub struct PhoneControlBannerHost {
     pub state: Signal<crate::screens::settings::PhoneControlUiState>,
@@ -1392,10 +1394,10 @@ fn shell(
             move || creating.get(),
             move || new_session_page(create_host.clone()),
         ))
-        .child(
+        .child({
             // The conversation stays mounted under a session being written,
             // so backing out finds it where it was left.
-            view()
+            let column = view()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex_col()
@@ -1437,11 +1439,13 @@ fn shell(
                                 on_retry.clone(),
                             ))
                     }
-                }))
-                .child(phone_control_banner(
-                    host.phone_control.clone(),
-                    sibling_strip_above,
-                ))
+                }));
+            #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+            let column = column.child(phone_control_banner(
+                host.phone_control.clone(),
+                sibling_strip_above,
+            ));
+            column
                 .child(
                     view()
                         .relative()
@@ -1555,8 +1559,8 @@ fn shell(
                             scroll_to_end_rev,
                         )
                     },
-                )),
-        )
+                ))
+        })
         .child(runtime_sheet(
             RuntimePickerHost {
                 summary: host.runtime_summary,
@@ -2077,6 +2081,7 @@ fn connection_banner(
         )
 }
 
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn phone_control_banner(
     host: Option<PhoneControlBannerHost>,
     strip_above: Memo<bool>,

@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "The Native Shell (nsh) UI layer of the Vibex mobile client."
 
+[features]
+default = ["phone-control"]
+phone-control = []
+
 [dependencies]
 alacritty_terminal.workspace = true
 nsh-core.workspace = true
