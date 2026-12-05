@@ -88,6 +88,7 @@ pub struct PhoneControlUiState {
     pub write_secure_settings_granted: bool,
     pub overlay_ready: bool,
     pub accessibility_ready: bool,
+    pub accessibility_malfunctioning: bool,
     pub battery_unrestricted: bool,
     pub ready: bool,
     pub control_state: String,
@@ -2133,6 +2134,22 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                             "已開啟 · 唯讀模式，僅讀取虛擬副屏",
                         )
                         .to_owned()
+                    } else if s.accessibility_malfunctioning {
+                        if s.write_secure_settings_granted {
+                            copy::text(
+                                "Service interrupted by system · tap to repair",
+                                "服务被系统中断 · 点击自动修复，或前往系统设置关闭后重开",
+                                "服務被系統中斷 · 點擊自動修復，或前往系統設定關閉後重開",
+                            )
+                            .to_owned()
+                        } else {
+                            copy::text(
+                                "Service interrupted by system · toggle off and on in Settings",
+                                "服务被系统中断 · 请在系统无障碍设置中关闭后再重新开启",
+                                "服務被系統中斷 · 請在系統無障礙設定中關閉後再重新開啟",
+                            )
+                            .to_owned()
+                        }
                     } else {
                         copy::text(
                             "Optional · improves UI targeting and Unicode text input",
@@ -2147,12 +2164,22 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                 state.with(|s| {
                     if s.accessibility_ready {
                         ChecklistTone::Ready
+                    } else if s.accessibility_malfunctioning {
+                        ChecklistTone::ActionNeeded
                     } else {
                         ChecklistTone::Optional
                     }
                 })
             },
-            || copy::text("Enable", "去开启", "去開啟"),
+            move || {
+                state.with(|s| {
+                    if s.accessibility_malfunctioning {
+                        copy::text("Repair", "去修复", "去修復")
+                    } else {
+                        copy::text("Enable", "去开启", "去開啟")
+                    }
+                })
+            },
             pc.on_open_a11y_settings.clone(),
         )
         .into_element(),

@@ -1,9 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Intentionally omits android:accessibilityEventTypes (defaults to 0).
+  VScreenAccessibilityService is strictly pull-on-demand during observe/act via
+  windowsOnAllDisplays. Subscribing to typeWindowContentChanged bypasses
+  notificationTimeout coalescing in AOSP and floods backgrounded/frozen app
+  processes with oneway Binder IPCs, causing Android Cached Apps Freezer / OEM
+  killers to terminate the process and leave the service stuck in
+  mCrashedServices ("This service is malfunctioning").
+-->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews"
     android:canPerformGestures="false"
     android:canRetrieveWindowContent="true"
-    android:description="@string/vscreen_a11y_description"
-    android:notificationTimeout="100" />
+    android:description="@string/vscreen_a11y_description" />

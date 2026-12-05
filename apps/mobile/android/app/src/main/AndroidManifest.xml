@@ -131,7 +131,7 @@
             android:exported="false" />
         <service
             android:name="ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="Vibex"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>

@@ -1,6 +1,9 @@
 package ai.vibex.mobile.vscreen.a11y
 
+import ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher
+import ai.vibex.mobile.vscreen.ui.VScreenOverlay
 import android.accessibilityservice.AccessibilityService
+import android.content.Intent
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
@@ -40,6 +43,9 @@ class VScreenAccessibilityService : AccessibilityService() {
         fun isConnected(): Boolean = activeInstance.get() != null
     }
 
+    private val cacheLock = Any()
+    private var activeCacheUsers = 0
+
     data class NodeLocator(
         val displayId: Int,
         val bounds: Rect,
@@ -51,8 +57,15 @@ class VScreenAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        // Keep AccessibilityCache disabled while idle on Android 13+ so
+        // system_server does not wake or flood a backgrounded/frozen Vibex
+        // process with CACHE_CRITICAL_EVENTS_MASK (incl. TYPE_WINDOW_CONTENT_CHANGED)
+        // Binder IPCs. Active pull-on-demand queries re-enable it transiently
+        // via withTemporaryCache for batched descendant prefetching.
+        setCacheEnabledSafely(false)
         activeInstance.set(this)
         Log.i(TAG, "VScreenAccessibilityService connected")
+        notifyReadinessSafely()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -63,10 +76,72 @@ class VScreenAccessibilityService : AccessibilityService() {
         // No-op
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        detachInstance("unbound")
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
-        activeInstance.compareAndSet(this, null)
-        nodeCache.clear()
+        detachInstance("destroyed")
         super.onDestroy()
+    }
+
+    private fun detachInstance(reason: String) {
+        val cleared = activeInstance.compareAndSet(this, null)
+        if (cleared) {
+            nodeCache.clear()
+            Log.i(TAG, "VScreenAccessibilityService $reason")
+        }
+        try {
+            VScreenOverlay.onAccessibilityServiceDisconnected(this)
+        } catch (_: Throwable) {
+        }
+        if (cleared) {
+            notifyReadinessSafely()
+        }
+    }
+
+    private fun notifyReadinessSafely() {
+        try {
+            PhoneRpcDispatcher.emitReadinessChanged()
+        } catch (_: Throwable) {
+            // Safe when onServiceConnected runs during cold start before MainActivity/NativeHost.
+        }
+    }
+
+    private fun setCacheEnabledSafely(enabled: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                setCacheEnabled(enabled)
+            } catch (t: Throwable) {
+                Log.d(TAG, "setCacheEnabled($enabled) skipped: ${t.message}")
+            }
+        }
+    }
+
+    /**
+     * Enables AccessibilityCache strictly for the duration of a pull-on-demand
+     * traversal so `getChild()` benefits from batched descendant prefetching,
+     * then disables and wipes it in `finally` to prevent background IPC flood
+     * and guarantee fresh windows on every observe.
+     */
+    private inline fun <T> withTemporaryCache(block: () -> T): T {
+        synchronized(cacheLock) {
+            if (activeCacheUsers == 0) {
+                setCacheEnabledSafely(true)
+            }
+            activeCacheUsers += 1
+        }
+        return try {
+            block()
+        } finally {
+            synchronized(cacheLock) {
+                activeCacheUsers = (activeCacheUsers - 1).coerceAtLeast(0)
+                if (activeCacheUsers == 0) {
+                    setCacheEnabledSafely(false)
+                }
+            }
+        }
     }
 
     /**
@@ -77,26 +152,28 @@ class VScreenAccessibilityService : AccessibilityService() {
         val result = JSONArray()
         if (displayId <= 0) return result
 
-        val matchingWindows = collectWindowsForDisplay(displayId)
-        nodeCache.clear()
-        cachedDisplayId = displayId
+        return withTemporaryCache {
+            val matchingWindows = collectWindowsForDisplay(displayId)
+            nodeCache.clear()
+            cachedDisplayId = displayId
 
-        var nextId = 1
-        val limit = maxNodes.coerceIn(1, 200)
-        for (window in matchingWindows) {
-            val root = try {
-                window.root
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            try {
-                nextId = walkNode(root, displayId, result, nextId, limit, 0)
-            } finally {
-                recycleQuietly(root)
+            var nextId = 1
+            val limit = maxNodes.coerceIn(1, 200)
+            for (window in matchingWindows) {
+                val root = try {
+                    window.root
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                try {
+                    nextId = walkNode(root, displayId, result, nextId, limit, 0)
+                } finally {
+                    recycleQuietly(root)
+                }
+                if (result.length() >= limit) break
             }
-            if (result.length() >= limit) break
+            result
         }
-        return result
     }
 
     /**
@@ -105,21 +182,23 @@ class VScreenAccessibilityService : AccessibilityService() {
      */
     fun setTextOnNode(displayId: Int, nodeId: String?, text: String): Boolean {
         if (displayId <= 0) return false
-        val target = if (!nodeId.isNullOrBlank()) {
-            findMatchingNode(displayId, nodeId)
-        } else {
-            findFocusedEditableNode(displayId)
-        } ?: return false
-        return try {
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        return withTemporaryCache {
+            val target = if (!nodeId.isNullOrBlank()) {
+                findMatchingNode(displayId, nodeId)
+            } else {
+                findFocusedEditableNode(displayId)
+            } ?: return@withTemporaryCache false
+            try {
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            } catch (t: Throwable) {
+                Log.w(TAG, "ACTION_SET_TEXT failed", t)
+                false
+            } finally {
+                recycleQuietly(target)
             }
-            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        } catch (t: Throwable) {
-            Log.w(TAG, "ACTION_SET_TEXT failed", t)
-            false
-        } finally {
-            recycleQuietly(target)
         }
     }
 
@@ -129,25 +208,27 @@ class VScreenAccessibilityService : AccessibilityService() {
      */
     fun clickNodeFallback(displayId: Int, nodeId: String): Boolean {
         if (displayId <= 0) return false
-        val target = findMatchingNode(displayId, nodeId) ?: return false
-        return try {
-            var current: AccessibilityNodeInfo? = target
-            while (current != null) {
-                if (current.isClickable) {
-                    val ok = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        return withTemporaryCache {
+            val target = findMatchingNode(displayId, nodeId) ?: return@withTemporaryCache false
+            try {
+                var current: AccessibilityNodeInfo? = target
+                while (current != null) {
+                    if (current.isClickable) {
+                        val ok = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        if (current !== target) recycleQuietly(current)
+                        return@withTemporaryCache ok
+                    }
+                    val parent = current.parent
                     if (current !== target) recycleQuietly(current)
-                    return ok
+                    current = parent
                 }
-                val parent = current.parent
-                if (current !== target) recycleQuietly(current)
-                current = parent
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (t: Throwable) {
+                Log.w(TAG, "ACTION_CLICK failed", t)
+                false
+            } finally {
+                recycleQuietly(target)
             }
-            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        } catch (t: Throwable) {
-            Log.w(TAG, "ACTION_CLICK failed", t)
-            false
-        } finally {
-            recycleQuietly(target)
         }
     }
 

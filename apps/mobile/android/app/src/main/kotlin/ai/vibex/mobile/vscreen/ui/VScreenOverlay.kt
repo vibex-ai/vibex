@@ -287,6 +287,28 @@ object VScreenOverlay {
         preBubbleMode = WindowMode.NORMAL
     }
 
+    /**
+     * Detaches the floating overlay if it was hosted on a dying
+     * [VScreenAccessibilityService] window token, and falls back to
+     * `TYPE_APPLICATION_OVERLAY` when the virtual display is still active.
+     */
+    fun onAccessibilityServiceDisconnected(service: Context) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onAccessibilityServiceDisconnected(service) }
+            return
+        }
+        if (!isShown || hostContext !== service) return
+        Log.i(TAG, "Accessibility overlay host disconnected; detaching overlay")
+        hide()
+        val app = appContext ?: return
+        if (VScreenEngine.getDisplayId() > 0 &&
+            VScreenEngine.getControlState() != VScreenEngine.ControlState.IDLE &&
+            Settings.canDrawOverlays(app)
+        ) {
+            ensureShown(app, restoreIfBubbled = false)
+        }
+    }
+
     fun openFullscreen(context: Context) {
         val intent = Intent(context.applicationContext, VScreenFullscreenActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)

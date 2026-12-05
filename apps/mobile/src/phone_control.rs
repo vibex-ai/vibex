@@ -888,6 +888,11 @@ fn update_cached_from_value(v: &Value) {
                 .or_else(|| v.get("a11y_enabled"))
                 .and_then(Value::as_bool)
                 .unwrap_or(guard.accessibility_ready),
+            accessibility_malfunctioning: v
+                .get("accessibility_malfunctioning")
+                .or_else(|| v.get("a11y_malfunctioning"))
+                .and_then(Value::as_bool)
+                .unwrap_or(guard.accessibility_malfunctioning),
             battery_unrestricted: v
                 .get("battery_unrestricted")
                 .and_then(Value::as_bool)
@@ -1267,5 +1272,30 @@ mod tests {
             started.elapsed() >= Duration::from_millis(45),
             "legacy Relay mode without FrameAck must enforce conservative frame pacing"
         );
+    }
+
+    #[test]
+    fn parses_accessibility_malfunctioning_status_from_android_json() {
+        update_cached_from_json(
+            r#"{
+                "accessibility_ready": false,
+                "accessibility_malfunctioning": true,
+                "write_secure_settings_granted": true
+            }"#,
+        );
+        let snap = state_slot().lock().unwrap().clone();
+        assert!(!snap.accessibility_ready);
+        assert!(snap.accessibility_malfunctioning);
+        assert!(snap.write_secure_settings_granted);
+
+        update_cached_from_json(
+            r#"{
+                "accessibility_ready": true,
+                "a11y_malfunctioning": false
+            }"#,
+        );
+        let recovered = state_slot().lock().unwrap().clone();
+        assert!(recovered.accessibility_ready);
+        assert!(!recovered.accessibility_malfunctioning);
     }
 }

@@ -1,6 +1,7 @@
 package ai.vibex.mobile.vscreen.core
 
 import ai.vibex.mobile.vscreen.IVScreenPrivileged
+import ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityRecovery
 import ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService
 import ai.vibex.mobile.vscreen.ocr.VScreenOcr
 import ai.vibex.mobile.vscreen.adb.AdbKeyStore
@@ -338,6 +339,7 @@ object VScreenEngine {
         val enabledByUser = isEnabledByUser(app)
         val privReady = PrivilegeBridge.isReady()
         val a11yReady = VScreenAccessibilityService.isConnected()
+        val a11yMalfunctioning = !a11yReady && VScreenAccessibilityRecovery.isEnabledInSettings(app)
         val overlayReady = hasOverlayPermission(app)
         val batteryUnrestricted = isBatteryUnrestricted(app)
         val screenOn = isScreenInteractive(app)
@@ -378,6 +380,8 @@ object VScreenEngine {
             put("write_secure_settings_granted", AdbKeyStore.hasWriteSecureSettings(app))
             put("a11y_enabled", a11yReady)
             put("accessibility_ready", a11yReady)
+            put("a11y_malfunctioning", a11yMalfunctioning)
+            put("accessibility_malfunctioning", a11yMalfunctioning)
             put("overlay_granted", overlayReady)
             put("overlay_ready", overlayReady)
             put("battery_unrestricted", batteryUnrestricted)
@@ -735,6 +739,10 @@ object VScreenEngine {
             encodeLatestFrameJpeg(maxWidth.coerceIn(240, 1080), jpegQuality.coerceIn(30, 95))
         } else {
             null
+        }
+
+        if (includeUiTree && VScreenAccessibilityRecovery.isMalfunctioning(context)) {
+            VScreenAccessibilityRecovery.recoverIfNeeded(context, force = false)
         }
 
         var uiNodes = if (includeUiTree) {

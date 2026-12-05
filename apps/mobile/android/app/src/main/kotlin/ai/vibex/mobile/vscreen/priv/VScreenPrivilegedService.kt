@@ -160,6 +160,36 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
         if (mutedPackages.isNotEmpty()) {
             restoreAllMutedAudioInternal()
         }
+        // Best-effort grant WRITE_SECURE_SETTINGS so the host app can auto-recover
+        // Wireless Debugging and malfunctioning AccessibilityService bindings in both
+        // Wireless ADB and Shizuku privilege modes.
+        Thread(
+            { ensureWriteSecureSettingsGranted() },
+            "vibex-priv-grant-secure",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun ensureWriteSecureSettingsGranted() {
+        try {
+            val alreadyGranted = context.packageManager.checkPermission(
+                android.Manifest.permission.WRITE_SECURE_SETTINGS,
+                VIBEX_PACKAGE,
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (alreadyGranted) return
+            val out = execCommand(
+                listOf("pm", "grant", VIBEX_PACKAGE, "android.permission.WRITE_SECURE_SETTINGS"),
+            )?.trim().orEmpty()
+            if (out.isEmpty()) {
+                Log.i(TAG, "Granted WRITE_SECURE_SETTINGS to $VIBEX_PACKAGE")
+            } else {
+                Log.w(TAG, "pm grant WRITE_SECURE_SETTINGS output: $out")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "ensureWriteSecureSettingsGranted skipped: ${t.message}")
+        }
     }
 
     private fun resolveVibexUid(ctx: Context): Int {

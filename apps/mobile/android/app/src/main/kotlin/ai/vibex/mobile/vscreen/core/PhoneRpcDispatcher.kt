@@ -1,6 +1,8 @@
 package ai.vibex.mobile.vscreen.core
 
 import ai.vibex.mobile.NativeHost
+import ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityRecovery
+import ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService
 import ai.vibex.mobile.vscreen.adb.AdbKeyStore
 import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
 import ai.vibex.mobile.vscreen.ocr.VScreenOcr
@@ -20,6 +22,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -126,6 +129,9 @@ object PhoneRpcDispatcher {
                     emitReadinessChanged()
                 }
             }
+            // Wait briefly for a normal cold-start AccessibilityService bind; if Android left
+            // Vibex stuck in mCrashedServices ("This service is malfunctioning"), self-heal.
+            scheduleAccessibilityRecovery(app, delayMs = 1_200L)
         }
         try {
             NativeHost.nativeAttachPhoneBridge()
@@ -133,6 +139,33 @@ object PhoneRpcDispatcher {
             Log.w(TAG, "nativeAttachPhoneBridge failed", t)
         }
         syncCapabilityToRust()
+    }
+
+    @JvmStatic
+    fun onActivityResumed() {
+        emitReadinessChanged()
+        val ctx = appContext ?: return
+        if (VScreenAccessibilityRecovery.isMalfunctioning(ctx)) {
+            scheduleAccessibilityRecovery(ctx, delayMs = 300L)
+        }
+    }
+
+    internal fun onPrivilegeConnected() {
+        emitReadinessChanged()
+        val ctx = appContext ?: return
+        // Give VScreenShellMain / VScreenPrivilegedService a moment to finish
+        // granting WRITE_SECURE_SETTINGS before attempting accessibility recovery.
+        scheduleAccessibilityRecovery(ctx, delayMs = 700L)
+    }
+
+    private fun scheduleAccessibilityRecovery(app: Context, delayMs: Long) {
+        scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            if (VScreenAccessibilityService.isConnected()) return@launch
+            if (VScreenAccessibilityRecovery.isMalfunctioning(app)) {
+                VScreenAccessibilityRecovery.recoverIfNeeded(app, force = false)
+            }
+        }
     }
 
     @JvmStatic
@@ -300,12 +333,18 @@ object PhoneRpcDispatcher {
             }
 
             "open_a11y_settings" -> {
-                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                try {
-                    ctx.startActivity(intent)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Failed to open accessibility settings", t)
+                if (VScreenAccessibilityRecovery.isMalfunctioning(ctx) &&
+                    AdbKeyStore.hasWriteSecureSettings(ctx)
+                ) {
+                    scope.launch {
+                        val recovered = VScreenAccessibilityRecovery.recoverIfNeeded(ctx, force = true)
+                        emitReadinessChanged()
+                        if (!recovered) {
+                            openAccessibilitySettings(ctx)
+                        }
+                    }
+                } else {
+                    openAccessibilitySettings(ctx)
                 }
             }
 
@@ -395,6 +434,9 @@ object PhoneRpcDispatcher {
                         ?: if (VScreenEngine.isEnabledByUser(ctx)) PrivilegeBridge.ensureBound(ctx) else null
                     if (bound != null) {
                         WirelessAdbCoordinator.setStatusMessage(null)
+                    }
+                    if (VScreenAccessibilityRecovery.isMalfunctioning(ctx)) {
+                        VScreenAccessibilityRecovery.recoverIfNeeded(ctx, force = true)
                     }
                     emitReadinessChanged()
                 }
@@ -709,6 +751,19 @@ object PhoneRpcDispatcher {
             NativeHost.nativeOnPhoneRpcResponse(requestId, json, jpegBytes)
         } catch (t: Throwable) {
             Log.e(TAG, "nativeOnPhoneRpcResponse failed for $requestId", t)
+        }
+    }
+
+    private fun openAccessibilitySettings(ctx: Context) {
+        val launcher = activityRef?.get()?.takeUnless { it.isFinishing } ?: ctx
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+        if (launcher !is Activity) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            launcher.startActivity(intent)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to open accessibility settings", t)
         }
     }
 

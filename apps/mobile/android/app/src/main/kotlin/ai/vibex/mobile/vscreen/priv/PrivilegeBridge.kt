@@ -92,7 +92,11 @@ object PrivilegeBridge {
             pendingShizukuBind?.complete(iface)
             pendingShizukuBind = null
             Log.i(TAG, "Shizuku privileged UserService connected: ${iface != null}")
-            PhoneRpcDispatcher.emitReadinessChanged()
+            if (iface != null) {
+                PhoneRpcDispatcher.onPrivilegeConnected()
+            } else {
+                PhoneRpcDispatcher.emitReadinessChanged()
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -217,7 +221,7 @@ object PrivilegeBridge {
             pendingShellTokens.clear()
             Log.i(TAG, "Registered shell Binder via ${boundSource.get()} (port=$daemonPort)")
         }
-        PhoneRpcDispatcher.emitReadinessChanged()
+        PhoneRpcDispatcher.onPrivilegeConnected()
         return true
     }
 

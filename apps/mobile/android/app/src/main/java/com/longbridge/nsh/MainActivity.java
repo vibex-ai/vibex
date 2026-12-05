@@ -456,7 +456,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
-        ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.emitReadinessChanged();
+        ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.onActivityResumed();
     }
 
     @Override
