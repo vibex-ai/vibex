@@ -43,13 +43,16 @@ impl WorkspaceScope {
                 "ACP process workspace scope must be an absolute path",
             ));
         }
-        let canonical = path.canonicalize().map_err(|error| {
-            VibexError::validation(
-                "acp_workspace_scope_missing",
-                "ACP process workspace scope must exist",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
+        let canonical = path
+            .canonicalize()
+            .map(vibex_core::workspace::simplify_windows_verbatim_path)
+            .map_err(|error| {
+                VibexError::validation(
+                    "acp_workspace_scope_missing",
+                    "ACP process workspace scope must exist",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
         Ok(Self(canonical))
     }
 

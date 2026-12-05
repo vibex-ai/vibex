@@ -162,6 +162,28 @@ impl NativeBackend {
     }
 }
 
+async fn run_provider_blocking<T, F>(runtime: &DesktopRuntime, operation: F) -> BackendResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(vibex_desktop_runtime::ProviderManagementFacade) -> vibex_core::VibexResult<T>
+        + Send
+        + 'static,
+{
+    let service = runtime.management().providers().management();
+    // Provider probes and model fetches construct `reqwest::blocking::Client`.
+    // Dropping that client inline on a Tokio async worker thread panics with
+    // "Cannot drop a runtime in a context where blocking is not allowed".
+    tokio::task::spawn_blocking(move || operation(service))
+        .await
+        .map_err(|error| {
+            BackendError::failed(
+                "provider_probe_task_failed",
+                format!("the provider probe task did not complete: {error}"),
+            )
+        })?
+        .map_err(Into::into)
+}
+
 struct NativeEventSubscription {
     receiver: DesktopEventReceiver,
 }
@@ -3935,12 +3957,10 @@ impl ManagementBackend for NativeBackend {
         Box::pin(async move {
             request.validate()?;
             runtime.ensure_accepting_actions()?;
-            runtime
-                .management()
-                .providers()
-                .management()
-                .run_health_probes(request.payload)
-                .map_err(Into::into)
+            run_provider_blocking(&runtime, move |service| {
+                service.run_health_probes(request.payload)
+            })
+            .await
         })
     }
 
@@ -4085,12 +4105,10 @@ impl ManagementBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .management()
-                .providers()
-                .management()
-                .test_agent_model_provider_profile(request)
-                .map_err(Into::into)
+            run_provider_blocking(&runtime, move |service| {
+                service.test_agent_model_provider_profile(request)
+            })
+            .await
         })
     }
 
@@ -4101,12 +4119,10 @@ impl ManagementBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .management()
-                .providers()
-                .management()
-                .fetch_agent_model_provider_profile_models(request)
-                .map_err(Into::into)
+            run_provider_blocking(&runtime, move |service| {
+                service.fetch_agent_model_provider_profile_models(request)
+            })
+            .await
         })
     }
 
@@ -4117,12 +4133,10 @@ impl ManagementBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .management()
-                .providers()
-                .management()
-                .test_model_provider_credential(request)
-                .map_err(Into::into)
+            run_provider_blocking(&runtime, move |service| {
+                service.test_model_provider_credential(request)
+            })
+            .await
         })
     }
 
@@ -4133,12 +4147,10 @@ impl ManagementBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .management()
-                .providers()
-                .management()
-                .test_model_provider_proxy(request)
-                .map_err(Into::into)
+            run_provider_blocking(&runtime, move |service| {
+                service.test_model_provider_proxy(request)
+            })
+            .await
         })
     }
 
@@ -4149,12 +4161,10 @@ impl ManagementBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .management()
-                .providers()
-                .management()
-                .probe_model_provider_endpoints(request)
-                .map_err(Into::into)
+            run_provider_blocking(&runtime, move |service| {
+                service.probe_model_provider_endpoints(request)
+            })
+            .await
         })
     }
 
@@ -4165,12 +4175,10 @@ impl ManagementBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .management()
-                .providers()
-                .management()
-                .fetch_model_provider_profile_models(request)
-                .map_err(Into::into)
+            run_provider_blocking(&runtime, move |service| {
+                service.fetch_model_provider_profile_models(request)
+            })
+            .await
         })
     }
 
@@ -4181,12 +4189,10 @@ impl ManagementBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .management()
-                .providers()
-                .management()
-                .test_model_provider_profile(request)
-                .map_err(Into::into)
+            run_provider_blocking(&runtime, move |service| {
+                service.test_model_provider_profile(request)
+            })
+            .await
         })
     }
 
@@ -4197,12 +4203,10 @@ impl ManagementBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .management()
-                .providers()
-                .management()
-                .fetch_agent_model_provider_draft_models(request)
-                .map_err(Into::into)
+            run_provider_blocking(&runtime, move |service| {
+                service.fetch_agent_model_provider_draft_models(request)
+            })
+            .await
         })
     }
 
@@ -6146,5 +6150,54 @@ mod tests {
         assert!(terminal_frame_reset_required(4, 8, Some(4), 2, 1));
         assert!(terminal_frame_reset_required(9, 4, Some(1), 0, 0));
         assert!(!terminal_frame_reset_required(4, 8, Some(4), 1, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_draft_model_fetch_succeeds_inside_tokio_runtime() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let addr = listener.local_addr().expect("loopback addr");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"data":[{"id":"demo-model"}]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let root = tempfile::tempdir().expect("temp runtime home");
+        let runtime = DesktopRuntime::start(
+            vibex_desktop_runtime::DesktopRuntimeConfig::isolated_test(root.path()),
+        )
+        .await
+        .expect("isolated runtime starts");
+        let backend = NativeBackend::new(runtime);
+
+        let response = backend
+            .fetch_agent_model_provider_draft_models(AgentModelProviderDraftFetchModelsRequest {
+                agent_id: AgentId::from(vibex_core::ProviderKind::Codex),
+                base_url: format!("http://{addr}/v1"),
+                api_key: "sk-test-token".to_string(),
+                configured_models: Vec::new(),
+                provider_options: None,
+            })
+            .await
+            .expect("draft model fetch should run off async worker without panicking");
+
+        assert!(
+            response.models.iter().any(|model| model.id == "demo-model"),
+            "expected demo-model in {:?}",
+            response.models
+        );
+        let _ = server.join();
     }
 }

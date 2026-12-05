@@ -837,13 +837,20 @@ impl DirectoryPickerDialog {
         }
         let path = PathBuf::from(&query);
         if path.is_dir() {
-            let path = path.canonicalize().unwrap_or(path);
+            let path = path
+                .canonicalize()
+                .map(vibex_core::workspace::simplify_windows_verbatim_path)
+                .unwrap_or(path);
             self.clear_query(window, cx);
             self.browse(Some(path), cx);
             return false;
         }
         if self.picking_files() && path.is_file() {
-            self.selected = Some(path.canonicalize().unwrap_or(path));
+            self.selected = Some(
+                path.canonicalize()
+                    .map(vibex_core::workspace::simplify_windows_verbatim_path)
+                    .unwrap_or(path),
+            );
             self.clear_query(window, cx);
             return self.confirm(window, cx);
         }

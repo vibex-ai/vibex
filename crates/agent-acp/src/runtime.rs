@@ -14614,14 +14614,17 @@ impl AcpRuntimeClient {
             .with_diagnostic("workspaceRoot", workspace_root));
         }
         vibex_core::workspace::restore_temporary_session_root(workspace_root)?;
-        let workspace = raw.canonicalize().map_err(|err| {
-            VibexError::validation(
-                "acp_workspace_missing",
-                "ACP session workspace must exist before starting the agent",
-            )
-            .with_diagnostic("workspaceRoot", workspace_root)
-            .with_diagnostic("error", err.to_string())
-        })?;
+        let workspace = raw
+            .canonicalize()
+            .map(vibex_core::workspace::simplify_windows_verbatim_path)
+            .map_err(|err| {
+                VibexError::validation(
+                    "acp_workspace_missing",
+                    "ACP session workspace must exist before starting the agent",
+                )
+                .with_diagnostic("workspaceRoot", workspace_root)
+                .with_diagnostic("error", err.to_string())
+            })?;
 
         let cwd = match config.cwd_template.as_deref() {
             None | Some("{workspaceRoot}") => workspace,
@@ -14636,13 +14639,15 @@ impl AcpRuntimeClient {
                     )
                     .with_diagnostic("cwdTemplate", template));
                 }
-                path.canonicalize().map_err(|error| {
-                    VibexError::validation(
-                        "acp_cwd_missing",
-                        "ACP session working directory must exist before starting the agent",
-                    )
-                    .with_diagnostic("error", error.to_string())
-                })?
+                path.canonicalize()
+                    .map(vibex_core::workspace::simplify_windows_verbatim_path)
+                    .map_err(|error| {
+                        VibexError::validation(
+                            "acp_cwd_missing",
+                            "ACP session working directory must exist before starting the agent",
+                        )
+                        .with_diagnostic("error", error.to_string())
+                    })?
             }
         };
         Ok(cwd)
@@ -14666,7 +14671,10 @@ impl AcpRuntimeClient {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute() && path.exists())
             .unwrap_or_else(std::env::temp_dir);
-        let fallback = fallback.canonicalize().unwrap_or(fallback);
+        let fallback = fallback
+            .canonicalize()
+            .map(vibex_core::workspace::simplify_windows_verbatim_path)
+            .unwrap_or(fallback);
         Ok(match config.cwd_template.as_deref() {
             None | Some("{workspaceRoot}") => fallback,
             Some(template) => {
@@ -42341,7 +42349,10 @@ for line in sys.stdin:
         let cwd = AcpRuntimeClient::resolve_workspace_cwd(&config, &root_text).unwrap();
 
         assert!(root.is_dir());
-        assert_eq!(cwd, root.canonicalize().unwrap());
+        assert_eq!(
+            cwd,
+            vibex_core::workspace::simplify_windows_verbatim_path(root.canonicalize().unwrap())
+        );
 
         let _ = std::fs::remove_dir_all(&parent);
     }

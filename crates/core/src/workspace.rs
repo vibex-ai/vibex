@@ -67,6 +67,7 @@ pub fn ensure_temporary_session_root(root: &std::path::Path) -> crate::VibexResu
         .with_diagnostic("error", error.to_string())
     })?;
     root.canonicalize()
+        .map(simplify_windows_verbatim_path)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|error| {
             crate::VibexError::storage(
@@ -76,6 +77,106 @@ pub fn ensure_temporary_session_root(root: &std::path::Path) -> crate::VibexResu
             .with_diagnostic("path", root.display().to_string())
             .with_diagnostic("error", error.to_string())
         })
+}
+
+/// Strips the Windows `\\?\` (and `\\?\UNC\`) verbatim prefix from a
+/// canonicalized path whenever the simplified Win32 path is unambiguous and
+/// below the legacy `MAX_PATH` threshold.
+///
+/// `std::fs::canonicalize` always emits verbatim paths on Windows, which break
+/// external runtimes such as Node.js / libuv (`fs.realpath("\\\\?\\C:\\")`
+/// fails with `EISDIR: illegal operation on a directory, realpath 'C:'`).
+/// Keeping the verbatim prefix only when it is actually required (long paths,
+/// device namespaces, reserved DOS names, or trailing dots/spaces) preserves
+/// full Windows compatibility without breaking ACP adapters or display paths.
+pub fn simplify_windows_verbatim_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(simplified) = path.to_str().and_then(simplify_windows_verbatim_str) {
+            return std::path::PathBuf::from(simplified);
+        }
+    }
+    path
+}
+
+#[cfg(any(windows, test))]
+fn simplify_windows_verbatim_str(raw: &str) -> Option<String> {
+    // Leave room for child paths (such as `\.git`) below the 260-char Win32
+    // legacy MAX_PATH ceiling.
+    const MAX_SIMPLIFIED_UTF16_UNITS: usize = 248;
+
+    let body = raw.strip_prefix(r"\\?\")?;
+    let (candidate, components_tail) = if let Some(unc) = body.strip_prefix(r"UNC\") {
+        let mut parts = unc.split('\\');
+        let server = parts.next().filter(|segment| !segment.is_empty())?;
+        let share = parts.next().filter(|segment| !segment.is_empty())?;
+        let rest_offset = server.len() + 1 + share.len();
+        let tail = unc.get(rest_offset..).unwrap_or("");
+        (format!(r"\\{unc}"), tail)
+    } else {
+        let bytes = body.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
+            return None;
+        }
+        (body.to_string(), &body[3..])
+    };
+
+    if candidate.encode_utf16().count() >= MAX_SIMPLIFIED_UTF16_UNITS
+        || candidate.contains('/')
+        || candidate.contains('\0')
+    {
+        return None;
+    }
+
+    for segment in components_tail.split('\\') {
+        if segment.is_empty() {
+            continue;
+        }
+        if matches!(segment, "." | "..")
+            || segment.ends_with('.')
+            || segment.ends_with(' ')
+            || is_windows_reserved_device_name(segment)
+        {
+            return None;
+        }
+    }
+
+    Some(candidate)
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Recreates the authority's temporary session root when a persisted row
@@ -207,5 +308,65 @@ mod tests {
 
         assert!(!restore_temporary_session_root(&root_text).unwrap());
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn simplify_windows_verbatim_str_strips_ordinary_drive_and_unc_paths() {
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\C:\").as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\C:\project").as_deref(),
+            Some(r"C:\project")
+        );
+        assert_eq!(
+            simplify_windows_verbatim_str(
+                r"\\?\C:\Users\Administrator\AppData\Local\Temp\vibex\sessions"
+            )
+            .as_deref(),
+            Some(r"C:\Users\Administrator\AppData\Local\Temp\vibex\sessions")
+        );
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\UNC\server\share\repo").as_deref(),
+            Some(r"\\server\share\repo")
+        );
+    }
+
+    #[test]
+    fn simplify_windows_verbatim_str_preserves_verbatim_paths_that_require_it() {
+        // Non-verbatim or POSIX paths are untouched.
+        assert_eq!(simplify_windows_verbatim_str(r"C:\project"), None);
+        assert_eq!(simplify_windows_verbatim_str("/tmp/vibex/sessions"), None);
+
+        // Volume GUID / device namespaces must stay verbatim.
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\"),
+            None
+        );
+
+        // Paths near or beyond MAX_PATH must stay verbatim.
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(250));
+        assert_eq!(simplify_windows_verbatim_str(&long_path), None);
+
+        // Reserved DOS device names, dot segments, and trailing spaces/dots must stay verbatim.
+        assert_eq!(simplify_windows_verbatim_str(r"\\?\C:\project\CON"), None);
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\C:\project\nul.txt"),
+            None
+        );
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\C:\project\trailing."),
+            None
+        );
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\C:\project\trailing "),
+            None
+        );
+        assert_eq!(
+            simplify_windows_verbatim_str(r"\\?\C:\project\..\other"),
+            None
+        );
+        assert_eq!(simplify_windows_verbatim_str(r"\\?\C:\project/mixed"), None);
     }
 }

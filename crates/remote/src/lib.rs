@@ -3036,7 +3036,8 @@ async fn dispatch_provider_request(
                 .provider_profile_ids
                 .as_ref()
                 .map_or(0, std::vec::Vec::len);
-            let result = service.run_health_probes(request.request);
+            let result =
+                run_provider_blocking(move || service.run_health_probes(request.request)).await;
             audit_provider_mutation(
                 runtime,
                 &auth,
@@ -3419,7 +3420,10 @@ async fn dispatch_provider_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            let result = service.test_agent_model_provider_profile(request.request)?;
+            let result = run_provider_blocking(move || {
+                service.test_agent_model_provider_profile(request.request)
+            })
+            .await?;
             serde_json::to_value(vibex_core::RemoteAgentModelProviderProfileTestResponse { result })
                 .map_err(remote_payload_encode_error)
         }
@@ -3431,7 +3435,10 @@ async fn dispatch_provider_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            let response = service.fetch_agent_model_provider_profile_models(request.request)?;
+            let response = run_provider_blocking(move || {
+                service.fetch_agent_model_provider_profile_models(request.request)
+            })
+            .await?;
             serde_json::to_value(
                 vibex_core::RemoteAgentModelProviderProfileFetchModelsResponse { response },
             )
@@ -3445,7 +3452,10 @@ async fn dispatch_provider_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            let response = service.fetch_agent_model_provider_draft_models(request.request)?;
+            let response = run_provider_blocking(move || {
+                service.fetch_agent_model_provider_draft_models(request.request)
+            })
+            .await?;
             serde_json::to_value(
                 vibex_core::RemoteAgentModelProviderDraftFetchModelsResponse { response },
             )
@@ -5279,7 +5289,10 @@ async fn dispatch_provider_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            let response = service.fetch_model_provider_profile_models(request.request)?;
+            let response = run_provider_blocking(move || {
+                service.fetch_model_provider_profile_models(request.request)
+            })
+            .await?;
             serde_json::to_value(vibex_core::RemoteModelProviderFetchModelsResponse { response })
                 .map_err(remote_payload_encode_error)
         }
@@ -5291,7 +5304,9 @@ async fn dispatch_provider_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            let result = service.test_model_provider_profile(request.request)?;
+            let result =
+                run_provider_blocking(move || service.test_model_provider_profile(request.request))
+                    .await?;
             serde_json::to_value(vibex_core::RemoteModelProviderTestResponse { result })
                 .map_err(remote_payload_encode_error)
         }
@@ -5303,7 +5318,10 @@ async fn dispatch_provider_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            let result = service.test_model_provider_credential(request.request)?;
+            let result = run_provider_blocking(move || {
+                service.test_model_provider_credential(request.request)
+            })
+            .await?;
             serde_json::to_value(vibex_core::RemoteModelProviderKeyTestResponse { result })
                 .map_err(remote_payload_encode_error)
         }
@@ -8567,6 +8585,27 @@ where
         }
         _ => operation(),
     }
+}
+
+/// Run a blocking provider probe or model-fetch operation on a blocking thread.
+///
+/// These operations construct `reqwest::blocking::Client`, whose internal Tokio
+/// runtime panics if dropped on an async worker thread (including `current_thread`
+/// runtimes where `block_in_place` cannot be used).
+async fn run_provider_blocking<T, F>(operation: F) -> VibexResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> VibexResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| {
+            remote_error(
+                "provider_probe_task_failed",
+                "the provider probe task did not complete",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?
 }
 
 #[allow(clippy::too_many_arguments)]
