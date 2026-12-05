@@ -915,6 +915,10 @@ fn conversation_page(host: SettingsHost) -> impl IntoElement {
         )
         .into_element(),
     );
+    #[cfg_attr(
+        not(all(feature = "phone-control", not(target_os = "ios"))),
+        allow(unused_mut)
+    )]
     let mut page = view()
         .w_full()
         .flex_col()
@@ -927,6 +931,7 @@ fn conversation_page(host: SettingsHost) -> impl IntoElement {
             "這些選項只影響這台手機上時間線的顯示內容。",
         )));
 
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     if let Some(pc) = host.phone_control {
         let state = pc.state;
         let capsule_enabled_sig = signal(state.with_untracked(|s| s.capsule_enabled));

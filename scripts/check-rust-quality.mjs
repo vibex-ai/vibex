@@ -167,7 +167,12 @@ function checkFormatting() {
     // rustfmt writes the header, then a blank separator line, then the source.
     const formatted = segment.slice(newline + 1).replace(/^\r?\n/u, "");
     checked += 1;
-    if (!readFileSync(file).equals(Buffer.from(formatted))) {
+    const onDisk = readFileSync(file, "utf8");
+    const matches =
+      process.platform === "win32"
+        ? onDisk.replace(/\r\n/gu, "\n") === formatted.replace(/\r\n/gu, "\n")
+        : onDisk === formatted;
+    if (!matches) {
       unformatted.push(relative(ROOT, file).split("\\").join("/"));
     }
   }

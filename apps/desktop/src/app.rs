@@ -15868,11 +15868,7 @@ impl VibexWorkbench {
         // window showing only the live desktop; the window shell is a full
         // interactive virtual-desktop window.
         let full_title = if self.ui_state.computer.virtual_desktop {
-            locale::text(
-                "Vibex Virtual Desktop",
-                "Vibex 虚拟桌面",
-                "Vibex 虛擬桌面",
-            )
+            locale::text("Vibex Virtual Desktop", "Vibex 虚拟桌面", "Vibex 虛擬桌面")
         } else {
             locale::text("Computer use", "电脑操作", "電腦操作")
         };
@@ -114053,11 +114049,7 @@ impl FoundationSettings {
         );
 
         let virtual_desktop_row = setting_row(
-            locale::text(
-                "Isolated virtual desktop",
-                "独立虚拟桌面",
-                "獨立虛擬桌面",
-            ),
+            locale::text("Isolated virtual desktop", "独立虚拟桌面", "獨立虛擬桌面"),
             locale::text(
                 "Run the Agent's apps inside a dedicated virtual desktop so it does not disturb \
                  your main screen. Expand the floating preview anytime to click and type inside it.",

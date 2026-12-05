@@ -1445,7 +1445,7 @@ pub fn desktop_point_from_frame_point(frame: &ComputerFrame, x: f64, y: f64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Point, Size, point, size};
+    use gpui::{Point, point, size};
     use vibex_core::ComputerSessionId;
 
     fn frame(scale: f64) -> ComputerFrame {
@@ -1482,10 +1482,7 @@ mod tests {
             scale: 1.0,
         };
         // Stage is 1000x500; contain fit renders 800x500 centered with 100px horizontal bars.
-        let stage = Bounds::new(
-            point(px(10.0), px(40.0)),
-            Size::from(size(px(1000.0), px(500.0))),
-        );
+        let stage = Bounds::new(point(px(10.0), px(40.0)), size(px(1000.0), px(500.0)));
         // Clicking inside left letterbox returns None.
         assert_eq!(
             stage_point_to_desktop(stage, metrics, Point::new(px(50.0), px(200.0))),

@@ -941,7 +941,7 @@ fn relative_age_for(current: locale::ResolvedLocale, at_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Point, Size, point, size};
+    use gpui::{Point, point, size};
 
     #[test]
     fn a_frame_is_decoded_with_the_dimensions_the_card_needs() {
@@ -980,10 +980,7 @@ mod tests {
 
     #[test]
     fn stage_point_maps_to_phone_native_display_coordinates() {
-        let stage = Bounds::new(
-            point(px(0.0), px(0.0)),
-            Size::from(size(px(400.0), px(800.0))),
-        );
+        let stage = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(800.0)));
         // Streamed frame is 480x960 (1:2), native display is 1080x2160.
         let center = stage_point_to_phone(
             stage,
