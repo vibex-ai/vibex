@@ -2219,22 +2219,6 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
             pc.on_open_battery_settings.clone(),
         )
         .into_element(),
-        divider().into_element(),
-        phone_checklist_row(
-            copy::text("App background activity", "应用保活", "應用保活"),
-            move || {
-                copy::text(
-                    "Recommended · allow full background activity in App battery management",
-                    "推荐 · 进入耗电管理，开启「允许完全后台行为」防止锁屏断连",
-                    "推薦 · 進入耗電管理，開啟「允許完全背景行為」防止鎖屏斷線",
-                )
-                .to_owned()
-            },
-            || ChecklistTone::Optional,
-            || copy::text("Open", "去设置", "去設定"),
-            pc.on_open_app_keepalive_settings.clone(),
-        )
-        .into_element(),
     ];
 
     let behavior_rows: Vec<AnyElement> =
@@ -2386,6 +2370,63 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
                 .text_color(subtle_icon),
         );
 
+    let app_keepalive_entry = button()
+        .w_full()
+        .min_h(px(ROW_MIN))
+        .px(px(16.0))
+        .py(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .active(|style| style.opacity(0.8))
+        .on_press({
+            let open_keepalive = pc.on_open_app_keepalive_settings.clone();
+            move || open_keepalive()
+        })
+        .child(icon_tile(
+            icon(include_str!("../../assets/icons/zap.svg")),
+            false,
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    text(copy::text(
+                        "App background activity",
+                        "应用保活",
+                        "應用保活",
+                    ))
+                    .text_size(px(theme::font_body()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::foreground),
+                )
+                .child(
+                    text(copy::text(
+                        "Allow full background activity in system battery settings (manual check)",
+                        "前往系统耗电管理开启「允许完全后台行为」（需手动确认）",
+                        "前往系統耗電管理開啟「允許完全背景行為」（需手動確認）",
+                    ))
+                    .text_size(px(theme::font_micro()))
+                    .text_color(subtitle_text),
+                ),
+        )
+        .child(
+            text(copy::text("Settings", "去设置", "去設定"))
+                .flex_shrink_0()
+                .text_size(px(theme::font_micro()))
+                .text_color(subtle_text),
+        )
+        .child(
+            svg(icon(include_str!("../../assets/icons/chevron-right.svg")))
+                .w(px(theme::ICON_SM))
+                .h(px(theme::ICON_SM))
+                .flex_shrink_0()
+                .text_color(subtle_icon),
+        );
+
     let active_controls = when(move || state.with(|s| s.display_active), {
         let open_overlay = pc.on_open_overlay.clone();
         let stop_ai = pc.on_stop_ai.clone();
@@ -2446,6 +2487,12 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
         .child(master_card)
         .child(readiness_header)
         .child(plain_card(checklist_rows))
+        .child(section_label(copy::text(
+            "System keep-alive",
+            "系统保活",
+            "系統保活",
+        )))
+        .child(plain_card(vec![app_keepalive_entry.into_element()]))
         .child(section_label(copy::text("Virtual display", "副屏行为", "副屏行為")))
         .child(plain_card(behavior_rows))
         .child(section_label(copy::text("Safety", "安全策略", "安全策略")))
