@@ -68877,6 +68877,9 @@ impl VibexWorkbench {
                             // The popover focuses its own panel when it opens, so the search
                             // field has to claim focus once the provider/model layer is on
                             // screen; without it neither typing nor arrow keys reach here.
+                            // Defer the focus move until after prepaint so the current frame
+                            // does not report a second accessibility focus node (which panics
+                            // in debug builds whenever UIA / AccessKit is active).
                             .on_prepaint(move |_, window, cx| {
                                 let claim_focus = focus_workbench
                                     .update(cx, |this, _| {
@@ -68885,10 +68888,41 @@ impl VibexWorkbench {
                                         )
                                     })
                                     .unwrap_or(false);
-                                if claim_focus
-                                    && !focus_search.read(cx).focus_handle(cx).is_focused(window)
-                                {
-                                    focus_search.update(cx, |input, cx| input.focus(window, cx));
+                                if claim_focus {
+                                    let focus_workbench = focus_workbench.clone();
+                                    let focus_search = focus_search.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let still_open = focus_workbench
+                                            .read_with(cx, |this, _| {
+                                                let (menu_open, menu_view) = if new_session {
+                                                    (
+                                                        this.new_session_runtime_menu_open,
+                                                        this.new_session_runtime_menu_view,
+                                                    )
+                                                } else {
+                                                    (
+                                                        this.composer_runtime_menu_open,
+                                                        this.composer_runtime_menu_view,
+                                                    )
+                                                };
+                                                menu_open
+                                                    && this.runtime_menu_closing_since.is_none()
+                                                    && matches!(
+                                                        menu_view,
+                                                        ComposerRuntimeMenuView::AuthSource
+                                                    )
+                                            })
+                                            .unwrap_or(false);
+                                        if still_open
+                                            && !focus_search
+                                                .read(cx)
+                                                .focus_handle(cx)
+                                                .is_focused(window)
+                                        {
+                                            focus_search
+                                                .update(cx, |input, cx| input.focus(window, cx));
+                                        }
+                                    });
                                 }
                             })
                             .child(
@@ -141940,6 +141974,10 @@ mod tests {
         assert!(
             grouped_models.contains("runtime_provider_search_focus_pending"),
             "the popover focuses its own panel on open, so the search field has to claim              focus before typing or arrow keys can reach it"
+        );
+        assert!(
+            grouped_models.contains("window.defer(cx, move |window, cx| {"),
+            "claiming search focus from on_prepaint must be deferred until after the frame so a11y set_focus is never called twice in one frame"
         );
         assert!(
             menu_opening.contains("self.runtime_provider_search_focus_pending = true;"),
