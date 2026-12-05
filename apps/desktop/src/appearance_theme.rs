@@ -777,6 +777,22 @@ const PAIRED_THEME_FAMILIES: &[(&str, &str, &str, &str)] = &[
         "catppuccin-mocha",
     ),
     ("gruvbox", "Gruvbox", "gruvbox-light", "gruvbox-dark"),
+    (
+        "solarized",
+        "Solarized",
+        "solarized-light",
+        "solarized-dark",
+    ),
+    ("github", "GitHub", "github-light", "github-dark"),
+    ("one", "One", "one-light", "one-dark"),
+    (
+        "tokyo-night",
+        "Tokyo Night",
+        "tokyo-night-day",
+        "tokyo-night",
+    ),
+    ("nord", "Nord", "nord-light", "nord"),
+    ("dracula", "Dracula", "dracula-light", "dracula"),
     ("rose-pine", "Rosé Pine", "rose-pine-dawn", "rose-pine"),
     (
         "everforest",
@@ -786,6 +802,21 @@ const PAIRED_THEME_FAMILIES: &[(&str, &str, &str, &str)] = &[
     ),
     ("ayu", "Ayu", "ayu-light", "ayu-dark"),
     ("kanagawa", "Kanagawa", "kanagawa-lotus", "kanagawa-wave"),
+    ("flexoki", "Flexoki", "flexoki-light", "flexoki-dark"),
+    (
+        "monokai-pro",
+        "Monokai Pro",
+        "monokai-pro-light",
+        "monokai-pro",
+    ),
+    ("night-owl", "Night Owl", "night-owl-light", "night-owl"),
+    (
+        "oxocarbon",
+        "Oxocarbon",
+        "oxocarbon-light",
+        "oxocarbon-dark",
+    ),
+    ("vesper", "Vesper", "vesper-light", "vesper"),
 ];
 
 /// One card in the visual theme palette grid: either a paired light+dark
@@ -1432,6 +1463,14 @@ mod tests {
         );
         assert_eq!(catalog[0].id, "vibex");
         assert!(catalog[0].light.is_some() && catalog[0].dark.is_some());
+        for &(slug, _, light_id, dark_id) in PAIRED_THEME_FAMILIES {
+            let card = catalog
+                .iter()
+                .find(|card| card.id == slug)
+                .unwrap_or_else(|| panic!("missing paired family card {slug}"));
+            assert_eq!(card.light.map(|def| def.id), Some(light_id));
+            assert_eq!(card.dark.map(|def| def.id), Some(dark_id));
+        }
     }
 
     #[test]
