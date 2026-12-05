@@ -34,6 +34,8 @@ use vibex_db::{
     open_database,
 };
 
+mod deepseek_runtime;
+
 const ZCODE_ACP_PACKAGE: &str = "zcode-acp-server";
 const ZCODE_ACP_VERSION: &str = "0.94.0";
 const ZCODE_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 0, 0);
@@ -1697,6 +1699,9 @@ impl AgentInstallService {
         )
         .await?;
 
+        if agent_id.as_str() == "deepseek-harness" {
+            self.prepare_deepseek_harness_runtime(staging).await?;
+        }
         run_trusted_npm_setup(agent_id, staging, node, &npm_config).await?;
         for package in packages {
             verify_npm_lock(
@@ -4040,7 +4045,7 @@ async fn run_trusted_npm_setup(
         .current_dir(package_root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env("npm_config_cache", staging.join("npm-setup-cache"))
         .env("npm_config_userconfig", &npm_config.user)
@@ -4048,15 +4053,72 @@ async fn run_trusted_npm_setup(
         .env("npm_config_update_notifier", "false")
         .env_remove("NPM_TOKEN")
         .env_remove("NODE_AUTH_TOKEN");
+    if deepseek_runtime::has_ambient_proxy_env() {
+        command.env("NODE_USE_ENV_PROXY", "1");
+    }
     prepend_node_to_path(&mut command, &node.node);
-    run_install_command(
-        command,
-        "agent_npm_setup_timeout",
-        "agent_npm_setup_spawn_failed",
-        "agent_npm_setup_failed",
-        "managed npm Agent setup failed",
-    )
-    .await
+    sanitize_inherited_appimage_environment(command.as_std_mut());
+    let mut child = command.spawn().map_err(|error| {
+        process_error(
+            "agent_npm_setup_spawn_failed",
+            "managed npm Agent setup failed",
+            error,
+        )
+    })?;
+    let stderr_task = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            const MAX_CAPTURED_STDERR_BYTES: usize = 8 * 1024;
+            let mut captured = Vec::new();
+            let mut chunk = [0_u8; 2048];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        captured.extend_from_slice(&chunk[..read]);
+                        if captured.len() > MAX_CAPTURED_STDERR_BYTES * 2 {
+                            let drain = captured.len() - MAX_CAPTURED_STDERR_BYTES;
+                            captured.drain(..drain);
+                        }
+                    }
+                }
+            }
+            captured
+        })
+    });
+    let status = timeout(INSTALL_TIMEOUT, child.wait())
+        .await
+        .map_err(|_| {
+            VibexError::process("agent_npm_setup_timeout", "managed npm Agent setup failed")
+        })?
+        .map_err(|error| {
+            process_error(
+                "agent_npm_setup_spawn_failed",
+                "managed npm Agent setup failed",
+                error,
+            )
+        })?;
+    let stderr = match stderr_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if !status.success() {
+        if let Some(summary) = deepseek_runtime::summarize_stderr_tail(&stderr, 1024) {
+            tracing::warn!(
+                target: "vibex_desktop",
+                agent_id = %agent_id,
+                status = %status,
+                stderr_tail = %summary,
+                "managed npm Agent setup command failed"
+            );
+        }
+        return Err(VibexError::process(
+            "agent_npm_setup_failed",
+            "managed npm Agent setup failed",
+        )
+        .with_diagnostic("status", status.to_string()));
+    }
+    Ok(())
 }
 
 fn validate_npm_version(version: &str, label: &str) -> VibexResult<()> {
@@ -4329,12 +4391,14 @@ child.on("close", (code, signal) => {{
 
 /// Launcher for the DeepSeek Harness ACP adapter.
 ///
-/// The adapter unpacks its bundled `vendor/dsh-runtime.tgz` on first launch.
-/// That archive carries symlinks under `node_modules/.bin`, and Windows refuses
-/// to create them without Developer Mode or elevation, so the adapter dies with
-/// `EPERM` before ACP `initialize`. Pre-extract the archive with those entries
-/// skipped and drop the `.dsh-acp-runtime` marker the adapter probes for; the
-/// skipped files are CLI shims only and are not needed to start the runtime.
+/// The adapter unpacks `dsh-runtime.tgz` (either bundled under `vendor/` in
+/// <= 0.4.42 or fetched from `@openma/deepseek-harness-acp-runtime` in 0.4.43+)
+/// into its cache directory. That archive carries symlinks under
+/// `node_modules/.bin`, and Windows refuses to create them without Developer
+/// Mode or elevation, so the adapter dies with `EPERM` before ACP `initialize`.
+/// Managed installation pre-materializes the runtime without symlinks, and this
+/// launcher keeps the same safeguard at launch time in case the cache directory
+/// is cleared later.
 fn npm_deepseek_harness_launcher_source(
     agent_id: &AgentId,
     adapter_script: &Path,
@@ -4384,43 +4448,115 @@ function cacheRoot() {{
   return path.join(xdg || path.join(os.homedir(), ".cache"), "dsh-acp");
 }}
 
+function registryBase() {{
+  const explicit = process.env.DSH_ACP_REGISTRY || process.env.npm_config_registry;
+  return (explicit && explicit.length > 0 ? explicit : "https://registry.npmjs.org").replace(/\/+$/, "");
+}}
+
+function verifyIntegrity(bytes, integrity) {{
+  const valid = integrity.split(/\s+/).some((entry) => {{
+    const separator = entry.indexOf("-");
+    if (separator < 0) return false;
+    const algorithm = entry.slice(0, separator);
+    if (!["sha512", "sha384", "sha256", "sha1"].includes(algorithm)) return false;
+    return crypto.createHash(algorithm).update(bytes).digest("base64") === entry.slice(separator + 1);
+  }});
+  if (!valid) throw new Error("integrity mismatch");
+}}
+
+function extractArchiveWithoutSymlinks(archive, metadata, target, marker) {{
+  const actual = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
+  if (actual !== metadata.sha256) return;
+  fs.mkdirSync(path.dirname(target), {{ recursive: true }});
+  fs.rmSync(target, {{ recursive: true, force: true }});
+  const temporary = fs.mkdtempSync(path.join(path.dirname(target), ".extract-"));
+  try {{
+    const tar = createRequire(adapter)("tar");
+    tar.x({{
+      cwd: temporary,
+      file: archive,
+      sync: true,
+      strict: true,
+      filter: (_path, entry) => entry.type !== "SymbolicLink",
+    }});
+    fs.writeFileSync(path.join(temporary, ".dsh-acp-runtime"), metadata.dsh + "\n");
+    try {{
+      fs.renameSync(temporary, target);
+    }} catch (error) {{
+      if (!fs.existsSync(marker)) throw error;
+    }}
+  }} finally {{
+    fs.rmSync(temporary, {{ recursive: true, force: true }});
+  }}
+}}
+
+async function fetchStandaloneRuntimeWithoutSymlinks(packageRoot, metadata, target, marker) {{
+  const pkgName = (metadata.runtimePackage && metadata.runtimePackage.name) || "@openma/deepseek-harness-acp-runtime";
+  let pkgVersion = metadata.runtimePackage && metadata.runtimePackage.version;
+  if (!pkgVersion) {{
+    try {{
+      pkgVersion = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")).version;
+    }} catch {{}}
+  }}
+  if (!pkgVersion) return;
+  const encoded = encodeURIComponent(pkgName).replace(/%40/g, "@").replace(/%2F/g, "%2f");
+  const response = await fetch(`${{registryBase()}}/${{encoded}}/${{pkgVersion}}`, {{ signal: AbortSignal.timeout(60000) }});
+  if (!response.ok) return;
+  const packument = await response.json();
+  const tarball = packument && packument.dist && packument.dist.tarball;
+  if (typeof tarball !== "string") return;
+  const archiveResponse = await fetch(tarball, {{ signal: AbortSignal.timeout(300000) }});
+  if (!archiveResponse.ok) return;
+  const bytes = Buffer.from(await archiveResponse.arrayBuffer());
+  if (typeof packument.dist.integrity === "string") {{
+    verifyIntegrity(bytes, packument.dist.integrity);
+  }}
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-acp-runtime-fetch-"));
+  try {{
+    const packageArchive = path.join(staging, "package.tgz");
+    fs.writeFileSync(packageArchive, bytes);
+    const tar = createRequire(adapter)("tar");
+    tar.x({{
+      cwd: staging,
+      file: packageArchive,
+      sync: true,
+      strict: true,
+      filter: (entryPath) => entryPath === `package/${{metadata.archive}}` || entryPath === "package/runtime.json",
+    }});
+    const manifestPath = path.join(staging, "package", "runtime.json");
+    if (fs.existsSync(manifestPath)) {{
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (parsed.dsh !== metadata.dsh || parsed.sha256 !== metadata.sha256) return;
+    }}
+    const archive = path.join(staging, "package", metadata.archive);
+    if (!fs.existsSync(archive)) return;
+    extractArchiveWithoutSymlinks(archive, metadata, target, marker);
+  }} finally {{
+    fs.rmSync(staging, {{ recursive: true, force: true }});
+  }}
+}}
+
 function ensureVendoredRuntime() {{
   try {{
     const packageRoot = path.dirname(path.dirname(adapter));
     const metadataPath = path.join(packageRoot, "vendor", "runtime.json");
-    if (!fs.existsSync(metadataPath)) return;
+    if (!fs.existsSync(metadataPath)) return null;
     const metadata = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
-    if (!metadata || !metadata.archive || !metadata.dsh || !metadata.sha256) return;
-    const archive = path.join(packageRoot, "vendor", metadata.archive);
-    if (!fs.existsSync(archive)) return;
+    if (!metadata || !metadata.archive || !metadata.dsh || !metadata.sha256) return null;
     const target = path.join(cacheRoot(), metadata.dsh + "-" + metadata.sha256.slice(0, 12));
     const marker = path.join(target, ".dsh-acp-runtime");
-    if (fs.existsSync(marker)) return;
-    const actual = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
-    if (actual !== metadata.sha256) return;
-    fs.mkdirSync(path.dirname(target), {{ recursive: true }});
-    fs.rmSync(target, {{ recursive: true, force: true }});
-    const temporary = fs.mkdtempSync(path.join(path.dirname(target), ".extract-"));
-    try {{
-      const tar = createRequire(adapter)("tar");
-      tar.x({{
-        cwd: temporary,
-        file: archive,
-        sync: true,
-        strict: true,
-        filter: (_path, entry) => entry.type !== "SymbolicLink",
-      }});
-      fs.writeFileSync(path.join(temporary, ".dsh-acp-runtime"), metadata.dsh + "\n");
-      try {{
-        fs.renameSync(temporary, target);
-      }} catch (error) {{
-        if (!fs.existsSync(marker)) throw error;
-      }}
-    }} finally {{
-      fs.rmSync(temporary, {{ recursive: true, force: true }});
+    if (fs.existsSync(marker)) return null;
+    const archive = path.join(packageRoot, "vendor", metadata.archive);
+    if (fs.existsSync(archive)) {{
+      extractArchiveWithoutSymlinks(archive, metadata, target, marker);
+      return null;
     }}
+    return fetchStandaloneRuntimeWithoutSymlinks(packageRoot, metadata, target, marker).catch((error) => {{
+      console.error("vibex: DeepSeek Harness runtime pre-extraction failed:", error);
+    }});
   }} catch (error) {{
     console.error("vibex: DeepSeek Harness runtime pre-extraction failed:", error);
+    return null;
   }}
 }}
 
@@ -4452,20 +4588,28 @@ function reapStaleRuntimeLocks() {{
   }} catch {{}}
 }}
 
+function launchAdapter() {{
+  const child = spawn(process.execPath, [adapter, ...process.argv.slice(2)], {{ stdio: "inherit", env: process.env }});
+  child.on("error", (error) => {{
+    console.error("Failed to start", {label}, "ACP adapter:", error);
+    process.exitCode = 1;
+  }});
+  child.on("close", (code, signal) => {{
+    if (signal) {{
+      process.kill(process.pid, signal);
+    }} else {{
+      process.exitCode = code ?? 1;
+    }}
+  }});
+}}
+
 reapStaleRuntimeLocks();
-ensureVendoredRuntime();
-const child = spawn(process.execPath, [adapter, ...process.argv.slice(2)], {{ stdio: "inherit", env: process.env }});
-child.on("error", (error) => {{
-  console.error("Failed to start", {label}, "ACP adapter:", error);
-  process.exitCode = 1;
-}});
-child.on("close", (code, signal) => {{
-  if (signal) {{
-    process.kill(process.pid, signal);
-  }} else {{
-    process.exitCode = code ?? 1;
-  }}
-}});
+const pending = ensureVendoredRuntime();
+if (pending && typeof pending.then === "function") {{
+  pending.finally(launchAdapter);
+}} else {{
+  launchAdapter();
+}}
 "#
     ))
 }
@@ -5466,6 +5610,15 @@ fn extract_tar_gz(archive: &Path, destination: &Path) -> VibexResult<()> {
     extract_tar(GzDecoder::new(file), destination)
 }
 
+fn extract_tar_gz_strip(
+    archive: &Path,
+    destination: &Path,
+    strip_components: usize,
+) -> VibexResult<()> {
+    let file = open_archive(archive)?;
+    extract_tar_with_strip(GzDecoder::new(file), destination, strip_components)
+}
+
 fn extract_tar_bz2(archive: &Path, destination: &Path) -> VibexResult<()> {
     let file = open_archive(archive)?;
     extract_tar(BzDecoder::new(file), destination)
@@ -5482,6 +5635,33 @@ fn open_archive(archive: &Path) -> VibexResult<File> {
 }
 
 fn extract_tar(reader: impl Read, destination: &Path) -> VibexResult<()> {
+    extract_tar_with_strip(reader, destination, 0)
+}
+
+fn extract_tar_with_strip(
+    reader: impl Read,
+    destination: &Path,
+    strip_components: usize,
+) -> VibexResult<()> {
+    // On Windows, archives such as DeepSeek Harness's standalone runtime carry
+    // nested paths that exceed the legacy 260-character MAX_PATH ceiling.
+    // Canonicalizing the destination directory yields an extended-length
+    // verbatim path (`\\?\...`), allowing all child directories and files to
+    // unpack without requiring a longPathAware manifest or registry toggle.
+    #[cfg(windows)]
+    let destination = {
+        fs::create_dir_all(destination).map_err(|error| {
+            storage_error(
+                "agent_archive_directory_failed",
+                "Agent archive directory could not be created",
+                error,
+            )
+        })?;
+        fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf())
+    };
+    #[cfg(not(windows))]
+    let destination = destination.to_path_buf();
+
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|error| {
         storage_error(
@@ -5523,6 +5703,15 @@ fn extract_tar(reader: impl Read, destination: &Path) -> VibexResult<()> {
                 continue;
             }
             Err(error) => return Err(error),
+        };
+        let relative = if strip_components > 0 {
+            let stripped: PathBuf = relative.components().skip(strip_components).collect();
+            if stripped.as_os_str().is_empty() {
+                continue;
+            }
+            stripped
+        } else {
+            relative
         };
         let output = destination.join(relative);
         if kind.is_dir() {
