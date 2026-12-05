@@ -107,6 +107,9 @@ pub struct ComputerSurface {
     heartbeat_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
     refresh_inflight_task: Option<Task<()>>,
+    /// Set when an explicit refresh was requested while another refresh was
+    /// already running so it runs once on completion without overlapping.
+    refresh_pending: bool,
     stopped_reason: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -152,6 +155,7 @@ impl ComputerSurface {
             heartbeat_task: None,
             refresh_task: None,
             refresh_inflight_task: None,
+            refresh_pending: false,
             stopped_reason: None,
             _subscriptions: Vec::new(),
         };
@@ -182,7 +186,7 @@ impl ComputerSurface {
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let alive = this.update(cx, |surface, cx| surface.refresh(cx));
+                let alive = this.update(cx, |surface, cx| surface.refresh_if_idle(cx));
                 if alive.is_err() {
                     return;
                 }
@@ -203,8 +207,26 @@ impl ComputerSurface {
         }));
     }
 
+    /// Periodic poll entry point: skips a tick if a previous refresh is still
+    /// running so background polling can never pile up overlapping probes.
+    fn refresh_if_idle(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_inflight_task.is_some() {
+            return;
+        }
+        self.start_refresh(cx);
+    }
+
     /// Reloads availability, the session and the ledger off the UI thread.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_inflight_task.is_some() {
+            self.refresh_pending = true;
+            return;
+        }
+        self.start_refresh(cx);
+    }
+
+    fn start_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_pending = false;
         let runtime = self.runtime.clone();
         let tokio = self.tokio.clone();
         let agent_session_id = self.agent_session_id.clone();
@@ -238,7 +260,7 @@ impl ComputerSurface {
                                     if has_frame_task
                                         && runtime
                                             .service()
-                                            .session_snapshot(existing_id)
+                                            .session_and_ledger(existing_id)
                                             .await
                                             .is_some() =>
                                 {
@@ -259,58 +281,62 @@ impl ComputerSurface {
                             }
                         }
                     };
-                    let snapshot = match &session_id {
-                        Some(id) => runtime.service().session_snapshot(id).await,
+                    let session_and_ledger = match &session_id {
+                        Some(id) => runtime.service().session_and_ledger(id).await,
                         None => None,
                     };
-                    (availability, session_id, frames, snapshot)
+                    (availability, session_id, frames, session_and_ledger)
                 })
                 .await;
-            let Ok((availability, session_id, frames, snapshot)) = outcome else {
-                return;
-            };
             let _ = this.update(cx, |surface, cx| {
                 surface.refresh_inflight_task = None;
-                surface.session_id = session_id.clone();
-                if let Some(snapshot) = snapshot {
-                    surface.session = Some(snapshot.session);
-                    surface.ledger = snapshot.ledger;
-                } else {
-                    surface.session = None;
-                    surface.ledger.clear();
-                    if session_id.is_none() {
-                        surface.watched_session_id = None;
-                        surface.frame_task = None;
+                let should_refresh_again = surface.refresh_pending;
+                surface.refresh_pending = false;
+                if let Ok((availability, session_id, frames, session_and_ledger)) = outcome {
+                    surface.session_id = session_id.clone();
+                    if let Some((session, ledger)) = session_and_ledger {
+                        surface.session = Some(session);
+                        surface.ledger = ledger;
+                    } else {
+                        surface.session = None;
+                        surface.ledger.clear();
+                        if session_id.is_none() {
+                            surface.watched_session_id = None;
+                            surface.frame_task = None;
+                        }
                     }
+                    let paused_or_stopped = surface
+                        .session
+                        .as_ref()
+                        .map(|session| !session.state.accepts_actions())
+                        .unwrap_or(false);
+                    surface.stopped_reason = surface
+                        .session
+                        .as_ref()
+                        .and_then(|session| session.paused_reason.clone());
+                    surface.availability = Some(availability.clone());
+                    surface.phase = if !availability.is_usable() {
+                        SurfacePhase::Unavailable
+                    } else if surface.session.is_none() {
+                        // Usable but unreachable: the endpoint exists and the session does
+                        // not, which is a failure rather than a slow start.
+                        SurfacePhase::Failed
+                    } else if paused_or_stopped {
+                        SurfacePhase::Paused
+                    } else if surface.frame_image.is_some() {
+                        SurfacePhase::Live
+                    } else {
+                        SurfacePhase::Connecting
+                    };
+                    if let Some(frames) = frames {
+                        surface.watched_session_id = session_id;
+                        surface.watch_frames(frames, cx);
+                    }
+                    cx.notify();
                 }
-                let paused_or_stopped = surface
-                    .session
-                    .as_ref()
-                    .map(|session| !session.state.accepts_actions())
-                    .unwrap_or(false);
-                surface.stopped_reason = surface
-                    .session
-                    .as_ref()
-                    .and_then(|session| session.paused_reason.clone());
-                surface.availability = Some(availability.clone());
-                surface.phase = if !availability.is_usable() {
-                    SurfacePhase::Unavailable
-                } else if surface.session.is_none() {
-                    // Usable but unreachable: the endpoint exists and the session does
-                    // not, which is a failure rather than a slow start.
-                    SurfacePhase::Failed
-                } else if paused_or_stopped {
-                    SurfacePhase::Paused
-                } else if surface.frame_image.is_some() {
-                    SurfacePhase::Live
-                } else {
-                    SurfacePhase::Connecting
-                };
-                if let Some(frames) = frames {
-                    surface.watched_session_id = session_id;
-                    surface.watch_frames(frames, cx);
+                if should_refresh_again {
+                    surface.start_refresh(cx);
                 }
-                cx.notify();
             });
         }));
     }

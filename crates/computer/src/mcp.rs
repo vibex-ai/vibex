@@ -136,12 +136,18 @@ impl ComputerMcpHandler {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         if id.is_none() {
             if method == "notifications/cancelled" {
-                // The Agent's stop must reach the desktop: an action already
-                // running is not revocable, but nothing further is dispatched.
-                self.service
-                    .pause(&session.session_id, "the Agent cancelled its own request")
-                    .await
-                    .ok();
+                tracing::info!(
+                    target: "vibex_computer",
+                    session_id = %session.session_id,
+                    request_id = ?params.get("requestId"),
+                    reason = ?params.get("reason"),
+                    "computer MCP request cancelled by client"
+                );
+                // Withdraw any pending approval card so a cancelled call cannot
+                // execute later, without locking the whole session into
+                // `PausedByUser` (MCP clients also send this notification after
+                // a single-request timeout).
+                self.service.cancel_pending_approvals();
             }
             return None;
         }
@@ -691,5 +697,49 @@ mod tests {
         let text = denied["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("computer_permission_denied"), "{text}");
         assert_eq!(host.asked.lock().unwrap().as_slice(), ["launch_app"]);
+    }
+
+    #[tokio::test]
+    async fn request_cancellation_does_not_pause_subsequent_calls() {
+        let handler = handler_with_host(ComputerPermissionDecision::Approve).await;
+        let session = session();
+        let before_epoch = handler.service().approval_epoch();
+
+        // Simulate an MCP client timing out one request and sending
+        // `notifications/cancelled`.
+        let reply = handler
+            .handle_message(
+                &session,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {
+                        "requestId": 7,
+                        "reason": "Error: MCP error -32001: Request timed out"
+                    }
+                }),
+            )
+            .await;
+        assert!(reply.is_none());
+        assert!(
+            handler.service().approval_epoch() > before_epoch,
+            "pending approvals must be invalidated when a request is cancelled"
+        );
+
+        // Subsequent tool calls in the same session must still run rather than
+        // failing with `computer_paused_by_user`.
+        let list = handler
+            .handle_message(
+                &session,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": { "name": "computer_list_apps", "arguments": {} }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list["result"]["isError"], false, "{list}");
     }
 }

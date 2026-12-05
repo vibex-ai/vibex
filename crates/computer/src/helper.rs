@@ -1026,6 +1026,9 @@ pub struct HelperEngine {
     /// The pid the helper must see as its parent, so a helper that outlives the
     /// runtime exits on its own.
     parent_pid: u32,
+    /// Set once `shutdown` begins so queued or late callers bail out instead of
+    /// spawning a replacement helper process.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for HelperEngine {
@@ -1059,6 +1062,7 @@ impl HelperEngine {
             next_id: std::sync::atomic::AtomicU64::new(1),
             state: Mutex::new(HelperState::Unauthenticated),
             parent_pid: std::process::id(),
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1096,7 +1100,19 @@ impl HelperEngine {
     async fn ensure_connection(
         &self,
     ) -> ComputerResult<tokio::sync::MutexGuard<'_, Option<HelperConnection>>> {
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ComputerError::process(
+                codes::HELPER_FAILED,
+                "the computer-use helper has been shut down",
+            ));
+        }
         let mut guard = self.connection.lock().await;
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ComputerError::process(
+                codes::HELPER_FAILED,
+                "the computer-use helper has been shut down",
+            ));
+        }
         if guard.is_some() {
             return Ok(guard);
         }
@@ -1188,7 +1204,9 @@ impl HelperEngine {
                 Err(error) => {
                     *guard = None;
                     *self.state.lock().await = HelperState::Exited;
-                    if attempt >= HELPER_RESTART_ATTEMPTS {
+                    if self.closed.load(std::sync::atomic::Ordering::SeqCst)
+                        || attempt >= HELPER_RESTART_ATTEMPTS
+                    {
                         return Err(error);
                     }
                     attempt += 1;
@@ -1233,6 +1251,7 @@ impl HelperEngine {
 
     /// Terminates the helper. Safe to call twice.
     pub async fn shutdown(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut guard = self.connection.lock().await;
         if let Some(connection) = guard.as_mut() {
             let request = HelperRequest {
@@ -1916,5 +1935,18 @@ mod tests {
         assert!(!parent_is_alive(2_147_483_646));
         #[cfg(windows)]
         assert!(parent_is_alive(current_pid));
+    }
+
+    #[tokio::test]
+    async fn shut_down_helper_refuses_new_calls_without_spawning() {
+        let helper = HelperEngine::new("/nonexistent/vibex-helper-binary", "token");
+        helper.shutdown().await;
+        let error = helper.probe().await.expect_err("closed helper must fail");
+        assert_eq!(error.code, codes::HELPER_FAILED);
+        assert!(
+            error.message.contains("shut down"),
+            "unexpected error: {}",
+            error.message
+        );
     }
 }

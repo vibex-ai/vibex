@@ -305,6 +305,22 @@ pub fn resolve_target(
             })
             .collect();
     }
+    if matches.is_empty()
+        && let Some((prefix, bracketed)) = parse_bracketed_selector(selector)
+    {
+        matches = apps
+            .iter()
+            .filter(|app| {
+                let id_matches = app.app_id == bracketed
+                    || app.bundle_id.as_deref() == Some(bracketed)
+                    || app.executable_path.as_deref() == Some(bracketed);
+                let prefix_matches = prefix.is_empty()
+                    || app.display_name.eq_ignore_ascii_case(prefix)
+                    || app.display_name.to_lowercase() == prefix.to_lowercase();
+                id_matches && prefix_matches
+            })
+            .collect();
+    }
     match matches.len() {
         0 => Err(ComputerError::validation(
             codes::UNKNOWN_APP,
@@ -318,6 +334,29 @@ pub fn resolve_target(
         )
         .with_recovery_hint("Use the application id rather than its display name.")),
     }
+}
+
+/// Extracts `(display_prefix, bracketed_id)` from a selector copied verbatim
+/// from `computer_list_apps`, such as `微信 [C:\Program Files\...\Weixin.exe]`
+/// or `- Notes [com.example.notes] (stopped)`.
+fn parse_bracketed_selector(selector: &str) -> Option<(&str, &str)> {
+    let trimmed = selector.trim().trim_start_matches("- ").trim();
+    let open = trimmed.rfind('[')?;
+    let rest = &trimmed[open + 1..];
+    let close = rest.find(']')?;
+    let bracketed = rest[..close].trim();
+    if bracketed.is_empty() {
+        return None;
+    }
+    let trailing = rest[close + 1..].trim();
+    if !trailing.is_empty()
+        && !trailing.starts_with("(running)")
+        && !trailing.starts_with("(stopped)")
+    {
+        return None;
+    }
+    let prefix = trimmed[..open].trim();
+    Some((prefix, bracketed))
 }
 
 /// Session-scoped approvals for the classes that may be remembered.
@@ -569,5 +608,34 @@ mod tests {
                 .classes
                 .contains(&ComputerRiskClass::FileDeletionOrShare)
         );
+    }
+
+    #[test]
+    fn list_apps_bracketed_selectors_resolve_safely() {
+        let apps = vec![
+            app(r"C:\Program Files\Tencent\Weixin\Weixin.exe", "微信"),
+            app("com.example.notes", "Notes"),
+        ];
+        assert_eq!(
+            resolve_target(&apps, r"微信 [C:\Program Files\Tencent\Weixin\Weixin.exe]")
+                .unwrap()
+                .app_id,
+            r"C:\Program Files\Tencent\Weixin\Weixin.exe"
+        );
+        assert_eq!(
+            resolve_target(
+                &apps,
+                r"- 微信 [C:\Program Files\Tencent\Weixin\Weixin.exe] (stopped)"
+            )
+            .unwrap()
+            .app_id,
+            r"C:\Program Files\Tencent\Weixin\Weixin.exe"
+        );
+        assert_eq!(
+            resolve_target(&apps, "[com.example.notes]").unwrap().app_id,
+            "com.example.notes"
+        );
+        // A mismatched display prefix must not silently pick another app.
+        assert!(resolve_target(&apps, "Other [com.example.notes]").is_err());
     }
 }

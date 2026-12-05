@@ -43,6 +43,7 @@ struct EndpointState {
 /// A running loopback MCP endpoint.
 pub struct ComputerMcpEndpoint {
     address: SocketAddr,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -60,15 +61,40 @@ impl ComputerMcpEndpoint {
         handler: Arc<ComputerMcpHandler>,
         host: Arc<dyn ComputerMcpHost>,
     ) -> Result<Self, ComputerError> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .map_err(|error| {
-                ComputerError::process(
-                    "computer_mcp_bind_failed",
-                    "the runtime could not bind the computer MCP endpoint",
-                )
-                .with_diagnostic("error", error.to_string())
-            })?;
+        Self::start_with_preferred_port(handler, host, None).await
+    }
+
+    /// Starts the loopback MCP endpoint, trying `preferred_port` first when
+    /// provided so a restarted endpoint keeps existing Agent sessions
+    /// connected, and falling back to an ephemeral port if that port is busy.
+    pub async fn start_with_preferred_port(
+        handler: Arc<ComputerMcpHandler>,
+        host: Arc<dyn ComputerMcpHost>,
+        preferred_port: Option<u16>,
+    ) -> Result<Self, ComputerError> {
+        let listener = match preferred_port.filter(|port| *port != 0) {
+            Some(port) => match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(listener) => listener,
+                Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .map_err(|error| {
+                        ComputerError::process(
+                            "computer_mcp_bind_failed",
+                            "the runtime could not bind the computer MCP endpoint",
+                        )
+                        .with_diagnostic("error", error.to_string())
+                    })?,
+            },
+            None => tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .map_err(|error| {
+                    ComputerError::process(
+                        "computer_mcp_bind_failed",
+                        "the runtime could not bind the computer MCP endpoint",
+                    )
+                    .with_diagnostic("error", error.to_string())
+                })?,
+        };
         let address = listener.local_addr().map_err(|error| {
             ComputerError::process(
                 "computer_mcp_bind_failed",
@@ -79,8 +105,12 @@ impl ComputerMcpEndpoint {
         let router = Router::new()
             .route("/mcp", post(handle_post))
             .with_state(EndpointState { handler, host });
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            if let Err(error) = axum::serve(listener, router).await {
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+            if let Err(error) = server.await {
                 tracing::warn!(
                     target: "vibex_computer",
                     error = %error,
@@ -88,7 +118,11 @@ impl ComputerMcpEndpoint {
                 );
             }
         });
-        Ok(Self { address, task })
+        Ok(Self {
+            address,
+            shutdown: Some(shutdown_tx),
+            task,
+        })
     }
 
     pub fn address(&self) -> SocketAddr {
@@ -104,8 +138,26 @@ impl ComputerMcpEndpoint {
         format!("Bearer {token}")
     }
 
-    pub fn stop(self) {
+    pub fn stop(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
         self.task.abort();
+    }
+
+    /// Stops the listener task and waits for its socket to be dropped so the
+    /// same port can be rebound immediately.
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if tokio::time::timeout(Duration::from_secs(2), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = self.task.await;
+        }
     }
 }
 
@@ -304,5 +356,42 @@ mod tests {
             None
         );
         assert_eq!(bearer_token(&headers(&[])), None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_port_for_preferred_rebind() {
+        struct NoopHost;
+
+        #[async_trait::async_trait]
+        impl ComputerMcpHost for NoopHost {
+            async fn resolve_token(&self, _token: &str) -> Option<crate::mcp::ComputerMcpSession> {
+                None
+            }
+
+            async fn request_permission(
+                &self,
+                _session: &crate::mcp::ComputerMcpSession,
+                _request: &crate::service::ComputerApprovalRequest,
+            ) -> crate::mcp::ComputerPermissionDecision {
+                crate::mcp::ComputerPermissionDecision::Deny
+            }
+        }
+
+        let service = crate::service::ComputerService::new(
+            crate::service::ComputerServiceConfig::new(std::env::temp_dir()),
+        );
+        let host: Arc<dyn ComputerMcpHost> = Arc::new(NoopHost);
+        let handler = Arc::new(ComputerMcpHandler::new(service));
+        let first = ComputerMcpEndpoint::start(Arc::clone(&handler), Arc::clone(&host))
+            .await
+            .expect("first bind");
+        let port = first.address().port();
+        first.shutdown().await;
+
+        let second = ComputerMcpEndpoint::start_with_preferred_port(handler, host, Some(port))
+            .await
+            .expect("second bind");
+        assert_eq!(second.address().port(), port);
+        second.shutdown().await;
     }
 }

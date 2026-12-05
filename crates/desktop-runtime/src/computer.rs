@@ -147,6 +147,9 @@ pub struct ComputerRuntime {
     agent: AgentHandle,
     endpoint: Mutex<Option<ComputerMcpEndpoint>>,
     endpoint_url: Mutex<Option<String>>,
+    /// The last loopback port bound for the MCP endpoint, reused when computer
+    /// use is switched off and back on so live Agent sessions stay connected.
+    last_endpoint_port: Mutex<Option<u16>>,
     helper: Mutex<Option<Arc<HelperEngine>>>,
     session_owners: Mutex<HashMap<vibex_core::ComputerSessionId, SessionOwner>>,
     audit_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -255,6 +258,7 @@ impl ComputerRuntime {
             agent,
             endpoint: Mutex::new(None),
             endpoint_url: Mutex::new(None),
+            last_endpoint_port: Mutex::new(None),
             helper: Mutex::new(None),
             session_owners: Mutex::new(HashMap::new()),
             audit_task: Mutex::new(None),
@@ -337,16 +341,15 @@ impl ComputerRuntime {
             self.mark_unavailable(reason, detail).await;
             return Ok(());
         }
-        if self.service.endpoint_url().is_none() {
+        if !self.service.has_engine() {
             // The engine first: without it the endpoint would answer every call
             // with `engine_missing`, which is the same answer the UI already
             // has, and starting it keeps the two consistent.
-            let engine = self.start_engine(sidecar_command.clone()).await;
-            if let Some(engine) = engine {
-                self.service.install_engine(engine);
-            }
+            self.start_engine(sidecar_command.clone()).await;
         }
         self.start_endpoint().await?;
+        self.start_audit_consumer().await;
+        self.start_disconnect_guard().await;
         // The tool is installed here rather than only at runtime startup: the
         // switch can be turned on long after the process started, and a start
         // that brings the endpoint up without telling the Agent manager about
@@ -362,18 +365,15 @@ impl ComputerRuntime {
         *self.unavailable.lock().await = Some((reason, detail.to_string()));
     }
 
-    /// Spawns the helper next to the driver and returns it as an engine.
-    async fn start_engine(
-        self: &Arc<Self>,
-        sidecar_command: Option<PathBuf>,
-    ) -> Option<Arc<dyn vibex_computer::ComputerEngine>> {
+    /// Spawns the helper next to the driver and installs it on the service.
+    async fn start_engine(self: &Arc<Self>, sidecar_command: Option<PathBuf>) {
         let Some(command) = sidecar_command else {
             self.mark_unavailable(
                 ComputerUnavailableReason::EngineMissing,
                 "the runtime has no sidecar command to start the desktop helper with",
             )
             .await;
-            return None;
+            return;
         };
         let driver = vibex_computer::CuaDriverCli::discover();
         // The Wayland decision is resolved here as well as in `apply_settings`,
@@ -407,7 +407,8 @@ impl ComputerRuntime {
                 .as_ref()
                 .map(|driver| driver.executable().to_path_buf()),
         )
-        .with_owner_file(Some(self.home_dir.join("computer-helper.owner")));
+        .with_owner_file(Some(self.home_dir.join("computer-helper.owner")))
+        .with_timeout(Duration::from_millis(settings.call_timeout_ms));
         if wayland {
             helper = helper.with_env(vibex_core::ComputerPlatform::wayland_opt_in_variable(), "1");
         }
@@ -423,8 +424,13 @@ impl ComputerRuntime {
                         .unwrap_or_else(|| format!("the desktop engine reported {reason:?}"));
                     self.mark_unavailable(reason, &detail).await;
                 }
+                *self.helper.lock().await = Some(Arc::clone(&helper));
                 self.service.install_helper(Arc::clone(&helper));
-                Some(Arc::new(HelperEngineHandle(helper)))
+                self.service
+                    .install_engine(Arc::new(HelperEngineHandle(helper)));
+                // Seed after `install_engine` (which invalidates any prior
+                // engine's probe) so the first panel refresh reuses this probe.
+                self.service.cache_probe(probe);
             }
             Err(error) => {
                 let reason = if error.code == vibex_computer::error::codes::ENGINE_MISSING
@@ -436,7 +442,6 @@ impl ComputerRuntime {
                     ComputerUnavailableReason::PlatformUnsupported
                 };
                 self.mark_unavailable(reason, &error.message).await;
-                None
             }
         }
     }
@@ -454,15 +459,19 @@ impl ComputerRuntime {
         });
         let handler =
             Arc::new(ComputerMcpHandler::new(self.service.clone()).with_host(host.clone()));
-        let endpoint = ComputerMcpEndpoint::start(handler, host)
-            .await
-            .map_err(VibexError::from)?;
+        let preferred_port = *self.last_endpoint_port.lock().await;
+        let endpoint =
+            ComputerMcpEndpoint::start_with_preferred_port(handler, host, preferred_port)
+                .await
+                .map_err(VibexError::from)?;
+        let port = endpoint.address().port();
         let url = endpoint.url();
         tracing::info!(
             target: "vibex_computer",
             endpoint = %url,
             "computer-use MCP endpoint listening on loopback"
         );
+        *self.last_endpoint_port.lock().await = Some(port);
         self.service.set_endpoint_url(Some(url.clone()));
         *self.endpoint_url.lock().await = Some(url);
         *guard = Some(endpoint);
@@ -688,7 +697,7 @@ impl ComputerRuntime {
             task.abort();
         }
         if let Some(endpoint) = self.endpoint.lock().await.take() {
-            endpoint.stop();
+            endpoint.shutdown().await;
         }
         self.endpoint_url.lock().await.take();
         self.service.set_endpoint_url(None);
@@ -837,21 +846,25 @@ impl ComputerRuntime {
             .await;
             return Ok(());
         }
-        if self.endpoint_url.lock().await.is_some() && !timeout_changed && !wayland_changed {
+        let endpoint_running = self.endpoint_url.lock().await.is_some();
+        if endpoint_running && !timeout_changed && !wayland_changed {
             *self.unavailable.lock().await = None;
             return Ok(());
-        }
-        if timeout_changed || wayland_changed {
-            // Rebuilding the helper is the honest way to change a deadline or
-            // an environment value that is baked into its client; the desktop
-            // is released first.
-            self.shutdown().await;
         }
         *self.unavailable.lock().await = None;
         let inputs = self.launch.read().ok().and_then(|slot| slot.clone());
         let Some(inputs) = inputs else {
             return Ok(());
         };
+        if endpoint_running && (timeout_changed || wayland_changed) {
+            // Rebuilding only the helper updates its timeout or Wayland
+            // environment while keeping the loopback MCP endpoint alive on the
+            // same port for already-running Agent sessions.
+            self.service.shutdown_engine().await;
+            *self.helper.lock().await = None;
+            self.start_engine(inputs.sidecar_command).await;
+            return Ok(());
+        }
         self.start(inputs.sidecar_command, inputs.headless).await
     }
 
@@ -883,6 +896,7 @@ impl ComputerRuntime {
     /// again action drops it rather than serving the previous minute's session.
     pub async fn forget_wayland_detection(&self) {
         *self.wayland_detection.lock().await = None;
+        self.service.invalidate_availability_cache();
     }
 
     /// Resolves the Wayland backend value for this host and records it.
@@ -926,6 +940,7 @@ impl ComputerRuntime {
     /// Read-only: it looks for the executable and asks the engine for its
     /// version. Nothing is installed and the desktop is not touched.
     pub async fn detect_driver(&self) -> DriverState {
+        self.service.invalidate_availability_cache();
         let state = match vibex_computer::CuaDriverCli::discover() {
             Some(driver) => {
                 // The driver's own probe is what tells a driver apart from a

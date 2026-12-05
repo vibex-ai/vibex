@@ -23,8 +23,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,8 +43,8 @@ use vibex_core::{
 };
 
 use crate::engine::{
-    ComputerEngine, EngineActionResult, EngineClick, EngineDelivery, EnginePressKey, EngineScroll,
-    EngineSetValue, EngineStateRequest, EngineTypeText,
+    ComputerEngine, EngineActionResult, EngineClick, EngineDelivery, EnginePressKey, EngineProbe,
+    EngineScroll, EngineSetValue, EngineStateRequest, EngineTypeText,
 };
 use crate::error::{ComputerError, ComputerResult, codes};
 use crate::loopguard::{LoopGuard, LoopWarning, fingerprint_bytes};
@@ -390,6 +390,56 @@ pub struct ComputerService {
     inner: Arc<ComputerServiceInner>,
 }
 
+/// How long a healthy readiness probe is reused before asking the helper again.
+///
+/// Probing shells out to the desktop driver multiple times (taking several
+/// seconds on Windows). Reusing a healthy probe keeps UI refreshes and
+/// `session_snapshot` calls from starving Agent tool calls behind the helper's
+/// single request lock.
+const PROBE_CACHE_USABLE_TTL: Duration = Duration::from_secs(30);
+/// Shorter cache window when a probe reported missing permissions or a
+/// degraded state, so granting permissions is noticed quickly without piling
+/// up overlapping probes.
+const PROBE_CACHE_UNAVAILABLE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+struct CachedProbe {
+    probe: EngineProbe,
+    fetched_at: Instant,
+    ttl: Duration,
+}
+
+impl CachedProbe {
+    fn new(probe: EngineProbe) -> Self {
+        let usable = probe.unavailable_reason.is_none() && probe.permissions.structured_usable();
+        Self {
+            probe,
+            fetched_at: Instant::now(),
+            ttl: if usable {
+                PROBE_CACHE_USABLE_TTL
+            } else {
+                PROBE_CACHE_UNAVAILABLE_TTL
+            },
+        }
+    }
+
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.fetched_at) < self.ttl
+    }
+}
+
+struct ActiveToolCallGuard {
+    counter: Arc<ComputerServiceInner>,
+}
+
+impl Drop for ActiveToolCallGuard {
+    fn drop(&mut self) {
+        self.counter
+            .active_tool_calls
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct ComputerServiceInner {
     config: ComputerServiceConfig,
     engine: std::sync::RwLock<Option<Arc<dyn ComputerEngine>>>,
@@ -415,6 +465,14 @@ struct ComputerServiceInner {
     /// engine because the lifecycle commands (resume, shutdown) have to reach
     /// the helper even when every session is stopped.
     helper: std::sync::RwLock<Option<Arc<crate::helper::HelperEngine>>>,
+    /// Last successful readiness probe, reused across rapid UI polls.
+    probe_cache: std::sync::RwLock<Option<CachedProbe>>,
+    /// Serializes concurrent `engine.probe()` calls so simultaneous callers
+    /// coalesce onto a single probe instead of queueing duplicate probes.
+    probe_flight: Mutex<()>,
+    /// Number of Agent tool calls currently executing; lets the background
+    /// frame pump yield instead of competing for the helper lock.
+    active_tool_calls: AtomicUsize,
 }
 
 impl std::fmt::Debug for ComputerService {
@@ -450,6 +508,9 @@ impl ComputerService {
                 frame_tasks: Mutex::new(HashMap::new()),
                 settings: std::sync::RwLock::new(initial_settings),
                 helper: std::sync::RwLock::new(None),
+                probe_cache: std::sync::RwLock::new(None),
+                probe_flight: Mutex::new(()),
+                active_tool_calls: AtomicUsize::new(0),
             }),
         }
     }
@@ -460,12 +521,38 @@ impl ComputerService {
         if let Ok(mut slot) = self.inner.engine.write() {
             *slot = Some(engine);
         }
+        self.invalidate_availability_cache();
     }
 
     /// Records the helper process, so lifecycle commands can reach it.
     pub fn install_helper(&self, helper: Arc<crate::helper::HelperEngine>) {
         if let Ok(mut slot) = self.inner.helper.write() {
             *slot = Some(helper);
+        }
+    }
+
+    /// Drops the currently installed engine and helper handles.
+    pub fn clear_engine(&self) {
+        if let Ok(mut slot) = self.inner.engine.write() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.inner.helper.write() {
+            *slot = None;
+        }
+        self.invalidate_availability_cache();
+    }
+
+    /// Seeds the readiness cache from an already-completed probe (e.g. startup).
+    pub fn cache_probe(&self, probe: EngineProbe) {
+        if let Ok(mut slot) = self.inner.probe_cache.write() {
+            *slot = Some(CachedProbe::new(probe));
+        }
+    }
+
+    /// Forces the next [`Self::availability`] call to re-probe the engine.
+    pub fn invalidate_availability_cache(&self) {
+        if let Ok(mut slot) = self.inner.probe_cache.write() {
+            *slot = None;
         }
     }
 
@@ -513,8 +600,20 @@ impl ComputerService {
 
     /// Adopts the user's decisions without restarting anything.
     pub fn apply_runtime_settings(&self, settings: ComputerRuntimeSettings) {
+        let invalidate = self
+            .inner
+            .settings
+            .read()
+            .map(|current| {
+                current.enabled != settings.enabled
+                    || current.wayland_opt_in != settings.wayland_opt_in
+            })
+            .unwrap_or(true);
         if let Ok(mut slot) = self.inner.settings.write() {
             *slot = settings;
+        }
+        if invalidate {
+            self.invalidate_availability_cache();
         }
     }
 
@@ -550,6 +649,16 @@ impl ComputerService {
         self.inner.approval_epoch.load(Ordering::SeqCst)
     }
 
+    /// Withdraws any pending approval card without pausing the session.
+    ///
+    /// Used when an MCP client sends `notifications/cancelled` for an in-flight
+    /// request (including single-request timeouts): a pending card must not
+    /// execute later, while subsequent tool calls in the session remain
+    /// permitted.
+    pub fn cancel_pending_approvals(&self) {
+        self.inner.approval_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// True when the emergency stop is in force.
     pub fn is_stopped(&self) -> bool {
         self.inner.stopped.load(Ordering::SeqCst)
@@ -575,6 +684,35 @@ impl ComputerService {
         self.inner.self_guard.lock().await.add_host_bounds(bounds);
     }
 
+    fn availability_from_probe(&self, probe: EngineProbe) -> ComputerAvailability {
+        let mut availability = ComputerAvailability {
+            unavailable_reason: probe.unavailable_reason,
+            platform: probe.platform,
+            support: vibex_core::ComputerPlatformSupport::for_platform(
+                probe.platform,
+                self.runtime_settings().wayland_backend_enabled(),
+            ),
+            permissions: probe.permissions,
+            engine: probe.engine,
+            detail: probe.detail,
+            degraded: probe.degraded,
+        };
+        if availability.unavailable_reason.is_none() && !probe.permissions.structured_usable() {
+            availability.unavailable_reason = Some(ComputerUnavailableReason::PermissionPending);
+        }
+        availability
+    }
+
+    fn cached_probe(&self) -> Option<EngineProbe> {
+        let now = Instant::now();
+        self.inner
+            .probe_cache
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().filter(|entry| entry.is_fresh(now)).cloned())
+            .map(|entry| entry.probe)
+    }
+
     /// Reads the availability report.
     ///
     /// A missing engine is not an error here: it is the reason the feature is
@@ -593,6 +731,16 @@ impl ComputerService {
                 ),
             );
         }
+        if let Some(probe) = self.cached_probe() {
+            return self.availability_from_probe(probe);
+        }
+        let _flight = self.inner.probe_flight.lock().await;
+        if !self.runtime_settings().enabled {
+            return self.unavailable(ComputerUnavailableReason::FeatureDisabled, None);
+        }
+        if let Some(probe) = self.cached_probe() {
+            return self.availability_from_probe(probe);
+        }
         let Ok(engine) = self.engine() else {
             return self.unavailable(
                 ComputerUnavailableReason::EngineMissing,
@@ -605,25 +753,8 @@ impl ComputerService {
         };
         match engine.probe().await {
             Ok(probe) => {
-                let mut availability = ComputerAvailability {
-                    unavailable_reason: probe.unavailable_reason,
-                    platform: probe.platform,
-                    support: vibex_core::ComputerPlatformSupport::for_platform(
-                        probe.platform,
-                        self.runtime_settings().wayland_backend_enabled(),
-                    ),
-                    permissions: probe.permissions,
-                    engine: probe.engine,
-                    detail: probe.detail,
-                    degraded: probe.degraded,
-                };
-                if availability.unavailable_reason.is_none()
-                    && !probe.permissions.structured_usable()
-                {
-                    availability.unavailable_reason =
-                        Some(ComputerUnavailableReason::PermissionPending);
-                }
-                availability
+                self.cache_probe(probe.clone());
+                self.availability_from_probe(probe)
             }
             Err(error) => self.unavailable(
                 reason_for_error(&error),
@@ -794,16 +925,22 @@ impl ComputerService {
             .map(|runtime| runtime.session.session_id.clone())
     }
 
+    /// Lightweight session and ledger read that does not re-probe the engine.
+    pub async fn session_and_ledger(
+        &self,
+        session_id: &ComputerSessionId,
+    ) -> Option<(ComputerSession, Vec<ComputerActionRecord>)> {
+        let sessions = self.inner.sessions.lock().await;
+        let runtime = sessions.get(session_id)?;
+        Some((runtime.session.clone(), runtime.ledger.clone()))
+    }
+
     /// The full live state for the panel.
     pub async fn session_snapshot(
         &self,
         session_id: &ComputerSessionId,
     ) -> Option<vibex_core::ComputerSessionSnapshot> {
-        let (session, ledger) = {
-            let sessions = self.inner.sessions.lock().await;
-            let runtime = sessions.get(session_id)?;
-            (runtime.session.clone(), runtime.ledger.clone())
-        };
+        let (session, ledger) = self.session_and_ledger(session_id).await?;
         let availability = self.availability().await;
         Some(vibex_core::ComputerSessionSnapshot {
             session,
@@ -857,6 +994,12 @@ impl ComputerService {
                 tokio::time::sleep(delay).await;
                 if !service.frame_pump_has_viewers(&pump_session).await {
                     return;
+                }
+                // Let live Agent tool calls use the helper uncontended; once
+                // the call finishes (or pauses on an approval card), the next
+                // tick captures a fresh frame.
+                if service.inner.active_tool_calls.load(Ordering::SeqCst) > 0 {
+                    continue;
                 }
                 let Ok(engine) = service.engine() else {
                     return;
@@ -1169,6 +1312,20 @@ impl ComputerService {
         Ok(())
     }
 
+    /// Stops only the current engine and helper process so the runtime can
+    /// replace them (for example after a timeout or Wayland setting change)
+    /// without dropping the HTTP MCP endpoint or active sessions.
+    pub async fn shutdown_engine(&self) {
+        self.invalidate_availability_cache();
+        if let Ok(engine) = self.engine() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), engine.release_all_keys()).await;
+        }
+        if let Some(helper) = self.helper() {
+            helper.shutdown().await;
+        }
+        self.clear_engine();
+    }
+
     /// Called on runtime shutdown: release input and let the helper exit.
     pub async fn shutdown(&self) {
         let agent_session_ids: Vec<VibexSessionId> = self
@@ -1187,17 +1344,16 @@ impl ComputerService {
         for agent_session_id in agent_session_ids {
             self.emit_agent_control_changed(agent_session_id, false);
         }
-        if let Ok(engine) = self.engine() {
-            let _ = engine.release_all_keys().await;
+        // Stop background frame capture before releasing input and shutting
+        // down the helper so pumps cannot keep contending for the helper lock.
+        {
+            let mut tasks = self.inner.frame_tasks.lock().await;
+            for task in tasks.drain() {
+                task.1.abort();
+            }
+            self.inner.frames.lock().await.clear();
         }
-        if let Some(helper) = self.helper() {
-            helper.shutdown().await;
-        }
-        let mut tasks = self.inner.frame_tasks.lock().await;
-        for task in tasks.drain() {
-            task.1.abort();
-        }
-        self.inner.frames.lock().await.clear();
+        self.shutdown_engine().await;
     }
 
     /// Announces an Agent the first time it actually drives the desktop.
@@ -1247,6 +1403,10 @@ impl ComputerService {
         name: &str,
         arguments: &Value,
     ) -> ComputerResult<ComputerToolOutcome> {
+        self.inner.active_tool_calls.fetch_add(1, Ordering::SeqCst);
+        let _active_guard = ActiveToolCallGuard {
+            counter: Arc::clone(&self.inner),
+        };
         // The runtime normally creates the session when it resolves the token.
         // Adopting one here as well keeps a call from failing with "no such
         // session" when the panel drives the service directly, and it cannot
@@ -3080,5 +3240,108 @@ mod tests {
         service.stop("user stopped").await.expect("stop succeeds");
         assert_eq!(drain_control(&mut events), vec![(agent_session_id, false)]);
         assert!(service.active_agent_control_sessions().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn availability_reuses_cached_probe_until_invalidated() {
+        struct CountingProbeEngine {
+            probes: Arc<AtomicUsize>,
+            inner: FixtureEngine,
+        }
+
+        #[async_trait::async_trait]
+        impl ComputerEngine for CountingProbeEngine {
+            async fn probe(&self) -> ComputerResult<EngineProbe> {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                self.inner.probe().await
+            }
+
+            async fn list_apps(&self) -> ComputerResult<Vec<ComputerApplication>> {
+                self.inner.list_apps().await
+            }
+
+            async fn get_app_state(
+                &self,
+                request: EngineStateRequest,
+            ) -> ComputerResult<crate::engine::EngineAppState> {
+                self.inner.get_app_state(request).await
+            }
+
+            async fn click(&self, request: EngineClick) -> ComputerResult<EngineActionResult> {
+                self.inner.click(request).await
+            }
+
+            async fn type_text(
+                &self,
+                request: EngineTypeText,
+            ) -> ComputerResult<EngineActionResult> {
+                self.inner.type_text(request).await
+            }
+
+            async fn set_value(
+                &self,
+                request: EngineSetValue,
+            ) -> ComputerResult<EngineActionResult> {
+                self.inner.set_value(request).await
+            }
+
+            async fn press_key(
+                &self,
+                request: EnginePressKey,
+            ) -> ComputerResult<EngineActionResult> {
+                self.inner.press_key(request).await
+            }
+
+            async fn scroll(&self, request: EngineScroll) -> ComputerResult<EngineActionResult> {
+                self.inner.scroll(request).await
+            }
+
+            async fn screenshot(
+                &self,
+                app_id: Option<&str>,
+                window_id: Option<&str>,
+            ) -> ComputerResult<Option<ComputerScreenshot>> {
+                self.inner.screenshot(app_id, window_id).await
+            }
+
+            async fn release_all_keys(&self) -> ComputerResult<()> {
+                self.inner.release_all_keys().await
+            }
+
+            async fn user_activity_age_ms(&self) -> ComputerResult<Option<i64>> {
+                self.inner.user_activity_age_ms().await
+            }
+
+            async fn launch_app(&self, app_id: &str) -> ComputerResult<ComputerApplication> {
+                self.inner.launch_app(app_id).await
+            }
+
+            async fn kill_app(&self, app_id: &str) -> ComputerResult<()> {
+                self.inner.kill_app(app_id).await
+            }
+        }
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(CountingProbeEngine {
+            probes: Arc::clone(&probes),
+            inner: FixtureEngine::default(),
+        });
+        let service = ComputerService::new(ComputerServiceConfig::new(std::env::temp_dir()));
+        service.install_engine(engine);
+
+        let first = service.availability().await;
+        assert!(first.is_usable());
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Concurrent/repeated availability checks reuse the fresh probe.
+        let (a, b) = tokio::join!(service.availability(), service.availability());
+        assert!(a.is_usable() && b.is_usable());
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Explicit invalidation forces a fresh probe.
+        service.invalidate_availability_cache();
+        let third = service.availability().await;
+        assert!(third.is_usable());
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
     }
 }
