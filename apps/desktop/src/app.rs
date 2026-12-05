@@ -116642,11 +116642,20 @@ pub fn bind_foundation_keys(cx: &mut App) {
         FocusSettingsSearch,
         Some("SettingsDialog && !Input"),
     ));
-    bindings.push(KeyBinding::new(
-        "secondary-f",
-        FocusSettingsSearch,
-        Some("SettingsDialog"),
-    ));
+    let settings_dialog_context = gpui::KeyBindingContextPredicate::parse("SettingsDialog")
+        .expect("SettingsDialog key context should parse")
+        .into();
+    bindings.push(
+        KeyBinding::load(
+            "secondary-f",
+            Box::new(FocusSettingsSearch),
+            Some(settings_dialog_context),
+            false,
+            None,
+            cx,
+        )
+        .expect("secondary-f keybinding should resolve for the host OS"),
+    );
     cx.bind_keys(bindings);
 }
 
@@ -143350,6 +143359,47 @@ mod tests {
         assert!(appearance.contains("&self.window_scale_slider"));
         assert!(appearance.contains("&self.terminal_opacity_slider"));
         assert!(appearance.contains("&self.background_image_dim_slider"));
+    }
+
+    #[gpui::test]
+    fn bind_foundation_keys_loads_settings_search_shortcuts_without_panicking(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_foundation_keys);
+
+        struct SettingsShortcutProbe {
+            focus_handle: FocusHandle,
+            focused_search_count: usize,
+        }
+
+        impl Render for SettingsShortcutProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .key_context("SettingsDialog")
+                    .track_focus(&self.focus_handle)
+                    .on_action(cx.listener(|this, _: &FocusSettingsSearch, _, _| {
+                        this.focused_search_count += 1;
+                    }))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| SettingsShortcutProbe {
+            focus_handle: cx.focus_handle(),
+            focused_search_count: 0,
+        });
+        cx.update(|window, app| {
+            let focus_handle = view.read(app).focus_handle.clone();
+            focus_handle.focus(window, app);
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("secondary-f");
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |probe, _| probe.focused_search_count), 1);
+
+        cx.simulate_keystrokes("/");
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |probe, _| probe.focused_search_count), 2);
     }
 
     #[test]
