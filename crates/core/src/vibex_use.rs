@@ -825,6 +825,11 @@ pub struct VibexUseCapabilitySnapshot {
     /// advertises `vibex_react` nor nudges the model toward it.
     #[serde(default = "default_reactions_available")]
     pub reactions_available: bool,
+    /// Whether the shell lets the Agent update the current session title on
+    /// each turn. When false the runtime neither advertises
+    /// `vibex_set_session_title` nor nudges the model toward it.
+    #[serde(default = "default_auto_session_title_available")]
+    pub auto_session_title_available: bool,
     pub presentation: VibexUsePresentationCapability,
     /// Tools this caller may actually use. A tool that cannot succeed is not
     /// advertised as available.
@@ -890,10 +895,11 @@ pub enum VibexUseTool {
     PresentGroup,
     DissolveGroup,
     React,
+    SetSessionTitle,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -917,6 +923,7 @@ impl VibexUseTool {
         Self::PresentGroup,
         Self::DissolveGroup,
         Self::React,
+        Self::SetSessionTitle,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -944,6 +951,7 @@ impl VibexUseTool {
             Self::PresentGroup => "vibex_present_group",
             Self::DissolveGroup => "vibex_dissolve_group",
             Self::React => "vibex_react",
+            Self::SetSessionTitle => "vibex_set_session_title",
         }
     }
 
@@ -1019,6 +1027,11 @@ const fn default_reactions_available() -> bool {
     true
 }
 
+/// Automatic session titles are on for a shell that predates the preference.
+const fn default_auto_session_title_available() -> bool {
+    true
+}
+
 /// Builds the whole catalogue. Tools whose capability is missing are omitted
 /// instead of being advertised and then failing.
 pub fn vibex_use_tool_definitions(
@@ -1029,6 +1042,9 @@ pub fn vibex_use_tool_definitions(
         .filter(|tool| {
             if matches!(tool, VibexUseTool::React) {
                 return capability.reactions_available;
+            }
+            if matches!(tool, VibexUseTool::SetSessionTitle) {
+                return capability.auto_session_title_available;
             }
             if tool.is_presentation() {
                 // `list_groups` is still meaningful without a shell because it
@@ -1158,6 +1174,13 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              acknowledges what the user said. Any emoji is accepted. Defaults to the newest user \
              message; sequence names an earlier one. Use your judgment and skip a reaction that \
              would be distracting."
+        }
+        VibexUseTool::SetSessionTitle => {
+            "Update the title of this session based on the user's latest message. Call this at \
+             the start of a turn when the conversation begins or shifts to a new task or topic; \
+             skip it on brief confirmations or follow-ups when the current title still fits. \
+             Keep the title short, descriptive, and in the user's language. Manually renamed \
+             session titles are preserved and will not be overwritten."
         }
     }
 }
@@ -1503,6 +1526,16 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 }
             },
             "required": ["emoji"]
+        }),
+        VibexUseTool::SetSessionTitle => json!({
+            "type": "object",
+            "properties": {
+                "title": string(
+                    "The concise session title summarizing what the user's latest message is about. \
+                     Match the user's language and keep it short."
+                )
+            },
+            "required": ["title"]
         }),
     }
 }
@@ -3042,6 +3075,7 @@ mod tests {
             delegation_blocked_by: None,
             can_read_any_session: false,
             reactions_available: true,
+            auto_session_title_available: true,
             presentation: VibexUsePresentationCapability::default(),
             available_tools: Vec::new(),
         };
@@ -3050,6 +3084,7 @@ mod tests {
         assert!(names.contains(&"vibex_delegate"));
         assert!(names.contains(&"vibex_list_groups"));
         assert!(names.contains(&"vibex_react"));
+        assert!(names.contains(&"vibex_set_session_title"));
         assert!(!names.contains(&"vibex_create_group"));
         assert!(!names.contains(&"vibex_present_group"));
 
@@ -3060,6 +3095,16 @@ mod tests {
             .map(|tool| tool.name)
             .collect();
         assert!(!names.contains(&"vibex_react".to_string()));
+        assert!(names.contains(&"vibex_set_session_title".to_string()));
+
+        let mut auto_title_off = capability.clone();
+        auto_title_off.auto_session_title_available = false;
+        let names: Vec<String> = vibex_use_tool_definitions(&auto_title_off)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(!names.contains(&"vibex_set_session_title".to_string()));
+        assert!(names.contains(&"vibex_react".to_string()));
 
         let mut budget_exhausted = capability.clone();
         budget_exhausted.can_delegate = false;

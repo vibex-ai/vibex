@@ -1784,6 +1784,10 @@ pub struct SessionUiState {
     /// that is already archived stays archived.
     #[serde(default)]
     pub auto_archive_after_days: Option<u8>,
+    /// Whether the Agent may update the current session title at the start of
+    /// each turn based on the user's latest message.
+    #[serde(default = "default_auto_update_session_title")]
+    pub auto_update_session_title: bool,
 }
 
 impl SessionUiState {
@@ -1844,6 +1848,7 @@ impl Default for SessionUiState {
             auto_continue_stopped_session_ids: BTreeSet::new(),
             dismissed_permission_alerts: BTreeMap::new(),
             auto_archive_after_days: None,
+            auto_update_session_title: default_auto_update_session_title(),
         }
     }
 }
@@ -1861,6 +1866,10 @@ const fn default_auto_continue_enabled_by_default() -> bool {
 }
 
 const fn default_enhanced_file_operation_display() -> bool {
+    true
+}
+
+const fn default_auto_update_session_title() -> bool {
     true
 }
 
@@ -3185,6 +3194,20 @@ mod tests {
             serde_json::from_str(r#"{"enabled":true,"sinceMs":123}"#)
                 .expect("an older epoch is ignored");
         assert!(state.enabled);
+    }
+
+    #[test]
+    fn auto_update_session_title_defaults_on_and_decodes_from_older_state() {
+        let legacy: SessionUiState =
+            serde_json::from_str(r#"{"contentWidth":"standard","turnPreviewRail":true}"#)
+                .expect("an older session state omits autoUpdateSessionTitle");
+        assert!(legacy.auto_update_session_title);
+
+        let disabled: SessionUiState = serde_json::from_str(
+            r#"{"contentWidth":"standard","turnPreviewRail":true,"autoUpdateSessionTitle":false}"#,
+        )
+        .expect("an explicit off survives");
+        assert!(!disabled.auto_update_session_title);
     }
 
     #[test]

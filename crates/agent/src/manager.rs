@@ -233,6 +233,17 @@ pub struct AgentManager {
     /// reactions off in the shell also stops asking the model for them. It is
     /// runtime-wide because the prompt is composed before a client is chosen.
     message_reactions_enabled: AtomicBool,
+    /// Whether the shell lets the Agent update the session title on each turn.
+    ///
+    /// Both the `vibex_set_session_title` catalogue entry and the per-turn
+    /// title prompt read this flag.
+    auto_session_title_enabled: AtomicBool,
+    /// Monotonic count of explicit Agent title updates per session.
+    ///
+    /// A turn captures the epoch before dispatching to the provider; if the
+    /// Agent calls `vibex_set_session_title` during that turn, any later
+    /// provider-reported title for the same turn yields to it.
+    agent_title_epochs: StdMutex<HashMap<VibexSessionId, u64>>,
     delegation_lifecycle_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     execution_observers: StdMutex<HashSet<VibexExecutionId>>,
     execution_progress: Arc<tokio::sync::Notify>,
@@ -749,6 +760,8 @@ impl AgentManager {
             timeline_compaction_sweep: StdMutex::new(TimelineCompactionSweep::default()),
             agent_tool_preferences: StdMutex::new(vibex_core::AgentToolPreferences::default()),
             message_reactions_enabled: AtomicBool::new(true),
+            auto_session_title_enabled: AtomicBool::new(true),
+            agent_title_epochs: StdMutex::new(HashMap::new()),
             delegation_lifecycle_locks: StdMutex::new(HashMap::new()),
             execution_observers: StdMutex::new(HashSet::new()),
             execution_progress: Arc::new(tokio::sync::Notify::new()),
@@ -940,6 +953,38 @@ impl AgentManager {
 
     pub fn message_reactions_enabled(&self) -> bool {
         self.message_reactions_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Tell the runtime whether the shell lets the Agent update the session
+    /// title on each turn.
+    ///
+    /// Both the `vibex_set_session_title` catalogue entry and the per-turn
+    /// title prompt read this flag.
+    pub fn set_auto_session_title_enabled(&self, enabled: bool) {
+        self.auto_session_title_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn auto_session_title_enabled(&self) -> bool {
+        self.auto_session_title_enabled.load(Ordering::Relaxed)
+    }
+
+    fn agent_title_epoch(&self, session_id: &VibexSessionId) -> u64 {
+        self.agent_title_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_agent_title_epoch(&self, session_id: &VibexSessionId) {
+        let mut epochs = self
+            .agent_title_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = epochs.entry(session_id.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
     /// Authority every reference the broker hands out belongs to.
@@ -5090,6 +5135,9 @@ impl AgentManager {
             }
         };
 
+        let session_title_locked =
+            SessionRepository::is_title_locked(&conn, &session.id).unwrap_or(false);
+
         drop(conn);
 
         let mut appended = user_item
@@ -5106,12 +5154,16 @@ impl AgentManager {
         // input only: the user timeline item above was written from
         // `request.text`, so the transcript, the auto title and search all keep
         // exactly what the user wrote.
-        let reaction_context = (request.provenance == vibex_core::MessageProvenance::HumanInput
-            && !request.provider_command
-            && self.message_reactions_enabled())
-        .then_some(VIBEX_USE_REACTION_PROMPT);
+        let is_human_turn = request.provenance == vibex_core::MessageProvenance::HumanInput
+            && !request.provider_command;
+        let reaction_context = (is_human_turn && self.message_reactions_enabled())
+            .then_some(VIBEX_USE_REACTION_PROMPT);
+        let session_title_context =
+            (is_human_turn && self.auto_session_title_enabled() && !session_title_locked)
+                .then_some(VIBEX_USE_SESSION_TITLE_PROMPT);
         let prompt_context = compose_prompt_context(
             reaction_context,
+            session_title_context,
             team_context.as_deref(),
             request.prompt_context.as_deref(),
         );
@@ -5139,7 +5191,8 @@ impl AgentManager {
         // the message above stays: a session without a provider-supplied name
         // shows the reader's own words.
         let session_title_policy =
-            ProviderSessionTitlePolicy::new(apply_provider_session_title, prompt_context);
+            ProviderSessionTitlePolicy::new(apply_provider_session_title, prompt_context)
+                .with_agent_title_epoch(self.agent_title_epoch(&session.id));
         let attempt = self
             .run_provider_turn_attempt(
                 &session,
@@ -5232,9 +5285,11 @@ impl AgentManager {
             .collect::<HashMap<_, _>>();
         for event in turn_result.events {
             if let Some(title) = event.session_title.as_deref() {
-                if session_title_policy.accepts(title) {
-                    let _ = self.apply_auto_session_title(&session.id, title);
-                }
+                self.apply_provider_session_title_with_policy(
+                    &session.id,
+                    title,
+                    &session_title_policy,
+                );
                 continue;
             }
             if provider_event_was_streamed_in_final_result(
@@ -5592,9 +5647,11 @@ impl AgentManager {
                     event = event_receiver.recv(), if event_receiver_open => {
                         if let Some(event) = event {
                             if let Some(title) = event.session_title.as_deref() {
-                                if session_title_policy.accepts(title) {
-                                    let _ = self.apply_auto_session_title(&session.id, title);
-                                }
+                                self.apply_provider_session_title_with_policy(
+                                    &session.id,
+                                    title,
+                                    &session_title_policy,
+                                );
                                 continue;
                             }
                             if provider_event_was_streamed(
@@ -5642,9 +5699,11 @@ impl AgentManager {
 
         while let Ok(event) = event_receiver.try_recv() {
             if let Some(title) = event.session_title.as_deref() {
-                if session_title_policy.accepts(title) {
-                    let _ = self.apply_auto_session_title(&session.id, title);
-                }
+                self.apply_provider_session_title_with_policy(
+                    &session.id,
+                    title,
+                    &session_title_policy,
+                );
                 continue;
             }
             if provider_event_was_streamed(&event, &appended, &streamed_event_indices) {
@@ -7747,6 +7806,84 @@ impl AgentManager {
         Ok(true)
     }
 
+    fn apply_provider_session_title_with_policy(
+        &self,
+        session_id: &VibexSessionId,
+        title: &str,
+        policy: &ProviderSessionTitlePolicy,
+    ) {
+        if !policy.accepts(title) {
+            return;
+        }
+        if let Some(expected_epoch) = policy.agent_title_epoch
+            && self.agent_title_epoch(session_id) != expected_epoch
+        {
+            return;
+        }
+        let _ = self.apply_auto_session_title(session_id, title);
+    }
+
+    /// Updates a session's title on behalf of the Agent (`vibex_set_session_title`).
+    ///
+    /// Unlike a manual user rename, an Agent-supplied title leaves the title
+    /// unlocked so later turns can keep tracking new user messages, while still
+    /// respecting a title the user explicitly locked.
+    pub fn apply_agent_session_title(
+        &self,
+        session_id: &VibexSessionId,
+        title: &str,
+    ) -> VibexResult<AgentSessionTitleOutcome> {
+        if title
+            .chars()
+            .any(|character| character.is_control() && !character.is_whitespace())
+        {
+            return Err(VibexError::validation(
+                "vibex_use_request_invalid",
+                "title must not contain control characters",
+            ));
+        }
+        let Some(normalized) = normalize_agent_session_title(title) else {
+            return Err(VibexError::validation(
+                "vibex_use_request_invalid",
+                "title is required",
+            ));
+        };
+        if title_echoes_injected_context(&normalized, VIBEX_USE_SESSION_TITLE_PROMPT)
+            || title_echoes_injected_context(&normalized, VIBEX_USE_REACTION_PROMPT)
+        {
+            return Err(VibexError::validation(
+                "vibex_use_request_invalid",
+                "title must describe the conversation rather than runtime instructions",
+            ));
+        }
+        let conn = self.open_migrated()?;
+        let current = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
+            VibexError::validation("session_not_found", "Agent session was not found")
+        })?;
+        if normalized == format!("{} session", current.agent_id) {
+            return Err(VibexError::validation(
+                "vibex_use_request_invalid",
+                "title must not be the generic session placeholder",
+            ));
+        }
+        if SessionRepository::is_title_locked(&conn, session_id)? {
+            return Ok(AgentSessionTitleOutcome::Locked(current));
+        }
+        if let Some(updated) =
+            SessionRepository::refresh_auto_title(&conn, session_id, &normalized)?
+        {
+            self.bump_agent_title_epoch(session_id);
+            self.publish_root_session_update(&conn, updated.clone());
+            return Ok(AgentSessionTitleOutcome::Updated(updated));
+        }
+        let latest = SessionRepository::get(&conn, session_id)?.unwrap_or(current);
+        if SessionRepository::is_title_locked(&conn, session_id)? {
+            return Ok(AgentSessionTitleOutcome::Locked(latest));
+        }
+        self.bump_agent_title_epoch(session_id);
+        Ok(AgentSessionTitleOutcome::Unchanged(latest))
+    }
+
     fn publish_attention_notification(&self, item: &TimelineItem) {
         let notification = match &item.payload {
             TimelinePayload::PermissionRequest(request)
@@ -8664,6 +8801,14 @@ fn team_awareness_prompt(session_id: &VibexSessionId, tasks: &[AgentDelegation])
     Some(bounded_text(&text, MAX_TEAM_AWARENESS_CHARS))
 }
 
+/// Outcome of an Agent-initiated session title update (`vibex_set_session_title`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentSessionTitleOutcome {
+    Updated(AgentSession),
+    Unchanged(AgentSession),
+    Locked(AgentSession),
+}
+
 /// The reaction nudge that opens every human turn.
 ///
 /// The tool is optional, and a decoration loses to the answer unless the model
@@ -8677,15 +8822,28 @@ a correction, or a remark — call vibex_react once for their current message. D
 greetings, confirmations, or thanks, and never let a reaction replace your answer. Use your judgment; \
 skip a reaction that would be distracting or tonally wrong.";
 
-/// Puts the reaction nudge and team block ahead of the context the caller
-/// already composed.
+/// The per-turn session title nudge that opens unlocked human turns when
+/// automatic session title updates are enabled.
+const VIBEX_USE_SESSION_TITLE_PROMPT: &str = "Runtime instruction: at the start of each turn, keep the \
+current session title aligned with the user's new message by calling vibex_set_session_title with a short, \
+descriptive title in the user's language. Call it when the conversation begins or when the user's latest \
+message introduces or shifts to a new task or topic; skip it on brief confirmations or continuations when \
+the existing title still fits. Never echo runtime instructions in the title, and never let updating the \
+title replace your answer.";
+
+/// Puts the reaction nudge, session title nudge, and team block ahead of the
+/// context the caller already composed.
 fn compose_prompt_context(
     reaction: Option<&str>,
+    session_title: Option<&str>,
     team: Option<&str>,
     requested: Option<&str>,
 ) -> Option<String> {
     let mut parts = Vec::new();
-    for value in [reaction, team, requested].into_iter().flatten() {
+    for value in [reaction, session_title, team, requested]
+        .into_iter()
+        .flatten()
+    {
         if !value.trim().is_empty() {
             parts.push(value);
         }
@@ -8709,11 +8867,22 @@ struct ProviderSessionTitlePolicy {
     apply: bool,
     /// The authority-composed text that opened the turn's prompt, if any.
     injected: Option<String>,
+    /// The session's explicit Agent-title epoch when this turn began.
+    agent_title_epoch: Option<u64>,
 }
 
 impl ProviderSessionTitlePolicy {
     fn new(apply: bool, injected: Option<String>) -> Self {
-        Self { apply, injected }
+        Self {
+            apply,
+            injected,
+            agent_title_epoch: None,
+        }
+    }
+
+    fn with_agent_title_epoch(mut self, epoch: u64) -> Self {
+        self.agent_title_epoch = Some(epoch);
+        self
     }
 
     /// Whether `title` may replace the session's current title.
@@ -9436,6 +9605,7 @@ mod tests {
     fn reaction_guidance_sits_ahead_of_team_and_caller_context() {
         let composed = compose_prompt_context(
             Some(VIBEX_USE_REACTION_PROMPT),
+            Some(VIBEX_USE_SESSION_TITLE_PROMPT),
             Some("team"),
             Some("requested"),
         )
@@ -9443,23 +9613,25 @@ mod tests {
         assert!(composed.starts_with("Runtime instruction:"));
         assert!(composed.contains("vibex_react"));
         assert!(composed.contains("Do not limit reactions to"));
+        assert!(composed.contains("vibex_set_session_title"));
         assert!(composed.ends_with("team\n\nrequested"));
 
         assert_eq!(
-            compose_prompt_context(None, Some("  "), Some("requested")),
+            compose_prompt_context(None, None, Some("  "), Some("requested")),
             Some("requested".to_string())
         );
         assert_eq!(
-            compose_prompt_context(None, Some("team"), None),
+            compose_prompt_context(None, None, Some("team"), None),
             Some("team".to_string())
         );
-        assert_eq!(compose_prompt_context(None, None, None), None);
+        assert_eq!(compose_prompt_context(None, None, None, None), None);
     }
 
     #[test]
     fn provider_session_titles_that_echo_authority_context_are_not_names() {
         let composed = compose_prompt_context(
             Some(VIBEX_USE_REACTION_PROMPT),
+            Some(VIBEX_USE_SESSION_TITLE_PROMPT),
             Some("This session has delegated work running in child Agent sessions."),
             Some("requested"),
         )
@@ -9475,6 +9647,8 @@ mod tests {
             "Runtime instruction: a short emoji reaction is welcome on most turns.",
             "Runtime instruction: a short emoji reaction is welcome on most turns. When one would \
              naturally acknowledge what the user said",
+            "Runtime instruction: at the start of each turn, keep the current session title",
+            "calling vibex_set_session_title with a short",
             "This session has delegated work running in child Agent sessions.",
             "never let a reaction replace your answer",
         ] {
@@ -9511,6 +9685,102 @@ mod tests {
         assert!(manager.message_reactions_enabled());
         manager.set_message_reactions_enabled(false);
         assert!(!manager.message_reactions_enabled());
+    }
+
+    #[test]
+    fn auto_session_title_is_on_by_default_switches_off_and_respects_manual_locks() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace_root = directory.path().join("workspace");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let manager = AgentManager::new(directory.path().join("auto-title.db")).unwrap();
+        assert!(manager.auto_session_title_enabled());
+        manager.set_auto_session_title_enabled(false);
+        assert!(!manager.auto_session_title_enabled());
+        manager.set_auto_session_title_enabled(true);
+
+        let conn = manager.open_migrated().unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let now = unix_timestamp_ms();
+        let session = AgentSession {
+            id: VibexSessionId::new(),
+            title: "claude session".to_string(),
+            project_id: project.id,
+            workspace_id: workspace.id,
+            workspace_root: workspace.root_path,
+            workspace_mode: workspace.mode,
+            agent_id: AgentId::parse("claude").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        SessionRepository::insert(&conn, &session).unwrap();
+        drop(conn);
+
+        let mut events = manager.subscribe_session_updates();
+        let epoch_before = manager.agent_title_epoch(&session.id);
+        let outcome = manager
+            .apply_agent_session_title(&session.id, "  Fix login bug\n ")
+            .unwrap();
+        match outcome {
+            AgentSessionTitleOutcome::Updated(updated) => {
+                assert_eq!(updated.title, "Fix login bug");
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+        assert_eq!(events.try_recv().unwrap().title, "Fix login bug");
+        assert_ne!(manager.agent_title_epoch(&session.id), epoch_before);
+
+        // Provider-reported title from the same turn yields to the Agent's title.
+        let policy =
+            ProviderSessionTitlePolicy::new(true, None).with_agent_title_epoch(epoch_before);
+        manager.apply_provider_session_title_with_policy(
+            &session.id,
+            "Provider fallback title",
+            &policy,
+        );
+        let conn = manager.open_migrated().unwrap();
+        assert_eq!(
+            SessionRepository::get(&conn, &session.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Fix login bug"
+        );
+        drop(conn);
+
+        // Agent can update again on a later turn because the title stays unlocked.
+        match manager
+            .apply_agent_session_title(&session.id, "Refactor auth middleware")
+            .unwrap()
+        {
+            AgentSessionTitleOutcome::Updated(updated) => {
+                assert_eq!(updated.title, "Refactor auth middleware");
+            }
+            other => panic!("expected second Updated, got {other:?}"),
+        }
+
+        // Manual rename locks the title so subsequent Agent updates do not overwrite it.
+        let conn = manager.open_migrated().unwrap();
+        SessionRepository::update_title(&conn, &session.id, "My custom title").unwrap();
+        drop(conn);
+        match manager
+            .apply_agent_session_title(&session.id, "Overwritten title")
+            .unwrap()
+        {
+            AgentSessionTitleOutcome::Locked(locked) => {
+                assert_eq!(locked.title, "My custom title");
+            }
+            other => panic!("expected Locked, got {other:?}"),
+        }
     }
 
     struct TestProvider {

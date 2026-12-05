@@ -16526,6 +16526,9 @@ impl VibexWorkbench {
                                 runtime.agent().manager().set_message_reactions_enabled(
                                     this.ui_state.message_reactions.enabled,
                                 );
+                                runtime.agent().manager().set_auto_session_title_enabled(
+                                    this.ui_state.session.auto_update_session_title,
+                                );
                                 crate::system_tray::update_locale(this.resolved_locale(), cx);
                             } else {
                                 this.ui_writer = None;
@@ -100597,6 +100600,29 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
         ),
         settings_search_candidate(
             SettingsSection::Session,
+            locale::text(
+                "Auto-update session title",
+                "自动更新会话标题",
+                "自動更新會話標題",
+            ),
+            locale::text(
+                "Let the Agent update the session title at the start of each turn based on your latest message. Manually renamed titles are kept.",
+                "允许 Agent 在每轮开始时根据你新发的消息更新当前会话标题。手动重命名过的标题不会被覆盖。",
+                "允許 Agent 在每輪開始時根據你新發的訊息更新目前會話標題。手動重新命名過的標題不會被覆蓋。",
+            ),
+            &[
+                "title",
+                "session title",
+                "rename",
+                "auto title",
+                "会话标题",
+                "會話標題",
+                "标题",
+                "標題",
+            ],
+        ),
+        settings_search_candidate(
+            SettingsSection::Session,
             locale::text("Auto-continue", "自动继续", "自動繼續"),
             locale::text(
                 "Keep automatic continuation on for every project, including new sessions.",
@@ -104988,6 +105014,22 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    /// Turn automatic Agent session title updates on or off for every conversation.
+    fn set_auto_update_session_title(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.session.auto_update_session_title = enabled;
+            if let Some(runtime) = this.runtime.as_ref() {
+                runtime
+                    .agent()
+                    .manager()
+                    .set_auto_session_title_enabled(enabled);
+            }
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn set_notifications_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.desktop_behavior.notifications_enabled = enabled;
@@ -106611,6 +106653,18 @@ impl FoundationSettings {
                 .on_click(cx.listener(|this, enabled, _, cx| {
                     this.set_message_reactions_enabled(*enabled, cx)
                 }));
+        let auto_update_session_title_switch =
+            Switch::new("session-auto-update-title")
+                .small()
+                .checked(session.auto_update_session_title)
+                .tooltip(locale::text(
+                    "Auto-update session title",
+                    "自动更新会话标题",
+                    "自動更新會話標題",
+                ))
+                .on_click(cx.listener(|this, enabled, _, cx| {
+                    this.set_auto_update_session_title(*enabled, cx)
+                }));
         let turn_preview_rail_switch =
             Switch::new("session-turn-preview-rail")
                 .small()
@@ -106876,6 +106930,24 @@ impl FoundationSettings {
                             "允許 Agent 給你的訊息添加表情回應。關閉後不再產生新的 reaction，已有的 reaction 仍會顯示。",
                         ),
                         message_reactions_switch,
+                        stacked,
+                        cx,
+                    )],
+                ),
+                SettingsGroup::new(
+                    locale::text("Session title", "会话标题", "會話標題"),
+                    vec![setting_row(
+                        locale::text(
+                            "Auto-update session title",
+                            "自动更新会话标题",
+                            "自動更新會話標題",
+                        ),
+                        locale::text(
+                            "Let the Agent update the session title at the start of each turn based on your latest message. Manually renamed titles are kept.",
+                            "允许 Agent 在每轮开始时根据你新发的消息更新当前会话标题。手动重命名过的标题不会被覆盖。",
+                            "允許 Agent 在每輪開始時根據你新發的訊息更新目前會話標題。手動重新命名過的標題不會被覆蓋。",
+                        ),
+                        auto_update_session_title_switch,
                         stacked,
                         cx,
                     )],
@@ -137031,6 +137103,9 @@ mod tests {
             availability: SessionToolAvailability::Available,
         };
         assert!(!unavailable_enabled.is_active());
+        assert!(available_enabled.is_active());
+        assert!(!available_disabled.is_active());
+
         // Active control state tracks Browser, Computer, and Phone in canonical
         // order, clears turn-scoped controls (Browser + Computer) on turn end,
         // and keeps Phone until its exclusive lease is explicitly released.
@@ -137114,9 +137189,6 @@ mod tests {
             sidebar_active_control_icon_path(AgentBuiltinTool::Phone),
             "icons/vibex/smartphone.svg"
         );
-
-        assert!(available_enabled.is_active());
-        assert!(!available_disabled.is_active());
 
         let source = include_str!("app.rs");
         let sidebar = source
@@ -143198,6 +143270,25 @@ mod tests {
             .map(|(body, _)| body)
             .expect("user message row should remain inspectable");
         assert!(!row.contains("message_reactions.enabled"));
+    }
+
+    #[test]
+    fn auto_update_session_title_is_on_by_default_and_wired_in_session_settings() {
+        let state = DesktopUiStateV1::default();
+        assert!(state.session.auto_update_session_title);
+
+        let source = include_str!("app.rs");
+        assert!(source.contains("set_auto_update_session_title"));
+        assert!(source.contains("ui_state.session.auto_update_session_title"));
+        assert!(source.contains("agent().manager().set_auto_session_title_enabled"));
+
+        let session = source
+            .split_once("    fn render_session_page(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_archived_page("))
+            .map(|(body, _)| body)
+            .expect("session settings should remain inspectable");
+        assert!(session.contains("session-auto-update-title"));
+        assert!(session.contains("Manually renamed titles are kept"));
     }
 
     #[test]

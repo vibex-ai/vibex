@@ -357,6 +357,94 @@ async fn react_is_refused_when_the_shell_hides_reactions() {
 }
 
 #[tokio::test]
+async fn set_session_title_updates_across_turns_and_respects_manual_lock() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Parent");
+    let actor = fixture.actor(&parent);
+
+    let first = fixture
+        .call(
+            &actor,
+            VibexUseTool::SetSessionTitle,
+            json!({"title": "Inspect build failure"}),
+        )
+        .await;
+    assert_eq!(first["status"], "updated");
+    assert_eq!(first["title"], "Inspect build failure");
+
+    let second = fixture
+        .call(
+            &actor,
+            VibexUseTool::SetSessionTitle,
+            json!({"title": "Add session title switch"}),
+        )
+        .await;
+    assert_eq!(second["status"], "updated");
+    assert_eq!(second["title"], "Add session title switch");
+
+    let conn = fixture.service.open().unwrap();
+    assert_eq!(
+        SessionRepository::get(&conn, &parent.id)
+            .unwrap()
+            .unwrap()
+            .title,
+        "Add session title switch"
+    );
+    SessionRepository::update_title(&conn, &parent.id, "Pinned manual title").unwrap();
+    drop(conn);
+
+    let locked = fixture
+        .call(
+            &actor,
+            VibexUseTool::SetSessionTitle,
+            json!({"title": "Attempted override"}),
+        )
+        .await;
+    assert_eq!(locked["status"], "locked");
+    assert_eq!(locked["title"], "Pinned manual title");
+}
+
+#[tokio::test]
+async fn set_session_title_is_refused_and_hidden_when_disabled() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Parent");
+    let actor = fixture.actor(&parent);
+
+    assert!(
+        fixture
+            .service
+            .tool_definitions(&actor)
+            .iter()
+            .any(|tool| tool.name == "vibex_set_session_title")
+    );
+
+    fixture
+        .service
+        .manager
+        .set_auto_session_title_enabled(false);
+    assert!(
+        !fixture
+            .service
+            .tool_definitions(&actor)
+            .iter()
+            .any(|tool| tool.name == "vibex_set_session_title")
+    );
+    let error = fixture
+        .call_result(
+            &actor,
+            VibexUseTool::SetSessionTitle,
+            json!({"title": "Should be rejected"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("disabled"),
+        "expected the disabled guard, got {error:?}"
+    );
+    fixture.service.manager.set_auto_session_title_enabled(true);
+}
+
+#[tokio::test]
 async fn reused_worker_keeps_each_round_result_and_acceptance_releases_its_controller() {
     let fixture = Fixture::new();
     let parent = fixture.session("Parent");

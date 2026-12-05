@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::OptionalExtension as _;
 use tokio::sync::Notify;
-use vibex_agent::AgentManager;
 use vibex_agent::manager::DelegationStartOutcome;
 use vibex_agent::observability::{RuntimeMetricName, RuntimeMetricResult};
+use vibex_agent::{AgentManager, AgentSessionTitleOutcome};
 use vibex_core::{
     AgentDelegation, AgentDelegationId, AgentDelegationStatus, AgentId, AgentSession,
     AgentSessionState, CreateAgentDelegationRequest, CreateAgentSessionRequest, DelegationAccepted,
@@ -505,6 +505,7 @@ impl VibexUseService {
             },
             can_read_any_session: false,
             reactions_available: self.manager.message_reactions_enabled(),
+            auto_session_title_available: self.manager.auto_session_title_enabled(),
             presentation,
             available_tools: Vec::new(),
         };
@@ -2739,6 +2740,42 @@ impl VibexUseService {
         }))
     }
 
+    /// Update the caller's session title based on the user's latest message.
+    ///
+    /// Leaves the title unlocked so later turns can keep updating it as the
+    /// topic evolves, while respecting titles that the user manually locked.
+    fn set_session_title(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        if !self.manager.auto_session_title_enabled() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "automatic session title updates are disabled",
+            ));
+        }
+        let title = arguments
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                VibexError::validation(use_codes::REQUEST_INVALID, "title is required")
+            })?;
+        let outcome = self
+            .manager
+            .apply_agent_session_title(&actor.session_id, title)?;
+        let (status, session) = match outcome {
+            AgentSessionTitleOutcome::Updated(session) => ("updated", session),
+            AgentSessionTitleOutcome::Unchanged(session) => ("unchanged", session),
+            AgentSessionTitleOutcome::Locked(session) => ("locked", session),
+        };
+        Ok(serde_json::json!({
+            "status": status,
+            "sessionRef": VibexUseRef::session(&actor.session_id).as_uri(),
+            "title": session.title,
+        }))
+    }
+
     fn resolve_group_members(
         &self,
         conn: &DbConnection,
@@ -4932,6 +4969,7 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::PresentGroup => self.present_group(&actor, &arguments).await,
                 VibexUseTool::DissolveGroup => self.dissolve_group(&actor, &arguments).await,
                 VibexUseTool::React => self.react(&actor, &arguments),
+                VibexUseTool::SetSessionTitle => self.set_session_title(&actor, &arguments),
             };
             self.record_operation_response(&actor, tool, &arguments, &result)?;
             if matches!(

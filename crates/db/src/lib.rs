@@ -2670,6 +2670,25 @@ impl SessionRepository {
         Ok(())
     }
 
+    pub fn is_title_locked(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<bool> {
+        let locked = conn
+            .query_row(
+                "
+                SELECT title_locked
+                FROM agent_sessions
+                WHERE session_id = ?1 AND deleted_at_ms IS NULL
+                ",
+                params![session_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "session_title_lock_read_failed",
+                "failed to read session title lock state",
+            ))?;
+        Ok(locked == Some(1))
+    }
+
     pub fn insert(conn: &Connection, session: &AgentSession) -> VibexResult<()> {
         conn.execute(
             "
@@ -23677,6 +23696,7 @@ mod tests {
             terminal: None,
         };
         SessionRepository::insert(&conn, &session).unwrap();
+        assert!(!SessionRepository::is_title_locked(&conn, &session.id).unwrap());
 
         let fallback = SessionRepository::seed_auto_title(
             &conn,
@@ -23708,6 +23728,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(generated.title, "Short agent title");
+        assert!(!SessionRepository::is_title_locked(&conn, &session.id).unwrap());
         assert!(
             SessionRepository::refresh_auto_title(&conn, &session.id, "Short agent title",)
                 .unwrap()
@@ -23717,6 +23738,7 @@ mod tests {
         let renamed =
             SessionRepository::update_title(&conn, &session.id, "  User\nlabel  ").unwrap();
         assert_eq!(renamed.title, "User label");
+        assert!(SessionRepository::is_title_locked(&conn, &session.id).unwrap());
         assert!(
             SessionRepository::refresh_auto_title(
                 &conn,
