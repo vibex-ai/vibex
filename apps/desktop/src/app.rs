@@ -105003,11 +105003,10 @@ impl FoundationSettings {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = cx.theme().is_dark();
-        let background = theme::semantic_color("background", is_dark);
+        let sidebar = theme::semantic_color("sidebar", is_dark);
         let foreground = theme::semantic_color("foreground", is_dark);
         let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
         let border = theme::semantic_color("border", is_dark);
-        let ring = theme::semantic_color("ring", is_dark);
         let sidebar_accent = theme::semantic_color("sidebar-accent", is_dark);
         // The IM channel surface is a beta: its entry only exists once the
         // Developer page's switch is on, and the search lists answer to the
@@ -105133,17 +105132,6 @@ impl FoundationSettings {
             })
             .collect::<Vec<_>>();
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
-        let search_empty = self.search.read(cx).value().is_empty();
-        let search_surface = if search_focused {
-            background.opacity(if is_dark { 0.90 } else { 1.0 })
-        } else {
-            background.opacity(if is_dark { 0.42 } else { 0.72 })
-        };
-        let search_border = if search_focused {
-            ring.opacity(if is_dark { 0.78 } else { 0.72 })
-        } else {
-            border.opacity(if is_dark { 0.58 } else { 0.80 })
-        };
         let search = div()
             .w_full()
             // The field keeps its height when the column runs out of room: the
@@ -105154,20 +105142,15 @@ impl FoundationSettings {
             .child(
                 // Single-line `Input::h` is ignored by gpui-component, so the
                 // outer frame owns the height and the borderless `Input` fills
-                // it cleanly with centered icon, text, caret, and clear button.
+                // it cleanly on the same flat sidebar surface.
                 h_flex()
                     .id("settings-navigation-search")
                     .debug_selector(|| "settings-navigation-search".to_string())
                     .w_full()
                     .h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))
                     .items_center()
-                    .rounded(px(8.0))
-                    .bg(search_surface)
-                    .border_1()
-                    .border_color(search_border)
-                    .when(!search_focused, |this| {
-                        this.hover(|style| style.border_color(foreground.opacity(0.22)))
-                    })
+                    .rounded(px(7.0))
+                    .bg(sidebar)
                     .child(
                         Input::new(&self.search)
                             .appearance(false)
@@ -105179,23 +105162,12 @@ impl FoundationSettings {
                             .gap_2()
                             .prefix(Icon::new(IconName::Search).size(px(14.0)).text_color(
                                 if search_focused {
-                                    foreground.opacity(0.80)
+                                    foreground.opacity(0.85)
                                 } else {
-                                    muted_foreground.opacity(0.75)
+                                    muted_foreground.opacity(0.78)
                                 },
                             )),
-                    )
-                    .when(search_empty && !search_focused, |this| {
-                        this.child(
-                            div()
-                                .pr_2()
-                                .flex_none()
-                                .opacity(0.72)
-                                .when_some(Keystroke::parse("/").ok(), |this, stroke| {
-                                    this.child(Kbd::new(stroke).outline())
-                                }),
-                        )
-                    }),
+                    ),
             );
         let search_results = self.render_search_results(strings, cx);
         let has_search_results = search_results.is_some();
@@ -105209,7 +105181,7 @@ impl FoundationSettings {
                 .pb_2()
                 .border_b_1()
                 .border_color(border.opacity(0.65))
-                .bg(theme::semantic_color("sidebar", is_dark))
+                .bg(sidebar)
                 .child(search)
                 .when_some(search_results, |this, results| this.child(results))
                 .when(!has_search_results, |this| {
@@ -105252,7 +105224,7 @@ impl FoundationSettings {
             .overflow_hidden()
             .border_r_1()
             .border_color(border.opacity(0.72))
-            .bg(theme::semantic_color("sidebar", is_dark))
+            .bg(sidebar)
             .rounded_tl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
             .rounded_bl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
             .child(search)
@@ -146263,9 +146235,10 @@ mod tests {
             .expect("the search field should remain inspectable");
         assert!(search_field.contains(".flex_none()"));
         assert!(search_field.contains(".h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))"));
+        assert!(search_field.contains(".bg(sidebar)"));
         assert!(search_field.contains(".appearance(false)"));
         assert!(search_field.contains(".cleanable(true)"));
-        assert!(search_field.contains("Keystroke::parse(\"/\")"));
+        assert!(!search_field.contains("Keystroke::parse(\"/\")"));
         assert!(navigation.contains("let label = settings_section_label(section)"));
         // Sections with dedicated Vibex/Lucide glyphs resolve explicitly
         // bundled asset paths rather than unbundled gpui_kit_assets variants.
