@@ -660,7 +660,12 @@ fn start_host_poller(
                         // "completed" so the capsule pulses green before auto-idling.
                         let (wire_state, summary) =
                             if last_capsule_status.0 == "running" && next_status.0 == "idle" {
-                                ("completed", last_capsule_status.1.clone())
+                                let title = if next_status.1.trim().is_empty() {
+                                    last_capsule_status.1.clone()
+                                } else {
+                                    next_status.1.clone()
+                                };
+                                ("completed", title)
                             } else {
                                 (next_status.0, next_status.1.clone())
                             };
@@ -670,7 +675,7 @@ fn start_host_poller(
                 }
             } else {
                 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
-                if last_capsule_status.0 != "idle" {
+                if last_capsule_status.0 != "idle" || !last_capsule_status.1.is_empty() {
                     last_capsule_status = ("idle", String::new());
                     phone_control::update_capsule_status("idle", "");
                 }

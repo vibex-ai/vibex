@@ -41,7 +41,7 @@ object CapsuleStatus {
     fun update(stateWire: String?, summary: String?): Snapshot {
         val next = Snapshot(
             state = State.parse(stateWire),
-            summary = summary?.trim().orEmpty().take(32),
+            summary = summary?.trim().orEmpty().take(48),
             updatedAtMs = System.currentTimeMillis(),
         )
         current = next

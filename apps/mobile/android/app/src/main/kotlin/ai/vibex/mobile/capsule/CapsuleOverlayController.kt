@@ -22,6 +22,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -101,8 +102,9 @@ object CapsuleOverlayController {
     }
 
     private val completedResetRunnable = Runnable {
-        if (CapsuleStatus.snapshot().state == CapsuleStatus.State.COMPLETED) {
-            CapsuleStatus.update("idle", "")
+        val snap = CapsuleStatus.snapshot()
+        if (snap.state == CapsuleStatus.State.COMPLETED) {
+            CapsuleStatus.update("idle", snap.summary)
             refreshPillVisuals()
             scheduleAutoDock()
             appContext?.let { CapsuleTileService.requestTileUpdate(it) }
@@ -357,6 +359,8 @@ object CapsuleOverlayController {
             setTextColor(0xFFF4F4F5.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(app, 136)
         }
         expanded.addView(dot, LinearLayout.LayoutParams(dp(app, 7), dp(app, 7)).apply {
             marginEnd = dp(app, 6)
@@ -688,13 +692,13 @@ object CapsuleOverlayController {
         val bar = dockedBar
         val snap = CapsuleStatus.snapshot()
 
-        // Keep pill copy ultra-concise so it never stretches across the screen.
+        val title = snap.summary.trim()
         val (dotColor, bgColor, strokeColor, text, shouldPulse) = when (snap.state) {
             CapsuleStatus.State.RUNNING -> PillStyle(
                 dot = 0xFF38BDF8.toInt(),
                 bg = 0xEB16161A.toInt(),
                 stroke = 0x4D38BDF8,
-                label = "运行中",
+                label = title.ifEmpty { "运行中" },
                 pulse = true,
             )
 
@@ -702,7 +706,7 @@ object CapsuleOverlayController {
                 dot = 0xFFF59E0B.toInt(),
                 bg = 0xF02B1C06.toInt(),
                 stroke = 0x99F59E0B.toInt(),
-                label = "待审批",
+                label = title.ifEmpty { "待审批" },
                 pulse = true,
             )
 
@@ -710,7 +714,7 @@ object CapsuleOverlayController {
                 dot = 0xFFF59E0B.toInt(),
                 bg = 0xF02B1C06.toInt(),
                 stroke = 0x99F59E0B.toInt(),
-                label = "待回答",
+                label = title.ifEmpty { "待回答" },
                 pulse = true,
             )
 
@@ -718,7 +722,7 @@ object CapsuleOverlayController {
                 dot = 0xFF22C55E.toInt(),
                 bg = 0xEB16161A.toInt(),
                 stroke = 0x5522C55E,
-                label = "已完成",
+                label = title.ifEmpty { "已完成" },
                 pulse = false,
             )
 
@@ -726,7 +730,7 @@ object CapsuleOverlayController {
                 dot = 0xFFF43F5E.toInt(),
                 bg = 0xF02B0B10.toInt(),
                 stroke = 0x99F43F5E.toInt(),
-                label = "异常",
+                label = title.ifEmpty { "异常" },
                 pulse = true,
             )
 
@@ -734,7 +738,7 @@ object CapsuleOverlayController {
                 dot = 0xFFA1A1AA.toInt(),
                 bg = 0xEB16161A.toInt(),
                 stroke = 0x2EFFFFFF,
-                label = "Vibex",
+                label = title.ifEmpty { "Vibex" },
                 pulse = false,
             )
         }

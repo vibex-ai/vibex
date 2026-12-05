@@ -3980,30 +3980,59 @@ impl SessionService {
         }
     }
 
-    /// Summarizes the current Agent/session state for the floating status capsule.
+    /// Summarizes the current Agent/session state and active session title for
+    /// the floating status capsule.
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     pub fn capsule_status(&self) -> (&'static str, String) {
-        if let Some(pending) = self.pending.get_untracked() {
-            return ("approval_needed", pending.title);
-        }
-        if let Some(question) = self.question.get_untracked() {
-            let summary = if question.title.trim().is_empty() {
-                question.message
-            } else {
-                question.title
-            };
-            return ("question_needed", summary);
-        }
         let active_id = self.active.get_untracked();
         let sessions = self.sessions.get_untracked();
-        if let Some(active_id) = active_id.as_deref()
-            && let Some(active) = sessions.iter().find(|s| s.id == active_id)
-        {
+        let active = active_id
+            .as_deref()
+            .and_then(|id| sessions.iter().find(|s| s.id == id));
+        let active_title = active
+            .map(|s| s.title.trim())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+
+        if let Some(pending) = self.pending.get_untracked() {
+            let summary = active_title.unwrap_or(pending.title);
+            return ("approval_needed", summary);
+        }
+        if let Some(question) = self.question.get_untracked() {
+            let summary = active_title.unwrap_or_else(|| {
+                if question.title.trim().is_empty() {
+                    question.message
+                } else {
+                    question.title
+                }
+            });
+            return ("question_needed", summary);
+        }
+        if let Some(active) = active {
+            let title = active.title.clone();
             match active.state {
-                SessionState::Running => return ("running", active.title.clone()),
-                SessionState::Waiting => return ("approval_needed", active.title.clone()),
-                SessionState::Failed => return ("failed", active.title.clone()),
-                SessionState::Idle => {}
+                SessionState::Running => return ("running", title),
+                SessionState::Waiting => return ("approval_needed", title),
+                SessionState::Failed => return ("failed", title),
+                SessionState::Idle => {
+                    if let Some(running) =
+                        sessions.iter().find(|s| s.state == SessionState::Running)
+                    {
+                        return (
+                            "running",
+                            active_title.unwrap_or_else(|| running.title.clone()),
+                        );
+                    }
+                    if let Some(waiting) =
+                        sessions.iter().find(|s| s.state == SessionState::Waiting)
+                    {
+                        return (
+                            "approval_needed",
+                            active_title.unwrap_or_else(|| waiting.title.clone()),
+                        );
+                    }
+                    return ("idle", title);
+                }
             }
         }
         if let Some(running) = sessions.iter().find(|s| s.state == SessionState::Running) {
