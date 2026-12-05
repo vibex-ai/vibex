@@ -136,6 +136,12 @@ impl BrowserService {
         // marked here — once per call, whatever the tool touches — rather than
         // in the handful of tools that happened to remember.
         self.mark_source(ctx).await;
+        if name != "browser_request_help"
+            && let Some(agent_session_id) = ctx.agent_session_id.clone()
+            && !self.agent_operations_aborted(&ctx.session_id).await
+        {
+            self.emit_agent_control_changed(agent_session_id, true);
+        }
         match name {
             "browser_open_and_read" => self.tool_open_and_read(ctx, args).await,
             "browser_click_by_name" => self.tool_click_by_name(ctx, args).await,

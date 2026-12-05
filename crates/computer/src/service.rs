@@ -297,6 +297,11 @@ pub enum ComputerServiceEvent {
         session_id: ComputerSessionId,
         agent_session_id: VibexSessionId,
     },
+    /// Whether an Agent session is currently actively driving computer control.
+    AgentControlChanged {
+        agent_session_id: VibexSessionId,
+        active: bool,
+    },
     Action(Box<ComputerActionRecord>),
     Frame(Box<ComputerFrame>),
     Availability(Box<ComputerAvailability>),
@@ -952,6 +957,34 @@ impl ComputerService {
             .store(unix_timestamp_ms().max(0) as u64, Ordering::SeqCst);
     }
 
+    /// Agent sessions currently actively driving computer control.
+    pub async fn active_agent_control_sessions(&self) -> Vec<VibexSessionId> {
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        self.inner
+            .sessions
+            .lock()
+            .await
+            .values()
+            .filter_map(|runtime| {
+                (runtime.agent_announced && runtime.session.state.accepts_actions())
+                    .then(|| runtime.session.agent_session_id.clone())
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn emit_agent_control_changed(&self, agent_session_id: VibexSessionId, active: bool) {
+        let _ = self
+            .inner
+            .events
+            .send(ComputerServiceEvent::AgentControlChanged {
+                agent_session_id,
+                active,
+            });
+    }
+
     /// Applies the disconnect contract.
     ///
     /// Soft threshold: new actions are refused with `paused_offline` and every
@@ -1001,6 +1034,9 @@ impl ComputerService {
                 .send(ComputerServiceEvent::SessionChanged(Box::new(
                     session.clone(),
                 )));
+            if let Some(agent_session_id) = session.agent_session_id.clone() {
+                self.emit_agent_control_changed(agent_session_id, false);
+            }
         }
         if age >= self.inner.config.disconnect_hard_ms {
             // The hard threshold shares the emergency stop's release path: a
@@ -1055,6 +1091,9 @@ impl ComputerService {
                     session_id: session.session_id.clone(),
                     reason: reason.to_string(),
                 });
+            if let Some(agent_session_id) = session.agent_session_id.clone() {
+                self.emit_agent_control_changed(agent_session_id, false);
+            }
         }
         // Release input before stopping the helper: the helper's stop does the
         // same, and doing it twice is harmless, while doing it never leaves a
@@ -1078,6 +1117,10 @@ impl ComputerService {
         };
         runtime.session.state = ComputerSessionState::Running;
         runtime.session.paused_reason = None;
+        let resumed_agent = runtime
+            .agent_announced
+            .then(|| runtime.session.agent_session_id.clone())
+            .flatten();
         let session = runtime.session.clone();
         drop(sessions);
         if let Some(helper) = self.helper() {
@@ -1090,6 +1133,9 @@ impl ComputerService {
             .inner
             .events
             .send(ComputerServiceEvent::SessionChanged(Box::new(session)));
+        if let Some(agent_session_id) = resumed_agent {
+            self.emit_agent_control_changed(agent_session_id, true);
+        }
         Ok(())
     }
 
@@ -1114,12 +1160,33 @@ impl ComputerService {
         let _ = self
             .inner
             .events
-            .send(ComputerServiceEvent::SessionChanged(Box::new(session)));
+            .send(ComputerServiceEvent::SessionChanged(Box::new(
+                session.clone(),
+            )));
+        if let Some(agent_session_id) = session.agent_session_id {
+            self.emit_agent_control_changed(agent_session_id, false);
+        }
         Ok(())
     }
 
     /// Called on runtime shutdown: release input and let the helper exit.
     pub async fn shutdown(&self) {
+        let agent_session_ids: Vec<VibexSessionId> = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .values()
+            .filter_map(|runtime| {
+                runtime
+                    .agent_announced
+                    .then(|| runtime.session.agent_session_id.clone())
+                    .flatten()
+            })
+            .collect();
+        for agent_session_id in agent_session_ids {
+            self.emit_agent_control_changed(agent_session_id, false);
+        }
         if let Ok(engine) = self.engine() {
             let _ = engine.release_all_keys().await;
         }
@@ -1152,23 +1219,25 @@ impl ComputerService {
         if name == tools::NAMES_PERMISSIONS || !self.has_engine() {
             return;
         }
-        let mut sessions = self.inner.sessions.lock().await;
-        let Some(runtime) = sessions.get_mut(&context.session_id) else {
-            return;
+        let first_announcement = {
+            let mut sessions = self.inner.sessions.lock().await;
+            let Some(runtime) = sessions.get_mut(&context.session_id) else {
+                return;
+            };
+            let first = !runtime.agent_announced;
+            runtime.agent_announced = true;
+            first
         };
-        if runtime.agent_announced {
-            return;
+        if first_announcement {
+            let _ = self
+                .inner
+                .events
+                .send(ComputerServiceEvent::AgentSessionStarted {
+                    session_id: context.session_id.clone(),
+                    agent_session_id: agent_session_id.clone(),
+                });
         }
-        runtime.agent_announced = true;
-        let session_id = context.session_id.clone();
-        drop(sessions);
-        let _ = self
-            .inner
-            .events
-            .send(ComputerServiceEvent::AgentSessionStarted {
-                session_id,
-                agent_session_id,
-            });
+        self.emit_agent_control_changed(agent_session_id, true);
     }
 
     /// Handles one tool call.
@@ -2929,5 +2998,87 @@ mod tests {
             .expect("a new viewer starts a new pump")
             .unwrap();
         assert!(pump_running(&service, &session_id).await);
+    }
+
+    #[tokio::test]
+    async fn agent_control_changed_tracks_tool_calls_pause_resume_and_stop() {
+        let agent_session_id = VibexSessionId::new();
+        let (_home, service, context) = agent_context(agent_session_id.clone()).await;
+        let mut events = service.subscribe();
+
+        let drain_control = |rx: &mut tokio::sync::broadcast::Receiver<ComputerServiceEvent>| {
+            let mut out = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let ComputerServiceEvent::AgentControlChanged {
+                    agent_session_id: id,
+                    active,
+                } = event
+                {
+                    out.push((id, active));
+                }
+            }
+            out
+        };
+
+        // Readiness probe must not mark the session as actively controlling.
+        service
+            .call_tool_checked(&context, tools::NAMES_PERMISSIONS, &Value::Null)
+            .await
+            .expect("permissions probe succeeds");
+        assert!(drain_control(&mut events).is_empty());
+        assert!(service.active_agent_control_sessions().await.is_empty());
+
+        // Turn 1 tool call activates computer control.
+        service
+            .call_tool_checked(&context, tools::NAMES_LIST_APPS, &Value::Null)
+            .await
+            .expect("list_apps succeeds");
+        assert_eq!(
+            drain_control(&mut events),
+            vec![(agent_session_id.clone(), true)]
+        );
+        assert_eq!(
+            service.active_agent_control_sessions().await,
+            vec![agent_session_id.clone()]
+        );
+
+        // Turn 2 tool call re-emits active=true so a new turn lights up again.
+        service
+            .call_tool_checked(&context, tools::NAMES_LIST_APPS, &Value::Null)
+            .await
+            .expect("second list_apps succeeds");
+        assert_eq!(
+            drain_control(&mut events),
+            vec![(agent_session_id.clone(), true)]
+        );
+
+        // Pause clears active control; resume restores it.
+        service
+            .pause(&context.session_id, "user paused")
+            .await
+            .expect("pause succeeds");
+        assert_eq!(
+            drain_control(&mut events),
+            vec![(agent_session_id.clone(), false)]
+        );
+        assert!(service.active_agent_control_sessions().await.is_empty());
+
+        service
+            .resume(&context.session_id)
+            .await
+            .expect("resume succeeds");
+        assert_eq!(
+            drain_control(&mut events),
+            vec![(agent_session_id.clone(), true)]
+        );
+        assert_eq!(
+            service.active_agent_control_sessions().await,
+            vec![agent_session_id.clone()]
+        );
+
+        // Emergency stop clears active control.
+        service.stop("user stopped").await.expect("stop succeeds");
+        assert_eq!(drain_control(&mut events), vec![(agent_session_id, false)]);
+        assert!(service.active_agent_control_sessions().await.is_empty());
     }
 }

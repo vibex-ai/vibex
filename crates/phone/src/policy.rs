@@ -253,6 +253,16 @@ struct LoopTracker {
     consecutive_failures: usize,
 }
 
+#[derive(Debug)]
+struct LeaseRevision(tokio::sync::watch::Sender<u64>);
+
+impl Default for LeaseRevision {
+    fn default() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(0);
+        Self(tx)
+    }
+}
+
 /// Manages per-device single-session exclusive leases, session-scoped app
 /// approvals, observation node caches, and the repeated-action circuit breaker.
 #[derive(Debug, Default)]
@@ -270,11 +280,25 @@ pub struct PhonePolicy {
     /// Packages explicitly overridden by the user on the phone (`Allowed` or `ReadOnly`),
     /// allowing default-blocked packages to be unlocked on-device (never `ai.vibex.mobile`).
     phone_policy_overrides: Mutex<HashSet<String>>,
+    /// Monotonic revision bumped whenever the active lease set or a lease's
+    /// control state changes, so UI surfaces can react without polling.
+    lease_revision: LeaseRevision,
 }
 
 impl PhonePolicy {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Subscribes to lease additions, releases, and control-state changes.
+    pub fn subscribe_leases(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.lease_revision.0.subscribe()
+    }
+
+    fn notify_leases_changed(&self) {
+        self.lease_revision.0.send_modify(|revision| {
+            *revision = revision.saturating_add(1);
+        });
     }
 
     pub fn block_package(&self, package_name: impl Into<String>) {
@@ -432,6 +456,8 @@ impl PhonePolicy {
                 updated_at_ms: now,
             },
         );
+        drop(guard);
+        self.notify_leases_changed();
         Ok(())
     }
 
@@ -474,16 +500,23 @@ impl PhonePolicy {
         package_name: &str,
         app_label: Option<String>,
     ) {
-        let mut guard = self.leases.lock().unwrap();
-        if let Some(lease) = guard.get_mut(device_id)
-            && lease.agent_session_id == agent_session_id
+        let mut updated = false;
         {
-            lease.epoch = epoch;
-            lease.control_state = PhoneControlState::AiActive;
-            lease.foreground_package = Some(package_name.to_string());
-            lease.foreground_app_label = app_label;
-            lease.last_nodes.clear();
-            lease.updated_at_ms = unix_timestamp_ms();
+            let mut guard = self.leases.lock().unwrap();
+            if let Some(lease) = guard.get_mut(device_id)
+                && lease.agent_session_id == agent_session_id
+            {
+                lease.epoch = epoch;
+                lease.control_state = PhoneControlState::AiActive;
+                lease.foreground_package = Some(package_name.to_string());
+                lease.foreground_app_label = app_label;
+                lease.last_nodes.clear();
+                lease.updated_at_ms = unix_timestamp_ms();
+                updated = true;
+            }
+        }
+        if updated {
+            self.notify_leases_changed();
         }
     }
 
@@ -543,13 +576,20 @@ impl PhonePolicy {
         control_state: PhoneControlState,
         epoch: Option<u64>,
     ) {
-        let mut guard = self.leases.lock().unwrap();
-        if let Some(lease) = guard.get_mut(device_id) {
-            lease.control_state = control_state;
-            if let Some(e) = epoch {
-                lease.epoch = lease.epoch.max(e);
+        let mut updated = false;
+        {
+            let mut guard = self.leases.lock().unwrap();
+            if let Some(lease) = guard.get_mut(device_id) {
+                lease.control_state = control_state;
+                if let Some(e) = epoch {
+                    lease.epoch = lease.epoch.max(e);
+                }
+                lease.updated_at_ms = unix_timestamp_ms();
+                updated = true;
             }
-            lease.updated_at_ms = unix_timestamp_ms();
+        }
+        if updated {
+            self.notify_leases_changed();
         }
     }
 
@@ -589,38 +629,50 @@ impl PhonePolicy {
     }
 
     pub fn release_lease(&self, device_id: &str, agent_session_id: Option<&str>) -> bool {
-        let mut guard = self.leases.lock().unwrap();
-        let should_remove = match (guard.get(device_id), agent_session_id) {
-            (Some(lease), Some(owner)) => lease.agent_session_id == owner,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if should_remove {
-            if let Some(removed) = guard.remove(device_id) {
-                self.loops
-                    .lock()
-                    .unwrap()
-                    .remove(&(removed.agent_session_id, device_id.to_string()));
+        let removed = {
+            let mut guard = self.leases.lock().unwrap();
+            let should_remove = match (guard.get(device_id), agent_session_id) {
+                (Some(lease), Some(owner)) => lease.agent_session_id == owner,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if should_remove {
+                if let Some(removed) = guard.remove(device_id) {
+                    self.loops
+                        .lock()
+                        .unwrap()
+                        .remove(&(removed.agent_session_id, device_id.to_string()));
+                }
+                true
+            } else {
+                false
             }
-            true
-        } else {
-            false
+        };
+        if removed {
+            self.notify_leases_changed();
         }
+        removed
     }
 
     pub fn release_all_for_session(&self, agent_session_id: &str) -> Vec<String> {
-        let mut guard = self.leases.lock().unwrap();
-        let owned: Vec<String> = guard
-            .iter()
-            .filter(|(_, lease)| lease.agent_session_id == agent_session_id)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &owned {
-            guard.remove(id);
-            self.loops
-                .lock()
-                .unwrap()
-                .remove(&(agent_session_id.to_string(), id.clone()));
+        let owned = {
+            let mut guard = self.leases.lock().unwrap();
+            let owned: Vec<String> = guard
+                .iter()
+                .filter(|(_, lease)| lease.agent_session_id == agent_session_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &owned {
+                guard.remove(id);
+                self.loops
+                    .lock()
+                    .unwrap()
+                    .remove(&(agent_session_id.to_string(), id.clone()));
+            }
+            owned
+        };
+        if !owned.is_empty() {
+            self.notify_leases_changed();
         }
         owned
     }
@@ -895,5 +947,51 @@ mod ocr_provenance_tests {
         policy.clear_session_approvals("session-a");
         assert!(!policy.is_package_approved("dev-1", "session-a", "com.sankuai.meituan"));
         assert!(policy.is_package_approved("dev-1", "session-b", "com.sankuai.meituan"));
+    }
+
+    #[test]
+    fn subscribe_leases_notifies_on_acquire_state_change_and_release() {
+        let policy = PhonePolicy::new();
+        let mut rx = policy.subscribe_leases();
+        assert_eq!(*rx.borrow_and_update(), 0);
+
+        policy
+            .ensure_lease("dev-1", "Pixel 9", "sess-1")
+            .expect("acquire lease");
+        assert!(rx.has_changed().unwrap());
+        let rev1 = *rx.borrow_and_update();
+        assert!(rev1 > 0);
+
+        // Re-acquiring the same lease for the same session is a heartbeat, not a topology change.
+        policy
+            .ensure_lease("dev-1", "Pixel 9", "sess-1")
+            .expect("re-verify lease");
+        assert!(!rx.has_changed().unwrap());
+
+        policy.update_after_launch("dev-1", "sess-1", 1, "com.example.app", None);
+        assert!(rx.has_changed().unwrap());
+        let rev2 = *rx.borrow_and_update();
+        assert!(rev2 > rev1);
+
+        policy.update_control_state_from_event("dev-1", PhoneControlState::UserStopped, Some(2));
+        assert!(rx.has_changed().unwrap());
+        let rev3 = *rx.borrow_and_update();
+        assert!(rev3 > rev2);
+
+        assert!(policy.release_lease("dev-1", Some("sess-1")));
+        assert!(rx.has_changed().unwrap());
+        let rev4 = *rx.borrow_and_update();
+        assert!(rev4 > rev3);
+
+        // Releasing a non-existent lease does not notify.
+        assert!(!policy.release_lease("dev-1", None));
+        assert!(!rx.has_changed().unwrap());
+
+        policy
+            .ensure_lease("dev-2", "Pixel 8", "sess-2")
+            .expect("acquire second lease");
+        let _ = rx.borrow_and_update();
+        assert_eq!(policy.release_all_for_session("sess-2"), vec!["dev-2"]);
+        assert!(rx.has_changed().unwrap());
     }
 }

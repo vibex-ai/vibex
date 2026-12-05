@@ -678,6 +678,26 @@ impl PhoneRuntime {
             .find(|lease| lease.agent_session_id == agent_session_id)
     }
 
+    /// Subscribes to phone lease lifecycle and control-state changes.
+    pub fn subscribe_leases(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.policy.subscribe_leases()
+    }
+
+    /// Agent session IDs currently holding an active (non-stopped) phone lease.
+    pub fn active_control_session_ids(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut sessions = Vec::new();
+        for lease in self.policy.active_leases() {
+            if lease.control_state == PhoneControlState::UserStopped {
+                continue;
+            }
+            if seen.insert(lease.agent_session_id.clone()) {
+                sessions.push(lease.agent_session_id);
+            }
+        }
+        sessions
+    }
+
     pub fn recent_steps(&self) -> Vec<PhoneStepSummary> {
         self.recent_steps
             .lock()

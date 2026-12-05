@@ -126,6 +126,7 @@ use vibex_backend::{
     AgentBackend as _, BackendError, BackendEvent, BackendEventStream, BackendFacade,
     BackendOperation, BackendProjection, BackendResult, MutationRequest, NativeBackend,
 };
+use vibex_browser::BrowserServiceEvent;
 use vibex_computer::ComputerServiceEvent;
 use vibex_core::{
     AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
@@ -2843,6 +2844,107 @@ impl SessionToolState {
     /// deliverable to the Agent on its transport.
     fn is_active(&self) -> bool {
         self.enabled && matches!(self.availability, SessionToolAvailability::Available)
+    }
+}
+
+/// Which built-in device/desktop controllers an Agent session is currently driving.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SessionActiveControls {
+    browser: bool,
+    computer: bool,
+    phone: bool,
+}
+
+impl SessionActiveControls {
+    fn is_empty(self) -> bool {
+        !self.browser && !self.computer && !self.phone
+    }
+
+    fn active_tools(self) -> Vec<AgentBuiltinTool> {
+        let mut tools = Vec::with_capacity(3);
+        if self.browser {
+            tools.push(AgentBuiltinTool::Browser);
+        }
+        if self.computer {
+            tools.push(AgentBuiltinTool::Computer);
+        }
+        if self.phone {
+            tools.push(AgentBuiltinTool::Phone);
+        }
+        tools
+    }
+
+    fn set(&mut self, tool: AgentBuiltinTool, active: bool) -> bool {
+        let slot = match tool {
+            AgentBuiltinTool::Browser => &mut self.browser,
+            AgentBuiltinTool::Computer => &mut self.computer,
+            AgentBuiltinTool::Phone => &mut self.phone,
+        };
+        if *slot == active {
+            return false;
+        }
+        *slot = active;
+        true
+    }
+
+    /// Clears turn-scoped controllers (browser and computer) once a turn settles
+    /// or is interrupted. Phone control holds an exclusive virtual-screen lease
+    /// across idle turns until released explicitly.
+    fn clear_turn_scoped(&mut self) -> bool {
+        let changed = self.browser || self.computer;
+        self.browser = false;
+        self.computer = false;
+        changed
+    }
+}
+
+fn session_can_hold_turn_scoped_control(
+    session: &AgentSession,
+    row_state: AgentSessionState,
+) -> bool {
+    if !session_belongs_on_sidebar(session) {
+        return false;
+    }
+    if session.is_terminal() {
+        return session.state != AgentSessionState::Closed
+            && !matches!(
+                session.terminal_activity(),
+                Some(vibex_core::TerminalActivity::Idle | vibex_core::TerminalActivity::Failed)
+            );
+    }
+    matches!(
+        row_state,
+        AgentSessionState::Running | AgentSessionState::NeedsInput
+    )
+}
+
+fn sidebar_active_control_icon_path(tool: AgentBuiltinTool) -> &'static str {
+    match tool {
+        AgentBuiltinTool::Browser => "icons/vibex/globe.svg",
+        AgentBuiltinTool::Computer => "icons/vibex/monitor.svg",
+        AgentBuiltinTool::Phone => "icons/vibex/smartphone.svg",
+    }
+}
+
+fn sidebar_active_control_tooltip(tool: AgentBuiltinTool) -> &'static str {
+    match tool {
+        AgentBuiltinTool::Browser => {
+            locale::text("Controlling browser", "正在控制浏览器", "正在控制瀏覽器")
+        }
+        AgentBuiltinTool::Computer => {
+            locale::text("Controlling computer", "正在控制电脑", "正在控制電腦")
+        }
+        AgentBuiltinTool::Phone => {
+            locale::text("Controlling phone", "正在控制手机", "正在控制手機")
+        }
+    }
+}
+
+fn sidebar_active_control_slug(tool: AgentBuiltinTool) -> &'static str {
+    match tool {
+        AgentBuiltinTool::Browser => "browser",
+        AgentBuiltinTool::Computer => "computer",
+        AgentBuiltinTool::Phone => "phone",
     }
 }
 
@@ -12645,9 +12747,17 @@ pub struct VibexWorkbench {
     /// GPUI's executor, which has no reactor of its own.
     computer_tokio: Option<tokio::runtime::Handle>,
     /// The stream that raises the panel when an Agent starts driving the
-    /// desktop. Attached with the local runtime and dropped with it, so a shell
-    /// driving a remote runtime never pops a panel for the machine underneath.
+    /// desktop, and tracks active computer-control indicators in the sidebar.
+    /// Attached with the local runtime and dropped with it, so a shell driving
+    /// a remote runtime never pops a panel for the machine underneath.
     computer_attention_task: Option<Task<()>>,
+    /// Per-session live control indicators (browser, computer, phone) rendered
+    /// in the session sidebar while an Agent session actively drives them.
+    session_active_controls: HashMap<String, SessionActiveControls>,
+    /// Subscribes to embedded-browser agent control lifecycle events.
+    browser_control_task: Option<Task<()>>,
+    /// Subscribes to phone virtual-screen lease revisions.
+    phone_control_task: Option<Task<()>>,
     /// The computer-use readiness the settings page shows. Refreshed when the
     /// page opens and after every install or check, never on a repaint: it
     /// spawns a process.
@@ -14999,6 +15109,9 @@ impl VibexWorkbench {
             computer_runtime: None,
             computer_tokio: None,
             computer_attention_task: None,
+            session_active_controls: HashMap::new(),
+            browser_control_task: None,
+            phone_control_task: None,
             computer_status: None,
             computer_driver_task: None,
             computer_panel_window: None,
@@ -22363,7 +22476,10 @@ impl VibexWorkbench {
         }
         self.computer_runtime = Some(runtime.computer());
         self.computer_tokio = Some(gpui_tokio::Tokio::handle(cx));
+        self.session_active_controls.clear();
         self.start_computer_attention_bridge(runtime.clone(), cx);
+        self.start_browser_control_bridge(runtime.clone(), cx);
+        self.start_phone_control_bridge(runtime.clone(), cx);
         // The persisted per-Agent tool answers belong to this authority: a
         // session created from here on has to see the same list the Config
         // Center is rendering.
@@ -22372,12 +22488,107 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    /// Raises the computer panel the first time an Agent drives the desktop.
+    fn session_accepts_turn_scoped_control(&self, session_id: &str) -> bool {
+        let Some(session) = self.registered_session(session_id) else {
+            return true;
+        };
+        session_can_hold_turn_scoped_control(session, self.sidebar_session_row_state(session))
+    }
+
+    fn set_session_active_control(
+        &mut self,
+        session_id: &str,
+        tool: AgentBuiltinTool,
+        active: bool,
+    ) -> bool {
+        if active
+            && tool != AgentBuiltinTool::Phone
+            && !self.session_accepts_turn_scoped_control(session_id)
+        {
+            return false;
+        }
+        if active {
+            self.session_active_controls
+                .entry(session_id.to_string())
+                .or_default()
+                .set(tool, true)
+        } else {
+            let Some(entry) = self.session_active_controls.get_mut(session_id) else {
+                return false;
+            };
+            let changed = entry.set(tool, false);
+            if entry.is_empty() {
+                self.session_active_controls.remove(session_id);
+            }
+            changed
+        }
+    }
+
+    fn clear_turn_scoped_active_controls(&mut self, session_id: &str) -> bool {
+        let Some(entry) = self.session_active_controls.get_mut(session_id) else {
+            return false;
+        };
+        let changed = entry.clear_turn_scoped();
+        if entry.is_empty() {
+            self.session_active_controls.remove(session_id);
+        }
+        changed
+    }
+
+    fn sync_session_active_control_set(
+        &mut self,
+        tool: AgentBuiltinTool,
+        active_session_ids: &[String],
+    ) -> bool {
+        let desired: BTreeSet<String> = active_session_ids
+            .iter()
+            .filter(|session_id| {
+                if tool == AgentBuiltinTool::Phone {
+                    self.registered_session(session_id.as_str())
+                        .is_none_or(session_belongs_on_sidebar)
+                } else {
+                    self.session_accepts_turn_scoped_control(session_id.as_str())
+                }
+            })
+            .cloned()
+            .collect();
+        let mut changed = false;
+        self.session_active_controls.retain(|session_id, controls| {
+            let should_be_active = desired.contains(session_id);
+            if controls.set(tool, should_be_active) {
+                changed = true;
+            }
+            !controls.is_empty()
+        });
+        for session_id in desired {
+            if self
+                .session_active_controls
+                .entry(session_id)
+                .or_default()
+                .set(tool, true)
+            {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn session_active_control_tools(&self, session_id: &str) -> Vec<AgentBuiltinTool> {
+        self.session_active_controls
+            .get(session_id)
+            .copied()
+            .unwrap_or_default()
+            .active_tools()
+    }
+
+    /// Raises the computer panel the first time an Agent drives the desktop,
+    /// and keeps the sidebar's active computer-control indicators in sync.
     ///
     /// The transport is the computer service's own event stream rather than the
-    /// desktop event stream: the computer layer already owns the one signal
-    /// that matters here — an Agent's first tool call — and routing it through
-    /// the runtime would mean a second hop and a second copy of the state.
+    /// desktop event stream: the computer layer already owns the signals that
+    /// matter here — an Agent's first tool call and live control transitions —
+    /// and routing them through the runtime would mean a second hop and a
+    /// second copy of the state.
     ///
     /// A panel that is already on screen is never replaced or re-raised, and a
     /// reader who closes it stays closed: the announcement is sent once per
@@ -22393,31 +22604,204 @@ impl VibexWorkbench {
         let mut events = service.subscribe();
         self.computer_attention_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let initial_ids: Vec<String> = service
+                    .active_agent_control_sessions()
+                    .await
+                    .into_iter()
+                    .map(|id| id.as_str().to_string())
+                    .collect();
+                if !initial_ids.is_empty()
+                    && entity
+                        .update(cx, |this, cx| {
+                            if this.sync_session_active_control_set(
+                                AgentBuiltinTool::Computer,
+                                &initial_ids,
+                            ) {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                {
+                    return;
+                }
                 loop {
                     let event = match events.recv().await {
                         Ok(event) => event,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            // The stream is advisory: a missed announcement only
-                            // means a panel stays shut, never that an action
-                            // ran unreported.
+                            // Resync active control indicators from the service
+                            // snapshot so a missed transition never leaves a
+                            // stale icon in the sidebar.
                             tracing::debug!(
                                 target: "vibex_computer",
                                 skipped,
                                 "the computer-use event stream lagged for the panel bridge"
                             );
+                            let active_ids: Vec<String> = service
+                                .active_agent_control_sessions()
+                                .await
+                                .into_iter()
+                                .map(|id| id.as_str().to_string())
+                                .collect();
+                            if entity
+                                .update(cx, |this, cx| {
+                                    if this.sync_session_active_control_set(
+                                        AgentBuiltinTool::Computer,
+                                        &active_ids,
+                                    ) {
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
                             continue;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     };
-                    let ComputerServiceEvent::AgentSessionStarted {
-                        agent_session_id, ..
-                    } = event
-                    else {
-                        continue;
-                    };
+                    match event {
+                        ComputerServiceEvent::AgentSessionStarted {
+                            agent_session_id, ..
+                        } => {
+                            if entity
+                                .update(cx, |this, cx| {
+                                    this.open_computer_panel_for_agent(agent_session_id, cx)
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        ComputerServiceEvent::AgentControlChanged {
+                            agent_session_id,
+                            active,
+                        } => {
+                            if entity
+                                .update(cx, |this, cx| {
+                                    if this.set_session_active_control(
+                                        agent_session_id.as_str(),
+                                        AgentBuiltinTool::Computer,
+                                        active,
+                                    ) {
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        ));
+    }
+
+    /// Tracks which Agent sessions are actively driving the embedded browser.
+    fn start_browser_control_bridge(
+        &mut self,
+        runtime: Arc<DesktopRuntime>,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser_control_task = None;
+        let service = runtime.browser().service().clone();
+        let mut events = service.subscribe();
+        self.browser_control_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let initial_ids: Vec<String> = service
+                    .active_agent_control_sessions()
+                    .await
+                    .into_iter()
+                    .map(|id| id.as_str().to_string())
+                    .collect();
+                if !initial_ids.is_empty()
+                    && entity
+                        .update(cx, |this, cx| {
+                            if this.sync_session_active_control_set(
+                                AgentBuiltinTool::Browser,
+                                &initial_ids,
+                            ) {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                {
+                    return;
+                }
+                loop {
+                    match events.recv().await {
+                        Ok(BrowserServiceEvent::AgentControlChanged {
+                            agent_session_id,
+                            active,
+                        }) => {
+                            if entity
+                                .update(cx, |this, cx| {
+                                    if this.set_session_active_control(
+                                        agent_session_id.as_str(),
+                                        AgentBuiltinTool::Browser,
+                                        active,
+                                    ) {
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let active_ids: Vec<String> = service
+                                .active_agent_control_sessions()
+                                .await
+                                .into_iter()
+                                .map(|id| id.as_str().to_string())
+                                .collect();
+                            if entity
+                                .update(cx, |this, cx| {
+                                    if this.sync_session_active_control_set(
+                                        AgentBuiltinTool::Browser,
+                                        &active_ids,
+                                    ) {
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            },
+        ));
+    }
+
+    /// Tracks which Agent sessions currently hold an active phone virtual-screen lease.
+    fn start_phone_control_bridge(
+        &mut self,
+        runtime: Arc<DesktopRuntime>,
+        cx: &mut Context<Self>,
+    ) {
+        self.phone_control_task = None;
+        let phone = runtime.phone();
+        let initial_ids = phone.active_control_session_ids();
+        self.sync_session_active_control_set(AgentBuiltinTool::Phone, &initial_ids);
+        let mut revisions = phone.subscribe_leases();
+        self.phone_control_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                while revisions.changed().await.is_ok() {
+                    let active_ids = phone.active_control_session_ids();
                     if entity
                         .update(cx, |this, cx| {
-                            this.open_computer_panel_for_agent(agent_session_id, cx)
+                            if this.sync_session_active_control_set(
+                                AgentBuiltinTool::Phone,
+                                &active_ids,
+                            ) {
+                                cx.notify();
+                            }
                         })
                         .is_err()
                     {
@@ -22462,6 +22846,9 @@ impl VibexWorkbench {
     /// from the parked embedded arrangement instead of the displayed one.
     fn park_local_runtime(&mut self, cx: &mut Context<Self>) {
         self.computer_attention_task = None;
+        self.browser_control_task = None;
+        self.phone_control_task = None;
+        self.session_active_controls.clear();
         self.agent_poll_task = None;
         self.runtime_heartbeat_task = None;
         self.agent_load_task = None;
@@ -22572,6 +22959,7 @@ impl VibexWorkbench {
         self.new_session_eligibility_task = None;
         self.computer_runtime = None;
         self.computer_tokio = None;
+        self.session_active_controls.clear();
         if let Some(handle) = self.computer_panel_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -22919,6 +23307,9 @@ impl VibexWorkbench {
     /// are still alive.
     fn retire_local_runtime(&mut self, cx: &mut Context<Self>) {
         self.computer_attention_task = None;
+        self.browser_control_task = None;
+        self.phone_control_task = None;
+        self.session_active_controls.clear();
         self.agent_poll_task = None;
         self.runtime_heartbeat_task = None;
         self.agent_load_task = None;
@@ -25957,6 +26348,24 @@ impl VibexWorkbench {
             .retain(|id| valid_session_ids.contains(id));
         self.pending_agent_turn_session_ids
             .retain(|id| valid_session_ids.contains(id));
+        let settled_turn_control_ids: Vec<String> = self
+            .session_active_controls
+            .keys()
+            .filter(|id| {
+                self.registered_session(id.as_str()).is_some_and(|session| {
+                    !session_can_hold_turn_scoped_control(
+                        session,
+                        self.sidebar_session_row_state(session),
+                    )
+                })
+            })
+            .cloned()
+            .collect();
+        for id in settled_turn_control_ids {
+            self.clear_turn_scoped_active_controls(&id);
+        }
+        self.session_active_controls
+            .retain(|id, controls| valid_session_ids.contains(id) && !controls.is_empty());
         self.notified_timeline_sequences
             .retain(|id, _| valid_session_ids.contains(id));
         self.unread_completion_watermarks
@@ -29320,18 +29729,32 @@ impl VibexWorkbench {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                div()
+                                h_flex()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .when(selected, |this| this.font_semibold())
-                                    .group_hover(&hover_group, |style| {
-                                        style.text_color(cx.theme().sidebar_foreground)
-                                    })
+                                    .items_center()
+                                    .gap_1p5()
                                     .child(
-                                        node.task_title
-                                            .clone()
-                                            .unwrap_or_else(|| node.title.clone()),
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .when(selected, |this| this.font_semibold())
+                                            .group_hover(&hover_group, |style| {
+                                                style.text_color(cx.theme().sidebar_foreground)
+                                            })
+                                            .child(
+                                                node.task_title
+                                                    .clone()
+                                                    .unwrap_or_else(|| node.title.clone()),
+                                            ),
+                                    )
+                                    .when_some(
+                                        self.render_sidebar_active_control_marks(
+                                            &session_id,
+                                            "delegated-session",
+                                            cx,
+                                        ),
+                                        |this, marks| this.child(marks),
                                     ),
                             )
                             .when_some(summary, |column, summary| {
@@ -36910,14 +37333,19 @@ impl VibexWorkbench {
                 // Otherwise the row the TUI archived stayed drawn with an
                 // "Archived" badge, off no list but this one.
                 if !session_belongs_on_sidebar(&session) {
+                    let control_cleared = self
+                        .session_active_controls
+                        .remove(session.id.as_str())
+                        .is_some();
                     let row_dropped = !hidden;
                     if row_dropped {
                         self.forget_session_row(session.id.as_str());
                         self.reconcile_sidebar_state();
                         self.queue_ui_state();
                     }
-                    return row_dropped;
+                    return row_dropped || control_cleared;
                 }
+                let session_id = session.id.clone();
                 let previous_session = self.registered_session(session.id.as_str());
                 let sidebar_changed =
                     !hidden && session_snapshot_sidebar_changed(previous_session, &session);
@@ -36954,7 +37382,6 @@ impl VibexWorkbench {
                     self.mark_terminal_completions_unread(std::slice::from_ref(&session));
                 }
                 if changed {
-                    let session_id = session.id.clone();
                     if unknown {
                         let session = self.reconcile_pending_new_session_title(session);
                         self.delegated_sessions
@@ -36980,6 +37407,16 @@ impl VibexWorkbench {
                         self.sync_auto_continue_for_session(&session_id, cx);
                     }
                 }
+                let control_cleared = !hidden
+                    && self
+                        .registered_session(session_id.as_str())
+                        .is_some_and(|registered| {
+                            !session_can_hold_turn_scoped_control(
+                                registered,
+                                self.sidebar_session_row_state(registered),
+                            )
+                        })
+                    && self.clear_turn_scoped_active_controls(session_id.as_str());
                 if selected_projection_changed
                     && !should_defer_timeline_streaming_work(
                         &self.ui_state.workbench.active_tab,
@@ -36991,8 +37428,8 @@ impl VibexWorkbench {
                 session_update_should_repaint(
                     &self.ui_state.workbench.active_tab,
                     self.new_session_open,
-                    changed,
-                    sidebar_changed,
+                    changed || control_cleared,
+                    sidebar_changed || control_cleared,
                 )
             }
             DesktopEvent::SessionsRemoved(session_ids) => {
@@ -37015,6 +37452,8 @@ impl VibexWorkbench {
                     .retain(|session_id| !removed.contains(session_id));
                 self.remote_pending_submission_keys
                     .retain(|_, session_id| !removed.contains(session_id.as_str()));
+                self.session_active_controls
+                    .retain(|session_id, _| !removed.contains(session_id));
                 if removed_selected {
                     self.clear_child_agent_context();
                     self.selected_session_id = None;
@@ -37045,7 +37484,8 @@ impl VibexWorkbench {
                     .auto_continue_countdowns
                     .contains_key(session_id.as_str());
                 self.pause_next_auto_continue(&session_id, cx);
-                had_countdown
+                let control_cleared = self.clear_turn_scoped_active_controls(session_id.as_str());
+                had_countdown || control_cleared
             }
             DesktopEvent::MessageSubmission(event) => match event {
                 vibex_core::MessageSubmissionLiveEvent::Queued(pending) => {
@@ -65602,6 +66042,44 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    /// Green icons rendered right after a session's title while that session is
+    /// actively driving the embedded browser, computer control, or phone control.
+    fn render_sidebar_active_control_marks(
+        &self,
+        session_id: &str,
+        prefix: &str,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let tools = self.session_active_control_tools(session_id);
+        if tools.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .id(format!("{prefix}-active-controls-{session_id}"))
+                .flex_none()
+                .items_center()
+                .gap(px(3.0))
+                .children(tools.into_iter().map(|tool| {
+                    let slug = sidebar_active_control_slug(tool);
+                    let tip = sidebar_active_control_tooltip(tool);
+                    div()
+                        .id(format!("{prefix}-active-control-{slug}-{session_id}"))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                        .child(
+                            Icon::default()
+                                .path(sidebar_active_control_icon_path(tool))
+                                .size(px(12.0))
+                                .text_color(cx.theme().success),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_session(
         &mut self,
@@ -66016,43 +66494,8 @@ impl VibexWorkbench {
             pinned,
             group_id: group_id.map(str::to_string),
         };
-        // A row earns a capability mark only when the session departs from the
-        // Agent's defaults. Marking every row that follows the default would
-        // turn the list into a wall of icons that says nothing.
-        let sidebar_tool_mark = {
-            let states = self.session_tool_states(session);
-            let deviates = states.iter().any(|state| {
-                if !matches!(state.availability, SessionToolAvailability::Available) {
-                    return false;
-                }
-                let inherited =
-                    matches!(session.tools.choice(state.tool), SessionToolChoice::Inherit);
-                !inherited
-                    && state.enabled
-                        != self
-                            .ui_state
-                            .agent_tools
-                            .enabled(session.agent_id.as_str(), state.tool)
-            });
-            let marks = deviates.then(|| {
-                states
-                    .iter()
-                    .filter(|state| state.is_active())
-                    .map(|state| {
-                        let icon = match state.tool {
-                            AgentBuiltinTool::Browser => "icons/vibex/globe.svg",
-                            AgentBuiltinTool::Computer => "icons/vibex/monitor.svg",
-                            AgentBuiltinTool::Phone => "icons/vibex/smartphone.svg",
-                        };
-                        Icon::default()
-                            .path(icon)
-                            .size(px(12.0))
-                            .text_color(cx.theme().success)
-                    })
-                    .collect::<Vec<_>>()
-            });
-            marks.filter(|marks| !marks.is_empty())
-        };
+        let active_control_marks =
+            self.render_sidebar_active_control_marks(&session_id_string, "sidebar-session", cx);
         // The running cue reaches the title itself: while the Agent generates,
         // the label runs the same sweep the timeline's thinking row does, at the
         // shared pace and spread, and the light in the status column and the
@@ -66776,33 +67219,9 @@ impl VibexWorkbench {
                                                     })
                                                     .child(row_title),
                                             )
-                                            .when_some(
-                                                sidebar_tool_mark.clone(),
-                                                |this, marks| {
-                                                    this.child(
-                                                        h_flex()
-                                                            .id(format!(
-                                                                "sidebar-session-tools-{session_id_string}"
-                                                            ))
-                                                            .flex_none()
-                                                            .items_center()
-                                                            .gap(px(3.0))
-                                                            .tooltip({
-                                                                let tip = locale::text(
-                                                                    "This session overrides the Agent's tool defaults",
-                                                                    "本会话覆盖了 Agent 的工具默认值",
-                                                                    "本次會話覆寫了 Agent 的工具預設值",
-                                                                )
-                                                                .to_string();
-                                                                move |window, cx| {
-                                                                    Tooltip::new(tip.clone())
-                                                                        .build(window, cx)
-                                                                }
-                                                            })
-                                                            .children(marks),
-                                                    )
-                                                },
-                                            ),
+                                            .when_some(active_control_marks, |this, marks| {
+                                                this.child(marks)
+                                            }),
                                     )
                                     // The branch reports itself on the title
                                     // column's second row, the way a child row
@@ -136540,10 +136959,11 @@ mod tests {
         );
     }
 
-    /// The sidebar only marks rows that depart from the Agent's defaults, and
-    /// never paints an unavailable capability as active.
+    /// The sidebar shows green icons only while a session is actively driving
+    /// browser, computer, or phone control, and clears them once control ends.
+    /// Static capability configuration stays in the titlebar capability pill.
     #[test]
-    fn the_sidebar_marks_only_sessions_that_override_the_defaults() {
+    fn the_sidebar_marks_only_active_session_controls() {
         let unavailable_enabled = SessionToolState {
             tool: AgentBuiltinTool::Computer,
             enabled: true,
@@ -136560,6 +136980,90 @@ mod tests {
             availability: SessionToolAvailability::Available,
         };
         assert!(!unavailable_enabled.is_active());
+        // Active control state tracks Browser, Computer, and Phone in canonical
+        // order, clears turn-scoped controls (Browser + Computer) on turn end,
+        // and keeps Phone until its exclusive lease is explicitly released.
+        let mut controls = SessionActiveControls::default();
+        assert!(controls.is_empty());
+        assert!(controls.active_tools().is_empty());
+        assert!(controls.set(AgentBuiltinTool::Phone, true));
+        assert!(controls.set(AgentBuiltinTool::Browser, true));
+        assert!(controls.set(AgentBuiltinTool::Computer, true));
+        assert!(!controls.set(AgentBuiltinTool::Computer, true));
+        assert_eq!(
+            controls.active_tools(),
+            vec![
+                AgentBuiltinTool::Browser,
+                AgentBuiltinTool::Computer,
+                AgentBuiltinTool::Phone,
+            ]
+        );
+        assert!(controls.clear_turn_scoped());
+        assert!(!controls.clear_turn_scoped());
+        assert_eq!(controls.active_tools(), vec![AgentBuiltinTool::Phone]);
+        assert!(controls.set(AgentBuiltinTool::Phone, false));
+        assert!(controls.is_empty());
+
+        // Turn-scoped controls may only stay lit while an ACP session is
+        // Running/NeedsInput or while a terminal session is open and not
+        // Idle/Failed.
+        let mut acp_session =
+            child_agent_session(&VibexSessionId::new(), AgentSessionState::Running);
+        assert!(session_can_hold_turn_scoped_control(
+            &acp_session,
+            AgentSessionState::Running
+        ));
+        assert!(session_can_hold_turn_scoped_control(
+            &acp_session,
+            AgentSessionState::NeedsInput
+        ));
+        acp_session.state = AgentSessionState::Idle;
+        assert!(!session_can_hold_turn_scoped_control(
+            &acp_session,
+            AgentSessionState::Idle
+        ));
+        assert!(!session_can_hold_turn_scoped_control(
+            &acp_session,
+            AgentSessionState::Error
+        ));
+
+        let mut terminal_session =
+            child_agent_session(&VibexSessionId::new(), AgentSessionState::Idle);
+        terminal_session.transport = vibex_core::SessionTransport::Terminal;
+        terminal_session.terminal = Some(Box::new(vibex_core::TerminalSessionFacts {
+            activity: vibex_core::TerminalActivity::Working,
+            ..Default::default()
+        }));
+        assert!(session_can_hold_turn_scoped_control(
+            &terminal_session,
+            AgentSessionState::Running
+        ));
+        terminal_session.terminal.as_mut().unwrap().activity =
+            vibex_core::TerminalActivity::Unknown;
+        assert!(session_can_hold_turn_scoped_control(
+            &terminal_session,
+            AgentSessionState::Idle
+        ));
+        terminal_session.terminal.as_mut().unwrap().activity =
+            vibex_core::TerminalActivity::Idle;
+        assert!(!session_can_hold_turn_scoped_control(
+            &terminal_session,
+            AgentSessionState::Idle
+        ));
+
+        assert_eq!(
+            sidebar_active_control_icon_path(AgentBuiltinTool::Browser),
+            "icons/vibex/globe.svg"
+        );
+        assert_eq!(
+            sidebar_active_control_icon_path(AgentBuiltinTool::Computer),
+            "icons/vibex/monitor.svg"
+        );
+        assert_eq!(
+            sidebar_active_control_icon_path(AgentBuiltinTool::Phone),
+            "icons/vibex/smartphone.svg"
+        );
+
         assert!(available_enabled.is_active());
         assert!(!available_disabled.is_active());
 
@@ -136569,15 +137073,23 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn render_new_session_panel("))
             .map(|(body, _)| body)
             .expect("session row renderer should remain inspectable");
-        assert!(sidebar.contains("sidebar_tool_mark"));
-        assert!(sidebar.contains("SessionToolChoice::Inherit"));
         assert!(
-            sidebar.contains("deviates.then("),
-            "a row that follows the Agent must not paint a mark"
+            sidebar.contains("render_sidebar_active_control_marks"),
+            "root sidebar rows must render live active-control marks"
         );
         assert!(
-            sidebar.contains(".filter(|state| state.is_active())"),
-            "sidebar capability marks must exclude unavailable tools"
+            !sidebar.contains("SessionToolChoice::Inherit"),
+            "sidebar rows must not render static tool-default override icons"
+        );
+
+        let delegated = source
+            .split_once("    fn render_delegated_session_row(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("delegated row renderer should remain inspectable");
+        assert!(
+            delegated.contains("render_sidebar_active_control_marks"),
+            "delegated sidebar rows must render live active-control marks"
         );
 
         let pill = source

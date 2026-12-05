@@ -102,6 +102,15 @@ pub enum BrowserServiceEvent {
         workspace_id: Option<WorkspaceId>,
         origin: String,
     },
+    /// Whether an Agent session is actively driving the embedded browser.
+    ///
+    /// Emitted when an Agent invokes a browser tool (when not paused) or when
+    /// control is handed back to the Agent, and cleared when paused, closed,
+    /// emptied of tabs, or shut down.
+    AgentControlChanged {
+        agent_session_id: VibexSessionId,
+        active: bool,
+    },
 }
 
 /// A page's icon, for the panel's preview tab.
@@ -1027,7 +1036,7 @@ impl BrowserService {
 
     /// Drops a session and every tab it owns.
     pub async fn close_session(&self, session_id: &BrowserSessionId) -> BrowserResult<()> {
-        let tab_ids = {
+        let (tab_ids, agent_session_id) = {
             let mut state = self.inner.state.lock().await;
             let Some(session) = state.sessions.remove(session_id) else {
                 return Ok(());
@@ -1035,7 +1044,11 @@ impl BrowserService {
             for tab_id in &session.tabs {
                 state.tabs.remove(tab_id);
             }
-            session.tabs
+            let agent_session_id = match session.key {
+                BrowserSessionKey::Agent(id) => Some(id),
+                _ => None,
+            };
+            (session.tabs, agent_session_id)
         };
         for tab_id in &tab_ids {
             let _ = self.close_target(tab_id).await;
@@ -1045,6 +1058,9 @@ impl BrowserService {
                 .inner
                 .events
                 .send(BrowserServiceEvent::TabClosed(tab_id));
+        }
+        if let Some(agent_session_id) = agent_session_id {
+            self.emit_agent_control_changed(agent_session_id, false);
         }
         Ok(())
     }
@@ -1076,6 +1092,54 @@ impl BrowserService {
             .values()
             .map(|session| session.snapshot(&state.tabs))
             .collect()
+    }
+
+    /// Agent sessions currently marked as driving the embedded browser.
+    ///
+    /// A paused session reports [`BrowserExecutionSource::User`] or has an
+    /// aborted tab, and an empty session has no active page left to drive.
+    pub async fn active_agent_control_sessions(&self) -> Vec<VibexSessionId> {
+        let state = self.inner.state.lock().await;
+        state
+            .sessions
+            .values()
+            .filter_map(|session| {
+                let BrowserSessionKey::Agent(agent_session_id) = &session.key else {
+                    return None;
+                };
+                if session.execution_source != BrowserExecutionSource::Agent {
+                    return None;
+                }
+                let has_aborted_tab = session
+                    .tabs
+                    .iter()
+                    .filter_map(|tab_id| state.tabs.get(tab_id))
+                    .any(|tab| tab.aborted.load(Ordering::SeqCst));
+                if has_aborted_tab {
+                    return None;
+                }
+                let has_active_operation = session
+                    .tabs
+                    .iter()
+                    .filter_map(|tab_id| state.tabs.get(tab_id))
+                    .any(|tab| tab.active_operations.load(Ordering::SeqCst) > 0);
+                (!session.tabs.is_empty() || has_active_operation).then(|| agent_session_id.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn emit_agent_control_changed(
+        &self,
+        agent_session_id: VibexSessionId,
+        active: bool,
+    ) {
+        let _ = self
+            .inner
+            .events
+            .send(BrowserServiceEvent::AgentControlChanged {
+                agent_session_id,
+                active,
+            });
     }
 
     /// The session id for a key, if it already exists.
@@ -1318,7 +1382,7 @@ impl BrowserService {
     /// hand.
     pub async fn pause_agent_operations(&self, tab_id: &BrowserTabId) -> BrowserResult<()> {
         let now = unix_timestamp_ms();
-        let changed = {
+        let (changed, agent_session_ids) = {
             let mut state = self.inner.state.lock().await;
             let Some(tab) = state.tabs.get_mut(tab_id) else {
                 return Err(BrowserError::validation(
@@ -1329,21 +1393,28 @@ impl BrowserService {
             tab.aborted.store(true, Ordering::SeqCst);
             tab.last_activity_at_ms = now;
             let session_ids = state.sessions_for_tab(tab_id);
+            let mut agent_session_ids = Vec::new();
             for session_id in &session_ids {
                 if let Some(session) = state.sessions.get_mut(session_id) {
                     session.execution_source = BrowserExecutionSource::User;
                     session.user_engaged = true;
                     session.last_activity_at_ms = now;
+                    if let BrowserSessionKey::Agent(agent_session_id) = &session.key {
+                        agent_session_ids.push(agent_session_id.clone());
+                    }
                 }
             }
             state.last_activity_ms = now;
-            session_ids
+            (session_ids, agent_session_ids)
         };
         for session_id in changed {
             let _ = self
                 .inner
                 .events
                 .send(BrowserServiceEvent::SessionChanged(session_id));
+        }
+        for agent_session_id in agent_session_ids {
+            self.emit_agent_control_changed(agent_session_id, false);
         }
         Ok(())
     }
@@ -1398,12 +1469,23 @@ impl BrowserService {
         if let Some(task) = self.inner.reaper_task.lock().await.take() {
             task.abort();
         }
-        let process = {
+        let (process, agent_session_ids) = {
             let mut state = self.inner.state.lock().await;
+            let agent_session_ids: Vec<VibexSessionId> = state
+                .sessions
+                .values()
+                .filter_map(|session| match &session.key {
+                    BrowserSessionKey::Agent(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
             state.tabs.clear();
             state.sessions.clear();
-            state.process.take()
+            (state.process.take(), agent_session_ids)
         };
+        for agent_session_id in agent_session_ids {
+            self.emit_agent_control_changed(agent_session_id, false);
+        }
         if let Some(process) = process {
             process.shutdown().await;
         }
@@ -2012,13 +2094,15 @@ impl BrowserService {
 
     /// Closes a tab.
     pub async fn close_tab(&self, tab_id: &BrowserTabId) -> BrowserResult<()> {
-        let session = {
+        let (session, emptied_agents) = {
             let mut state = self.inner.state.lock().await;
             let Some(tab) = state.tabs.remove(tab_id) else {
                 return Ok(());
             };
             let children = tab.child_sessions.clone();
+            let mut emptied_agents = Vec::new();
             for record in state.sessions.values_mut() {
+                let had_tab = record.tabs.iter().any(|id| id == tab_id);
                 record.tabs.retain(|id| id != tab_id);
                 if record.active_tab_id.as_ref() == Some(tab_id) {
                     record.active_tab_id = record.tabs.first().cloned();
@@ -2028,17 +2112,29 @@ impl BrowserService {
                     // to create or select one before acting again.
                     record.agent_tab_id = None;
                 }
+                if had_tab && record.tabs.is_empty() {
+                    record.execution_source = BrowserExecutionSource::User;
+                    if let BrowserSessionKey::Agent(agent_session_id) = &record.key {
+                        emptied_agents.push(agent_session_id.clone());
+                    }
+                }
             }
-            state
-                .process
-                .as_ref()
-                .map(BrowserProcess::connection)
-                .map(|connection| {
-                    (
-                        CdpSession::new(connection, tab.session_id.clone(), tab.target_id.clone()),
-                        children,
-                    )
-                })
+            let session =
+                state
+                    .process
+                    .as_ref()
+                    .map(BrowserProcess::connection)
+                    .map(|connection| {
+                        (
+                            CdpSession::new(
+                                connection,
+                                tab.session_id.clone(),
+                                tab.target_id.clone(),
+                            ),
+                            children,
+                        )
+                    });
+            (session, emptied_agents)
         };
         if let Some((session, children)) = session {
             for child in children {
@@ -2065,6 +2161,9 @@ impl BrowserService {
             .inner
             .events
             .send(BrowserServiceEvent::TabClosed(tab_id.clone()));
+        for agent_session_id in emptied_agents {
+            self.emit_agent_control_changed(agent_session_id, false);
+        }
         Ok(())
     }
 
@@ -2164,26 +2263,37 @@ impl BrowserService {
     /// The page may have changed underneath the agent, so the caller must
     /// observe again; this only re-arms the cancellation flag.
     pub async fn resume_agent_operations(&self, session_id: &BrowserSessionId) {
-        let mut state = self.inner.state.lock().await;
-        let tab_ids: Vec<BrowserTabId> = state
-            .sessions
-            .get(session_id)
-            .map(|session| session.tabs.clone())
-            .unwrap_or_default();
-        for tab_id in tab_ids {
-            if let Some(tab) = state.tabs.get_mut(&tab_id) {
-                tab.aborted.store(false, Ordering::SeqCst);
+        let agent_session_id = {
+            let mut state = self.inner.state.lock().await;
+            let tab_ids: Vec<BrowserTabId> = state
+                .sessions
+                .get(session_id)
+                .map(|session| session.tabs.clone())
+                .unwrap_or_default();
+            for tab_id in &tab_ids {
+                if let Some(tab) = state.tabs.get_mut(tab_id) {
+                    tab.aborted.store(false, Ordering::SeqCst);
+                }
             }
-        }
-        if let Some(session) = state.sessions.get_mut(session_id) {
-            session.execution_source = BrowserExecutionSource::Agent;
-        }
+            if let Some(session) = state.sessions.get_mut(session_id) {
+                session.execution_source = BrowserExecutionSource::Agent;
+                match &session.key {
+                    BrowserSessionKey::Agent(id) if !session.tabs.is_empty() => Some(id.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
         // Every client shows who is driving, so the hand-back is announced the
         // same way the takeover is.
         let _ = self
             .inner
             .events
             .send(BrowserServiceEvent::SessionChanged(session_id.clone()));
+        if let Some(agent_session_id) = agent_session_id {
+            self.emit_agent_control_changed(agent_session_id, true);
+        }
     }
 
     /// Navigates a tab on behalf of the human driving the panel.
@@ -2431,7 +2541,7 @@ impl BrowserService {
         if idle_for < BROWSER_IDLE_TIMEOUT_MS {
             return;
         }
-        let process = {
+        let (process, agent_session_ids) = {
             let mut state = self.inner.state.lock().await;
             // A session with tabs is in use even if it has been quiet.
             if state
@@ -2441,9 +2551,20 @@ impl BrowserService {
             {
                 return;
             }
+            let agent_session_ids: Vec<VibexSessionId> = state
+                .sessions
+                .values()
+                .filter_map(|session| match &session.key {
+                    BrowserSessionKey::Agent(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
             state.sessions.clear();
-            state.process.take()
+            (state.process.take(), agent_session_ids)
         };
+        for agent_session_id in agent_session_ids {
+            self.emit_agent_control_changed(agent_session_id, false);
+        }
         if let Some(process) = process {
             tracing::info!(
                 target: "vibex_browser",
@@ -2461,12 +2582,23 @@ impl BrowserService {
     /// the next tab starts a fresh browser, which is what makes it safe to
     /// delete the profile directory underneath.
     pub async fn stop_browser(&self) {
-        let process = {
+        let (process, agent_session_ids) = {
             let mut state = self.inner.state.lock().await;
+            let agent_session_ids: Vec<VibexSessionId> = state
+                .sessions
+                .values()
+                .filter_map(|session| match &session.key {
+                    BrowserSessionKey::Agent(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
             state.tabs.clear();
             state.sessions.clear();
-            state.process.take()
+            (state.process.take(), agent_session_ids)
         };
+        for agent_session_id in agent_session_ids {
+            self.emit_agent_control_changed(agent_session_id, false);
+        }
         if let Some(process) = process {
             process.shutdown().await;
         }
@@ -4130,7 +4262,7 @@ async fn handle_target_destroyed(inner: &Arc<BrowserInner>, params: &Value) {
     let Some(target_id) = params.get("targetId").and_then(Value::as_str) else {
         return;
     };
-    let closed = {
+    let (closed, cleared_agent_sessions) = {
         let mut state = inner.state.lock().await;
         if state.ignored_targets.remove(target_id) {
             return;
@@ -4144,7 +4276,9 @@ async fn handle_target_destroyed(inner: &Arc<BrowserInner>, params: &Value) {
             return;
         };
         state.tabs.remove(&tab_id);
+        let mut cleared_agent_sessions = Vec::new();
         for record in state.sessions.values_mut() {
+            let had_tab = record.tabs.iter().any(|id| id == &tab_id);
             record.tabs.retain(|id| id != &tab_id);
             if record.active_tab_id.as_ref() == Some(&tab_id) {
                 record.active_tab_id = record.tabs.first().cloned();
@@ -4152,10 +4286,22 @@ async fn handle_target_destroyed(inner: &Arc<BrowserInner>, params: &Value) {
             if record.agent_tab_id.as_ref() == Some(&tab_id) {
                 record.agent_tab_id = None;
             }
+            if had_tab && record.tabs.is_empty() {
+                record.execution_source = BrowserExecutionSource::User;
+                if let BrowserSessionKey::Agent(agent_session_id) = &record.key {
+                    cleared_agent_sessions.push(agent_session_id.clone());
+                }
+            }
         }
-        tab_id
+        (tab_id, cleared_agent_sessions)
     };
     let _ = inner.events.send(BrowserServiceEvent::TabClosed(closed));
+    for agent_session_id in cleared_agent_sessions {
+        let _ = inner.events.send(BrowserServiceEvent::AgentControlChanged {
+            agent_session_id,
+            active: false,
+        });
+    }
 }
 
 fn render_console_value(value: &Value) -> String {
@@ -5018,5 +5164,63 @@ mod tests {
             .await
             .expect_err("navigating triggers lazy launch and surfaces the real browser error");
         assert_eq!(nav_error.code, "browser_feature_disabled");
+    }
+
+    #[tokio::test]
+    async fn agent_control_changed_tracks_dispatch_and_close_session() {
+        let home = tempfile::tempdir().expect("temp home");
+        let mut config = BrowserServiceConfig::new(home.path());
+        config.enabled = false;
+        let service = BrowserService::new(config);
+
+        let agent_session_id = VibexSessionId::new();
+        let browser_session_id = service
+            .ensure_session_without_launch(BrowserSessionKey::Agent(agent_session_id.clone()), None)
+            .await;
+
+        let mut events = service.subscribe();
+        let ctx = BrowserToolContext {
+            session_id: browser_session_id.clone(),
+            agent_session_id: Some(agent_session_id.clone()),
+            workspace_id: None,
+            authorized_roots: Vec::new(),
+            tier: BrowserToolTier::Fine,
+            approved_origins: Vec::new(),
+        };
+
+        let listed = service
+            .call_tool_checked(&ctx, "browser_list_tabs", &json!({}))
+            .await
+            .expect("browser_list_tabs succeeds on lazy session");
+        assert!(!listed.is_error);
+
+        let mut control_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let BrowserServiceEvent::AgentControlChanged {
+                agent_session_id: id,
+                active,
+            } = event
+            {
+                control_events.push((id, active));
+            }
+        }
+        assert_eq!(control_events, vec![(agent_session_id.clone(), true)]);
+
+        service
+            .close_session(&browser_session_id)
+            .await
+            .expect("closing session succeeds");
+        control_events.clear();
+        while let Ok(event) = events.try_recv() {
+            if let BrowserServiceEvent::AgentControlChanged {
+                agent_session_id: id,
+                active,
+            } = event
+            {
+                control_events.push((id, active));
+            }
+        }
+        assert_eq!(control_events, vec![(agent_session_id, false)]);
+        assert!(service.active_agent_control_sessions().await.is_empty());
     }
 }

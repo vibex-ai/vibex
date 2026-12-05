@@ -6737,8 +6737,10 @@ impl CodeWorkbench {
                 origin,
             } => {
                 self.offer_dev_server(workspace_id, origin, window, cx);
-            } // No catch-all: every variant has a consumer, and the next one that
-              // does not should be a compile error rather than a silent drop.
+            }
+            // Sidebar active-control indicators are tracked on DesktopWorkbench.
+            vibex_browser::BrowserServiceEvent::AgentControlChanged { .. } => {} // No catch-all: every variant has a consumer, and the next one that
+                                                                                 // does not should be a compile error rather than a silent drop.
         }
     }
 
