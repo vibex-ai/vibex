@@ -2960,9 +2960,23 @@ mod tests {
             .join("26");
         fs::create_dir_all(&rollout_dir).unwrap();
         let rollout_content = format!(
-            "{{\"timestamp\":\"2026-11-26T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{source_native_id}\",\"cwd\":\"{}\"}}}}\n{{\"timestamp\":\"2026-11-26T00:00:01Z\",\"type\":\"turn_context\",\"payload\":{{\"cwd\":\"{}/sub\",\"model\":\"gpt-5.4\"}}}}\n",
-            src_ws.display(),
-            src_ws.display()
+            "{}\n{}\n",
+            json!({
+                "timestamp": "2026-11-26T00:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": source_native_id,
+                    "cwd": src_ws.to_string_lossy(),
+                }
+            }),
+            json!({
+                "timestamp": "2026-11-26T00:00:01Z",
+                "type": "turn_context",
+                "payload": {
+                    "cwd": format!("{}/sub", src_ws.to_string_lossy()),
+                    "model": "gpt-5.4",
+                }
+            }),
         );
         fs::write(
             rollout_dir.join(format!("rollout-2026-{source_native_id}.jsonl")),
@@ -3099,20 +3113,28 @@ mod tests {
         let new_native_id = bindings_b[0].native_session_id.as_deref().unwrap();
         assert_ne!(new_native_id, source_native_id);
 
+        let canonical_dst_ws = dst_ws.canonicalize().unwrap();
         let dst_profile_codex_home = dst_db
             .parent()
             .unwrap()
             .join("runtime")
             .join("codex-profiles")
             .join(profile_id_b.as_str())
-            .join(workspace_projection_key(&dst_ws));
+            .join(workspace_projection_key(&canonical_dst_ws));
         let (written_rollout, _) =
             find_codex_rollout_in_home(&dst_profile_codex_home, new_native_id)
                 .expect("rewritten rollout exists in target codex profile home");
         let rewritten_text = fs::read_to_string(written_rollout).unwrap();
         assert!(rewritten_text.contains(new_native_id));
         assert!(!rewritten_text.contains(source_native_id));
-        assert!(rewritten_text.contains(&format!("{}/sub", dst_ws.display())));
+        let rewritten_lines: Vec<Value> = rewritten_text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            rewritten_lines[1]["payload"]["cwd"].as_str(),
+            Some(format!("{}/sub", canonical_dst_ws.to_string_lossy()).as_str())
+        );
     }
 
     #[tokio::test]
