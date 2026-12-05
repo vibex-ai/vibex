@@ -172,6 +172,8 @@ pub struct ComputerRuntime {
     wayland_detection: Mutex<Option<vibex_computer::driver::WaylandWindowDetection>>,
     /// The Wayland backend value the current helper was started with.
     wayland_opt_in: Mutex<Option<bool>>,
+    /// Whether the current helper was started with isolated virtual desktop mode.
+    virtual_desktop_active: Mutex<Option<bool>>,
 }
 
 /// The inputs a start needs, kept for a late start.
@@ -268,6 +270,7 @@ impl ComputerRuntime {
             driver: Mutex::new(DriverState::Unknown),
             wayland_detection: Mutex::new(None),
             wayland_opt_in: Mutex::new(None),
+            virtual_desktop_active: Mutex::new(None),
         })
     }
 
@@ -383,13 +386,16 @@ impl ComputerRuntime {
         // reads it.
         let mut settings = self.service.runtime_settings();
         let wayland = self.resolve_wayland_opt_in(&mut settings).await;
+        let virtual_desktop = settings.virtual_desktop;
+        *self.virtual_desktop_active.lock().await = Some(virtual_desktop);
         self.service.apply_runtime_settings(settings);
         // A daemon that outlived an earlier helper was started with the other
         // backend setting, and the helper would silently reuse it. Stopping the
         // mismatch is what makes the setting real; the helper starts the next
         // daemon, because the process that spawns it is the process the
         // operating system attaches its grants to.
-        if let Some(driver) = driver.as_ref()
+        if !virtual_desktop
+            && let Some(driver) = driver.as_ref()
             && let Err(error) = driver.align_daemon_wayland_backend(wayland).await
         {
             tracing::warn!(
@@ -409,7 +415,17 @@ impl ComputerRuntime {
         )
         .with_owner_file(Some(self.home_dir.join("computer-helper.owner")))
         .with_timeout(Duration::from_millis(settings.call_timeout_ms));
-        if wayland {
+        if virtual_desktop {
+            helper = helper
+                .with_env(vibex_computer::HELPER_VIRTUAL_DESKTOP_ENV, "1")
+                .with_env(
+                    vibex_computer::HELPER_VIRTUAL_DESKTOP_DIR_ENV,
+                    self.home_dir
+                        .join("virtual-desktop")
+                        .to_string_lossy()
+                        .to_string(),
+                );
+        } else if wayland {
             helper = helper.with_env(vibex_core::ComputerPlatform::wayland_opt_in_variable(), "1");
         }
         let helper = Arc::new(helper);
@@ -822,6 +838,7 @@ impl ComputerRuntime {
         // depend on it, and a value that changed means the helper the desktop
         // is currently driven by was started with the other one.
         let previous_wayland = *self.wayland_opt_in.lock().await;
+        let previous_virtual_desktop = *self.virtual_desktop_active.lock().await;
         let wayland = self.resolve_wayland_opt_in(&mut settings).await;
         self.service.apply_runtime_settings(settings);
         // The timeout lives on the helper client, which is created with the
@@ -837,6 +854,8 @@ impl ComputerRuntime {
             })
             .unwrap_or(false);
         let wayland_changed = previous_wayland.is_some_and(|previous| previous != wayland);
+        let virtual_desktop_changed =
+            previous_virtual_desktop.is_some_and(|previous| previous != settings.virtual_desktop);
         if !enabled {
             self.shutdown().await;
             self.mark_unavailable(
@@ -847,7 +866,7 @@ impl ComputerRuntime {
             return Ok(());
         }
         let endpoint_running = self.endpoint_url.lock().await.is_some();
-        if endpoint_running && !timeout_changed && !wayland_changed {
+        if endpoint_running && !timeout_changed && !wayland_changed && !virtual_desktop_changed {
             *self.unavailable.lock().await = None;
             return Ok(());
         }
@@ -856,16 +875,71 @@ impl ComputerRuntime {
         let Some(inputs) = inputs else {
             return Ok(());
         };
-        if endpoint_running && (timeout_changed || wayland_changed) {
-            // Rebuilding only the helper updates its timeout or Wayland
-            // environment while keeping the loopback MCP endpoint alive on the
-            // same port for already-running Agent sessions.
+        if endpoint_running && (timeout_changed || wayland_changed || virtual_desktop_changed) {
+            // Rebuilding only the helper updates its timeout, Wayland or
+            // virtual-desktop environment while keeping the loopback MCP
+            // endpoint alive on the same port for already-running Agent sessions.
             self.service.shutdown_engine().await;
             *self.helper.lock().await = None;
             self.start_engine(inputs.sidecar_command).await;
             return Ok(());
         }
         self.start(inputs.sidecar_command, inputs.headless).await
+    }
+
+    /// Dispatches a direct human mouse click inside the active desktop window.
+    pub async fn user_click(
+        &self,
+        session_id: Option<&vibex_core::ComputerSessionId>,
+        x: f64,
+        y: f64,
+        button: &str,
+        click_count: u32,
+    ) -> VibexResult<()> {
+        self.service
+            .user_click(session_id, x, y, button, click_count)
+            .await
+            .map_err(VibexError::from)
+    }
+
+    /// Dispatches a direct human scroll wheel event inside the active desktop window.
+    pub async fn user_scroll(
+        &self,
+        session_id: Option<&vibex_core::ComputerSessionId>,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> VibexResult<()> {
+        self.service
+            .user_scroll(session_id, x, y, delta_x, delta_y)
+            .await
+            .map_err(VibexError::from)
+    }
+
+    /// Dispatches direct human typed text inside the active desktop window.
+    pub async fn user_type_text(
+        &self,
+        session_id: Option<&vibex_core::ComputerSessionId>,
+        text: String,
+    ) -> VibexResult<()> {
+        self.service
+            .user_type_text(session_id, text)
+            .await
+            .map_err(VibexError::from)
+    }
+
+    /// Dispatches a direct human key or shortcut press inside the active desktop window.
+    pub async fn user_press_key(
+        &self,
+        session_id: Option<&vibex_core::ComputerSessionId>,
+        key: String,
+        modifiers: Vec<String>,
+    ) -> VibexResult<()> {
+        self.service
+            .user_press_key(session_id, key, modifiers)
+            .await
+            .map_err(VibexError::from)
     }
 
     /// Whether this session has native Wayland windows the driver can only see

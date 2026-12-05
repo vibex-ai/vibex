@@ -22,15 +22,15 @@ use vibex_core::{
 };
 use vibex_db::{PermissionRepository, RemoteDeviceRepository};
 use vibex_phone::{
-    PhoneActRequest, PhoneActResult, PhoneActiveLeaseSnapshot, PhoneAppEntry, PhoneApprovalRequest,
-    PhoneControlState, PhoneDeviceInfo, PhoneDriver, PhoneError, PhoneHandoffDirection,
-    PhoneHandoffRequest, PhoneHandoffResult, PhoneLaunchAppRequest, PhoneLaunchAppResult,
-    PhoneListAppsRequest, PhoneMcpEndpoint, PhoneMcpHandler, PhoneMcpHost, PhoneMcpSession,
-    PhoneObserveRequest, PhoneObserveResult, PhoneOcrStatus, PhonePermissionDecision, PhonePolicy,
-    PhonePresentToUserRequest, PhonePresentToUserResult, PhonePrivilegeMode, PhoneResult,
-    PhoneScreenshotFrame, PhoneSessionEndRequest, PhoneSessionEndResult, PhoneStatusSnapshot,
-    PhoneStreamResult, PhoneStreamStartRequest, PhoneTakeUserAppRequest, PhoneTakeUserAppResult,
-    PhoneUiNode, codes,
+    PhoneActRequest, PhoneActResult, PhoneActionKind, PhoneActiveLeaseSnapshot, PhoneAppEntry,
+    PhoneApprovalRequest, PhoneControlState, PhoneDeviceInfo, PhoneDriver, PhoneError,
+    PhoneHandoffDirection, PhoneHandoffRequest, PhoneHandoffResult, PhoneLaunchAppRequest,
+    PhoneLaunchAppResult, PhoneListAppsRequest, PhoneMcpEndpoint, PhoneMcpHandler, PhoneMcpHost,
+    PhoneMcpSession, PhoneObserveRequest, PhoneObserveResult, PhoneOcrStatus,
+    PhonePermissionDecision, PhonePolicy, PhonePresentToUserRequest, PhonePresentToUserResult,
+    PhonePrivilegeMode, PhoneResult, PhoneScreenshotFrame, PhoneSessionEndRequest,
+    PhoneSessionEndResult, PhoneStatusSnapshot, PhoneStreamResult, PhoneStreamStartRequest,
+    PhoneTakeUserAppRequest, PhoneTakeUserAppResult, PhoneUiNode, codes,
 };
 use vibex_remote::{InboundDeviceEvent, InboundPhoneFrame, RemoteGateway};
 
@@ -940,6 +940,74 @@ impl PhoneRuntime {
     /// Subscribes to live frames from every paired device.
     pub fn subscribe_frames(&self) -> tokio::sync::broadcast::Receiver<InboundPhoneFrame> {
         self.gateway.subscribe_phone_frames()
+    }
+
+    /// Queries the live status (including virtual display dimensions and epoch)
+    /// for a paired phone device.
+    pub async fn device_status(&self, device_id: &str) -> VibexResult<PhoneStatusSnapshot> {
+        self.driver
+            .status(device_id)
+            .await
+            .map_err(|err| VibexError::process("phone_status_failed", err.message.clone()))
+    }
+
+    /// Dispatches a direct user interaction (tap, scroll, key, text) into the
+    /// phone's virtual screen from the interactive desktop window.
+    pub async fn user_act(
+        &self,
+        device_id: &str,
+        action: PhoneActionKind,
+        params: Value,
+    ) -> VibexResult<PhoneActResult> {
+        let cached_epoch = self
+            .readiness
+            .lock()
+            .ok()
+            .and_then(|map| map.get(device_id).map(|entry| entry.epoch))
+            .unwrap_or(0);
+        let expected_epoch = if cached_epoch > 0 {
+            cached_epoch
+        } else {
+            self.driver
+                .status(device_id)
+                .await
+                .map(|snap| snap.epoch)
+                .unwrap_or(0)
+        };
+        let request = PhoneActRequest {
+            expected_epoch,
+            action,
+            params: params.clone(),
+            verify_after_ms: 150,
+        };
+        match self.driver.act(device_id, request).await {
+            Ok(result) => Ok(result),
+            Err(err) if err.code == codes::STALE_EPOCH => {
+                let fresh_epoch = self
+                    .driver
+                    .status(device_id)
+                    .await
+                    .map(|snap| snap.epoch)
+                    .map_err(|status_err| {
+                        VibexError::process("phone_act_failed", status_err.message.clone())
+                    })?;
+                self.driver
+                    .act(
+                        device_id,
+                        PhoneActRequest {
+                            expected_epoch: fresh_epoch,
+                            action,
+                            params,
+                            verify_after_ms: 150,
+                        },
+                    )
+                    .await
+                    .map_err(|retry_err| {
+                        VibexError::process("phone_act_failed", retry_err.message.clone())
+                    })
+            }
+            Err(err) => Err(VibexError::process("phone_act_failed", err.message.clone())),
+        }
     }
 
     pub async fn shutdown(&self) {

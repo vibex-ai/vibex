@@ -1,50 +1,39 @@
-//! The phone live-preview panel.
+//! The phone live-preview and interactive control surface.
 //!
-//! The timeline already shows one still per `phone_observe`. That answers "what
-//! did the Agent see when it acted", but not "what is it doing now" — a reader
-//! watching an Agent drive their phone wants the moving picture, the way they
-//! would if they held the phone.
+//! Draws in two shells:
 //!
-//! Three rules shape this panel, and each one exists to keep a live video feed
-//! from becoming an expensive accident:
-//!
-//! * **Only while watched.** The stream is opened when the panel is on screen
-//!   and closed when it is not. Nothing is pushed for a panel that was closed,
-//!   hidden, or is sitting behind another window. A reader who never opens the
-//!   panel pays nothing.
-//! * **Cheap by default.** The phone encodes at 480px/5fps by default, and skips
-//!   a frame whose pixels are identical to the last one it sent. A phone screen
-//!   is still most of the time, so most of a stream is skipped frames.
-//! * **Lossy on purpose.** Frames are latest-value, never a queue: a slow link
-//!   shows an older picture instead of building a backlog of pictures nobody
-//!   will look at. The one thing that must never lag is the stop.
-//!
-//! The panel also carries the emergency stop. A live picture makes that more
-//! necessary, not less: watching an Agent do the wrong thing is exactly when a
-//! reader needs one press to end it.
+//! * **Floating PiP (`ComputerPanelMode::Floating`)**: a minimalist, frameless
+//!   rounded Picture-in-Picture portrait window displaying only the live phone
+//!   screen edge-to-edge. Drag anywhere to move it, double-click to expand into
+//!   the interactive window, and hover to reveal a compact top-right floating
+//!   pill (`Expand`, `Stop`, `Close`).
+//! * **Interactive full window (`ComputerPanelMode::Window`)**: a clean window
+//!   with a slim single-row toolbar (`Detail/Standard`, `Stop`, `Float to PiP`)
+//!   and direct tap, scroll, and keyboard forwarding into the phone's virtual
+//!   screen.
 
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, EventEmitter, ObjectFit, Render, RenderImage, SharedString, Task, Window,
-    div, img, px,
+    AnyElement, Bounds, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, Task,
+    Window, WindowControlArea, canvas, div, img, px,
 };
-use gpui_component::button::ButtonVariants as _;
-use gpui_component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use image::Frame;
+use serde_json::json;
 use vibex_core::unix_timestamp_ms;
 use vibex_desktop_model::ComputerPanelMode;
 use vibex_desktop_runtime::PhoneRuntime;
-use vibex_phone::{PhoneStreamResult, PhoneStreamStartRequest};
+use vibex_phone::{PhoneActionKind, PhoneStreamResult, PhoneStreamStartRequest};
 
 use crate::locale;
 
+const WHEEL_LINE_STEP: Pixels = px(100.0);
+
 /// The default cadence a watched panel asks for.
-///
-/// Deliberately modest. A phone screen is legible at 480px, and this is a
-/// preview of an Agent's work rather than a remote-desktop session; the reader
-/// who needs detail can ask for it.
 pub(super) const DEFAULT_STREAM_FPS: u32 = 5;
 pub(super) const DEFAULT_STREAM_JPEG_QUALITY: u8 = 55;
 
@@ -111,14 +100,12 @@ impl SurfaceMessage {
     }
 }
 
-/// The phone live-preview panel.
+/// The phone live-preview and interactive control panel.
 pub struct PhoneSurface {
     runtime: Arc<PhoneRuntime>,
     tokio: tokio::runtime::Handle,
     mode: ComputerPanelMode,
     device_id: String,
-    /// The session whose phone this panel is watching, so the panel says which
-    /// Agent's work it is showing rather than only which device.
     agent_session_id: Option<String>,
     phase: SurfacePhase,
     message: Option<SurfaceMessage>,
@@ -127,29 +114,40 @@ pub struct PhoneSurface {
     /// Replaced textures waiting for `Window::drop_image` during the next render
     /// so GPUI's sprite atlas does not grow without bound.
     pending_drop: Vec<Arc<RenderImage>>,
-    /// The frame's dimensions, so the panel can keep the phone's aspect ratio.
+    /// The decoded frame dimensions.
     frame_size: (u32, u32),
+    /// Native virtual display dimensions reported by `device.phone.status`,
+    /// used to map interactive taps accurately onto device coordinates.
+    device_screen_size: Option<(u32, u32)>,
     /// Detail tier the reader chose.
     detail: bool,
     /// Longest edge of a standard-tier frame, from the reader's settings.
     standard_max_width: u32,
-    /// Frames received since the stream opened, shown as a liveness cue.
     frames_seen: u64,
     last_frame_at_ms: i64,
-    /// The device-side stream, once opened.
+    focus_handle: FocusHandle,
+    /// Whether the pointer is hovering over the floating PiP window.
+    hovered: bool,
+    /// Tracks a mouse-down drag initiation on frameless PiP windows.
+    should_move: bool,
+    /// Interactive stage bounds recorded via a `canvas` prepaint.
+    stage_bounds: Option<Bounds<Pixels>>,
     stream: Option<PhoneStreamResult>,
-    /// Whether `stream_start` has been requested (including while connecting)
-    /// so closing early still sends `stream_stop`.
     stream_requested: bool,
-    /// The in-flight stream start task.
     stream_task: Option<Task<()>>,
-    /// Independent task for emergency stop so pressing Stop never cancels `open_stream`.
+    status_task: Option<Task<()>>,
     stop_task: Option<Task<()>>,
     frame_task: Task<()>,
     stop_inflight: bool,
 }
 
 impl EventEmitter<PhoneSurfaceEvent> for PhoneSurface {}
+
+impl Focusable for PhoneSurface {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
 
 impl PhoneSurface {
     pub fn new_in(
@@ -172,18 +170,25 @@ impl PhoneSurface {
             frame: None,
             pending_drop: Vec::new(),
             frame_size: (0, 0),
+            device_screen_size: None,
             detail: false,
             standard_max_width: standard_max_width.clamp(240, 1080),
             frames_seen: 0,
             last_frame_at_ms: 0,
+            focus_handle: cx.focus_handle(),
+            hovered: false,
+            should_move: false,
+            stage_bounds: None,
             stream: None,
             stream_requested: false,
             stream_task: None,
+            status_task: None,
             stop_task: None,
             frame_task: Task::ready(()),
             stop_inflight: false,
         };
         surface.open_stream(cx);
+        surface.fetch_device_status(cx);
         surface.watch_frames(cx);
         surface
     }
@@ -191,6 +196,29 @@ impl PhoneSurface {
     /// The shell this instance draws.
     pub fn mode(&self) -> ComputerPanelMode {
         self.mode
+    }
+
+    fn fetch_device_status(&mut self, cx: &mut Context<Self>) {
+        let runtime = self.runtime.clone();
+        let device_id = self.device_id.clone();
+        self.status_task = Some(cx.spawn(async move |this, cx| {
+            let tokio = match this.update(cx, |surface, _| surface.tokio.clone()) {
+                Ok(tokio) => tokio,
+                Err(_) => return,
+            };
+            let status = tokio
+                .spawn(async move { runtime.device_status(&device_id).await })
+                .await;
+            let _ = this.update(cx, |surface, _| {
+                surface.status_task = None;
+                if let Ok(Ok(snapshot)) = status
+                    && snapshot.width > 0
+                    && snapshot.height > 0
+                {
+                    surface.device_screen_size = Some((snapshot.width, snapshot.height));
+                }
+            });
+        }));
     }
 
     fn stream_request(&self) -> PhoneStreamStartRequest {
@@ -212,11 +240,6 @@ impl PhoneSurface {
     }
 
     /// Asks the device to start pushing frames.
-    ///
-    /// The request is what turns the stream on, so it is made once when the
-    /// panel appears and again only when the reader changes the tier. A device
-    /// that cannot stream lands in [`SurfacePhase::Unsupported`], which is not
-    /// an error: the panel simply says so and stops asking.
     fn open_stream(&mut self, cx: &mut Context<Self>) {
         let runtime = self.runtime.clone();
         let device_id = self.device_id.clone();
@@ -225,10 +248,6 @@ impl PhoneSurface {
         self.message = None;
         self.stream_requested = true;
         cx.notify();
-        // The RPC runs on the runtime's own executor and reports back, so the
-        // panel never blocks the UI thread waiting for a phone to answer — a
-        // device that is slow to start a stream would otherwise freeze the
-        // window it is about to draw into.
         self.stream_task = Some(cx.spawn(async move |this, cx| {
             let tokio = match this.update(cx, |surface, _| surface.tokio.clone()) {
                 Ok(tokio) => tokio,
@@ -289,9 +308,6 @@ impl PhoneSurface {
     }
 
     /// Stops the device-side stream.
-    ///
-    /// Called when the panel closes or hides. Best-effort on purpose: the goal
-    /// is no frames in flight, and a device that already stopped has met it.
     pub fn close_stream(&mut self, cx: &mut Context<Self>) {
         let stream = self.stream.take();
         let was_requested = std::mem::take(&mut self.stream_requested);
@@ -301,9 +317,6 @@ impl PhoneSurface {
         }
         let runtime = self.runtime.clone();
         let device_id = self.device_id.clone();
-        // Fire and forget: the panel is going away, so there is no state left to
-        // report a failure to. The device stopping on its own already meets the
-        // goal, which is that no frames are in flight.
         let tokio = self.tokio.clone();
         cx.spawn(async move |_, _| {
             let _ = tokio
@@ -314,29 +327,17 @@ impl PhoneSurface {
     }
 
     /// Follows the frame broadcast and paints the newest picture.
-    ///
-    /// Latest-value: when several frames are waiting, only the last one is
-    /// drawn, and the ones skipped are counted rather than queued. A reader
-    /// looking at a stale picture for one frame is invisible; a backlog is not.
     fn watch_frames(&mut self, cx: &mut Context<Self>) {
         let runtime = self.runtime.clone();
         let device_id = self.device_id.clone();
         self.frame_task = cx.spawn(async move |this, cx| {
             let mut frames = runtime.subscribe_frames();
             loop {
-                // A plain await on the channel, never `tokio::time`: this task
-                // runs on GPUI's executor, which has no Tokio reactor, so a
-                // timer here would panic with "there is no reactor running".
-                // `recv` needs nothing but a waker, and the task itself is
-                // owned by the panel, so dropping the panel ends the loop.
                 let mut latest = match frames.recv().await {
                     Ok(frame) => frame,
-                    // A lagging receiver is normal for a viewer: the next frame
-                    // supersedes the ones it missed.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
-                // Drain any newer queued frames for this device so we decode only the latest.
                 loop {
                     match frames.try_recv() {
                         Ok(newer) => {
@@ -385,9 +386,6 @@ impl PhoneSurface {
         cx.notify();
         let runtime = self.runtime.clone();
         let device_id = self.device_id.clone();
-        // The stop is the one action that must not wait on anything, so it is
-        // dispatched and the panel repaints immediately; the button reads as
-        // pressed while the phone is being told.
         self.stop_task = Some(cx.spawn(async move |this, cx| {
             let tokio = match this.update(cx, |surface, _| surface.tokio.clone()) {
                 Ok(tokio) => tokio,
@@ -403,9 +401,6 @@ impl PhoneSurface {
             let _ = this.update(cx, |surface, cx| {
                 surface.stop_inflight = false;
                 surface.stop_task = None;
-                // The stream outlives the control session: the reader may still
-                // want to see the phone after stopping the Agent, so frames keep
-                // coming and only the Agent's authority ends.
                 if let Err(err) = stopped {
                     surface.message = Some(SurfaceMessage::Custom(SharedString::from(err)));
                 }
@@ -414,14 +409,266 @@ impl PhoneSurface {
         }));
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let floating = self.mode.is_floating();
-        let status = match self.phase {
-            SurfacePhase::Connecting => locale::text("Starting", "启动中", "啟動中"),
-            SurfacePhase::Live => locale::text("Live", "实时", "即時"),
-            SurfacePhase::Unsupported => locale::text("Stills only", "仅截图", "僅截圖"),
-            SurfacePhase::Failed => locale::text("Failed", "失败", "失敗"),
+    fn request_mode(&mut self, mode: ComputerPanelMode, cx: &mut Context<Self>) {
+        cx.emit(PhoneSurfaceEvent::ModeRequested(mode));
+    }
+
+    fn close_surface(&mut self, cx: &mut Context<Self>) {
+        self.close_stream(cx);
+        cx.emit(PhoneSurfaceEvent::Closed);
+    }
+
+    fn dispatch_phone_action(
+        &self,
+        action: PhoneActionKind,
+        params: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = self.runtime.clone();
+        let tokio = self.tokio.clone();
+        let device_id = self.device_id.clone();
+        cx.spawn(async move |_, _| {
+            let _ = tokio
+                .spawn(async move {
+                    let _ = runtime.user_act(&device_id, action, params).await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    fn on_stage_tap(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        let Some(bounds) = self.stage_bounds else {
+            return;
         };
+        let target_size = self.device_screen_size.unwrap_or(self.frame_size);
+        let Some((x, y)) =
+            stage_point_to_phone(bounds, self.frame_size, target_size, event.position)
+        else {
+            return;
+        };
+        self.dispatch_phone_action(PhoneActionKind::Tap, json!({ "x": x, "y": y }), cx);
+    }
+
+    fn on_stage_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = event.delta.pixel_delta(WHEEL_LINE_STEP);
+        let dx = f64::from(delta.x);
+        let dy = f64::from(delta.y);
+        let direction = if dy.abs() >= dx.abs() {
+            if dy.abs() < 4.0 {
+                return;
+            }
+            if dy < 0.0 { "down" } else { "up" }
+        } else {
+            if dx.abs() < 4.0 {
+                return;
+            }
+            if dx < 0.0 { "right" } else { "left" }
+        };
+        self.dispatch_phone_action(
+            PhoneActionKind::Scroll,
+            json!({ "direction": direction }),
+            cx,
+        );
+    }
+
+    fn on_stage_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" | "backspace" => {
+                cx.stop_propagation();
+                self.dispatch_phone_action(PhoneActionKind::Key, json!({ "key": "back" }), cx);
+            }
+            "enter" => {
+                cx.stop_propagation();
+                self.dispatch_phone_action(PhoneActionKind::Key, json!({ "key": "enter" }), cx);
+            }
+            _ => {
+                let has_cmd = event.keystroke.modifiers.control
+                    || event.keystroke.modifiers.alt
+                    || event.keystroke.modifiers.platform;
+                if !has_cmd
+                    && let Some(text) = event.keystroke.key_char.as_deref()
+                    && !text.is_empty()
+                    && !text.chars().all(|ch| ch.is_control())
+                {
+                    cx.stop_propagation();
+                    self.dispatch_phone_action(
+                        PhoneActionKind::TypeText,
+                        json!({ "text": text }),
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn placeholder_text(&self) -> SharedString {
+        self.message
+            .as_ref()
+            .map(SurfaceMessage::display)
+            .unwrap_or_else(|| {
+                locale::text(
+                    "Waiting for the first frame",
+                    "正在等待第一帧",
+                    "正在等待第一幀",
+                )
+                .into()
+            })
+    }
+
+    fn render_floating_pip(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let frame = self.frame.clone();
+        let show_controls = self.hovered || frame.is_none();
+        let placeholder = self.placeholder_text();
+
+        div()
+            .id("phone-surface-pip")
+            .relative()
+            .size_full()
+            .rounded(px(16.0))
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.65))
+            .shadow_lg()
+            .on_hover(cx.listener(|surface, hovered: &bool, _, cx| {
+                if surface.hovered != *hovered {
+                    surface.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .child(
+                // Full-bleed draggable phone screen: drag anywhere to move the
+                // PiP window, double-click to open the interactive full window.
+                div()
+                    .id("phone-pip-stage")
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down_out(cx.listener(|surface, _, _, _| {
+                        surface.should_move = false;
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|surface, event: &MouseDownEvent, _, cx| {
+                            if event.click_count >= 2 {
+                                surface.should_move = false;
+                                surface.request_mode(ComputerPanelMode::Window, cx);
+                            } else {
+                                surface.should_move = true;
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|surface, _, _, _| {
+                            surface.should_move = false;
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|surface, _, window, _| {
+                        if surface.should_move {
+                            surface.should_move = false;
+                            window.start_window_move();
+                        }
+                    }))
+                    .when_some(frame.clone(), |this, frame| {
+                        this.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                    })
+                    .when(frame.is_none(), |this| {
+                        this.child(
+                            div()
+                                .p_4()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(placeholder),
+                        )
+                    }),
+            )
+            .when(show_controls, |this| {
+                this.child(
+                    div()
+                        .id("phone-pip-controls")
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(cx.theme().background.opacity(0.88))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.8))
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            Button::new("phone-pip-stop")
+                                .ghost()
+                                .xsmall()
+                                .rounded_full()
+                                .icon(Icon::new(IconName::CircleX).text_color(cx.theme().danger))
+                                .tooltip(locale::text("Emergency stop", "急停", "急停"))
+                                .on_click(
+                                    cx.listener(|surface, _, _, cx| surface.stop_control(cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("phone-pip-expand")
+                                .ghost()
+                                .xsmall()
+                                .rounded_full()
+                                .icon(Icon::new(IconName::Maximize))
+                                .tooltip(locale::text(
+                                    "Open interactive window",
+                                    "打开完整交互窗口",
+                                    "開啟完整互動視窗",
+                                ))
+                                .on_click(cx.listener(|surface, _, _, cx| {
+                                    surface.request_mode(ComputerPanelMode::Window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("phone-pip-close")
+                                .ghost()
+                                .xsmall()
+                                .rounded_full()
+                                .icon(Icon::new(IconName::Close))
+                                .tooltip(locale::text("Close", "关闭", "關閉"))
+                                .on_click(cx.listener(|surface, _, _, cx| {
+                                    surface.close_surface(cx);
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_full_window(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let status_color = match self.phase {
             SurfacePhase::Live => cx.theme().success,
             SurfacePhase::Connecting => cx.theme().warning,
@@ -433,147 +680,144 @@ impl PhoneSurface {
         } else {
             locale::text("Detail", "高清", "高清")
         };
-        let entity = cx.entity().downgrade();
-        let entity_for_stop = entity.clone();
-        let entity_for_detail = entity.clone();
-        let entity_for_close = entity.clone();
-        let device_label = self.device_id.clone();
+        let frame_summary = if self.last_frame_at_ms > 0 {
+            format!(
+                "{} · {}",
+                format_frame_count(self.frames_seen),
+                format_last_frame(self.last_frame_at_ms)
+            )
+        } else {
+            format_frame_count(self.frames_seen)
+        };
+        let device_label = self
+            .agent_session_id
+            .clone()
+            .unwrap_or_else(|| self.device_id.clone());
+        let frame = self.frame.clone();
+        let placeholder = self.placeholder_text();
+        let prepaint_entity = cx.entity().downgrade();
 
         div()
+            .id("phone-surface")
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .w_full()
+            .flex_col()
+            .size_full()
+            .bg(cx.theme().background)
             .child(
                 div()
+                    .h(px(38.0))
+                    .w_full()
+                    .px_3()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .min_w_0()
-                    .child(div().size(px(7.0)).rounded_full().bg(status_color))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().title_bar)
                     .child(
                         div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().foreground)
-                            .child(SharedString::from(status)),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().size(px(7.0)).rounded_full().bg(status_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(SharedString::from(device_label)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(SharedString::from(frame_summary)),
+                            ),
                     )
-                    .when(!floating, |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(SharedString::from(device_label)),
-                        )
-                    })
-                    .when_some(self.agent_session_id.clone(), |this, session| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(SharedString::from(session)),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("phone-surface-detail")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(detail_label)
+                                    .on_click(cx.listener(|surface, _, _, cx| {
+                                        surface.detail = !surface.detail;
+                                        surface.open_stream(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("phone-surface-stop")
+                                    .xsmall()
+                                    .danger()
+                                    .label(locale::text("Stop", "急停", "急停"))
+                                    .on_click(cx.listener(|surface, _, _, cx| {
+                                        surface.stop_control(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("phone-surface-float")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::Minimize))
+                                    .tooltip(locale::text(
+                                        "Switch to mini floating window",
+                                        "切换为悬浮小窗",
+                                        "切換為懸浮小窗",
+                                    ))
+                                    .on_click(cx.listener(|surface, _, _, cx| {
+                                        surface.request_mode(ComputerPanelMode::Floating, cx);
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 div()
+                    .id("phone-interactive-stage")
+                    .relative()
                     .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .items_center()
-                    .gap_1()
+                    .justify_center()
+                    .overflow_hidden()
+                    .bg(cx.theme().background)
+                    .track_focus(&self.focus_handle)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_stage_tap))
+                    .on_scroll(cx.listener(Self::on_stage_scroll))
+                    .on_key_down(cx.listener(Self::on_stage_key_down))
                     .child(
-                        gpui_component::button::Button::new("phone-surface-detail")
-                            .xsmall()
-                            .secondary()
-                            .label(detail_label)
-                            .on_click(move |_, _, cx| {
-                                let _ = entity_for_detail.update(cx, |surface, cx| {
-                                    surface.detail = !surface.detail;
-                                    // Changing tier restarts the device stream:
-                                    // the phone owns the encoding, so the new
-                                    // parameters have to be asked for.
-                                    surface.open_stream(cx);
+                        canvas(
+                            move |bounds, _window, cx| {
+                                let _ = prepaint_entity.update(cx, |surface, _| {
+                                    surface.stage_bounds = Some(bounds);
                                 });
-                            }),
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
                     )
-                    .child(
-                        gpui_component::button::Button::new("phone-surface-stop")
-                            .xsmall()
-                            .danger()
-                            .label(locale::text("Stop", "急停", "急停"))
-                            .on_click(move |_, _, cx| {
-                                let _ = entity_for_stop.update(cx, |surface, cx| {
-                                    surface.stop_control(cx);
-                                });
-                            }),
-                    )
-                    .child(
-                        gpui_component::button::Button::new("phone-surface-close")
-                            .xsmall()
-                            .secondary()
-                            .label("×")
-                            .on_click(move |_, _, cx| {
-                                let _ = entity_for_close.update(cx, |surface, cx| {
-                                    surface.close_stream(cx);
-                                    cx.emit(PhoneSurfaceEvent::Closed);
-                                });
-                            }),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(frame) = self.frame.clone() else {
-            let text = self
-                .message
-                .as_ref()
-                .map(SurfaceMessage::display)
-                .unwrap_or_else(|| {
-                    locale::text(
-                        "Waiting for the first frame…",
-                        "正在等待第一帧…",
-                        "正在等待第一幀…",
-                    )
-                    .into()
-                });
-            return div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(text),
-                )
-                .into_any_element();
-        };
-        let (width, height) = self.frame_size;
-        let aspect = if width > 0 && height > 0 {
-            width as f32 / height as f32
-        } else {
-            9.0 / 20.0
-        };
-        // The picture keeps the phone's aspect ratio and is bounded by the
-        // panel, never enlarged past the pixels the device sent.
-        let _ = aspect;
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            .child(
-                img(frame)
-                    .object_fit(ObjectFit::Contain)
-                    .max_w_full()
-                    .max_h_full(),
+                    .when_some(frame.clone(), |this, frame| {
+                        this.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                    })
+                    .when(frame.is_none(), |this| {
+                        this.child(
+                            div()
+                                .p_4()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(placeholder),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -584,35 +828,47 @@ impl Render for PhoneSurface {
         for stale in self.pending_drop.drain(..) {
             let _ = window.drop_image(stale);
         }
-        let floating = self.mode.is_floating();
-        let frames = self.frames_seen;
-        let last = self.last_frame_at_ms;
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .gap_2()
-            .p(px(if floating { 8.0 } else { 12.0 }))
-            .bg(cx.theme().background)
-            .child(self.header(cx))
-            .child(self.body(cx))
-            .when(!floating, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(SharedString::from(format_frame_count(frames)))
-                        .child(SharedString::from(if last > 0 {
-                            format_last_frame(last)
-                        } else {
-                            String::new()
-                        })),
-                )
-            })
+        if self.mode.is_floating() {
+            self.render_floating_pip(cx)
+        } else {
+            self.render_full_window(cx)
+        }
     }
+}
+
+/// Maps a click inside the letterboxed `ObjectFit::Contain` phone stage onto
+/// device virtual-screen pixel coordinates.
+fn stage_point_to_phone(
+    stage: Bounds<Pixels>,
+    frame_size: (u32, u32),
+    device_size: (u32, u32),
+    position: Point<Pixels>,
+) -> Option<(i64, i64)> {
+    let fw = frame_size.0 as f64;
+    let fh = frame_size.1 as f64;
+    let dw = device_size.0 as f64;
+    let dh = device_size.1 as f64;
+    let sw = f64::from(stage.size.width);
+    let sh = f64::from(stage.size.height);
+    if fw <= 0.0 || fh <= 0.0 || dw <= 0.0 || dh <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+        return None;
+    }
+    let fit = (sw / fw).min(sh / fh);
+    let rw = fw * fit;
+    let rh = fh * fit;
+    let pad_x = (sw - rw) * 0.5;
+    let pad_y = (sh - rh) * 0.5;
+    let lx = f64::from(position.x - stage.origin.x) - pad_x;
+    let ly = f64::from(position.y - stage.origin.y) - pad_y;
+    if lx < 0.0 || ly < 0.0 || lx > rw || ly > rh {
+        return None;
+    }
+    let x = ((lx / rw) * dw).round() as i64;
+    let y = ((ly / rh) * dh).round() as i64;
+    Some((
+        x.clamp(0, device_size.0 as i64),
+        y.clamp(0, device_size.1 as i64),
+    ))
 }
 
 /// Decodes one JPEG into a GPUI image (BGRA), with the dimensions the panel
@@ -685,11 +941,10 @@ fn relative_age_for(current: locale::ResolvedLocale, at_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Point, Size, point, size};
 
     #[test]
     fn a_frame_is_decoded_with_the_dimensions_the_card_needs() {
-        // A 2x3 JPEG stands in for a phone frame: the panel keeps the aspect
-        // ratio from these dimensions, so they have to survive decoding.
         let mut jpeg = Vec::new();
         {
             let image = image::RgbImage::from_pixel(2, 3, image::Rgb([40, 80, 120]));
@@ -704,8 +959,6 @@ mod tests {
 
     #[test]
     fn decode_frame_converts_rgba_to_bgra_for_gpui_render_image() {
-        // Pure red PNG decoded via `decode_frame` must land in BGRA (`[0, 0, 255, 255]`)
-        // so GPUI does not swap red and blue channels on screen.
         let mut png = Vec::new();
         {
             let image = image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0]));
@@ -722,10 +975,24 @@ mod tests {
 
     #[test]
     fn an_undecodable_frame_is_dropped_rather_than_fatal() {
-        // A truncated frame must not tear the panel down: the next one arrives
-        // shortly, and a viewer that closes on a bad frame is worse than one
-        // that shows the previous picture for another moment.
         assert!(decode_frame(b"not a jpeg").is_none());
+    }
+
+    #[test]
+    fn stage_point_maps_to_phone_native_display_coordinates() {
+        let stage = Bounds::new(
+            point(px(0.0), px(0.0)),
+            Size::from(size(px(400.0), px(800.0))),
+        );
+        // Streamed frame is 480x960 (1:2), native display is 1080x2160.
+        let center = stage_point_to_phone(
+            stage,
+            (480, 960),
+            (1080, 2160),
+            Point::new(px(200.0), px(400.0)),
+        )
+        .expect("center tap maps");
+        assert_eq!(center, (540, 1080));
     }
 
     #[test]
@@ -745,18 +1012,9 @@ mod tests {
         );
     }
 
-    /// The frame loop must not reach for a Tokio timer.
-    ///
-    /// This task runs on GPUI's executor, which has no Tokio reactor; a
-    /// `tokio::time` call there panics with "there is no reactor running" and
-    /// takes the whole app down the moment a reader opens the panel. The guard
-    /// reads this file rather than running a loop, because the failure only
-    /// happens on the real executor.
     #[test]
     fn the_frame_loop_never_reaches_for_a_tokio_timer() {
         let source = include_str!("phone_surface.rs");
-        // Only the production code: this test's own strings name the very
-        // calls it forbids, and a guard that matches itself proves nothing.
         let production = source.split("#[cfg(test)]").next().unwrap_or_default();
         let code: String = production
             .lines()

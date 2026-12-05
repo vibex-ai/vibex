@@ -1546,19 +1546,52 @@ fn decode_action(value: Value) -> ComputerResult<EngineActionResult> {
 /// this wiring is a second place to get that wrong.
 pub fn run_helper_from_environment() -> Result<(), String> {
     let configuration = helper_config_from_environment().map_err(|error| error.to_string())?;
-    let mut engine = crate::driver::CuaDriverCli::new(
+    let driver = crate::driver::CuaDriverCli::new(
         configuration
             .driver
             .clone()
             .unwrap_or_else(|| PathBuf::from(crate::driver::DRIVER_COMMAND)),
     );
-    if let Some(enabled) = std::env::var_os(vibex_core::ComputerPlatform::wayland_opt_in_variable())
-    {
-        engine = engine.with_env(
-            vibex_core::ComputerPlatform::wayland_opt_in_variable(),
-            enabled.to_string_lossy().to_string(),
-        );
-    }
+    let wants_virtual_desktop = std::env::var(crate::virtual_desktop::HELPER_VIRTUAL_DESKTOP_ENV)
+        .ok()
+        .as_deref()
+        == Some("1");
+    let virtual_desktop = if wants_virtual_desktop {
+        let state_dir = std::env::var_os(crate::virtual_desktop::HELPER_VIRTUAL_DESKTOP_DIR_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("vibex-virtual-desktop"));
+        match crate::virtual_desktop::VirtualDesktop::start(&state_dir) {
+            Ok(Some(desktop)) => Some(desktop),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    target: "vibex_computer",
+                    error = %error,
+                    "virtual desktop could not start; falling back to host desktop"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let engine: Arc<dyn ComputerEngine> = match virtual_desktop {
+        Some(desktop) => Arc::new(crate::virtual_desktop::VirtualDesktopEngine::new(
+            driver, desktop,
+        )),
+        None => {
+            let mut driver = driver;
+            if let Some(enabled) =
+                std::env::var_os(vibex_core::ComputerPlatform::wayland_opt_in_variable())
+            {
+                driver = driver.with_env(
+                    vibex_core::ComputerPlatform::wayland_opt_in_variable(),
+                    enabled.to_string_lossy().to_string(),
+                );
+            }
+            Arc::new(driver)
+        }
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1570,7 +1603,7 @@ pub fn run_helper_from_environment() -> Result<(), String> {
         let stdin = tokio::io::BufReader::new(tokio::io::stdin());
         let stdout = tokio::io::stdout();
         run_helper_with_engine(
-            std::sync::Arc::new(engine),
+            engine,
             configuration.token,
             configuration.owner,
             configuration.parent_pid,

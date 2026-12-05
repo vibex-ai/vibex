@@ -102,6 +102,12 @@ pub struct CuaDriverCli {
     /// pretending to work, and the runtime passes the user's choice through
     /// instead of deciding for them.
     extra_env: Vec<(String, String)>,
+    /// Host environment variables stripped before running the driver (used by
+    /// the Linux Xvfb virtual desktop to isolate X11 from host Wayland).
+    env_removals: Vec<String>,
+    /// Optional Win32 desktop name (`WinSta0\...`) for launching the daemon on
+    /// an isolated Windows desktop.
+    windows_desktop: Option<String>,
     /// The socket the daemon listens on. `None` uses the driver's own default,
     /// which is what lets it share a daemon the user already started.
     socket: Option<PathBuf>,
@@ -124,6 +130,8 @@ impl Clone for CuaDriverCli {
         Self {
             executable: self.executable.clone(),
             extra_env: self.extra_env.clone(),
+            env_removals: self.env_removals.clone(),
+            windows_desktop: self.windows_desktop.clone(),
             socket: self.socket.clone(),
             // A clone is a second handle on the same daemon, not a second
             // daemon: the child stays with the original.
@@ -190,6 +198,8 @@ impl CuaDriverCli {
         Self {
             executable: executable.into(),
             extra_env: Vec::new(),
+            env_removals: Vec::new(),
+            windows_desktop: None,
             socket: None,
             daemon: tokio::sync::Mutex::new(None),
             directory: tokio::sync::Mutex::new(None),
@@ -215,6 +225,18 @@ impl CuaDriverCli {
     /// Adds one environment variable for every driver invocation.
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Strips one inherited environment variable before every driver invocation.
+    pub fn without_env(mut self, key: impl Into<String>) -> Self {
+        self.env_removals.push(key.into());
+        self
+    }
+
+    /// Launches the driver daemon onto a specific Win32 desktop (`WinSta0\...`).
+    pub fn with_windows_desktop(mut self, desktop: impl Into<String>) -> Self {
+        self.windows_desktop = Some(desktop.into());
         self
     }
 
@@ -244,6 +266,9 @@ impl CuaDriverCli {
         vibex_core::process_environment::sanitize_inherited_appimage_environment(
             command.as_std_mut(),
         );
+        for key in &self.env_removals {
+            command.env_remove(key);
+        }
         for (key, value) in &self.extra_env {
             command.env(key, value);
         }
@@ -309,6 +334,22 @@ impl CuaDriverCli {
         let mut guard = self.daemon.lock().await;
         if self.daemon_is_running().await {
             return Ok(());
+        }
+        #[cfg(windows)]
+        if let Some(desktop) = self.windows_desktop.as_deref() {
+            let mut cmd_line = format!("\"{}\" serve", self.executable.display());
+            if let Some(socket) = &self.socket {
+                cmd_line.push_str(&format!(" --socket \"{}\"", socket.display()));
+            }
+            if crate::virtual_desktop::spawn_windows_daemon_on_desktop(desktop, &cmd_line).is_some()
+            {
+                for _ in 0..40 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if self.daemon_is_running().await {
+                        return Ok(());
+                    }
+                }
+            }
         }
         let mut command = self.command();
         command
@@ -1347,6 +1388,30 @@ impl ComputerEngine for CuaDriverCli {
     }
 
     async fn click(&self, request: EngineClick) -> ComputerResult<EngineActionResult> {
+        if request.app_id.trim().is_empty() {
+            let Some((x, y)) = request.point else {
+                return Err(ComputerError::validation(
+                    codes::DRIVER_REFUSED,
+                    "a desktop click requires desktop coordinates",
+                ));
+            };
+            let button = match request.button.as_str() {
+                "right" => "right",
+                "middle" => "middle",
+                _ => "left",
+            };
+            let mut params = json!({
+                "scope": "desktop",
+                "x": x,
+                "y": y,
+                "button": button,
+            });
+            if request.click_count > 1 {
+                params["count"] = json!(request.click_count.min(3));
+            }
+            let reply = self.invoke("click", &params).await?;
+            return Ok(parse_action_result(&reply));
+        }
         let target = self
             .resolve_target(&request.app_id, request.window_id.as_deref())
             .await?;
@@ -1386,6 +1451,18 @@ impl ComputerEngine for CuaDriverCli {
     }
 
     async fn type_text(&self, request: EngineTypeText) -> ComputerResult<EngineActionResult> {
+        if request.app_id.trim().is_empty() {
+            let reply = self
+                .invoke(
+                    "type_text",
+                    &json!({
+                        "scope": "desktop",
+                        "text": request.text,
+                    }),
+                )
+                .await?;
+            return Ok(parse_action_result(&reply));
+        }
         let target = self
             .resolve_target(&request.app_id, request.window_id.as_deref())
             .await?;
@@ -1429,6 +1506,20 @@ impl ComputerEngine for CuaDriverCli {
     }
 
     async fn press_key(&self, request: EnginePressKey) -> ComputerResult<EngineActionResult> {
+        if request.app_id.trim().is_empty() {
+            let (tool, params) = if request.modifiers.is_empty() {
+                (
+                    "press_key",
+                    json!({ "scope": "desktop", "key": request.key }),
+                )
+            } else {
+                let mut keys = request.modifiers.clone();
+                keys.push(request.key.clone());
+                ("hotkey", json!({ "scope": "desktop", "keys": keys }))
+            };
+            let reply = self.invoke(tool, &params).await?;
+            return Ok(parse_action_result(&reply));
+        }
         let target = self
             .resolve_target(&request.app_id, request.window_id.as_deref())
             .await?;
@@ -1453,12 +1544,25 @@ impl ComputerEngine for CuaDriverCli {
     }
 
     async fn scroll(&self, request: EngineScroll) -> ComputerResult<EngineActionResult> {
-        let target = self
-            .resolve_target(&request.app_id, request.window_id.as_deref())
-            .await?;
         // This engine scrolls a direction by a number of steps, not by a delta
         // pair. The larger axis is the gesture; the sign picks the direction.
         let (direction, amount) = scroll_direction(request.delta_x, request.delta_y);
+        if request.app_id.trim().is_empty() {
+            let mut params = json!({
+                "scope": "desktop",
+                "direction": direction,
+                "amount": amount,
+            });
+            if let Some((x, y)) = request.point {
+                params["x"] = json!(x);
+                params["y"] = json!(y);
+            }
+            let reply = self.invoke("scroll", &params).await?;
+            return Ok(parse_action_result(&reply));
+        }
+        let target = self
+            .resolve_target(&request.app_id, request.window_id.as_deref())
+            .await?;
         let mut params = json!({
             "pid": target.pid,
             "direction": direction,

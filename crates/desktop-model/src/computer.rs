@@ -91,6 +91,12 @@ pub struct ComputerUiState {
     /// concrete value is the reader's own decision and is never overridden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wayland_opt_in: Option<bool>,
+    /// Whether the Agent operates inside its own isolated virtual desktop so
+    /// applications it launches and interacts with never disturb the user's
+    /// active desktop. Default `true` (falls back to host desktop when
+    /// unsupported on the current platform).
+    #[serde(default = "default_virtual_desktop")]
+    pub virtual_desktop: bool,
 }
 
 fn default_call_timeout_ms() -> u64 {
@@ -98,6 +104,10 @@ fn default_call_timeout_ms() -> u64 {
 }
 
 fn default_auto_open_panel() -> bool {
+    true
+}
+
+fn default_virtual_desktop() -> bool {
     true
 }
 
@@ -111,6 +121,7 @@ impl Default for ComputerUiState {
             auto_open_panel: true,
             call_timeout_ms: COMPUTER_CALL_TIMEOUT_DEFAULT_MS,
             wayland_opt_in: None,
+            virtual_desktop: true,
         }
     }
 }
@@ -200,6 +211,7 @@ mod tests {
             auto_open_panel: false,
             call_timeout_ms: 120_000,
             wayland_opt_in: Some(false),
+            virtual_desktop: false,
         };
         let encoded = serde_json::to_string(&state).unwrap();
         let decoded: ComputerUiState = serde_json::from_str(&encoded).unwrap();
@@ -208,6 +220,7 @@ mod tests {
         assert_eq!(state.panel_mode.as_str(), "floating");
         assert!(state.panel_mode.is_floating());
         assert!(!decoded.auto_open_panel);
+        assert!(!decoded.virtual_desktop);
     }
 
     #[test]

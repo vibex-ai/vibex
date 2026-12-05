@@ -1,45 +1,29 @@
-//! The computer-use panel.
+//! The computer-use and isolated virtual-desktop preview surface.
 //!
-//! This is the human's half of the feature, and for most Agents it is the only
-//! half that can see pixels: the runtime hands a screenshot to an Agent only
-//! when its adapter has been confirmed to forward image content to its model.
-//! So the panel is not a nicety — it is the channel through which a person
-//! watches, approves and stops an Agent that is acting on their real desktop
-//! with their real accounts.
+//! Draws in two shells:
 //!
-//! What it renders, and why each part exists:
-//!
-//! * **Readiness first.** When computer use cannot run, the panel shows the
-//!   named reason and the platform's own capability statement, because "it does
-//!   not work" and "this machine has no desktop session" demand different
-//!   actions from the reader.
-//! * **The canonical target.** The runtime resolves the application the Agent
-//!   is driving; the panel shows that identity, not the model's wording. This
-//!   is the reader's defence against "approved A, acted on B".
-//! * **The live frame.** Latest-value, never a queue; every replacement frame
-//!   releases the previous texture.
-//! * **The emergency stop.** One press reaches the terminal state: new calls
-//!   are refused, queued input is dropped, held keys are released and a human
-//!   must re-enable it.
-//! * **The ledger.** The redacted record of what was attempted, with its
-//!   verification state, so a reader never has to trust a summary.
-//!
-//! The panel draws in two shells. The window shell is the full surface. The
-//! floating shell is a small strip that stays in view while the reader works
-//! somewhere else; it drops the ledger and the platform note, keeps the target
-//! and the stop, and can be expanded back in one press. Both shells render the
-//! same state, and the choice between them is a persisted decision the settings
-//! page also exposes.
+//! * **Floating PiP (`ComputerPanelMode::Floating`)**: a minimalist, frameless
+//!   rounded Picture-in-Picture window that shows only the live desktop screen
+//!   edge-to-edge. Drag anywhere to move it, double-click to expand into the
+//!   interactive full window, and hover to reveal a compact floating pill in
+//!   the top-right corner with quick controls.
+//! * **Interactive full window (`ComputerPanelMode::Window`)**: a clean desktop
+//!   window with a slim toolbar and full direct mouse, scroll, and keyboard
+//!   forwarding so the user can click, right-click, scroll, and type directly
+//!   inside the Agent's virtual desktop (or host desktop). An optional activity
+//!   ledger drawer stays collapsed by default so the screen owns the window.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, EventEmitter, FontWeight, ObjectFit, Render, RenderImage, SharedString,
-    Subscription, Task, Window, div, img, px, rgb,
+    AnyElement, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollEvent,
+    SharedString, Subscription, Task, Window, WindowControlArea, canvas, div, img, px,
 };
-use gpui_component::ActiveTheme;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use image::Frame;
 use vibex_core::{
     ComputerActionKind, ComputerActionRecord, ComputerAvailability, ComputerExecutionSource,
@@ -51,9 +35,41 @@ use vibex_desktop_runtime::ComputerRuntime;
 
 use crate::locale;
 
+const WHEEL_LINE_STEP: Pixels = px(100.0);
+
 /// A frame after decoding, in the layout `RenderImage` wants.
 struct DecodedComputerFrame {
     image: image::RgbaImage,
+}
+
+/// Frame geometry retained from the latest captured frame so pointer clicks in
+/// the interactive stage map cleanly back onto desktop coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FrameMetrics {
+    width: u32,
+    height: u32,
+    origin_x: f64,
+    origin_y: f64,
+    scale: f64,
+}
+
+impl FrameMetrics {
+    fn from_frame(frame: &ComputerFrame) -> Self {
+        Self {
+            width: frame.width,
+            height: frame.height,
+            origin_x: frame.origin_x,
+            origin_y: frame.origin_y,
+            scale: if frame.scale > 0.0 { frame.scale } else { 1.0 },
+        }
+    }
+
+    fn to_desktop(self, frame_x: f64, frame_y: f64) -> (f64, f64) {
+        (
+            self.origin_x + frame_x * self.scale,
+            self.origin_y + frame_y * self.scale,
+        )
+    }
 }
 
 /// Events the panel raises for its owner.
@@ -76,7 +92,7 @@ enum SurfacePhase {
     Failed,
 }
 
-/// The computer-use panel.
+/// The computer-use and virtual-desktop preview surface.
 pub struct ComputerSurface {
     runtime: Arc<ComputerRuntime>,
     /// The Tokio handle the runtime's service must be polled inside. GPUI's
@@ -86,11 +102,6 @@ pub struct ComputerSurface {
     /// only renders it.
     mode: ComputerPanelMode,
     /// The Agent session this panel was opened for, when it was opened for one.
-    ///
-    /// A panel opened by the reader watches the panel's own session; a panel
-    /// raised because an Agent started driving watches that Agent's session,
-    /// because that is where the target, the ledger and the state the stop has
-    /// to reach live.
     agent_session_id: Option<VibexSessionId>,
     session_id: Option<ComputerSessionId>,
     watched_session_id: Option<ComputerSessionId>,
@@ -100,9 +111,19 @@ pub struct ComputerSurface {
     phase: SurfacePhase,
     message: Option<String>,
     frame_image: Option<Arc<RenderImage>>,
+    frame_metrics: Option<FrameMetrics>,
     /// Textures that must be released on the next paint: `Window::drop_image`
     /// needs a `&mut Window`, which only `render` has.
     pending_drop: Vec<Arc<RenderImage>>,
+    focus_handle: FocusHandle,
+    /// Whether the pointer is hovering over the floating PiP window.
+    hovered: bool,
+    /// Tracks a mouse-down drag initiation on frameless PiP windows.
+    should_move: bool,
+    /// Whether the collapsible activity ledger sidebar is expanded in full window mode.
+    ledger_open: bool,
+    /// Bounds of the interactive desktop stage recorded by a `canvas` prepaint.
+    stage_bounds: Option<Bounds<Pixels>>,
     frame_task: Option<Task<()>>,
     heartbeat_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
@@ -116,6 +137,12 @@ pub struct ComputerSurface {
 
 impl EventEmitter<ComputerSurfaceEvent> for ComputerSurface {}
 
+impl Focusable for ComputerSurface {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl ComputerSurface {
     /// Builds the panel in the full window shell and starts its subscriptions.
     pub fn new(
@@ -127,9 +154,6 @@ impl ComputerSurface {
     }
 
     /// Builds the panel in the requested shell and starts its subscriptions.
-    ///
-    /// `agent_session_id` is the Agent the panel was raised for. `None` is a
-    /// panel the reader opened themselves, which watches its own session.
     pub fn new_in(
         runtime: Arc<ComputerRuntime>,
         tokio: tokio::runtime::Handle,
@@ -150,7 +174,13 @@ impl ComputerSurface {
             phase: SurfacePhase::Connecting,
             message: None,
             frame_image: None,
+            frame_metrics: None,
             pending_drop: Vec::new(),
+            focus_handle: cx.focus_handle(),
+            hovered: false,
+            should_move: false,
+            ledger_open: false,
+            stage_bounds: None,
             frame_task: None,
             heartbeat_task: None,
             refresh_task: None,
@@ -168,21 +198,20 @@ impl ComputerSurface {
         self.mode
     }
 
-    /// Runs one runtime future on the runtime's own Tokio executor.
-    ///
-    /// GPUI's executor has no reactor, so a service call made straight from a
-    /// render would panic with "there is no reactor running". The calls are
-    /// short (a snapshot read, a watch subscription), so blocking the UI thread
-    /// for their duration is the honest trade for a viewer panel.
+    /// Runs one short runtime future on the runtime's own Tokio executor.
     fn run<F: std::future::Future>(&self, future: F) -> F::Output {
         self.tokio.block_on(future)
     }
 
+    fn is_virtual_desktop(&self) -> bool {
+        self.availability
+            .as_ref()
+            .and_then(|availability| availability.engine.as_deref())
+            .is_some_and(|engine| engine.contains(vibex_computer::VIRTUAL_DESKTOP_ENGINE_TAG))
+    }
+
     fn start(&mut self, cx: &mut Context<Self>) {
         self.refresh(cx);
-        // The ledger and the session state move while the panel is open, so it
-        // polls: an activity list that only updates when the reader clicks
-        // something is a list that lies about a running Agent.
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -192,8 +221,6 @@ impl ComputerSurface {
                 }
             }
         }));
-        // The heartbeat is what keeps the disconnect guard from pausing a
-        // session while a human is actually watching it.
         self.heartbeat_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
@@ -318,8 +345,6 @@ impl ComputerSurface {
                     surface.phase = if !availability.is_usable() {
                         SurfacePhase::Unavailable
                     } else if surface.session.is_none() {
-                        // Usable but unreachable: the endpoint exists and the session does
-                        // not, which is a failure rather than a slow start.
                         SurfacePhase::Failed
                     } else if paused_or_stopped {
                         SurfacePhase::Paused
@@ -346,9 +371,6 @@ impl ComputerSurface {
         mut frames: tokio::sync::watch::Receiver<Option<ComputerFrame>>,
         cx: &mut Context<Self>,
     ) {
-        // A watch channel holds the newest value only: a frame that arrives
-        // while the UI is busy replaces the one waiting rather than queueing
-        // behind it. That is the whole point of the latest-value slot.
         self.frame_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 if frames.changed().await.is_err() {
@@ -370,14 +392,14 @@ impl ComputerSurface {
     }
 
     fn accept_frame(&mut self, frame: ComputerFrame) {
+        let metrics = FrameMetrics::from_frame(&frame);
         let Ok(decoded) = decode_frame(&frame.bytes) else {
-            // A frame that cannot be decoded is not worth tearing the panel
-            // down for; the next one will arrive shortly.
             return;
         };
         if let Some(previous) = self.frame_image.take() {
             self.pending_drop.push(previous);
         }
+        self.frame_metrics = Some(metrics);
         self.frame_image = Some(Arc::new(RenderImage::new(vec![Frame::new(decoded.image)])));
         if self.phase == SurfacePhase::Connecting {
             self.phase = SurfacePhase::Live;
@@ -476,6 +498,129 @@ impl ComputerSurface {
         cx.emit(ComputerSurfaceEvent::ModeRequested(mode));
     }
 
+    fn close_surface(&mut self, cx: &mut Context<Self>) {
+        cx.emit(ComputerSurfaceEvent::Closed);
+    }
+
+    fn can_interact(&self) -> bool {
+        self.frame_metrics.is_some()
+            && self
+                .availability
+                .as_ref()
+                .map(|availability| availability.is_usable())
+                .unwrap_or(false)
+    }
+
+    fn pointer_to_desktop(&self, position: Point<Pixels>) -> Option<(f64, f64)> {
+        let bounds = self.stage_bounds?;
+        let metrics = self.frame_metrics?;
+        stage_point_to_desktop(bounds, metrics, position)
+    }
+
+    fn on_stage_mouse_down(
+        &mut self,
+        button: &'static str,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        if !self.can_interact() {
+            return;
+        }
+        let Some((x, y)) = self.pointer_to_desktop(event.position) else {
+            return;
+        };
+        let click_count = (event.click_count as u32).clamp(1, 3);
+        let runtime = self.runtime.clone();
+        let tokio = self.tokio.clone();
+        let session_id = self.session_id.clone();
+        cx.spawn(async move |_, _| {
+            let _ = tokio
+                .spawn(async move {
+                    let _ = runtime
+                        .user_click(session_id.as_ref(), x, y, button, click_count)
+                        .await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    fn on_stage_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_interact() {
+            return;
+        }
+        let Some((x, y)) = self.pointer_to_desktop(event.position) else {
+            return;
+        };
+        let delta = event.delta.pixel_delta(WHEEL_LINE_STEP);
+        let delta_x = -f64::from(delta.x);
+        let delta_y = -f64::from(delta.y);
+        if delta_x.abs() < 0.5 && delta_y.abs() < 0.5 {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        let tokio = self.tokio.clone();
+        let session_id = self.session_id.clone();
+        cx.spawn(async move |_, _| {
+            let _ = tokio
+                .spawn(async move {
+                    let _ = runtime
+                        .user_scroll(session_id.as_ref(), x, y, delta_x, delta_y)
+                        .await;
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    fn on_stage_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) || !self.can_interact() {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        let tokio = self.tokio.clone();
+        let session_id = self.session_id.clone();
+        match map_keystroke(&event.keystroke) {
+            MappedKeyInput::Text(text) => {
+                cx.stop_propagation();
+                cx.spawn(async move |_, _| {
+                    let _ = tokio
+                        .spawn(async move {
+                            let _ = runtime.user_type_text(session_id.as_ref(), text).await;
+                        })
+                        .await;
+                })
+                .detach();
+            }
+            MappedKeyInput::Key { key, modifiers } => {
+                cx.stop_propagation();
+                cx.spawn(async move |_, _| {
+                    let _ = tokio
+                        .spawn(async move {
+                            let _ = runtime
+                                .user_press_key(session_id.as_ref(), key, modifiers)
+                                .await;
+                        })
+                        .await;
+                })
+                .detach();
+            }
+            MappedKeyInput::Ignore => {}
+        }
+    }
+
     /// The named reason computer use cannot run here, in the reader's language.
     fn unavailable_line(&self) -> Option<String> {
         let availability = self.availability.as_ref()?;
@@ -491,151 +636,208 @@ impl ComputerSurface {
         self.session.as_ref().map(|session| session.state)
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let availability = self.availability.clone();
-        let title = match availability
+    fn status_message(&self) -> String {
+        self.message
+            .clone()
+            .or_else(|| self.unavailable_line())
+            .or_else(|| match self.phase {
+                SurfacePhase::Connecting => Some(
+                    locale::text(
+                        "Connecting to desktop",
+                        "正在连接桌面画面",
+                        "正在連線桌面畫面",
+                    )
+                    .to_string(),
+                ),
+                SurfacePhase::Paused => self.stopped_reason.clone().or_else(|| {
+                    Some(
+                        locale::text("Paused or stopped", "已暂停或已停止", "已暫停或已停止")
+                            .to_string(),
+                    )
+                }),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                locale::text("Desktop is live", "桌面已在实时显示", "桌面已在即時顯示").to_string()
+            })
+    }
+
+    fn render_floating_pip(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let image = self.frame_image.clone();
+        let phase = self.phase;
+        let show_controls = self.hovered || phase != SurfacePhase::Live;
+        let state = self.session_state();
+        let usable = self
+            .availability
             .as_ref()
-            .and_then(|availability| availability.unavailable_reason)
-        {
-            Some(_) => locale::text(
-                "Computer use is not available here",
-                "此处无法使用电脑操作",
-                "此處無法使用電腦操作",
-            ),
-            None => locale::text("Computer use", "电脑操作", "電腦操作"),
-        };
-        let engine = availability
-            .as_ref()
-            .and_then(|availability| availability.engine.clone())
-            .unwrap_or_else(|| locale::text("engine unknown", "引擎未知", "引擎未知").to_string());
-        let platform = availability
-            .as_ref()
-            .map(|availability| availability.platform)
-            .unwrap_or(ComputerPlatform::Unknown);
-        let mut header = div()
-            .flex()
-            .flex_col()
-            .gap_1()
+            .map(|availability| availability.is_usable())
+            .unwrap_or(false);
+        let agent_active = usable
+            && self.session.as_ref().is_some_and(|session| {
+                session.agent_session_id.is_some() && session.state == ComputerSessionState::Running
+            });
+        let can_resume = usable
+            && matches!(
+                state,
+                Some(ComputerSessionState::PausedByUser)
+                    | Some(ComputerSessionState::PausedOffline)
+                    | Some(ComputerSessionState::StoppedByUser)
+            );
+        let message = self.status_message();
+
+        div()
+            .id("computer-surface-pip")
+            .relative()
+            .size_full()
+            .rounded(px(14.0))
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.65))
+            .shadow_lg()
+            .on_hover(cx.listener(|surface, hovered: &bool, _, cx| {
+                if surface.hovered != *hovered {
+                    surface.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             .child(
+                // Full-bleed draggable content frame: drag anywhere to move
+                // the floating window, double-click to expand into the
+                // interactive full desktop window.
                 div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(SharedString::from(title)),
+                    .id("computer-pip-stage")
+                    .size_full()
+                    .relative()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down_out(cx.listener(|surface, _, _, _| {
+                        surface.should_move = false;
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|surface, event: &MouseDownEvent, _, cx| {
+                            if event.click_count >= 2 {
+                                surface.should_move = false;
+                                surface.request_mode(ComputerPanelMode::Window, cx);
+                            } else {
+                                surface.should_move = true;
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|surface, _, _, _| {
+                            surface.should_move = false;
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|surface, _, window, _| {
+                        if surface.should_move {
+                            surface.should_move = false;
+                            window.start_window_move();
+                        }
+                    }))
+                    .when_some(image, |this, image| {
+                        this.child(img(image).size_full().object_fit(ObjectFit::Contain))
+                    })
+                    .when(phase != SurfacePhase::Live, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(cx.theme().background.opacity(0.72))
+                                .p_4()
+                                .child(
+                                    div()
+                                        .max_w(px(320.0))
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(SharedString::from(message)),
+                                ),
+                        )
+                    }),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(format!(
-                        "{} · {engine}",
-                        platform_label(platform)
-                    ))),
-            )
-            .when_some(self.unavailable_line(), |this, line| {
+            .when(show_controls, |this| {
                 this.child(
                     div()
-                        .text_sm()
-                        .text_color(rgb(0xd97706))
-                        .child(SharedString::from(line)),
+                        .id("computer-pip-controls")
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(cx.theme().background.opacity(0.88))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.8))
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                        .when(agent_active, |pill| {
+                            pill.child(
+                                Button::new("computer-pip-stop")
+                                    .ghost()
+                                    .xsmall()
+                                    .rounded_full()
+                                    .icon(
+                                        Icon::new(IconName::CircleX).text_color(cx.theme().danger),
+                                    )
+                                    .tooltip(locale::text(
+                                        "Stop computer use",
+                                        "停止电脑操作",
+                                        "停止電腦操作",
+                                    ))
+                                    .on_click(cx.listener(|surface, _, _, cx| surface.stop(cx))),
+                            )
+                        })
+                        .when(can_resume, |pill| {
+                            pill.child(
+                                Button::new("computer-pip-resume")
+                                    .ghost()
+                                    .xsmall()
+                                    .rounded_full()
+                                    .icon(Icon::new(IconName::Play))
+                                    .tooltip(locale::text("Re-enable", "重新启用", "重新啟用"))
+                                    .on_click(cx.listener(|surface, _, _, cx| surface.resume(cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("computer-pip-expand")
+                                .ghost()
+                                .xsmall()
+                                .rounded_full()
+                                .icon(Icon::new(IconName::Maximize))
+                                .tooltip(locale::text(
+                                    "Open interactive window",
+                                    "打开完整交互窗口",
+                                    "開啟完整互動視窗",
+                                ))
+                                .on_click(cx.listener(|surface, _, _, cx| {
+                                    surface.request_mode(ComputerPanelMode::Window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("computer-pip-close")
+                                .ghost()
+                                .xsmall()
+                                .rounded_full()
+                                .icon(Icon::new(IconName::Close))
+                                .tooltip(locale::text("Close", "关闭", "關閉"))
+                                .on_click(cx.listener(|surface, _, _, cx| {
+                                    surface.close_surface(cx);
+                                })),
+                        ),
                 )
-            });
-        // The floating shell keeps the header to one compact line and puts the
-        // expand control beside the title, so the strip stays small.
-        if self.mode.is_floating() {
-            header = header.child(self.render_mode_toggle(cx));
-        } else {
-            header = header
-                .children(availability.clone().and_then(|availability| {
-                    (!availability.support.note.is_empty()).then(|| {
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from(availability.support.note))
-                    })
-                }))
-                .child(self.render_mode_toggle(cx));
-        }
-        header.into_any_element()
-    }
-
-    /// The control that moves the panel between the window and floating shells.
-    fn render_mode_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (id, label, next) = if self.mode.is_floating() {
-            (
-                "computer-panel-expand",
-                locale::text("Open full window", "打开完整窗口", "開啟完整視窗"),
-                ComputerPanelMode::Window,
-            )
-        } else {
-            (
-                "computer-panel-float",
-                locale::text("Float on top", "浮动在最前", "浮動在最前"),
-                ComputerPanelMode::Floating,
-            )
-        };
-        div()
-            .id(id)
-            .mt_1()
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .bg(cx.theme().secondary)
-            .text_sm()
-            .cursor_pointer()
-            .on_click(
-                cx.listener(move |surface, _event, _window, cx| surface.request_mode(next, cx)),
-            )
-            .child(SharedString::from(label))
+            })
             .into_any_element()
     }
 
-    fn render_target(&self, cx: &mut Context<Self>) -> AnyElement {
-        let target = self
-            .session
-            .as_ref()
-            .and_then(|session| session.target.as_ref())
-            .map(|app| app.label())
-            .unwrap_or_else(|| {
-                locale::text(
-                    "No application is being driven",
-                    "当前没有正在操作的应用",
-                    "目前沒有正在操作的应用",
-                )
-                .to_string()
-            });
-        let driving = self
-            .session
-            .as_ref()
-            .map(|session| session.state == ComputerSessionState::Running)
-            .unwrap_or(false);
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(SharedString::from(locale::text(
-                        "Operating:",
-                        "正在操作：",
-                        "正在操作：",
-                    ))),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(if driving {
-                        rgb(0x16a34a).into()
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .child(SharedString::from(target)),
-            )
-            .into_any_element()
-    }
-
-    fn render_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_full_window(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.session_state();
         let usable = self
             .availability
@@ -650,131 +852,221 @@ impl ComputerSurface {
                     | Some(ComputerSessionState::StoppedByUser)
             );
         let can_pause = usable && state == Some(ComputerSessionState::Running);
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            // The stop is the largest control on purpose: it is the one thing
-            // that must be findable while the reader is alarmed.
-            .child(
-                div()
-                    .id("computer-emergency-stop")
-                    .px_4()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(0xdc2626))
-                    .text_color(rgb(0xffffff))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|surface, _event, _window, cx| surface.stop(cx)))
-                    .child(SharedString::from(locale::text(
-                        "Stop computer use",
-                        "停止电脑操作",
-                        "停止電腦操作",
-                    ))),
-            )
-            .when(can_pause, |this| {
-                this.child(
-                    div()
-                        .id("computer-pause")
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(cx.theme().secondary)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|surface, _event, _window, cx| surface.pause(cx)))
-                        .child(SharedString::from(locale::text("Pause", "暂停", "暫停"))),
-                )
-            })
-            .when(can_resume, |this| {
-                this.child(
-                    div()
-                        .id("computer-resume")
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(cx.theme().secondary)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|surface, _event, _window, cx| surface.resume(cx)))
-                        .child(SharedString::from(locale::text(
-                            "Re-enable",
-                            "重新启用",
-                            "重新啟用",
-                        ))),
-                )
-            })
-            .into_any_element()
-    }
+        let status_color = match self.phase {
+            SurfacePhase::Live => cx.theme().success,
+            SurfacePhase::Connecting => cx.theme().warning,
+            SurfacePhase::Paused => cx.theme().muted_foreground,
+            SurfacePhase::Unavailable | SurfacePhase::Failed => cx.theme().danger,
+        };
+        let title = if self.is_virtual_desktop() {
+            locale::text("Vibex Virtual Desktop", "Vibex 虚拟桌面", "Vibex 虛擬桌面")
+        } else {
+            locale::text("Computer use", "电脑操作", "電腦操作")
+        };
+        let target_label = self
+            .session
+            .as_ref()
+            .and_then(|session| session.target.as_ref())
+            .map(|app| app.label());
 
-    fn render_stage(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let image = self.frame_image.clone();
         let phase = self.phase;
-        let message = self
-            .message
-            .clone()
-            .or_else(|| self.unavailable_line())
-            .or_else(|| match phase {
-                SurfacePhase::Connecting => Some(
-                    locale::text(
-                        "Waiting for the first frame of the desktop.",
-                        "正在等待桌面的第一帧画面。",
-                        "正在等待桌面的第一幀畫面。",
-                    )
-                    .to_string(),
-                ),
-                SurfacePhase::Paused => self.stopped_reason.clone().or_else(|| {
-                    Some(
-                        locale::text(
-                            "Computer use is paused or stopped.",
-                            "电脑操作已暂停或已停止。",
-                            "電腦操作已暫停或已停止。",
-                        )
-                        .to_string(),
-                    )
-                }),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                locale::text(
-                    "The desktop is live.",
-                    "桌面已在实时显示。",
-                    "桌面已在即時顯示。",
-                )
-                .to_string()
-            });
+        let message = self.status_message();
+        let prepaint_entity = cx.entity().downgrade();
+
         div()
-            .relative()
-            .flex_1()
-            .min_h(px(if self.mode.is_floating() {
-                160.0
-            } else {
-                240.0
-            }))
-            .w_full()
-            .overflow_hidden()
-            .rounded_md()
+            .id("computer-surface")
+            .flex()
+            .flex_col()
+            .size_full()
             .bg(cx.theme().background)
-            .when_some(image, |this, image| {
-                this.child(img(image).w_full().h_full().object_fit(ObjectFit::Contain))
-            })
-            .when(phase != SurfacePhase::Live, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_4()
-                        .child(
-                            div()
-                                .max_w(px(560.0))
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(SharedString::from(message)),
-                        ),
-                )
-            })
+            .child(
+                // Clean slim toolbar keeping the desktop canvas front and center.
+                div()
+                    .h(px(38.0))
+                    .w_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().title_bar)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().size(px(7.0)).rounded_full().bg(status_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child(SharedString::from(title)),
+                            )
+                            .when_some(target_label, |this, target| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(SharedString::from(format!("· {target}"))),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(can_pause, |bar| {
+                                bar.child(
+                                    Button::new("computer-pause")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Pause))
+                                        .tooltip(locale::text("Pause", "暂停", "暫停"))
+                                        .on_click(
+                                            cx.listener(|surface, _, _, cx| surface.pause(cx)),
+                                        ),
+                                )
+                            })
+                            .when(can_resume, |bar| {
+                                bar.child(
+                                    Button::new("computer-resume")
+                                        .secondary()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Play))
+                                        .label(locale::text("Re-enable", "重新启用", "重新啟用"))
+                                        .on_click(
+                                            cx.listener(|surface, _, _, cx| surface.resume(cx)),
+                                        ),
+                                )
+                            })
+                            .when(usable && !can_resume, |bar| {
+                                bar.child(
+                                    Button::new("computer-emergency-stop")
+                                        .danger()
+                                        .xsmall()
+                                        .label(locale::text("Stop", "停止", "停止"))
+                                        .tooltip(locale::text(
+                                            "Stop computer use",
+                                            "停止电脑操作",
+                                            "停止電腦操作",
+                                        ))
+                                        .on_click(
+                                            cx.listener(|surface, _, _, cx| surface.stop(cx)),
+                                        ),
+                                )
+                            })
+                            .child(
+                                Button::new("computer-ledger-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::FileText))
+                                    .tooltip(locale::text("Activity log", "操作记录", "操作記錄"))
+                                    .on_click(cx.listener(|surface, _, _, cx| {
+                                        surface.ledger_open = !surface.ledger_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("computer-panel-float")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Minimize))
+                                    .tooltip(locale::text(
+                                        "Switch to mini floating window",
+                                        "切换为悬浮小窗",
+                                        "切換為懸浮小窗",
+                                    ))
+                                    .on_click(cx.listener(|surface, _, _, cx| {
+                                        surface.request_mode(ComputerPanelMode::Floating, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        // Interactive virtual desktop stage: clicks, right-clicks,
+                        // wheel scrolling, and keyboard input forward directly
+                        // into the virtual desktop.
+                        div()
+                            .id("computer-desktop-stage")
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .bg(cx.theme().background)
+                            .track_focus(&self.focus_handle)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|surface, event, window, cx| {
+                                    surface.on_stage_mouse_down("left", event, window, cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|surface, event, window, cx| {
+                                    surface.on_stage_mouse_down("right", event, window, cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(|surface, event, window, cx| {
+                                    surface.on_stage_mouse_down("middle", event, window, cx);
+                                }),
+                            )
+                            .on_scroll(cx.listener(Self::on_stage_scroll))
+                            .on_key_down(cx.listener(Self::on_stage_key_down))
+                            .child(
+                                canvas(
+                                    move |bounds, _window, cx| {
+                                        let _ = prepaint_entity.update(cx, |surface, _| {
+                                            surface.stage_bounds = Some(bounds);
+                                        });
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .when_some(image, |this, image| {
+                                this.child(img(image).size_full().object_fit(ObjectFit::Contain))
+                            })
+                            .when(phase != SurfacePhase::Live, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(cx.theme().background.opacity(0.75))
+                                        .p_4()
+                                        .child(
+                                            div()
+                                                .max_w(px(520.0))
+                                                .text_sm()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(SharedString::from(message)),
+                                        ),
+                                )
+                            }),
+                    )
+                    .when(self.ledger_open, |this| this.child(self.render_ledger(cx))),
+            )
             .into_any_element()
     }
 
@@ -784,13 +1076,13 @@ impl ComputerSurface {
             .ledger
             .iter()
             .rev()
-            .take(12)
+            .take(30)
             .map(|record| {
                 let verified = record.status == ComputerOperationStatus::Verified;
-                let colour: gpui::Hsla = match record.status {
-                    ComputerOperationStatus::Verified => rgb(0x16a34a).into(),
-                    ComputerOperationStatus::Dispatched => rgb(0xd97706).into(),
-                    ComputerOperationStatus::Failed => rgb(0xdc2626).into(),
+                let colour = match record.status {
+                    ComputerOperationStatus::Verified => cx.theme().success,
+                    ComputerOperationStatus::Dispatched => cx.theme().warning,
+                    ComputerOperationStatus::Failed => cx.theme().danger,
                     ComputerOperationStatus::Unknown => cx.theme().muted_foreground,
                 };
                 let source = match record.execution_source {
@@ -801,7 +1093,9 @@ impl ComputerSurface {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .py_1()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.5))
                     .child(
                         div()
                             .flex()
@@ -828,30 +1122,67 @@ impl ComputerSurface {
                     )
                     .child(
                         div()
-                            .text_sm()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
                             .child(SharedString::from(record.summary.clone())),
                     )
                     .into_any_element()
             })
             .collect();
+
+        let platform = self
+            .availability
+            .as_ref()
+            .map(|availability| availability.platform)
+            .unwrap_or(ComputerPlatform::Unknown);
+        let engine = self
+            .availability
+            .as_ref()
+            .and_then(|availability| availability.engine.clone())
+            .unwrap_or_else(|| locale::text("engine unknown", "引擎未知", "引擎未知").to_string());
+
         div()
+            .id("computer-ledger-sidebar")
+            .w(px(280.0))
+            .h_full()
             .flex()
             .flex_col()
-            .gap_1()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .p_3()
+            .gap_2()
+            .overflow_y_scroll()
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(SharedString::from(locale::text(
-                        "What the Agent did",
-                        "Agent 做了什么",
-                        "Agent 做了什麼",
-                    ))),
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(SharedString::from(locale::text(
+                                "Activity log",
+                                "操作记录",
+                                "操作記錄",
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(format!(
+                                "{} · {engine}",
+                                platform_label(platform)
+                            ))),
+                    ),
             )
             .when(entries.is_empty(), |this| {
                 this.child(
                     div()
-                        .text_sm()
+                        .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(SharedString::from(locale::text(
                             "No desktop actions yet.",
@@ -873,27 +1204,111 @@ impl Render for ComputerSurface {
         for image in std::mem::take(&mut self.pending_drop) {
             let _ = window.drop_image(image);
         }
-        let floating = self.mode.is_floating();
-        let mut root = div()
-            .id("computer-surface")
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(cx.theme().background)
-            .when(floating, |this| this.gap_2().p_3())
-            .when(!floating, |this| this.gap_3().p_4())
-            .child(self.render_header(cx))
-            .child(self.render_target(cx))
-            .child(self.render_controls(cx))
-            .child(self.render_stage(cx));
-        // The floating shell drops the ledger: the strip exists to keep the
-        // desktop and the stop in view, and a scrolling history would undo the
-        // point of a small window. The full window keeps it.
-        if !floating {
-            root = root.child(self.render_ledger(cx));
+        if self.mode.is_floating() {
+            self.render_floating_pip(cx)
+        } else {
+            self.render_full_window(cx)
         }
-        root
     }
+}
+
+/// Maps a pointer position in a stage rendered with `ObjectFit::Contain` onto
+/// desktop coordinates, accounting for letterboxing and frame scale.
+fn stage_point_to_desktop(
+    stage: Bounds<Pixels>,
+    metrics: FrameMetrics,
+    position: Point<Pixels>,
+) -> Option<(f64, f64)> {
+    let fw = metrics.width as f64;
+    let fh = metrics.height as f64;
+    let sw = f64::from(stage.size.width);
+    let sh = f64::from(stage.size.height);
+    if fw <= 0.0 || fh <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+        return None;
+    }
+    let fit = (sw / fw).min(sh / fh);
+    let rw = fw * fit;
+    let rh = fh * fit;
+    let pad_x = (sw - rw) * 0.5;
+    let pad_y = (sh - rh) * 0.5;
+    let lx = f64::from(position.x - stage.origin.x) - pad_x;
+    let ly = f64::from(position.y - stage.origin.y) - pad_y;
+    if lx < 0.0 || ly < 0.0 || lx > rw || ly > rh {
+        return None;
+    }
+    let frame_x = (lx / rw) * fw;
+    let frame_y = (ly / rh) * fh;
+    Some(metrics.to_desktop(frame_x, frame_y))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MappedKeyInput {
+    Text(String),
+    Key { key: String, modifiers: Vec<String> },
+    Ignore,
+}
+
+fn map_keystroke(keystroke: &gpui::Keystroke) -> MappedKeyInput {
+    let mut modifiers = Vec::new();
+    if keystroke.modifiers.control {
+        modifiers.push("ctrl".to_string());
+    }
+    if keystroke.modifiers.alt {
+        modifiers.push("alt".to_string());
+    }
+    if keystroke.modifiers.platform {
+        modifiers.push("super".to_string());
+    }
+    if keystroke.modifiers.shift {
+        modifiers.push("shift".to_string());
+    }
+
+    let has_command_modifier =
+        keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform;
+    let special = match keystroke.key.as_str() {
+        "enter" => Some("Return"),
+        "backspace" => Some("BackSpace"),
+        "tab" => Some("Tab"),
+        "escape" => Some("Escape"),
+        "delete" => Some("Delete"),
+        "up" => Some("Up"),
+        "down" => Some("Down"),
+        "left" => Some("Left"),
+        "right" => Some("Right"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "pageup" => Some("Page_Up"),
+        "pagedown" => Some("Page_Down"),
+        "space" if has_command_modifier => Some("space"),
+        k if k.starts_with('f') && k.len() <= 3 && k[1..].chars().all(|c| c.is_ascii_digit()) => {
+            Some(k)
+        }
+        _ => None,
+    };
+
+    if let Some(key) = special {
+        return MappedKeyInput::Key {
+            key: key.to_string(),
+            modifiers,
+        };
+    }
+
+    if !has_command_modifier
+        && let Some(text) = keystroke.key_char.as_deref()
+        && !text.is_empty()
+        && !text.chars().all(|ch| ch.is_control())
+    {
+        return MappedKeyInput::Text(text.to_string());
+    }
+
+    if !keystroke.key.is_empty() {
+        return MappedKeyInput::Key {
+            key: keystroke.key.clone(),
+            modifiers,
+        };
+    }
+
+    MappedKeyInput::Ignore
 }
 
 /// The panel is a human viewer, not an Agent, so it gets the visual tier: the
@@ -965,9 +1380,6 @@ fn unavailable_reason_label(reason: ComputerUnavailableReason) -> &'static str {
 }
 
 /// A short label for one ledger entry's action kind.
-///
-/// A kind this build does not know is shown as `other`, because the enum is
-/// unknown-safe and a newer runtime's entry must still be listable.
 fn action_kind_label(kind: ComputerActionKind) -> &'static str {
     match kind {
         ComputerActionKind::ListApps => locale::text("apps", "应用列表", "應用清單"),
@@ -1025,7 +1437,7 @@ fn decode_frame(bytes: &[u8]) -> Result<DecodedComputerFrame, String> {
 }
 
 /// The scale a frame's pixels carry, exposed for the pointer math the panel
-/// will use when it becomes a remote control rather than a viewer.
+/// uses when forwarding user clicks to the desktop.
 pub fn desktop_point_from_frame_point(frame: &ComputerFrame, x: f64, y: f64) -> (f64, f64) {
     frame.frame_point_to_desktop(x, y)
 }
@@ -1033,6 +1445,7 @@ pub fn desktop_point_from_frame_point(frame: &ComputerFrame, x: f64, y: f64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Point, Size, point, size};
     use vibex_core::ComputerSessionId;
 
     fn frame(scale: f64) -> ComputerFrame {
@@ -1060,8 +1473,33 @@ mod tests {
     }
 
     #[test]
+    fn stage_point_maps_through_letterboxed_contain_fit() {
+        let metrics = FrameMetrics {
+            width: 1280,
+            height: 800,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            scale: 1.0,
+        };
+        // Stage is 1000x500; contain fit renders 800x500 centered with 100px horizontal bars.
+        let stage = Bounds::new(
+            point(px(10.0), px(40.0)),
+            Size::from(size(px(1000.0), px(500.0))),
+        );
+        // Clicking inside left letterbox returns None.
+        assert_eq!(
+            stage_point_to_desktop(stage, metrics, Point::new(px(50.0), px(200.0))),
+            None
+        );
+        // Clicking exact center maps to (640, 400).
+        let center = stage_point_to_desktop(stage, metrics, Point::new(px(510.0), px(290.0)))
+            .expect("center maps");
+        assert!((center.0 - 640.0).abs() < 0.01);
+        assert!((center.1 - 400.0).abs() < 0.01);
+    }
+
+    #[test]
     fn relative_time_reads_in_human_units() {
-        // The labels follow the active locale; English is the process default.
         assert_eq!(relative_time(1_000, 1_500), "just now");
         assert_eq!(relative_time(0, 5_000), "5s ago");
         assert_eq!(relative_time(0, 120_000), "2m ago");
@@ -1070,14 +1508,6 @@ mod tests {
 
     #[test]
     fn every_action_kind_has_a_label() {
-        // A raw `as_str()` token would be an English-only leak into the panel;
-        // every kind the drawer can receive has a localized label instead.
-        //
-        // The comparison is against the translated locales, not English: several
-        // labels are spelled exactly like their token in English ("click",
-        // "scroll", "stop"), so comparing English could never tell a real
-        // translation from a fallback. What matters is that switching language
-        // changes the label away from the token.
         let kinds = [
             ComputerActionKind::ListApps,
             ComputerActionKind::LaunchApp,
@@ -1125,9 +1555,6 @@ mod tests {
 
     #[test]
     fn the_panel_follows_the_selected_locale() {
-        // The process-wide locale is what `text()` reads, so switching it is
-        // exactly what a language change does to the panel. Restore English at
-        // the end so the rest of the suite sees the default.
         use crate::locale::{self, ResolvedLocale};
         use vibex_desktop_model::LocaleMode;
 

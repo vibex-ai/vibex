@@ -12779,6 +12779,7 @@ pub struct VibexWorkbench {
     /// The shell toggle reads this, not the preference, or choosing the shell
     /// the preference already names would do nothing.
     computer_panel_open_mode: Option<ComputerPanelMode>,
+    phone_panel_open_mode: Option<ComputerPanelMode>,
     /// The subscription that notices the panel window going away, so the
     /// workbench's handle is dropped with it.
     _computer_panel_closed_subscription: Option<Subscription>,
@@ -15118,6 +15119,7 @@ impl VibexWorkbench {
             phone_panel_window: None,
             phone_panel_device_id: None,
             computer_panel_open_mode: None,
+            phone_panel_open_mode: None,
             _computer_panel_closed_subscription: Some(computer_panel_closed_subscription),
             backend: None,
             shared_workflow: None,
@@ -15861,23 +15863,31 @@ impl VibexWorkbench {
             // before the new one opens.
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
-        // The floating shell is a small, always-ready strip; the window shell is
-        // the full surface. The platform decides how literally "floating" can be
-        // taken — macOS puts it at the floating window level, Windows and X11
-        // honor it best-effort, and Wayland compositors may keep it tiled.
+        // The floating shell is a minimalist, frameless Picture-in-Picture
+        // window showing only the live desktop; the window shell is a full
+        // interactive virtual-desktop window.
+        let full_title = if self.ui_state.computer.virtual_desktop {
+            locale::text(
+                "Vibex Virtual Desktop",
+                "Vibex 虚拟桌面",
+                "Vibex 虛擬桌面",
+            )
+        } else {
+            locale::text("Computer use", "电脑操作", "電腦操作")
+        };
         let options = if mode.is_floating() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(360.0), px(300.0)),
+                    size(px(420.0), px(262.0)),
                     cx,
                 ))),
                 kind: WindowKind::Floating,
-                titlebar: Some(TitlebarOptions {
-                    title: Some(locale::text("Computer use", "电脑操作", "電腦操作").into()),
-                    ..Default::default()
-                }),
-                window_min_size: Some(size(px(280.0), px(220.0))),
+                titlebar: None,
+                window_decorations: Some(WindowDecorations::Client),
+                #[cfg(target_os = "linux")]
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                window_min_size: Some(size(px(240.0), px(150.0))),
                 app_id: release_application_id().ok().map(str::to_string),
                 icon: window_icon().ok(),
                 ..Default::default()
@@ -15886,17 +15896,11 @@ impl VibexWorkbench {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(560.0), px(720.0)),
+                    size(px(960.0), px(640.0)),
                     cx,
                 ))),
-                // A docked panel is still its own taskbar button, so it names
-                // itself the same way the floating strip does.
-                titlebar: Some(crate::titled_titlebar(locale::text(
-                    "Computer use",
-                    "电脑操作",
-                    "電腦操作",
-                ))),
-                window_min_size: Some(size(px(420.0), px(520.0))),
+                titlebar: Some(crate::titled_titlebar(full_title)),
+                window_min_size: Some(size(px(560.0), px(400.0))),
                 app_id: release_application_id().ok().map(str::to_string),
                 icon: window_icon().ok(),
                 ..Default::default()
@@ -15930,20 +15934,31 @@ impl VibexWorkbench {
                     cx,
                 )
             });
-            // The shell toggle lives in the panel, but the shell is a window
-            // property, so the panel asks the workbench to reopen it.
-            let surface_for_mode = surface.clone();
+            // The shell toggle and frameless close button live in the panel,
+            // while the workbench owns the window handle.
+            let surface_for_events = surface.clone();
             cx.subscribe(
-                &surface_for_mode,
+                &surface_for_events,
                 move |_, event: &crate::computer_surface::ComputerSurfaceEvent, cx| {
-                    let crate::computer_surface::ComputerSurfaceEvent::ModeRequested(mode) = event
-                    else {
-                        return;
-                    };
-                    let mode = *mode;
-                    let _ = workbench.update(cx, |workbench, cx| {
-                        workbench.set_computer_panel_mode(mode, cx)
-                    });
+                    let workbench = workbench.clone();
+                    match event {
+                        crate::computer_surface::ComputerSurfaceEvent::ModeRequested(mode) => {
+                            let mode = *mode;
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                workbench.set_computer_panel_mode(mode, cx)
+                            });
+                        }
+                        crate::computer_surface::ComputerSurfaceEvent::Closed => {
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                if let Some(handle) = workbench.computer_panel_window.take() {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
+                                workbench.computer_panel_open_mode = None;
+                                cx.notify();
+                            });
+                        }
+                    }
                 },
             )
             .detach();
@@ -15984,6 +15999,7 @@ impl VibexWorkbench {
             // Closing the panel is what stops the stream: the device must not
             // keep encoding frames for a picture nobody is looking at.
             self.phone_panel_window = None;
+            self.phone_panel_open_mode = None;
             if let Some(device_id) = self.phone_panel_device_id.take()
                 && let Some(runtime) = self.local_authority()
             {
@@ -15998,12 +16014,22 @@ impl VibexWorkbench {
         }
     }
 
-    /// Opens the live phone preview panel for one device.
+    /// Opens the live phone preview panel for one device in minimalist PiP mode.
     ///
     /// A panel is the only thing that asks the phone to stream, so this is also
     /// where the stream begins. Re-opening an existing panel for the same device
     /// raises it instead of starting a second stream.
     pub(crate) fn open_phone_panel(&mut self, device_id: String, cx: &mut Context<Self>) {
+        self.open_phone_panel_in(device_id, ComputerPanelMode::Floating, false, cx);
+    }
+
+    fn open_phone_panel_in(
+        &mut self,
+        device_id: String,
+        mode: ComputerPanelMode,
+        replace_open: bool,
+        cx: &mut Context<Self>,
+    ) {
         // The reader's own switch decides whether live frames may be spent at
         // all; a panel that opened anyway would be a stream they did not ask
         // for.
@@ -16025,7 +16051,8 @@ impl VibexWorkbench {
             return;
         }
         if let Some(handle) = self.phone_panel_window {
-            if self.phone_panel_device_id.as_deref() == Some(device_id.as_str()) {
+            let same_device = self.phone_panel_device_id.as_deref() == Some(device_id.as_str());
+            if same_device && !replace_open {
                 if handle
                     .update(cx, |_, window, _| window.activate_window())
                     .is_ok()
@@ -16035,11 +16062,16 @@ impl VibexWorkbench {
                 // Stale handle (window already closed): clear it and open fresh.
                 self.phone_panel_window = None;
                 self.phone_panel_device_id = None;
+                self.phone_panel_open_mode = None;
             } else {
-                // Switching to a different phone: stop the old stream and close its window.
+                // Switching shell or switching to a different phone: drop the
+                // old window first. Only stop the remote stream when changing
+                // devices so toggling between PiP and full window stays fluid.
                 let previous_handle = self.phone_panel_window.take();
                 let previous_device = self.phone_panel_device_id.take();
-                if let Some(prev_id) = previous_device
+                self.phone_panel_open_mode = None;
+                if !same_device
+                    && let Some(prev_id) = previous_device
                     && let Some(runtime) = self.local_authority()
                     && let Some(tokio) = self.computer_tokio.clone()
                 {
@@ -16058,32 +16090,51 @@ impl VibexWorkbench {
             return;
         };
         let phone = runtime.phone();
-        let mode = self.computer_panel_mode();
         let preview_max_width = self.ui_state.phone.live_preview_max_width;
         let relay_allowed = self.ui_state.phone.live_preview_route.allows_relay();
         // The Relay switch is a runtime decision, so the panel's preference is
         // pushed into the gateway before any frame can cross it.
         runtime.set_relay_live_preview(relay_allowed);
-        let options = gpui::WindowOptions {
-            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
-                gpui::point(px(120.0), px(120.0)),
-                gpui::size(px(360.0), px(720.0)),
-            ))),
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some(SharedString::from(locale::text(
+        let options = if mode.is_floating() {
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                    None,
+                    gpui::size(px(252.0), px(540.0)),
+                    cx,
+                ))),
+                kind: WindowKind::Floating,
+                titlebar: None,
+                window_decorations: Some(WindowDecorations::Client),
+                #[cfg(target_os = "linux")]
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                window_min_size: Some(gpui::size(px(180.0), px(380.0))),
+                app_id: release_application_id().ok().map(str::to_string),
+                icon: window_icon().ok(),
+                ..Default::default()
+            }
+        } else {
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                    None,
+                    gpui::size(px(400.0), px(800.0)),
+                    cx,
+                ))),
+                titlebar: Some(crate::titled_titlebar(locale::text(
                     "Phone preview",
                     "手机实时画面",
                     "手機即時畫面",
                 ))),
+                window_min_size: Some(gpui::size(px(300.0), px(580.0))),
+                app_id: release_application_id().ok().map(str::to_string),
+                icon: window_icon().ok(),
                 ..Default::default()
-            }),
-            app_id: release_application_id().ok().map(str::to_string),
-            ..Default::default()
+            }
         };
         let appearance = self.ui_state.appearance.clone();
         let backdrop = self.backdrop();
         let workbench = cx.weak_entity();
         let device_for_panel = device_id.clone();
+        let device_for_events = device_id.clone();
         let opened = cx.open_window(options, move |window, cx| {
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
             let surface = cx.new(|cx| {
@@ -16110,10 +16161,19 @@ impl VibexWorkbench {
                                         handle.update(cx, |_, window, _| window.remove_window());
                                 }
                                 workbench.phone_panel_device_id = None;
+                                workbench.phone_panel_open_mode = None;
                                 cx.notify();
                             });
                         }
-                        crate::phone_surface::PhoneSurfaceEvent::ModeRequested(_) => {}
+                        crate::phone_surface::PhoneSurfaceEvent::ModeRequested(next_mode) => {
+                            let next_mode = *next_mode;
+                            let device_id = device_for_events.clone();
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                if workbench.phone_panel_open_mode != Some(next_mode) {
+                                    workbench.open_phone_panel_in(device_id, next_mode, true, cx);
+                                }
+                            });
+                        }
                     }
                 },
             )
@@ -16124,8 +16184,10 @@ impl VibexWorkbench {
             Ok(handle) => {
                 self.phone_panel_window = Some(handle.into());
                 self.phone_panel_device_id = Some(device_id);
+                self.phone_panel_open_mode = Some(mode);
             }
             Err(error) => {
+                self.phone_panel_open_mode = None;
                 let _ = error;
             }
         }
@@ -22952,6 +23014,7 @@ impl VibexWorkbench {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.computer_panel_open_mode = None;
+        self.phone_panel_open_mode = None;
         self.sessions.clear();
         self.delegated_sessions.clear();
         self.workspaces.clear();
@@ -57197,6 +57260,7 @@ impl VibexWorkbench {
                             allow_self_target: settings.allow_self_target,
                             call_timeout_ms: settings.call_timeout_ms,
                             wayland_opt_in: settings.wayland_opt_in,
+                            virtual_desktop: settings.virtual_desktop,
                         };
                         let applied = runtime
                             .apply_settings(runtime_settings, settings.enabled)
@@ -57475,6 +57539,12 @@ impl VibexWorkbench {
     /// Wayland windows the driver cannot otherwise see.
     fn set_computer_wayland_opt_in(&mut self, value: Option<bool>, cx: &mut Context<Self>) {
         self.ui_state.computer.wayland_opt_in = value;
+        self.queue_ui_state();
+        self.apply_computer_settings(cx);
+    }
+
+    fn set_computer_virtual_desktop(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.ui_state.computer.virtual_desktop = enabled;
         self.queue_ui_state();
         self.apply_computer_settings(cx);
     }
@@ -113980,6 +114050,31 @@ impl FoundationSettings {
             cx,
         );
 
+        let virtual_desktop_row = setting_row(
+            locale::text(
+                "Isolated virtual desktop",
+                "独立虚拟桌面",
+                "獨立虛擬桌面",
+            ),
+            locale::text(
+                "Run the Agent's apps inside a dedicated virtual desktop so it does not disturb \
+                 your main screen. Expand the floating preview anytime to click and type inside it.",
+                "让 Agent 在专属的虚拟桌面中启动和操作应用，不干扰你的主桌面；随时点开悬浮小窗即可直接交互操作。",
+                "讓 Agent 在專屬的虛擬桌面中啟動和操作應用，不干擾你的主桌面；隨時點開懸浮小窗即可直接互動操作。",
+            ),
+            Switch::new("computer-virtual-desktop")
+                .small()
+                .checked(settings.virtual_desktop)
+                .on_click(cx.listener(|this, enabled, _, cx| {
+                    let enabled = *enabled;
+                    let _ = this.workbench.update(cx, |workbench, cx| {
+                        workbench.set_computer_virtual_desktop(enabled, cx)
+                    });
+                })),
+            stacked,
+            cx,
+        );
+
         let driver_row = setting_row(
             locale::text("Desktop driver", "桌面驱动", "桌面驅動"),
             locale::text(
@@ -114302,7 +114397,12 @@ impl FoundationSettings {
                 "Agent 可以像使用終端機和瀏覽器面板一樣操作本機桌面。你可以在電腦操作面板裡看它做了什麼、回答需要確認的卡片，並隨時從那裡停止它。",
             ),
             vec![
-                SettingsGroup::unlabeled(vec![master, driver_row, permissions_row]),
+                SettingsGroup::unlabeled(vec![
+                    master,
+                    virtual_desktop_row,
+                    driver_row,
+                    permissions_row,
+                ]),
                 SettingsGroup::new(
                     locale::text("Panel", "面板", "面板"),
                     vec![panel_row, auto_open_row],

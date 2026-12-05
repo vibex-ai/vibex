@@ -1,0 +1,1067 @@
+//! Isolated virtual desktop hosting for computer use.
+//!
+//! When enabled, the computer-use helper runs its desktop driver inside a
+//! dedicated virtual display/desktop instead of the user's active desktop:
+//!
+//! * **Linux**: spawns a headless `Xvfb` display (default `1280×800×24`), sets
+//!   a neutral backdrop when `xsetroot` is available, starts a lightweight
+//!   window manager if one is installed, and binds a private `cua-driver`
+//!   daemon socket to that `DISPLAY`. Every app the Agent launches stays inside
+//!   that virtual display and never steals focus or clutters the user's screen.
+//! * **Windows**: creates a dedicated Win32 desktop (`WinSta0\VibexAgentDesktop`)
+//!   via `CreateDesktopW`, starts `explorer.exe` and `cua-driver serve` on that
+//!   desktop, and provides `PrintWindow`-based desktop compositing and
+//!   `PostMessageW` input fallbacks for the non-active desktop.
+//! * **Other platforms (macOS)**: returns `Ok(None)` so the helper falls back
+//!   cleanly to the host desktop's non-focus-stealing background delivery.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use vibex_core::{ComputerApplication, ComputerScreenshot};
+
+use crate::driver::CuaDriverCli;
+use crate::engine::{
+    ComputerEngine, EngineActionResult, EngineAppState, EngineClick, EnginePressKey, EngineProbe,
+    EngineScroll, EngineSetValue, EngineStateRequest, EngineTypeText,
+};
+use crate::error::ComputerResult;
+
+/// Default width of the Agent's virtual desktop in pixels.
+pub const VIRTUAL_DESKTOP_WIDTH: u32 = 1280;
+/// Default height of the Agent's virtual desktop in pixels.
+pub const VIRTUAL_DESKTOP_HEIGHT: u32 = 800;
+
+/// Environment variable that asks `--computer-helper` to host an isolated
+/// virtual desktop when the platform supports one.
+pub const HELPER_VIRTUAL_DESKTOP_ENV: &str = "VIBEX_COMPUTER_VIRTUAL_DESKTOP";
+/// Environment variable carrying the directory for the virtual desktop's
+/// private driver socket and state files.
+pub const HELPER_VIRTUAL_DESKTOP_DIR_ENV: &str = "VIBEX_COMPUTER_VIRTUAL_DESKTOP_DIR";
+
+/// Tag appended to `EngineProbe::engine` when the driver is running inside an
+/// isolated virtual desktop so the desktop UI can reflect it cleanly.
+pub const VIRTUAL_DESKTOP_ENGINE_TAG: &str = "virtual desktop";
+
+/// An isolated virtual desktop owned by the computer-use helper.
+#[derive(Debug)]
+pub struct VirtualDesktop {
+    label: String,
+    socket_path: PathBuf,
+    env_overrides: Vec<(String, String)>,
+    env_removals: Vec<&'static str>,
+    windows_desktop_name: Option<String>,
+    #[cfg(target_os = "linux")]
+    xvfb: Option<std::process::Child>,
+    #[cfg(target_os = "linux")]
+    wm: Option<std::process::Child>,
+    #[cfg(windows)]
+    win32: Option<windows_impl::Win32Desktop>,
+}
+
+impl VirtualDesktop {
+    /// Starts an isolated virtual desktop for this helper process.
+    ///
+    /// Returns `Ok(None)` when the current platform or host lacks the required
+    /// virtual-display backend so the caller can fall back cleanly to the host
+    /// desktop.
+    pub fn start(state_dir: &Path) -> Result<Option<Self>, String> {
+        #[cfg(target_os = "linux")]
+        {
+            linux_impl::start(state_dir)
+        }
+        #[cfg(windows)]
+        {
+            windows_impl::start(state_dir)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = state_dir;
+            Ok(None)
+        }
+    }
+
+    /// Human-readable display identifier (for diagnostics, e.g. `:97`).
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Private `cua-driver` daemon socket scoped to this virtual desktop.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Environment variables to inject into `cua-driver`.
+    pub fn env_overrides(&self) -> &[(String, String)] {
+        &self.env_overrides
+    }
+
+    /// Host environment variables to strip before running `cua-driver`.
+    pub fn env_removals(&self) -> &[&'static str] {
+        &self.env_removals
+    }
+
+    /// Win32 desktop name (`WinSta0\...`) when running inside an isolated
+    /// Windows desktop.
+    pub fn windows_desktop_name(&self) -> Option<&str> {
+        self.windows_desktop_name.as_deref()
+    }
+
+    /// Applies this virtual desktop's display environment and private socket
+    /// to a `CuaDriverCli` instance.
+    pub fn configure_driver(&self, mut driver: CuaDriverCli) -> CuaDriverCli {
+        driver = driver.with_socket(self.socket_path.clone());
+        for key in &self.env_removals {
+            driver = driver.without_env(*key);
+        }
+        for (key, value) in &self.env_overrides {
+            driver = driver.with_env(key.clone(), value.clone());
+        }
+        if let Some(desktop_name) = &self.windows_desktop_name {
+            driver = driver.with_windows_desktop(desktop_name.clone());
+        }
+        driver
+    }
+}
+
+impl Drop for VirtualDesktop {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(mut wm) = self.wm.take() {
+                let _ = wm.kill();
+                let _ = wm.wait();
+            }
+            if let Some(mut xvfb) = self.xvfb.take() {
+                let _ = xvfb.kill();
+                let _ = xvfb.wait();
+            }
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+/// Wraps a [`CuaDriverCli`] bound to a [`VirtualDesktop`] so the virtual
+/// display stays alive for the lifetime of the engine and Windows gets
+/// `PrintWindow` / `PostMessageW` fallbacks on the non-active desktop.
+pub struct VirtualDesktopEngine {
+    inner: CuaDriverCli,
+    desktop: Arc<VirtualDesktop>,
+}
+
+impl VirtualDesktopEngine {
+    pub fn new(driver: CuaDriverCli, desktop: VirtualDesktop) -> Self {
+        let configured = desktop.configure_driver(driver);
+        Self {
+            inner: configured,
+            desktop: Arc::new(desktop),
+        }
+    }
+
+    pub fn desktop(&self) -> &VirtualDesktop {
+        &self.desktop
+    }
+}
+
+#[async_trait]
+impl ComputerEngine for VirtualDesktopEngine {
+    async fn probe(&self) -> ComputerResult<EngineProbe> {
+        let mut probe = self.inner.probe().await?;
+        let tag = format!("{VIRTUAL_DESKTOP_ENGINE_TAG} {}", self.desktop.label());
+        probe.engine = Some(match probe.engine {
+            Some(existing) if !existing.is_empty() => format!("{existing} · {tag}"),
+            _ => tag,
+        });
+        // On a Linux virtual Xvfb display, the driver is speaking X11 directly
+        // even if the user's host desktop is Wayland.
+        #[cfg(target_os = "linux")]
+        {
+            probe.platform = vibex_core::ComputerPlatform::LinuxX11;
+        }
+        Ok(probe)
+    }
+
+    async fn list_apps(&self) -> ComputerResult<Vec<ComputerApplication>> {
+        self.inner.list_apps().await
+    }
+
+    async fn get_app_state(&self, request: EngineStateRequest) -> ComputerResult<EngineAppState> {
+        self.inner.get_app_state(request).await
+    }
+
+    async fn click(&self, request: EngineClick) -> ComputerResult<EngineActionResult> {
+        let fallback_point = if request.app_id.trim().is_empty() {
+            request.point
+        } else {
+            None
+        };
+        let button = request.button.clone();
+        let click_count = request.click_count;
+        match self.inner.click(request).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                #[cfg(windows)]
+                if let (Some((x, y)), Some(win32)) = (fallback_point, self.desktop.win32.as_ref())
+                    && win32.dispatch_click(x, y, &button, click_count)
+                {
+                    return Ok(EngineActionResult::unverified(
+                        vibex_core::ComputerUnverifiedReason::SyntheticInput,
+                    ));
+                }
+                let _ = (fallback_point, button, click_count);
+                Err(error)
+            }
+        }
+    }
+
+    async fn type_text(&self, request: EngineTypeText) -> ComputerResult<EngineActionResult> {
+        let is_desktop = request.app_id.trim().is_empty();
+        let text = request.text.clone();
+        match self.inner.type_text(request).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                #[cfg(windows)]
+                if is_desktop
+                    && let Some(win32) = self.desktop.win32.as_ref()
+                    && win32.dispatch_text(&text)
+                {
+                    return Ok(EngineActionResult::unverified(
+                        vibex_core::ComputerUnverifiedReason::SyntheticInput,
+                    ));
+                }
+                let _ = (is_desktop, text);
+                Err(error)
+            }
+        }
+    }
+
+    async fn set_value(&self, request: EngineSetValue) -> ComputerResult<EngineActionResult> {
+        self.inner.set_value(request).await
+    }
+
+    async fn press_key(&self, request: EnginePressKey) -> ComputerResult<EngineActionResult> {
+        let is_desktop = request.app_id.trim().is_empty();
+        let key = request.key.clone();
+        match self.inner.press_key(request).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                #[cfg(windows)]
+                if is_desktop
+                    && let Some(win32) = self.desktop.win32.as_ref()
+                    && win32.dispatch_key(&key)
+                {
+                    return Ok(EngineActionResult::unverified(
+                        vibex_core::ComputerUnverifiedReason::SyntheticInput,
+                    ));
+                }
+                let _ = (is_desktop, key);
+                Err(error)
+            }
+        }
+    }
+
+    async fn scroll(&self, request: EngineScroll) -> ComputerResult<EngineActionResult> {
+        let fallback_point = if request.app_id.trim().is_empty() {
+            request.point
+        } else {
+            None
+        };
+        let delta_y = request.delta_y;
+        match self.inner.scroll(request).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                #[cfg(windows)]
+                if let (Some((x, y)), Some(win32)) = (fallback_point, self.desktop.win32.as_ref())
+                    && win32.dispatch_scroll(x, y, delta_y)
+                {
+                    return Ok(EngineActionResult::unverified(
+                        vibex_core::ComputerUnverifiedReason::SyntheticInput,
+                    ));
+                }
+                let _ = (fallback_point, delta_y);
+                Err(error)
+            }
+        }
+    }
+
+    async fn screenshot(
+        &self,
+        app_id: Option<&str>,
+        window_id: Option<&str>,
+    ) -> ComputerResult<Option<ComputerScreenshot>> {
+        let result = self.inner.screenshot(app_id, window_id).await;
+        #[cfg(windows)]
+        if app_id.is_none()
+            && matches!(&result, Ok(None) | Err(_))
+            && let Some(win32) = self.desktop.win32.as_ref()
+            && let Some(shot) = win32.capture_desktop()
+        {
+            return Ok(Some(shot));
+        }
+        result
+    }
+
+    async fn release_all_keys(&self) -> ComputerResult<()> {
+        self.inner.release_all_keys().await
+    }
+
+    async fn user_activity_age_ms(&self) -> ComputerResult<Option<i64>> {
+        self.inner.user_activity_age_ms().await
+    }
+
+    async fn launch_app(&self, app_id: &str) -> ComputerResult<ComputerApplication> {
+        self.inner.launch_app(app_id).await
+    }
+
+    async fn kill_app(&self, app_id: &str) -> ComputerResult<()> {
+        self.inner.kill_app(app_id).await
+    }
+
+    async fn release_idle_resources(&self) -> ComputerResult<bool> {
+        self.inner.release_idle_resources().await
+    }
+}
+
+/// Encodes bottom-up 24-bit BGR pixel rows (each row padded to a 4-byte
+/// stride) into an uncompressed Windows BMP container (`image/bmp`).
+#[allow(dead_code)]
+pub(crate) fn encode_bgr24_bmp(width: u32, height: u32, padded_bgr_rows: &[u8]) -> Vec<u8> {
+    let row_stride = ((width * 3) + 3) & !3;
+    let pixel_bytes = (row_stride as usize) * (height as usize);
+    let file_size = 54usize + pixel_bytes;
+    let mut out = Vec::with_capacity(file_size);
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&24u16.to_le_bytes()); // bpp
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes()); // ~72 DPI
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let copy_len = padded_bgr_rows.len().min(pixel_bytes);
+    out.extend_from_slice(&padded_bgr_rows[..copy_len]);
+    if copy_len < pixel_bytes {
+        out.resize(file_size, 0);
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const DISPLAY_START: u32 = 89;
+    const DISPLAY_END: u32 = 120;
+    const LIGHTWEIGHT_WMS: &[&str] = &[
+        "openbox",
+        "fluxbox",
+        "xfwm4",
+        "metacity",
+        "icewm",
+        "matchbox-window-manager",
+    ];
+
+    pub(super) fn start(state_dir: &Path) -> Result<Option<VirtualDesktop>, String> {
+        let Some(xvfb_path) = lookup_on_path("Xvfb") else {
+            return Ok(None);
+        };
+        let Some(display_num) = pick_free_display(DISPLAY_START, DISPLAY_END) else {
+            return Err("no free X11 display number found for Xvfb".to_string());
+        };
+        std::fs::create_dir_all(state_dir)
+            .map_err(|error| format!("failed to prepare virtual desktop directory: {error}"))?;
+        let display = format!(":{display_num}");
+        let screen = format!("{VIRTUAL_DESKTOP_WIDTH}x{VIRTUAL_DESKTOP_HEIGHT}x24");
+        let mut xvfb = Command::new(&xvfb_path)
+            .args([
+                display.as_str(),
+                "-screen",
+                "0",
+                screen.as_str(),
+                "-ac",
+                "+extension",
+                "GLX",
+                "+render",
+                "-noreset",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("failed to start Xvfb on {display}: {error}"))?;
+
+        let x11_socket = PathBuf::from(format!("/tmp/.X11-unix/X{display_num}"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !x11_socket.exists() {
+            if let Ok(Some(status)) = xvfb.try_wait() {
+                return Err(format!("Xvfb exited early on {display} ({status})"));
+            }
+            if Instant::now() >= deadline {
+                let _ = xvfb.kill();
+                let _ = xvfb.wait();
+                return Err(format!("timed out waiting for Xvfb socket on {display}"));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        // Paint a clean dark slate backdrop so an empty virtual desktop looks
+        // intentional inside the preview window.
+        if let Some(xsetroot) = lookup_on_path("xsetroot") {
+            let _ = Command::new(xsetroot)
+                .args(["-solid", "#18181b"])
+                .env("DISPLAY", &display)
+                .env_remove("WAYLAND_DISPLAY")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        // Start a lightweight window manager when one is installed so launched
+        // apps get decorations, stacking, and EWMH active-window tracking.
+        let wm = LIGHTWEIGHT_WMS.iter().find_map(|name| {
+            let path = lookup_on_path(name)?;
+            Command::new(path)
+                .env("DISPLAY", &display)
+                .env("XDG_SESSION_TYPE", "x11")
+                .env_remove("WAYLAND_DISPLAY")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        });
+
+        let socket_path = state_dir.join(format!("cua-vdesk-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket_path);
+
+        Ok(Some(VirtualDesktop {
+            label: display.clone(),
+            socket_path,
+            env_overrides: vec![
+                ("DISPLAY".to_string(), display),
+                ("XDG_SESSION_TYPE".to_string(), "x11".to_string()),
+            ],
+            env_removals: vec![
+                "WAYLAND_DISPLAY",
+                vibex_core::ComputerPlatform::wayland_opt_in_variable(),
+            ],
+            windows_desktop_name: None,
+            xvfb: Some(xvfb),
+            wm,
+        }))
+    }
+
+    pub(super) fn pick_free_display(start: u32, end: u32) -> Option<u32> {
+        (start..=end).find(|display_num| {
+            !Path::new(&format!("/tmp/.X11-unix/X{display_num}")).exists()
+                && !Path::new(&format!("/tmp/.X{display_num}-lock")).exists()
+        })
+    }
+
+    fn lookup_on_path(command: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(command))
+            .find(|candidate| candidate.is_file())
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use base64::Engine as _;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const DESKTOP_SHORT_NAME: &str = "VibexAgentDesktop";
+    const DESKTOP_FULL_NAME: &str = "WinSta0\\VibexAgentDesktop";
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    const DIB_RGB_COLORS: u32 = 0;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_CHAR: u32 = 0x0102;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: Handle,
+        h_std_output: Handle,
+        h_std_error: Handle,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: Handle,
+        h_thread: Handle,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateDesktopW(
+            lpsz_desktop: *const u16,
+            lpsz_device: *const u16,
+            p_devmode: *const c_void,
+            dw_flags: u32,
+            dw_desired_access: u32,
+            lpsa: *const c_void,
+        ) -> Handle;
+        fn CloseDesktop(h_desktop: Handle) -> i32;
+        fn SetThreadDesktop(h_desktop: Handle) -> i32;
+        fn EnumDesktopWindows(
+            h_desktop: Handle,
+            lpfn: unsafe extern "system" fn(Handle, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn IsWindowVisible(h_wnd: Handle) -> i32;
+        fn IsIconic(h_wnd: Handle) -> i32;
+        fn GetWindowRect(h_wnd: Handle, lp_rect: *mut Rect) -> i32;
+        fn PrintWindow(h_wnd: Handle, hdc_blt: Handle, n_flags: u32) -> i32;
+        fn GetDC(h_wnd: Handle) -> Handle;
+        fn ReleaseDC(h_wnd: Handle, hdc: Handle) -> i32;
+        fn FillRect(hdc: Handle, lprc: *const Rect, hbr: Handle) -> i32;
+        fn WindowFromPoint(point: Point) -> Handle;
+        fn ScreenToClient(h_wnd: Handle, lp_point: *mut Point) -> i32;
+        fn PostMessageW(h_wnd: Handle, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn GetForegroundWindow() -> Handle;
+        fn SetForegroundWindow(h_wnd: Handle) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: Handle) -> Handle;
+        fn CreateCompatibleBitmap(hdc: Handle, cx: i32, cy: i32) -> Handle;
+        fn SelectObject(hdc: Handle, h: Handle) -> Handle;
+        fn DeleteObject(ho: Handle) -> i32;
+        fn DeleteDC(hdc: Handle) -> i32;
+        fn BitBlt(
+            hdc: Handle,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: Handle,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+        fn CreateSolidBrush(color: u32) -> Handle;
+        fn GetDIBits(
+            hdc: Handle,
+            hbm: Handle,
+            start: u32,
+            c_lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BitmapInfoHeader,
+            usage: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Win32Desktop {
+        handle: usize,
+        width: u32,
+        height: u32,
+    }
+
+    impl Drop for Win32Desktop {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                unsafe {
+                    CloseDesktop(self.handle as Handle);
+                }
+            }
+        }
+    }
+
+    fn wide_null(text: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(crate) fn spawn_on_desktop(
+        desktop_name: &str,
+        command_line: &str,
+        hide_console: bool,
+    ) -> Option<u32> {
+        let mut desktop_w = wide_null(desktop_name);
+        let mut cmd_w = wide_null(command_line);
+        let si = StartupInfoW {
+            cb: std::mem::size_of::<StartupInfoW>() as u32,
+            lp_reserved: std::ptr::null_mut(),
+            lp_desktop: desktop_w.as_mut_ptr(),
+            lp_title: std::ptr::null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: 0,
+            w_show_window: 0,
+            cb_reserved2: 0,
+            lp_reserved2: std::ptr::null_mut(),
+            h_std_input: std::ptr::null_mut(),
+            h_std_output: std::ptr::null_mut(),
+            h_std_error: std::ptr::null_mut(),
+        };
+        let mut pi = ProcessInformation {
+            h_process: std::ptr::null_mut(),
+            h_thread: std::ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+        let flags = if hide_console { CREATE_NO_WINDOW } else { 0 };
+        let ok = unsafe {
+            CreateProcessW(
+                std::ptr::null(),
+                cmd_w.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                flags,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let pid = pi.dw_process_id;
+        unsafe {
+            if !pi.h_thread.is_null() {
+                CloseHandle(pi.h_thread);
+            }
+            if !pi.h_process.is_null() {
+                CloseHandle(pi.h_process);
+            }
+        }
+        Some(pid)
+    }
+
+    pub(super) fn start(state_dir: &Path) -> Result<Option<VirtualDesktop>, String> {
+        std::fs::create_dir_all(state_dir)
+            .map_err(|error| format!("failed to prepare virtual desktop directory: {error}"))?;
+        let name_w = wide_null(DESKTOP_SHORT_NAME);
+        let hdesk = unsafe {
+            CreateDesktopW(
+                name_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                GENERIC_ALL,
+                std::ptr::null(),
+            )
+        };
+        if hdesk.is_null() {
+            return Ok(None);
+        }
+
+        // Launch explorer.exe on the isolated desktop so it has its own shell,
+        // wallpaper, icons, and taskbar without touching the user's desktop.
+        let _ = spawn_on_desktop(DESKTOP_FULL_NAME, "explorer.exe", false);
+
+        let width = unsafe { GetSystemMetrics(0) }.max(VIRTUAL_DESKTOP_WIDTH as i32) as u32;
+        let height = unsafe { GetSystemMetrics(1) }.max(VIRTUAL_DESKTOP_HEIGHT as i32) as u32;
+        let socket_path = state_dir.join(format!("cua-vdesk-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket_path);
+
+        Ok(Some(VirtualDesktop {
+            label: DESKTOP_SHORT_NAME.to_string(),
+            socket_path,
+            env_overrides: Vec::new(),
+            env_removals: Vec::new(),
+            windows_desktop_name: Some(DESKTOP_FULL_NAME.to_string()),
+            win32: Some(Win32Desktop {
+                handle: hdesk as usize,
+                width,
+                height,
+            }),
+        }))
+    }
+
+    unsafe extern "system" fn collect_windows(hwnd: Handle, l_param: isize) -> i32 {
+        let list = unsafe { &mut *(l_param as *mut Vec<Handle>) };
+        if unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
+            list.push(hwnd);
+        }
+        1
+    }
+
+    impl Win32Desktop {
+        pub(super) fn capture_desktop(&self) -> Option<ComputerScreenshot> {
+            let hdesk = self.handle;
+            let width = self.width;
+            let height = self.height;
+            std::thread::spawn(move || capture_on_thread(hdesk as Handle, width, height))
+                .join()
+                .ok()
+                .flatten()
+        }
+
+        pub(super) fn dispatch_click(
+            &self,
+            x: f64,
+            y: f64,
+            button: &str,
+            click_count: u32,
+        ) -> bool {
+            let hdesk = self.handle;
+            let button = button.to_string();
+            let px = x.round() as i32;
+            let py = y.round() as i32;
+            std::thread::spawn(move || unsafe {
+                if SetThreadDesktop(hdesk as Handle) == 0 {
+                    return false;
+                }
+                let pt = Point { x: px, y: py };
+                let hwnd = WindowFromPoint(pt);
+                if hwnd.is_null() {
+                    return false;
+                }
+                SetForegroundWindow(hwnd);
+                let mut client = pt;
+                ScreenToClient(hwnd, &mut client);
+                let lparam =
+                    ((client.y as u16 as usize) << 16 | (client.x as u16 as usize)) as isize;
+                let (down, up, dbl) = match button.as_str() {
+                    "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDOWN),
+                    "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDOWN),
+                    _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK),
+                };
+                PostMessageW(hwnd, down, 1, lparam);
+                PostMessageW(hwnd, up, 0, lparam);
+                if click_count >= 2 {
+                    PostMessageW(hwnd, dbl, 1, lparam);
+                    PostMessageW(hwnd, up, 0, lparam);
+                }
+                true
+            })
+            .join()
+            .unwrap_or(false)
+        }
+
+        pub(super) fn dispatch_scroll(&self, x: f64, y: f64, delta_y: f64) -> bool {
+            let hdesk = self.handle;
+            let px = x.round() as i32;
+            let py = y.round() as i32;
+            std::thread::spawn(move || unsafe {
+                if SetThreadDesktop(hdesk as Handle) == 0 {
+                    return false;
+                }
+                let pt = Point { x: px, y: py };
+                let hwnd = WindowFromPoint(pt);
+                if hwnd.is_null() {
+                    return false;
+                }
+                let wheel = if delta_y >= 0.0 { -120i16 } else { 120i16 };
+                let wparam = (wheel as u16 as usize) << 16;
+                let lparam = ((py as u16 as usize) << 16 | (px as u16 as usize)) as isize;
+                PostMessageW(hwnd, WM_MOUSEWHEEL, wparam, lparam);
+                true
+            })
+            .join()
+            .unwrap_or(false)
+        }
+
+        pub(super) fn dispatch_text(&self, text: &str) -> bool {
+            let hdesk = self.handle;
+            let chars: Vec<u16> = text.encode_utf16().collect();
+            std::thread::spawn(move || unsafe {
+                if SetThreadDesktop(hdesk as Handle) == 0 {
+                    return false;
+                }
+                let hwnd = GetForegroundWindow();
+                if hwnd.is_null() {
+                    return false;
+                }
+                for unit in chars {
+                    PostMessageW(hwnd, WM_CHAR, unit as usize, 0);
+                }
+                true
+            })
+            .join()
+            .unwrap_or(false)
+        }
+
+        pub(super) fn dispatch_key(&self, key: &str) -> bool {
+            let Some(vk) = win32_vk(key) else {
+                return false;
+            };
+            let hdesk = self.handle;
+            std::thread::spawn(move || unsafe {
+                if SetThreadDesktop(hdesk as Handle) == 0 {
+                    return false;
+                }
+                let hwnd = GetForegroundWindow();
+                if hwnd.is_null() {
+                    return false;
+                }
+                PostMessageW(hwnd, WM_KEYDOWN, vk as usize, 0);
+                PostMessageW(hwnd, WM_KEYUP, vk as usize, 0);
+                true
+            })
+            .join()
+            .unwrap_or(false)
+        }
+    }
+
+    fn win32_vk(key: &str) -> Option<u16> {
+        Some(match key.to_ascii_lowercase().as_str() {
+            "enter" | "return" => 0x0D,
+            "tab" => 0x09,
+            "escape" | "esc" => 0x1B,
+            "space" => 0x20,
+            "backspace" => 0x08,
+            "delete" => 0x2E,
+            "left" => 0x25,
+            "up" => 0x26,
+            "right" => 0x27,
+            "down" => 0x28,
+            "home" => 0x24,
+            "end" => 0x23,
+            "pageup" | "page_up" => 0x21,
+            "pagedown" | "page_down" => 0x22,
+            _ => return None,
+        })
+    }
+
+    fn capture_on_thread(hdesk: Handle, width: u32, height: u32) -> Option<ComputerScreenshot> {
+        unsafe {
+            if SetThreadDesktop(hdesk) == 0 {
+                return None;
+            }
+            let mut windows: Vec<Handle> = Vec::new();
+            EnumDesktopWindows(
+                hdesk,
+                collect_windows,
+                (&mut windows as *mut Vec<Handle>) as isize,
+            );
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+            let old = SelectObject(mem_dc, bmp);
+
+            // Fill dark slate backdrop.
+            let bg_rect = Rect {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            };
+            let brush = CreateSolidBrush(0x001b1818);
+            FillRect(mem_dc, &bg_rect, brush);
+            DeleteObject(brush);
+
+            // Paint bottom-to-top so frontmost windows sit on top.
+            for &hwnd in windows.iter().rev() {
+                let mut rect = Rect::default();
+                if GetWindowRect(hwnd, &mut rect) == 0 {
+                    continue;
+                }
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                if w <= 0 || h <= 0 {
+                    continue;
+                }
+                let win_dc = CreateCompatibleDC(screen_dc);
+                let win_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+                let win_old = SelectObject(win_dc, win_bmp);
+                if PrintWindow(hwnd, win_dc, PW_RENDERFULLCONTENT) != 0 {
+                    BitBlt(mem_dc, rect.left, rect.top, w, h, win_dc, 0, 0, SRCCOPY);
+                }
+                SelectObject(win_dc, win_old);
+                DeleteObject(win_bmp);
+                DeleteDC(win_dc);
+            }
+
+            let row_stride = ((width * 3) + 3) & !3;
+            let mut buffer = vec![0u8; (row_stride as usize) * (height as usize)];
+            let mut bmi = BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: width as i32,
+                bi_height: height as i32,
+                bi_planes: 1,
+                bi_bit_count: 24,
+                bi_compression: 0,
+                bi_size_image: buffer.len() as u32,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            };
+            let lines = GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                height,
+                buffer.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+            if lines == 0 {
+                return None;
+            }
+            let bmp_bytes = encode_bgr24_bmp(width, height, &buffer);
+            Some(ComputerScreenshot {
+                mime_type: "image/bmp".to_string(),
+                base64: base64::engine::general_purpose::STANDARD.encode(bmp_bytes),
+                width,
+                height,
+                scale: 1.0,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_windows_daemon_on_desktop(
+    desktop_name: &str,
+    command_line: &str,
+) -> Option<u32> {
+    windows_impl::spawn_on_desktop(desktop_name, command_line, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgr24_bmp_header_encodes_valid_dimensions_and_size() {
+        // 2x2 image: 2*3=6 bytes/row -> padded to 8 bytes/row => 16 pixel bytes.
+        let pixels = vec![0x11u8; 16];
+        let bmp = encode_bgr24_bmp(2, 2, &pixels);
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(bmp.len(), 54 + 16);
+        assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()), 70);
+        assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(bmp[28..30].try_into().unwrap()), 24);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_virtual_desktop_starts_and_cleans_up_when_xvfb_is_installed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let desktop = VirtualDesktop::start(dir.path()).expect("start should not fail");
+        let Some(desktop) = desktop else {
+            return;
+        };
+        assert!(desktop.label().starts_with(':'));
+        assert!(
+            desktop
+                .env_overrides()
+                .iter()
+                .any(|(k, v)| k == "DISPLAY" && v == desktop.label())
+        );
+        assert!(desktop.env_removals().contains(&"WAYLAND_DISPLAY"));
+        let display_num = desktop.label().trim_start_matches(':');
+        assert!(Path::new(&format!("/tmp/.X11-unix/X{display_num}")).exists());
+        drop(desktop);
+    }
+}

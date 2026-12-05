@@ -76,6 +76,9 @@ pub struct ComputerRuntimeSettings {
     /// capability statement the page shows describes what the helper was
     /// actually started with instead of an environment variable nobody set.
     pub wayland_opt_in: Option<bool>,
+    /// Whether computer use runs inside an isolated virtual desktop so the
+    /// Agent has its own workspace without disturbing the user's host desktop.
+    pub virtual_desktop: bool,
 }
 
 impl ComputerRuntimeSettings {
@@ -95,6 +98,7 @@ impl Default for ComputerRuntimeSettings {
             allow_self_target: false,
             call_timeout_ms: vibex_core::COMPUTER_CALL_TIMEOUT_DEFAULT_MS,
             wayland_opt_in: None,
+            virtual_desktop: true,
         }
     }
 }
@@ -125,7 +129,7 @@ impl ComputerServiceConfig {
             approval_ttl_ms: COMPUTER_APPROVAL_TTL_MS,
             disconnect_soft_ms: COMPUTER_DISCONNECT_SOFT_MS,
             disconnect_hard_ms: COMPUTER_DISCONNECT_HARD_MS,
-            frame_interval_ms: 700,
+            frame_interval_ms: 300,
             enabled: true,
             settings: ComputerRuntimeSettings::default(),
         }
@@ -1310,6 +1314,208 @@ impl ComputerService {
             self.emit_agent_control_changed(agent_session_id, false);
         }
         Ok(())
+    }
+
+    /// Dispatches a direct human mouse click inside the active computer/virtual
+    /// desktop from the interactive preview window.
+    pub async fn user_click(
+        &self,
+        session_id: Option<&ComputerSessionId>,
+        x: f64,
+        y: f64,
+        button: &str,
+        click_count: u32,
+    ) -> ComputerResult<()> {
+        let engine = self.engine()?;
+        let normalized_button = match button {
+            "right" => "right",
+            "middle" => "middle",
+            _ => "left",
+        };
+        let count = click_count.clamp(1, 3);
+        let outcome = engine
+            .click(EngineClick {
+                app_id: String::new(),
+                window_id: None,
+                element_index: None,
+                point: Some((x, y)),
+                button: normalized_button.to_string(),
+                click_count: count,
+                delivery: EngineDelivery::Foreground,
+            })
+            .await;
+        self.record_user_action(
+            session_id,
+            ComputerActionKind::Click,
+            format!(
+                "user {normalized_button} click ({}, {})",
+                x.round() as i64,
+                y.round() as i64
+            ),
+            outcome.as_ref(),
+        )
+        .await;
+        outcome?;
+        self.capture_immediate_frame(session_id).await;
+        Ok(())
+    }
+
+    /// Dispatches a direct human scroll wheel event inside the active desktop.
+    pub async fn user_scroll(
+        &self,
+        session_id: Option<&ComputerSessionId>,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> ComputerResult<()> {
+        let engine = self.engine()?;
+        let outcome = engine
+            .scroll(EngineScroll {
+                app_id: String::new(),
+                window_id: None,
+                element_index: None,
+                point: Some((x, y)),
+                delta_x,
+                delta_y,
+                delivery: EngineDelivery::Foreground,
+            })
+            .await;
+        self.record_user_action(
+            session_id,
+            ComputerActionKind::Scroll,
+            format!("user scroll ({}, {})", x.round() as i64, y.round() as i64),
+            outcome.as_ref(),
+        )
+        .await;
+        outcome?;
+        self.capture_immediate_frame(session_id).await;
+        Ok(())
+    }
+
+    /// Dispatches direct human typed text inside the active desktop.
+    ///
+    /// Typed text is never recorded in the ledger or audit log.
+    pub async fn user_type_text(
+        &self,
+        session_id: Option<&ComputerSessionId>,
+        text: String,
+    ) -> ComputerResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let engine = self.engine()?;
+        let outcome = engine
+            .type_text(EngineTypeText {
+                app_id: String::new(),
+                window_id: None,
+                text,
+                delivery: EngineDelivery::Foreground,
+            })
+            .await;
+        self.record_user_action(
+            session_id,
+            ComputerActionKind::TypeText,
+            "user typed text".to_string(),
+            outcome.as_ref(),
+        )
+        .await;
+        outcome?;
+        self.capture_immediate_frame(session_id).await;
+        Ok(())
+    }
+
+    /// Dispatches a direct human key or shortcut press inside the active desktop.
+    pub async fn user_press_key(
+        &self,
+        session_id: Option<&ComputerSessionId>,
+        key: String,
+        modifiers: Vec<String>,
+    ) -> ComputerResult<()> {
+        if key.trim().is_empty() {
+            return Ok(());
+        }
+        let engine = self.engine()?;
+        let summary = if modifiers.is_empty() {
+            format!("user pressed {key}")
+        } else {
+            format!("user pressed {}+{key}", modifiers.join("+"))
+        };
+        let outcome = engine
+            .press_key(EnginePressKey {
+                app_id: String::new(),
+                window_id: None,
+                key,
+                modifiers,
+                delivery: EngineDelivery::Foreground,
+            })
+            .await;
+        self.record_user_action(
+            session_id,
+            ComputerActionKind::PressKey,
+            summary,
+            outcome.as_ref(),
+        )
+        .await;
+        outcome?;
+        self.capture_immediate_frame(session_id).await;
+        Ok(())
+    }
+
+    async fn record_user_action(
+        &self,
+        session_id: Option<&ComputerSessionId>,
+        kind: ComputerActionKind,
+        summary: String,
+        outcome: Result<&EngineActionResult, &ComputerError>,
+    ) {
+        let Some(session_id) = session_id else {
+            return;
+        };
+        let (status, verification) = match outcome {
+            Ok(result) if result.asserted => (
+                ComputerOperationStatus::Verified,
+                ComputerVerification::Verified,
+            ),
+            Ok(result) => (
+                ComputerOperationStatus::Dispatched,
+                ComputerVerification::Unverified(
+                    result
+                        .unverified_reason
+                        .unwrap_or(ComputerUnverifiedReason::SyntheticInput),
+                ),
+            ),
+            Err(_) => (
+                ComputerOperationStatus::Failed,
+                ComputerVerification::Unverified(ComputerUnverifiedReason::MissingMetadata),
+            ),
+        };
+        let record = ComputerActionRecord {
+            id: RequestId::new().as_str().to_string(),
+            session_id: session_id.clone(),
+            kind,
+            summary,
+            at_ms: unix_timestamp_ms(),
+            status,
+            verification,
+            risk: ComputerRiskClass::Ordinary,
+            target: None,
+            delivery_mode: Some(ComputerDeliveryMode::Foreground),
+            execution_source: ComputerExecutionSource::User,
+        };
+        self.publish_record(record).await;
+    }
+
+    async fn capture_immediate_frame(&self, session_id: Option<&ComputerSessionId>) {
+        let Some(session_id) = session_id else {
+            return;
+        };
+        let Ok(engine) = self.engine() else {
+            return;
+        };
+        if let Ok(Some(shot)) = engine.screenshot(None, None).await {
+            self.publish_frame(session_id, shot).await;
+        }
     }
 
     /// Stops only the current engine and helper process so the runtime can

@@ -46,6 +46,7 @@ pub mod selfguard;
 pub mod service;
 pub mod stdio;
 pub mod tools;
+pub mod virtual_desktop;
 
 pub use driver::{CuaDriverCli, DRIVER_COMMAND, DRIVER_PATH_ENV};
 pub use engine::{
@@ -74,3 +75,7 @@ pub use service::{
     ComputerToolOutcome,
 };
 pub use tools::{initialize_instructions, tools_list_payload};
+pub use virtual_desktop::{
+    HELPER_VIRTUAL_DESKTOP_DIR_ENV, HELPER_VIRTUAL_DESKTOP_ENV, VIRTUAL_DESKTOP_ENGINE_TAG,
+    VirtualDesktop, VirtualDesktopEngine,
+};
