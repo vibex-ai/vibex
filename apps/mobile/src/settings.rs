@@ -25,7 +25,7 @@ static HAPTICS_ENABLED: AtomicBool = AtomicBool::new(true);
 static KEEP_SCREEN_ON: AtomicBool = AtomicBool::new(false);
 
 /// Whether the composer shows the session's token use.
-static SHOW_TOKEN_USAGE: AtomicBool = AtomicBool::new(true);
+static SHOW_TOKEN_USAGE: AtomicBool = AtomicBool::new(false);
 /// Whether the composer shows the plan and goal bars.
 static SHOW_PLAN_GOAL: AtomicBool = AtomicBool::new(true);
 /// Whether the transcript shows the live generation row.
@@ -137,7 +137,7 @@ struct StoredSettings {
     notify_needs_input: bool,
     #[serde(default = "default_true")]
     notify_failed: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     show_token_usage: bool,
     #[serde(default = "default_true")]
     show_plan_goal: bool,
@@ -162,7 +162,7 @@ impl Default for StoredSettings {
             notify_completed: true,
             notify_needs_input: true,
             notify_failed: true,
-            show_token_usage: true,
+            show_token_usage: false,
             show_plan_goal: true,
             show_generation_status: true,
             show_reasoning: true,
@@ -438,7 +438,7 @@ impl From<crate::migration::ImportedSettings> for StoredSettings {
             notify_completed: settings.notify_completed.unwrap_or_else(default_true),
             notify_needs_input: settings.notify_needs_input.unwrap_or_else(default_true),
             notify_failed: settings.notify_failed.unwrap_or_else(default_true),
-            show_token_usage: true,
+            show_token_usage: false,
             show_plan_goal: true,
             show_generation_status: true,
             show_reasoning: true,
@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn conversation_chrome_defaults_to_on() {
         let stored = StoredSettings::default();
-        assert!(stored.show_token_usage);
+        assert!(!stored.show_token_usage);
         assert!(stored.show_plan_goal);
         assert!(stored.show_generation_status);
     }
