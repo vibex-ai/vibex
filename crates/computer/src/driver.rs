@@ -635,15 +635,32 @@ impl CuaDriverCli {
 /// touches the desktop — which is exactly what made every action fail as an
 /// opaque helper error.
 impl CuaDriverCli {
-    /// Refreshes the directory from the driver's own `list_apps`.
-    async fn refresh_directory(&self) -> ComputerResult<Vec<DirectoryApp>> {
+    /// Reads the driver's application list and, when the driver leaves every
+    /// running application's `windows` array empty (as `cua-driver 0.31.0` does
+    /// on Windows), merges top-level windows from `list_windows` by `pid`.
+    async fn fetch_apps_and_directory(
+        &self,
+    ) -> ComputerResult<(Vec<ComputerApplication>, Vec<DirectoryApp>)> {
         let reply = self.invoke("list_apps", &json!({})).await?;
-        let apps = parse_directory(&reply);
+        let mut apps = parse_applications(&reply);
+        let mut directory = parse_directory(&reply);
+        if needs_window_enrichment(&directory)
+            && let Ok(windows_reply) = self.invoke("list_windows", &json!({})).await
+        {
+            merge_windows_by_pid(&mut apps, &mut directory, &windows_reply);
+        }
         *self.directory.lock().await = Some(Directory {
             at: Some(std::time::Instant::now()),
-            apps: apps.clone(),
+            apps: directory.clone(),
         });
-        Ok(apps)
+        Ok((apps, directory))
+    }
+
+    /// Refreshes the directory from the driver's own `list_apps` (enriched with
+    /// `list_windows` when `list_apps` omits per-app windows).
+    async fn refresh_directory(&self) -> ComputerResult<Vec<DirectoryApp>> {
+        let (_, directory) = self.fetch_apps_and_directory().await?;
+        Ok(directory)
     }
 
     /// The directory, reused while it is fresh.
@@ -676,12 +693,26 @@ impl CuaDriverCli {
             // that went away: one refresh is cheaper than a wrong "not found".
             apps = self.refresh_directory().await?;
         }
-        let candidates: Vec<&DirectoryApp> = apps
-            .iter()
-            .filter(|app| directory_app_matches(app, app_id))
-            .collect();
         let requested = window_id.and_then(|value| value.trim().parse::<i64>().ok());
-        select_directory_app(&candidates, requested).ok_or_else(|| {
+        let pick = |entries: &[DirectoryApp]| {
+            let candidates: Vec<&DirectoryApp> = entries
+                .iter()
+                .filter(|app| directory_app_matches(app, app_id))
+                .collect();
+            select_directory_app(&candidates, requested)
+        };
+        let mut selected = pick(&apps);
+        let missing_window = selected.as_ref().is_some_and(|entry| {
+            entry.windows.is_empty()
+                || requested.is_some_and(|id| !entry.windows.iter().any(|window| window.id == id))
+        });
+        if missing_window {
+            // A freshly launched application or newly opened window may not
+            // have been present when the 2-second directory cache was filled.
+            apps = self.refresh_directory().await?;
+            selected = pick(&apps);
+        }
+        selected.ok_or_else(|| {
             ComputerError::validation(
                 codes::UNKNOWN_APP,
                 format!("`{app_id}` is not an application the desktop driver reports"),
@@ -1130,6 +1161,76 @@ fn parse_directory(reply: &Value) -> Vec<DirectoryApp> {
         .collect()
 }
 
+/// True when `list_apps` reported running processes but left every
+/// application's `windows` array empty (the shape `cua-driver 0.31.0` returns
+/// on Windows, where top-level windows are only populated by `list_windows`).
+fn needs_window_enrichment(directory: &[DirectoryApp]) -> bool {
+    directory
+        .iter()
+        .any(|app| app.pid.is_some_and(|pid| pid > 0))
+        && directory.iter().all(|app| app.windows.is_empty())
+}
+
+/// Merges top-level windows returned by `list_windows` into the parsed
+/// applications and internal directory by matching `pid`.
+fn merge_windows_by_pid(
+    apps: &mut [ComputerApplication],
+    directory: &mut [DirectoryApp],
+    windows_reply: &Value,
+) {
+    let Some(items) = array_at(windows_reply, &["windows"]) else {
+        return;
+    };
+    let mut by_pid: std::collections::HashMap<i64, Vec<(ComputerWindow, DirectoryWindow)>> =
+        std::collections::HashMap::new();
+    for item in items {
+        let Some(pid) = integer_at(item, &["pid", "process_id"]).filter(|pid| *pid > 0) else {
+            continue;
+        };
+        let Some(id) = integer_at(item, &["window_id", "id", "handle"]).or_else(|| {
+            string_at(item, &["window_id", "id", "handle"])?
+                .trim()
+                .parse::<i64>()
+                .ok()
+        }) else {
+            continue;
+        };
+        let Some(window) = parse_window(item) else {
+            continue;
+        };
+        let minimized = bool_at(item, &["minimized", "is_minimized"]).unwrap_or(false);
+        let on_screen = bool_at(item, &["is_on_screen", "on_screen", "onScreen"])
+            .unwrap_or(!minimized)
+            && !minimized;
+        let entry = by_pid.entry(pid).or_default();
+        if !entry.iter().any(|(_, existing)| existing.id == id) {
+            entry.push((window, DirectoryWindow { id, on_screen }));
+        }
+    }
+    if by_pid.is_empty() {
+        return;
+    }
+    for app in directory.iter_mut() {
+        if app.windows.is_empty()
+            && let Some(pid) = app.pid.filter(|pid| *pid > 0)
+            && let Some(windows) = by_pid.get(&pid)
+        {
+            app.windows = windows.iter().map(|(_, dir)| dir.clone()).collect();
+        }
+    }
+    for app in apps.iter_mut() {
+        if app.windows.is_empty()
+            && let Some(pid) = app.pid.filter(|pid| *pid > 0).map(i64::from)
+            && let Some(windows) = by_pid.get(&pid)
+        {
+            app.windows = windows.iter().map(|(win, _)| win.clone()).collect();
+            if !app.windows.is_empty() {
+                app.running = true;
+            }
+        }
+    }
+}
+
 /// Reads the element handles out of one observation.
 fn element_tokens(reply: &Value) -> std::collections::HashMap<usize, String> {
     let mut tokens = std::collections::HashMap::new();
@@ -1217,15 +1318,7 @@ impl ComputerEngine for CuaDriverCli {
     }
 
     async fn list_apps(&self) -> ComputerResult<Vec<ComputerApplication>> {
-        let reply = self.invoke("list_apps", &json!({})).await?;
-        // The same answer is the adapter's resolution table. One call, two
-        // views: the canonical applications a model addresses, and the pids,
-        // integer window ids and launcher commands every later call needs.
-        let apps = parse_applications(&reply);
-        *self.directory.lock().await = Some(Directory {
-            at: Some(std::time::Instant::now()),
-            apps: parse_directory(&reply),
-        });
+        let (apps, _) = self.fetch_apps_and_directory().await?;
         Ok(apps)
     }
 
@@ -3594,5 +3687,139 @@ mod tests {
             driver.daemon_is_running().await,
             "a daemon this client did not start keeps running"
         );
+    }
+
+    #[test]
+    fn windows_from_list_windows_merge_by_pid_when_list_apps_leaves_windows_empty() {
+        let list_apps_reply = json!({
+            "apps": [
+                {
+                    "name": "微信",
+                    "bundle_id": r"C:\Program Files\Tencent\Weixin\Weixin.exe",
+                    "launch_path": r"C:\Program Files\Tencent\Weixin\Weixin.exe",
+                    "pid": 22576,
+                    "running": true,
+                    "windows": []
+                },
+                {
+                    "name": "微信",
+                    "bundle_id": r"C:\Program Files\Tencent\Weixin\Weixin.exe",
+                    "launch_path": r"C:\Program Files\Tencent\Weixin\Weixin.exe",
+                    "pid": 5112,
+                    "running": true,
+                    "windows": []
+                },
+                {
+                    "name": "Notepad",
+                    "bundle_id": r"C:\Windows\system32\notepad.exe",
+                    "launch_path": r"C:\Windows\system32\notepad.exe",
+                    "pid": 0,
+                    "running": false,
+                    "windows": []
+                }
+            ]
+        });
+        let list_windows_reply = json!({
+            "windows": [
+                {
+                    "app_name": "Weixin.exe",
+                    "pid": 5112,
+                    "window_id": 594124,
+                    "title": "微信",
+                    "is_on_screen": true,
+                    "minimized": false,
+                    "bounds": { "x": 437, "y": 478, "width": 282, "height": 381 }
+                },
+                {
+                    "app_name": "Weixin.exe",
+                    "pid": 5112,
+                    "window_id": 594124,
+                    "title": "微信",
+                    "is_on_screen": true,
+                    "minimized": false
+                }
+            ]
+        });
+
+        let mut apps = parse_applications(&list_apps_reply);
+        let mut directory = parse_directory(&list_apps_reply);
+        assert!(needs_window_enrichment(&directory));
+
+        merge_windows_by_pid(&mut apps, &mut directory, &list_windows_reply);
+        assert!(!needs_window_enrichment(&directory));
+
+        // The windowless helper process stays empty while the UI process gets
+        // its window, so directory selection picks pid 5112 automatically.
+        assert!(apps[0].windows.is_empty());
+        assert_eq!(apps[1].windows.len(), 1);
+        assert_eq!(apps[1].windows[0].window_id, "594124");
+        assert_eq!(apps[1].windows[0].title, "微信");
+        assert!(apps[2].windows.is_empty());
+
+        let candidates: Vec<&DirectoryApp> = directory
+            .iter()
+            .filter(|app| directory_app_matches(app, r"C:\Program Files\Tencent\Weixin\Weixin.exe"))
+            .collect();
+        let selected = select_directory_app(&candidates, None).unwrap();
+        assert_eq!(selected.pid, Some(5112));
+        assert_eq!(selected.windows.len(), 1);
+        assert_eq!(selected.windows[0].id, 594124);
+        assert!(selected.windows[0].on_screen);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_apps_and_get_app_state_enrich_windows_from_list_windows() {
+        let (_script_dir, driver) = fake_script_driver(
+            r#"#!/bin/sh
+if [ "$1" = call ]; then
+  case "$2" in
+    list_apps)
+      printf '%s\n' '{"apps":[{"name":"微信","bundle_id":"C:\\Program Files\\Tencent\\Weixin\\Weixin.exe","launch_path":"C:\\Program Files\\Tencent\\Weixin\\Weixin.exe","pid":22576,"running":true,"windows":[]},{"name":"微信","bundle_id":"C:\\Program Files\\Tencent\\Weixin\\Weixin.exe","launch_path":"C:\\Program Files\\Tencent\\Weixin\\Weixin.exe","pid":5112,"running":true,"windows":[]}]}'
+      exit 0
+      ;;
+    list_windows)
+      printf '%s\n' '{"windows":[{"app_name":"Weixin.exe","pid":5112,"window_id":594124,"title":"微信","is_on_screen":true,"minimized":false,"bounds":{"x":437,"y":478,"width":282,"height":381}}]}'
+      exit 0
+      ;;
+    get_window_state)
+      case "$3" in
+        *'"pid":5112'*'"window_id":594124'*|*'"window_id":594124'*'"pid":5112'*)
+          printf '%s\n' '{"pid":5112,"window_id":594124,"window_title":"微信","elements":[{"element_index":0,"role":"Button","label":"登录","enabled":true,"element_token":"s00000001:0"}]}'
+          exit 0
+          ;;
+        *)
+          printf '%s\n' "{\"refusal\":{\"code\":\"wrong_target\",\"message\":\"unexpected params: $3\"}}"
+          exit 1
+          ;;
+      esac
+      ;;
+  esac
+fi
+exit 1
+"#
+            .to_string(),
+        );
+
+        let apps = driver.list_apps().await.unwrap();
+        assert_eq!(apps.len(), 2);
+        assert!(apps[0].windows.is_empty());
+        assert_eq!(apps[1].windows.len(), 1);
+        assert_eq!(apps[1].windows[0].window_id, "594124");
+
+        let state = driver
+            .get_app_state(EngineStateRequest {
+                app_id: r"C:\Program Files\Tencent\Weixin\Weixin.exe".to_string(),
+                window_id: None,
+                max_elements: 20,
+                extended: false,
+                screenshot: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.window_id.as_deref(), Some("594124"));
+        assert_eq!(state.window_title.as_deref(), Some("微信"));
+        assert_eq!(state.elements.len(), 1);
+        assert_eq!(state.elements[0].name, "登录");
     }
 }

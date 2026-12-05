@@ -266,9 +266,13 @@ pub fn enforce(outcome: &PolicyOutcome, app: &ComputerApplication) -> ComputerRe
 /// Resolves a model-supplied application selector against the engine's own list.
 ///
 /// The comparison is exact on the canonical id first, then on an unambiguous
-/// display name. An ambiguous name is an error rather than a coin flip:
+/// display name, executable path, bracketed `computer_list_apps` label, or
+/// executable basename. An ambiguous name is an error rather than a coin flip:
 /// approving "Mail" and acting on a different Mail is precisely the failure the
-/// canonical-target rule exists to prevent.
+/// canonical-target rule exists to prevent. Multiple running processes of the
+/// *same* canonical application (for example two Weixin or terminal processes
+/// sharing one `app_id`) are not ambiguous; the running instance with a window
+/// is preferred.
 pub fn resolve_target(
     apps: &[ComputerApplication],
     selector: &str,
@@ -280,14 +284,20 @@ pub fn resolve_target(
             "`app` is required",
         ));
     }
-    if let Some(app) = apps.iter().find(|app| app.app_id == selector) {
+    let exact_id: Vec<&ComputerApplication> =
+        apps.iter().filter(|app| app.app_id == selector).collect();
+    if let Some(app) = preferred_application(&exact_id) {
         return Ok(app.clone());
     }
-    if let Some(app) = apps.iter().find(|app| {
-        app.bundle_id
-            .as_deref()
-            .is_some_and(|bundle| bundle == selector)
-    }) {
+    let exact_bundle: Vec<&ComputerApplication> = apps
+        .iter()
+        .filter(|app| {
+            app.bundle_id
+                .as_deref()
+                .is_some_and(|bundle| bundle == selector)
+        })
+        .collect();
+    if let Some(app) = preferred_application(&exact_bundle) {
         return Ok(app.clone());
     }
     let lowered = selector.to_ascii_lowercase();
@@ -321,19 +331,71 @@ pub fn resolve_target(
             })
             .collect();
     }
-    match matches.len() {
-        0 => Err(ComputerError::validation(
+    if matches.is_empty() && !selector.contains(['/', '\\']) {
+        matches = apps
+            .iter()
+            .filter(|app| {
+                [
+                    app.executable_path.as_deref(),
+                    Some(app.app_id.as_str()),
+                    app.bundle_id.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(path_basename)
+                .any(|base| base.eq_ignore_ascii_case(selector))
+            })
+            .collect();
+    }
+    if matches.is_empty() {
+        return Err(ComputerError::validation(
             codes::UNKNOWN_APP,
             format!("no application matches `{selector}`"),
         )
-        .with_recovery_hint("Call computer_list_apps and use the app id it reports.")),
-        1 => Ok(matches[0].clone()),
-        _ => Err(ComputerError::validation(
-            codes::UNKNOWN_APP,
-            format!("`{selector}` matches more than one application"),
-        )
-        .with_recovery_hint("Use the application id rather than its display name.")),
+        .with_recovery_hint("Call computer_list_apps and use the app id it reports."));
     }
+    let canonical = matches[0].canonical_identity();
+    if matches
+        .iter()
+        .all(|app| app.canonical_identity() == canonical)
+    {
+        return Ok(preferred_application(&matches)
+            .expect("matches is non-empty")
+            .clone());
+    }
+    Err(ComputerError::validation(
+        codes::UNKNOWN_APP,
+        format!("`{selector}` matches more than one application"),
+    )
+    .with_recovery_hint("Use the application id rather than its display name."))
+}
+
+/// Picks the best instance among entries representing the same canonical
+/// application: running with windows first, then any windowed entry, then any
+/// running process.
+fn preferred_application<'a>(
+    candidates: &[&'a ComputerApplication],
+) -> Option<&'a ComputerApplication> {
+    candidates
+        .iter()
+        .copied()
+        .find(|app| app.running && !app.windows.is_empty())
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|app| !app.windows.is_empty())
+        })
+        .or_else(|| candidates.iter().copied().find(|app| app.running))
+        .or_else(|| candidates.first().copied())
+}
+
+/// Returns the final path segment when `value` is a Unix or Windows path.
+fn path_basename(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    let (_, base) = trimmed.rsplit_once(['/', '\\'])?;
+    let base = base.trim();
+    (!base.is_empty()).then_some(base)
 }
 
 /// Extracts `(display_prefix, bracketed_id)` from a selector copied verbatim
@@ -637,5 +699,41 @@ mod tests {
         );
         // A mismatched display prefix must not silently pick another app.
         assert!(resolve_target(&apps, "Other [com.example.notes]").is_err());
+    }
+
+    #[test]
+    fn multi_instance_same_app_prefers_windowed_instance_and_matches_basename() {
+        let mut helper_process = app(r"C:\Program Files\Tencent\Weixin\Weixin.exe", "微信");
+        helper_process.pid = Some(22576);
+        helper_process.executable_path = None;
+        let mut ui_process = app(r"C:\Program Files\Tencent\Weixin\Weixin.exe", "微信");
+        ui_process.pid = Some(5112);
+        ui_process.executable_path = None;
+        ui_process.windows.push(vibex_core::ComputerWindow {
+            window_id: "594124".to_string(),
+            title: "微信".to_string(),
+            bounds: None,
+            focused: false,
+            frontmost: false,
+        });
+        let apps = vec![helper_process, ui_process];
+
+        for selector in [
+            r"C:\Program Files\Tencent\Weixin\Weixin.exe",
+            "微信",
+            "Weixin.exe",
+            "weixin.exe",
+        ] {
+            let resolved = resolve_target(&apps, selector).unwrap();
+            assert_eq!(resolved.pid, Some(5112), "selector `{selector}`");
+            assert_eq!(resolved.windows.len(), 1, "selector `{selector}`");
+        }
+
+        // Distinct canonical apps sharing an executable basename remain ambiguous.
+        let ambiguous = vec![
+            app(r"C:\Program Files\A\app.exe", "App A"),
+            app(r"C:\Program Files\B\app.exe", "App B"),
+        ];
+        assert!(resolve_target(&ambiguous, "app.exe").is_err());
     }
 }
