@@ -427,7 +427,10 @@ impl ComputerRuntime {
                 Some(Arc::new(HelperEngineHandle(helper)))
             }
             Err(error) => {
-                let reason = if error.code == vibex_computer::error::codes::ENGINE_MISSING {
+                let reason = if error.code == vibex_computer::error::codes::ENGINE_MISSING
+                    || error.code == vibex_computer::error::codes::HELPER_FAILED
+                    || error.code.starts_with("computer_helper_")
+                {
                     ComputerUnavailableReason::EngineMissing
                 } else {
                     ComputerUnavailableReason::PlatformUnsupported

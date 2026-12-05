@@ -58349,19 +58349,30 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn finish_settings_close(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_open && self.settings_snapshot.is_none() {
+            return;
+        }
+        self.settings_open = false;
+        self.settings_snapshot = None;
+        self.settings_view.update(cx, |settings, cx| {
+            settings.shortcut_note = None;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open && !window.has_active_dialog(cx) {
+            self.finish_settings_close(cx);
+        }
         if self.settings_open {
             if window.has_active_dialog(cx) {
                 window.close_dialog(cx);
             }
             if !window.has_active_dialog(cx) {
-                self.settings_open = false;
-                self.settings_view.update(cx, |settings, cx| {
-                    settings.shortcut_note = None;
-                    cx.notify();
-                });
+                self.finish_settings_close(cx);
             }
-            cx.notify();
         } else {
             self.open_settings(window, cx);
         }
@@ -58385,6 +58396,9 @@ impl VibexWorkbench {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open && !window.has_active_dialog(cx) {
+            self.finish_settings_close(cx);
+        }
         if self.settings_open || window.has_active_dialog(cx) || window.has_active_sheet(cx) {
             return;
         }
@@ -58465,13 +58479,7 @@ impl VibexWorkbench {
                 .overlay_closable(true)
                 .on_close(move |_, _, cx| {
                     let _ = on_close.update(cx, |this, cx| {
-                        this.settings_open = false;
-                        this.settings_snapshot = None;
-                        this.settings_view.update(cx, |settings, cx| {
-                            settings.shortcut_note = None;
-                            cx.notify();
-                        });
-                        cx.notify();
+                        this.finish_settings_close(cx);
                     });
                 })
                 .content(move |content, _, _| content.min_h_0().child(settings_for_content.clone()))
@@ -59191,6 +59199,10 @@ impl VibexWorkbench {
     }
 
     fn render_title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.settings_open && !window.has_active_dialog(cx) {
+            self.settings_open = false;
+            self.settings_snapshot = None;
+        }
         let strings = self.strings();
         let selected_session = self.selected_session().cloned();
         let show_session_context = title_bar_session_context_visible(
@@ -105487,14 +105499,22 @@ impl FoundationSettings {
                                 ),
                         )
                     })
-                    .child(
+                    .child({
+                        let workbench = self.workbench.clone();
                         Button::new("close-settings-dialog")
                             .small()
                             .ghost()
                             .icon(IconName::Close)
                             .tooltip(locale::text("Close (Esc)", "关闭 (Esc)", "關閉 (Esc)"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                if !window.has_active_dialog(cx) {
+                                    let _ = workbench.update(cx, |workbench, cx| {
+                                        workbench.finish_settings_close(cx);
+                                    });
+                                }
+                            })
+                    }),
             )
             .into_any_element()
     }
@@ -144261,6 +144281,7 @@ mod tests {
         assert!(header.contains("IconName::ChevronRight"));
         assert!(header.contains("close-settings-dialog"));
         assert!(header.contains("window.close_dialog(cx)"));
+        assert!(header.contains("finish_settings_close"));
         assert!(header.contains(".rounded_tr(px(SETTINGS_DIALOG_CONTENT_RADIUS))"));
 
         let page_viewport = source

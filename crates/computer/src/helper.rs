@@ -481,12 +481,48 @@ fn process_is_alive(pid: i32) -> bool {
         // and changes nothing.
         unsafe { libc::kill(pid, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_process_is_alive(pid as u32)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = pid;
         // Without a portable probe the safe answer is "assume alive": refusing
         // to double-own is recoverable, two helpers are not.
         true
+    }
+}
+
+#[cfg(windows)]
+fn windows_process_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    type Handle = *mut std::ffi::c_void;
+
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
+        fn CloseHandle(object: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` only reads
+    // process liveness; the returned handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
     }
 }
 
@@ -655,7 +691,7 @@ where
             }
             _ = watchdog.tick(), if parent_pid.is_some() => {
                 if let Some(expected) = parent_pid
-                    && parent_pid_now() != Some(expected)
+                    && !parent_is_alive(expected)
                 {
                     // The runtime died without closing the pipe. Releasing input
                     // is what keeps a crashed agent from leaving the user's
@@ -948,16 +984,23 @@ async fn release_input_before_exit(engine: &Arc<dyn ComputerEngine>) {
     }
 }
 
-fn parent_pid_now() -> Option<u32> {
+fn parent_is_alive(expected_pid: u32) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: `getppid` takes no arguments, touches no memory and cannot
         // fail.
-        Some(unsafe { libc::getppid() } as u32)
+        unsafe { libc::getppid() as u32 == expected_pid }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        None
+        windows_process_is_alive(expected_pid)
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = expected_pid;
+        // Without a parent probe, rely on stdin EOF rather than killing the
+        // helper immediately on the first watchdog tick.
+        true
     }
 }
 
@@ -1856,5 +1899,17 @@ mod tests {
 
         drop(queue);
         worker.await.unwrap();
+    }
+
+    #[test]
+    fn process_liveness_checks_recognize_current_and_invalid_pids() {
+        let current_pid = std::process::id();
+        assert!(process_is_alive(current_pid as i32));
+        assert!(!process_is_alive(0));
+        assert!(!process_is_alive(-1));
+        assert!(!process_is_alive(2_147_483_646));
+        assert!(!parent_is_alive(2_147_483_646));
+        #[cfg(windows)]
+        assert!(parent_is_alive(current_pid));
     }
 }
