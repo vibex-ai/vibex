@@ -575,7 +575,11 @@ object PhoneRpcDispatcher {
             "device.phone.present_to_user" -> {
                 val restoreAudio = params.optBoolean("restore_audio", true)
                 val parkDisplay = params.optBoolean("park_display", true)
-                VScreenEngine.presentToUser(ctx, restoreAudio, parkDisplay)
+                val res = VScreenEngine.presentToUser(ctx, restoreAudio, parkDisplay)
+                if (res.ok) {
+                    VScreenOverlay.hide()
+                }
+                res
             }
 
             "device.phone.observe" -> {

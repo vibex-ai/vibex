@@ -938,6 +938,15 @@ object VScreenEngine {
         VScreenHandoffNotifier.cancel(context)
         if (parkDisplay) {
             parkSession()
+            foregroundPackage.set(null)
+            foregroundActivity.set(null)
+            foregroundLabel.set(null)
+            handedOffToMain.set(false)
+            manualTakeoverLocked.set(false)
+            agentRequestedHandoff.set(false)
+            latestFrame.set(null)
+            lastFrameAtMs.set(0L)
+            transitionState(ControlState.IDLE)
         } else {
             handedOffToMain.set(true)
             manualTakeoverLocked.set(false)

@@ -44,7 +44,10 @@ class VScreenFullscreenActivity : Activity() {
             displayId: Int,
         ) {
             runOnUiThread {
-                if (state == VScreenEngine.ControlState.IDLE || displayId <= 0) {
+                if (state == VScreenEngine.ControlState.IDLE ||
+                    displayId <= 0 ||
+                    VScreenEngine.isHandedOffToMain()
+                ) {
                     finish()
                 } else {
                     refreshControls(state, foregroundApp)

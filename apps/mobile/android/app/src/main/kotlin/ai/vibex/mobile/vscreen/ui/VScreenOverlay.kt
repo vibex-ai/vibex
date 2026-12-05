@@ -122,7 +122,10 @@ object VScreenOverlay {
             displayId: Int,
         ) {
             mainHandler.post {
-                if (state == VScreenEngine.ControlState.IDLE || displayId <= 0) {
+                if (state == VScreenEngine.ControlState.IDLE ||
+                    displayId <= 0 ||
+                    VScreenEngine.isHandedOffToMain()
+                ) {
                     hide()
                 } else {
                     appContext?.let { ensureShown(it, restoreIfBubbled = false) }
