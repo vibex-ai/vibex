@@ -43,6 +43,12 @@ public final class NativeHost {
     /** The pending connection-service change: -1 none, 0 stop, 1 start. */
     public static native int nativeTakeConnectionService();
 
+    /** Returns whether the runtime currently wants the foreground connection service running. */
+    public static native boolean nativeConnectionServiceDesired();
+
+    /** Signals that the device woke from lockscreen / sleep and should verify transport liveness. */
+    public static native void nativeConnectionWake();
+
     /** The localized notification body for the foreground connection service. */
     public static native String nativeConnectionServiceText();
 

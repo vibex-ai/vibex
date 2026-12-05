@@ -1031,15 +1031,37 @@ impl RelayClientRuntime {
         peer: RelayPeerMessage,
         sessions: &mut HashMap<RelaySessionId, ActiveRelaySession>,
     ) -> Vec<RelayPeerMessage> {
+        if let RelayControlMessage::Error(error) = peer.message {
+            if error.code == RelayErrorCode::PeerNotFound {
+                let before = sessions.len();
+                sessions
+                    .retain(|_, session| session.crypto.remote_peer_id() != &peer.sender_peer_id);
+                let evicted = before.saturating_sub(sessions.len());
+                if evicted > 0 {
+                    tracing::info!(
+                        room_id = peer.room_id.as_str(),
+                        peer_id = peer.sender_peer_id.as_str(),
+                        evicted,
+                        reason = error.message.as_str(),
+                        "evicted disconnected relay peer session"
+                    );
+                }
+            } else {
+                tracing::debug!(
+                    room_id = peer.room_id.as_str(),
+                    peer_id = peer.sender_peer_id.as_str(),
+                    code = error.code.as_str(),
+                    reason = error.message.as_str(),
+                    "ignored inbound relay peer error"
+                );
+            }
+            return Vec::new();
+        }
         let settings = self.get_settings().await;
         let recipient_peer_id = peer.sender_peer_id.clone();
         let bridge = RelayBridgeMessage {
             correlation_id: match &peer.message {
                 RelayControlMessage::Encrypted(frame) => frame
-                    .correlation_id
-                    .clone()
-                    .unwrap_or_else(vibex_core::CorrelationId::new),
-                RelayControlMessage::Error(error) => error
                     .correlation_id
                     .clone()
                     .unwrap_or_else(vibex_core::CorrelationId::new),
@@ -2645,7 +2667,6 @@ mod tests {
                     ))
                     .unwrap();
                     let _ = ws2.send(Message::Text(ack.into())).await;
-                    break;
                 }
             }
             drop(ws1);
@@ -2719,7 +2740,6 @@ mod tests {
                     ))
                     .unwrap();
                     let _ = ws2.send(Message::Text(ack.into())).await;
-                    break;
                 }
             }
             drain_ws1.abort();
@@ -2758,6 +2778,114 @@ mod tests {
 
         let _ = runtime.stop().await;
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn peer_not_found_evicts_only_offline_peer_session_and_returns_no_reply() {
+        let runtime = RelayClientRuntime::new(RemoteDispatcher::new(
+            RemoteServiceConfig::loopback_disabled(),
+        ));
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+        let pc_key = RelayKeypair::generate();
+        let offline_peer_id = RelayPeerId::new();
+        let live_peer_id = RelayPeerId::new();
+
+        let make_session =
+            |remote_peer_id: RelayPeerId, forwarder: Option<tokio::task::JoinHandle<()>>| {
+                let device_key = RelayKeypair::generate();
+                let session_id = RelaySessionId::new();
+                let crypto = RelaySession::establish_with_suite(
+                    &pc_key,
+                    &device_key.public_key_base64(),
+                    RelaySessionConfig {
+                        room_id: room_id.clone(),
+                        session_id: session_id.clone(),
+                        local_peer_id: pc_peer_id.clone(),
+                        remote_peer_id,
+                    },
+                    RelayCryptoSuite::DirectionalV2,
+                    Some("https://relay.example.com"),
+                )
+                .unwrap();
+                (
+                    session_id,
+                    ActiveRelaySession {
+                        crypto,
+                        remote_context: None,
+                        remote_auth: None,
+                        subscriptions: Arc::new(std::sync::Mutex::new(
+                            vibex_remote::GatewaySubscriptions::default(),
+                        )),
+                        binary_sequences: HashMap::new(),
+                        attachment_tasks: RelayAttachmentTasks::default(),
+                        outbound_sender: None,
+                        outbound: None,
+                        event_tasks: None,
+                        forwarder,
+                    },
+                )
+            };
+
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let offline_forwarder = tokio::spawn(async move {
+            let _guard = drop_tx;
+            std::future::pending::<()>().await;
+        });
+
+        let (offline_session_id, offline_session) =
+            make_session(offline_peer_id.clone(), Some(offline_forwarder));
+        let (live_session_id, live_session) = make_session(live_peer_id.clone(), None);
+
+        let mut sessions = HashMap::new();
+        sessions.insert(offline_session_id.clone(), offline_session);
+        sessions.insert(live_session_id.clone(), live_session);
+
+        // Non-PeerNotFound errors must not evict sessions or echo a reply.
+        let non_evict_responses = runtime
+            .handle_peer_message(
+                RelayPeerMessage {
+                    room_id: room_id.clone(),
+                    sender_peer_id: offline_peer_id.clone(),
+                    recipient_peer_id: pc_peer_id.clone(),
+                    message: RelayControlMessage::Error(RelayError::new(
+                        RelayErrorCode::QueueLimit,
+                        "backpressure",
+                    )),
+                },
+                &mut sessions,
+            )
+            .await;
+        assert!(non_evict_responses.is_empty());
+        assert!(sessions.contains_key(&offline_session_id));
+        assert!(sessions.contains_key(&live_session_id));
+
+        // PeerNotFound must immediately evict only the offline peer's session,
+        // abort its forwarder (and drop event_tasks), and emit no reply.
+        let responses = runtime
+            .handle_peer_message(
+                RelayPeerMessage {
+                    room_id: room_id.clone(),
+                    sender_peer_id: offline_peer_id,
+                    recipient_peer_id: pc_peer_id,
+                    message: RelayControlMessage::Error(
+                        RelayError::new(
+                            RelayErrorCode::PeerNotFound,
+                            "relay device disconnected (idle_timeout)",
+                        )
+                        .retryable(true),
+                    ),
+                },
+                &mut sessions,
+            )
+            .await;
+        assert!(responses.is_empty());
+        assert!(!sessions.contains_key(&offline_session_id));
+        assert!(sessions.contains_key(&live_session_id));
+        tokio::time::timeout(Duration::from_secs(2), drop_rx)
+            .await
+            .expect("evicted peer forwarder should be aborted promptly")
+            .expect_err("aborted forwarder drops its oneshot sender");
     }
 
     fn cleanup_db(path: std::path::PathBuf) {

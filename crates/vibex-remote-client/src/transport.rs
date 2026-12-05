@@ -4632,7 +4632,7 @@ async fn open_socket(
     let socket_result = with_runtime_context(async move {
         tokio::time::timeout(
             SOCKET_CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector),
+            tokio_tungstenite::connect_async_tls_with_config(request, None, true, connector),
         )
         .await
     })
@@ -4655,8 +4655,26 @@ async fn open_socket(
             format!("remote WebSocket connection failed: {error}"),
         )
     })?;
+    let _ = configure_tcp_keepalive(stream.get_ref().get_ref());
     let (sink, stream) = stream.split();
     Ok((NativeSocketWriter { sink }, NativeReader { stream }))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn configure_tcp_keepalive(tcp: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(20))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+    ))]
+    let keepalive = keepalive.with_retries(3);
+    socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive)
 }
 
 #[cfg(target_family = "wasm")]
@@ -7878,5 +7896,18 @@ mod tests {
         );
         assert!(transport.inner.events.lock().unwrap().is_empty());
         assert!(transport.inner.control_queue.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn configure_tcp_keepalive_enables_so_keepalive_on_tcp_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (_server, _) = accept.await.unwrap();
+
+        configure_tcp_keepalive(&client).expect("TCP keepalive should succeed on loopback socket");
+        let enabled = socket2::SockRef::from(&client).keepalive().unwrap();
+        assert!(enabled, "SO_KEEPALIVE should be enabled on socket");
     }
 }

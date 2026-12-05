@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
     <!--
       The `connectedDevice` foreground service is only accepted when one of the
@@ -117,7 +118,7 @@
         <service
             android:name="com.longbridge.nsh.ConnectionService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice"
+            android:foregroundServiceType="remoteMessaging|connectedDevice"
             android:stopWithTask="true" />
         <service
             android:name="ai.vibex.mobile.vscreen.adb.WirelessAdbPairingService"

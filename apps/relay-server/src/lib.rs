@@ -2224,11 +2224,23 @@ impl RelayServerState {
         Ok((connection_id, room_disconnect_rx, device_disconnect_rx))
     }
 
+    #[cfg(test)]
     async fn unregister_device(
         &self,
         room_id: &RelayRoomId,
         peer_id: &RelayPeerId,
         connection_id: &RelayConnectionId,
+    ) {
+        self.unregister_device_with_reason(room_id, peer_id, connection_id, "unregistered")
+            .await;
+    }
+
+    async fn unregister_device_with_reason(
+        &self,
+        room_id: &RelayRoomId,
+        peer_id: &RelayPeerId,
+        connection_id: &RelayConnectionId,
+        reason: &str,
     ) {
         let mut rooms = self.inner.rooms.lock().await;
         if let Some(room) = rooms.get_mut(room_id)
@@ -2244,6 +2256,26 @@ impl RelayServerState {
                 active.remove(peer_id);
             }
             room.last_seen_at_ms = self.now_ms();
+            info!(
+                room_id = room_id.as_str(),
+                peer_id = peer_id.as_str(),
+                reason,
+                "relay device unregistered"
+            );
+            if let Ok(encoded) = serde_json::to_string(&RelayPeerMessage {
+                room_id: room_id.clone(),
+                sender_peer_id: peer_id.clone(),
+                recipient_peer_id: room.pc_peer_id.clone(),
+                message: RelayControlMessage::Error(
+                    RelayError::new(
+                        RelayErrorCode::PeerNotFound,
+                        format!("relay device disconnected ({reason})"),
+                    )
+                    .retryable(true),
+                ),
+            }) {
+                let _ = room.pc_control_sender.try_send(encoded);
+            }
         }
     }
 
@@ -3848,7 +3880,7 @@ async fn handle_device_socket_parts(
     };
     let Some(pc_peer_id) = pc_peer_for_room(&state, &room_id).await else {
         state
-            .unregister_device(&room_id, &peer_id, &connection_id)
+            .unregister_device_with_reason(&room_id, &peer_id, &connection_id, "pc_missing")
             .await;
         return;
     };
@@ -4051,19 +4083,27 @@ async fn handle_device_socket_parts(
             writer.abort();
         }
         state
-            .unregister_device(&room_id, &peer_id, &connection_id)
+            .unregister_device_with_reason(&room_id, &peer_id, &connection_id, "hello_route_failed")
             .await;
         return;
     }
     let mut reader_exhausted = state.subscribe_traffic_exhausted();
     let mut idle_sleep = device_idle_timeout.map(|period| Box::pin(tokio::time::sleep(period)));
-    loop {
+    let disconnect_reason = loop {
         tokio::select! {
             biased;
-            _ = wait_until_traffic_exhausted(&mut reader_exhausted) => break,
-            _ = room_disconnect.changed() => break,
-            _ = device_disconnect.changed() => break,
-            _ = &mut writer_done_rx => break,
+            _ = wait_until_traffic_exhausted(&mut reader_exhausted) => {
+                break "traffic_exhausted";
+            }
+            _ = room_disconnect.changed() => {
+                break "room_disconnected";
+            }
+            _ = device_disconnect.changed() => {
+                break "replaced";
+            }
+            _ = &mut writer_done_rx => {
+                break "writer_closed";
+            }
             _ = async {
                 match idle_sleep.as_mut() {
                     Some(sleep) => sleep.as_mut().await,
@@ -4075,11 +4115,11 @@ async fn handle_device_socket_parts(
                     peer_id = peer_id.as_str(),
                     "relay device idle timeout exceeded"
                 );
-                break;
+                break "idle_timeout";
             }
             frame = ws_receiver.next() => {
                 let Some(frame) = frame else {
-                    break;
+                    break "stream_eof";
                 };
                 match frame {
                     Ok(Message::Text(text)) => {
@@ -4104,10 +4144,10 @@ async fn handle_device_socket_parts(
                             }) {
                                 let _ = control_tx.try_send(encoded);
                             }
-                            break;
+                            break "traffic_limit";
                         }
                         if !state.record_traffic_bytes(text.len()) {
-                            break;
+                            break "traffic_limit";
                         }
                         if let Ok(message) = serde_json::from_str::<RelayPeerMessage>(text.as_str())
                             && message.room_id == room_id
@@ -4140,7 +4180,7 @@ async fn handle_device_socket_parts(
                                 }) {
                                     let _ = control_tx.try_send(encoded);
                                 }
-                                break;
+                                break "route_failed";
                             }
                         } else {
                             state.record_client_ip_violation(client_ip, "ws_invalid_peer_frame");
@@ -4160,7 +4200,7 @@ async fn handle_device_socket_parts(
                                 .is_err()
                             || !state.record_traffic_bytes(bytes.len())
                         {
-                            break;
+                            break "traffic_limit";
                         }
                     }
                     Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
@@ -4171,11 +4211,16 @@ async fn handle_device_socket_parts(
                         }
                         state.touch_device(&room_id, &peer_id, &connection_id).await;
                     }
-                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(Message::Close(_)) => {
+                        break "close_frame";
+                    }
+                    Err(_) => {
+                        break "ws_error";
+                    }
                 }
             }
         }
-    }
+    };
     drop(control_tx);
     drop(outbound_tx);
     if timeout(Duration::from_millis(200), &mut writer)
@@ -4189,7 +4234,7 @@ async fn handle_device_socket_parts(
         );
     }
     state
-        .unregister_device(&room_id, &peer_id, &connection_id)
+        .unregister_device_with_reason(&room_id, &peer_id, &connection_id, disconnect_reason)
         .await;
 }
 
@@ -4221,9 +4266,10 @@ async fn handle_pc_text(
                 }
                 return false;
             }
-            if state
-                .is_pc_peer(room_id, &peer_message.sender_peer_id)
-                .await
+            let sender_peer_id = peer_message.sender_peer_id.clone();
+            let recipient_peer_id = peer_message.recipient_peer_id.clone();
+            let is_error_frame = matches!(peer_message.message, RelayControlMessage::Error(_));
+            if state.is_pc_peer(room_id, &sender_peer_id).await
                 && let Err(error) = state.route_peer_message(peer_message).await
             {
                 if matches!(
@@ -4233,6 +4279,31 @@ async fn handle_pc_text(
                         | RelayErrorCode::QueueLimit
                 ) {
                     state.record_client_ip_violation(client_ip, error.code.as_str());
+                }
+                if error.code == RelayErrorCode::PeerNotFound {
+                    if is_error_frame {
+                        debug!(
+                            room_id = room_id.as_str(),
+                            recipient_peer_id = recipient_peer_id.as_str(),
+                            "relay PC error frame dropped for absent peer"
+                        );
+                    } else {
+                        warn!(
+                            room_id = room_id.as_str(),
+                            recipient_peer_id = recipient_peer_id.as_str(),
+                            code = error.code.as_str(),
+                            "relay PC frame routing failed"
+                        );
+                        if let Ok(encoded) = serde_json::to_string(&RelayPeerMessage {
+                            room_id: room_id.clone(),
+                            sender_peer_id: recipient_peer_id,
+                            recipient_peer_id: sender_peer_id,
+                            message: RelayControlMessage::Error(error.relay_error()),
+                        }) {
+                            let _ = control_tx.try_send(encoded);
+                        }
+                    }
+                    return true;
                 }
                 warn!(code = error.code.as_str(), "relay PC frame routing failed");
                 if error.code == RelayErrorCode::InvalidRoom {
@@ -6842,5 +6913,152 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let restricted_info: RelayServerInfo = json_body(response).await;
         assert!(!restricted_info.features.phone_live_preview);
+    }
+
+    #[tokio::test]
+    async fn device_disconnect_notifies_pc_with_peer_not_found() {
+        let router = build_router(test_config());
+        let url = spawn_ws_server(router.clone()).await;
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+        let device_peer_id = RelayPeerId::new();
+
+        let (mut pc, _) = connect_async(&url).await.unwrap();
+        let mut pc_hello = RelayHandshakeHello::new(room_id.clone(), pc_peer_id.clone(), "pc-pub");
+        pc_hello.role = RelayPeerRole::Pc;
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&RelayControlMessage::Hello(pc_hello))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        wait_for_active_rooms(router.clone(), 1).await;
+
+        let (mut device, _) = connect_async(&url).await.unwrap();
+        let mut device_hello =
+            RelayHandshakeHello::new(room_id.clone(), device_peer_id.clone(), "device-pub");
+        device_hello.role = RelayPeerRole::Device;
+        device
+            .send(ClientMessage::Text(
+                serde_json::to_string(&RelayControlMessage::Hello(device_hello))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+        let hello_frame = timeout(Duration::from_secs(2), pc.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ClientMessage::Text(hello_text) = hello_frame else {
+            panic!("expected text frame for device hello");
+        };
+        let hello_peer: RelayPeerMessage = serde_json::from_str(&hello_text).unwrap();
+        assert_eq!(hello_peer.sender_peer_id, device_peer_id);
+        assert!(matches!(hello_peer.message, RelayControlMessage::Hello(_)));
+
+        // Close the device socket; Relay must immediately inform PC with PeerNotFound.
+        let _ = device.close(None).await;
+        drop(device);
+
+        let disconnect_frame = timeout(Duration::from_secs(2), pc.next())
+            .await
+            .expect("PC should immediately receive PeerNotFound when device disconnects")
+            .unwrap()
+            .unwrap();
+        let ClientMessage::Text(disconnect_text) = disconnect_frame else {
+            panic!("expected text frame for disconnect notification");
+        };
+        let disconnect_peer: RelayPeerMessage = serde_json::from_str(&disconnect_text).unwrap();
+        assert_eq!(disconnect_peer.room_id, room_id);
+        assert_eq!(disconnect_peer.sender_peer_id, device_peer_id);
+        assert_eq!(disconnect_peer.recipient_peer_id, pc_peer_id);
+        match disconnect_peer.message {
+            RelayControlMessage::Error(error) => {
+                assert_eq!(error.code, RelayErrorCode::PeerNotFound);
+                assert!(error.retryable);
+            }
+            other => panic!("expected PeerNotFound error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pc_routing_to_absent_peer_returns_peer_not_found_except_for_error_frames() {
+        let router = build_router(test_config());
+        let url = spawn_ws_server(router.clone()).await;
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+        let absent_device_peer_id = RelayPeerId::new();
+
+        let (mut pc, _) = connect_async(&url).await.unwrap();
+        let mut pc_hello = RelayHandshakeHello::new(room_id.clone(), pc_peer_id.clone(), "pc-pub");
+        pc_hello.role = RelayPeerRole::Pc;
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&RelayControlMessage::Hello(pc_hello))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        wait_for_active_rooms(router.clone(), 1).await;
+
+        // Sending a regular peer message to an offline device must return PeerNotFound.
+        let regular_msg = RelayPeerMessage {
+            room_id: room_id.clone(),
+            sender_peer_id: pc_peer_id.clone(),
+            recipient_peer_id: absent_device_peer_id.clone(),
+            message: RelayControlMessage::Hello(RelayHandshakeHello::new(
+                room_id.clone(),
+                pc_peer_id.clone(),
+                "pc-pub",
+            )),
+        };
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&regular_msg).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        let reply_frame = timeout(Duration::from_secs(2), pc.next())
+            .await
+            .expect("PC should receive PeerNotFound reply")
+            .unwrap()
+            .unwrap();
+        let ClientMessage::Text(reply_text) = reply_frame else {
+            panic!("expected text frame for PeerNotFound reply");
+        };
+        let reply: RelayPeerMessage = serde_json::from_str(&reply_text).unwrap();
+        assert_eq!(reply.sender_peer_id, absent_device_peer_id);
+        assert_eq!(reply.recipient_peer_id, pc_peer_id);
+        assert!(matches!(
+            reply.message,
+            RelayControlMessage::Error(ref err) if err.code == RelayErrorCode::PeerNotFound
+        ));
+
+        // Sending an Error frame to an offline device must NOT echo another PeerNotFound
+        // (protects legacy PC clients that echo InvalidFrame on PeerNotFound from looping).
+        let error_msg = RelayPeerMessage {
+            room_id: room_id.clone(),
+            sender_peer_id: pc_peer_id.clone(),
+            recipient_peer_id: absent_device_peer_id,
+            message: RelayControlMessage::Error(RelayError::new(
+                RelayErrorCode::InvalidFrame,
+                "legacy echo",
+            )),
+        };
+        pc.send(ClientMessage::Text(
+            serde_json::to_string(&error_msg).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        let unexpected = timeout(Duration::from_millis(150), pc.next()).await;
+        assert!(
+            unexpected.is_err(),
+            "Relay must not reply to PC Error frame targeting absent peer, got {unexpected:?}"
+        );
     }
 }

@@ -129,6 +129,7 @@ pub struct PhoneControlSettingsHost {
     pub on_open_overlay_settings: Rc<dyn Fn()>,
     pub on_open_a11y_settings: Rc<dyn Fn()>,
     pub on_open_battery_settings: Rc<dyn Fn()>,
+    pub on_open_app_keepalive_settings: Rc<dyn Fn()>,
     pub on_toggle_self_test: Rc<dyn Fn()>,
     pub on_stop_ai: Rc<dyn Fn()>,
     pub on_open_overlay: Rc<dyn Fn()>,
@@ -2216,6 +2217,22 @@ fn phone_control_page(host: SettingsHost) -> impl IntoElement {
             },
             || copy::text("Allow", "去设置", "去設定"),
             pc.on_open_battery_settings.clone(),
+        )
+        .into_element(),
+        divider().into_element(),
+        phone_checklist_row(
+            copy::text("App background activity", "应用保活", "應用保活"),
+            move || {
+                copy::text(
+                    "Recommended · allow full background activity in App battery management",
+                    "推荐 · 进入耗电管理，开启「允许完全后台行为」防止锁屏断连",
+                    "推薦 · 進入耗電管理，開啟「允許完全背景行為」防止鎖屏斷線",
+                )
+                .to_owned()
+            },
+            || ChecklistTone::Optional,
+            || copy::text("Open", "去设置", "去設定"),
+            pc.on_open_app_keepalive_settings.clone(),
         )
         .into_element(),
     ];

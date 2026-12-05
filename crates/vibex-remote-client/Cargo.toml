@@ -33,6 +33,7 @@ x25519-dalek.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 rand_core = { workspace = true, features = ["getrandom"] }
+socket2 = "0.6"
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 

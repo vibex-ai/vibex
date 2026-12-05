@@ -433,6 +433,12 @@ fn settings_host(
             on_open_battery_settings: Rc::new(move || {
                 state.set(phone_control::perform_action("open_battery_settings", ""));
             }),
+            on_open_app_keepalive_settings: Rc::new(move || {
+                state.set(phone_control::perform_action(
+                    "open_app_keepalive_settings",
+                    "",
+                ));
+            }),
             on_toggle_self_test: Rc::new(move || {
                 let active = state.with_untracked(|s| s.self_test_active);
                 let action = if active {
@@ -607,6 +613,11 @@ fn start_host_poller(
             {
                 service.network_changed();
             }
+            if host::take_connection_wake()
+                && let Some(service) = services.get_untracked()
+            {
+                service.resume();
+            }
             if let Some(url) = vibex_mobile_ui::update::take_install() {
                 host::request_update_install(&url);
             }
@@ -694,6 +705,7 @@ fn install_service_effect(
                 if rebuilt {
                     service.retry();
                 } else if lifecycle_now == Lifecycle::Active {
+                    host::ensure_connection_service();
                     host::sync_connection_service_language();
                     service.resume();
                 }

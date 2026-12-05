@@ -12,6 +12,7 @@ import ai.vibex.mobile.vscreen.ui.VScreenHandoffNotifier
 import ai.vibex.mobile.vscreen.ui.VScreenOverlay
 import android.Manifest
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -28,6 +29,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
 import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -364,6 +366,10 @@ object PhoneRpcDispatcher {
                         Log.w(TAG, "Failed to open battery settings", t)
                     }
                 }
+            }
+
+            "open_app_keepalive_settings" -> {
+                openAppKeepaliveSettings(ctx)
             }
 
             "start_self_test" -> {
@@ -765,6 +771,174 @@ object PhoneRpcDispatcher {
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to open accessibility settings", t)
         }
+    }
+
+    internal data class AppKeepaliveTarget(
+        val componentPackage: String? = null,
+        val componentClass: String? = null,
+        val action: String? = null,
+        val dataUri: String? = null,
+        val stringExtras: Map<String, String> = emptyMap(),
+        val intExtras: Map<String, Int> = emptyMap(),
+    )
+
+    internal fun buildAppKeepaliveTargets(
+        manufacturer: String,
+        brand: String,
+        packageName: String,
+        appLabel: String,
+        uid: Int,
+    ): List<AppKeepaliveTarget> {
+        val oem = "${manufacturer.lowercase(Locale.ROOT)} ${brand.lowercase(Locale.ROOT)}"
+        val targets = ArrayList<AppKeepaliveTarget>(4)
+
+        when {
+            oem.contains("oneplus") || oem.contains("oppo") || oem.contains("realme") || oem.contains("oplus") -> {
+                val extras = mapOf(
+                    "pkg_name" to packageName,
+                    "package_name" to packageName,
+                    "app_name" to appLabel,
+                    "label" to appLabel,
+                )
+                val intExtras = mapOf("uid" to uid)
+                targets.add(
+                    AppKeepaliveTarget(
+                        componentPackage = "com.oplus.battery",
+                        componentClass = "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity",
+                        stringExtras = extras,
+                        intExtras = intExtras,
+                    ),
+                )
+                targets.add(
+                    AppKeepaliveTarget(
+                        componentPackage = "com.coloros.oppoguardelf",
+                        componentClass = "com.coloros.powermanager.fuelgaue.PowerUsageModelActivity",
+                        stringExtras = extras,
+                        intExtras = intExtras,
+                    ),
+                )
+            }
+
+            oem.contains("xiaomi") || oem.contains("redmi") || oem.contains("poco") -> {
+                targets.add(
+                    AppKeepaliveTarget(
+                        componentPackage = "com.miui.powerkeeper",
+                        componentClass = "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+                        stringExtras = mapOf(
+                            "package_name" to packageName,
+                            "package_label" to appLabel,
+                        ),
+                    ),
+                )
+            }
+
+            oem.contains("huawei") || oem.contains("honor") -> {
+                if (oem.contains("honor")) {
+                    targets.add(
+                        AppKeepaliveTarget(
+                            componentPackage = "com.hihonor.systemmanager",
+                            componentClass = "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                        ),
+                    )
+                }
+                targets.add(
+                    AppKeepaliveTarget(
+                        componentPackage = "com.huawei.systemmanager",
+                        componentClass = "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                    ),
+                )
+                targets.add(
+                    AppKeepaliveTarget(
+                        componentPackage = "com.huawei.systemmanager",
+                        componentClass = "com.huawei.systemmanager.optimize.process.ProtectActivity",
+                    ),
+                )
+            }
+
+            oem.contains("vivo") || oem.contains("iqoo") -> {
+                targets.add(
+                    AppKeepaliveTarget(
+                        componentPackage = "com.iqoo.powersaving",
+                        componentClass = "com.iqoo.powersaving.PowerSavingManagerActivity",
+                    ),
+                )
+                targets.add(
+                    AppKeepaliveTarget(
+                        componentPackage = "com.vivo.abe",
+                        componentClass = "com.vivo.applicationbehaviorengine.ui.ExcessivePowerManagerActivity",
+                    ),
+                )
+            }
+
+            oem.contains("meizu") -> {
+                targets.add(
+                    AppKeepaliveTarget(
+                        componentPackage = "com.meizu.safe",
+                        componentClass = "com.meizu.safe.powerui.PowerAppPermissionActivity",
+                    ),
+                )
+            }
+        }
+
+        // Universal fallback for all Android devices (Samsung, Pixel, Sony, Nothing, or
+        // any OEM firmware where the direct power-management activity is non-exported):
+        // opens Settings -> Apps -> Vibex so the user can tap Battery / Power management.
+        targets.add(
+            AppKeepaliveTarget(
+                action = "android.settings.APPLICATION_DETAILS_SETTINGS",
+                dataUri = "package:$packageName",
+            ),
+        )
+        return targets
+    }
+
+    private fun openAppKeepaliveSettings(ctx: Context) {
+        val launcher = activityRef?.get()?.takeUnless { it.isFinishing } ?: ctx
+        val appInfo = ctx.applicationInfo
+        val appLabel = try {
+            ctx.packageManager.getApplicationLabel(appInfo).toString().ifBlank { "Vibex" }
+        } catch (_: Throwable) {
+            "Vibex"
+        }
+        val targets = buildAppKeepaliveTargets(
+            manufacturer = Build.MANUFACTURER ?: "",
+            brand = Build.BRAND ?: "",
+            packageName = ctx.packageName,
+            appLabel = appLabel,
+            uid = appInfo.uid,
+        )
+        for (target in targets) {
+            val intent = Intent().apply {
+                if (target.action != null) {
+                    action = target.action
+                }
+                if (target.componentPackage != null && target.componentClass != null) {
+                    component = ComponentName(target.componentPackage, target.componentClass)
+                }
+                if (target.dataUri != null) {
+                    data = Uri.parse(target.dataUri)
+                }
+                for ((k, v) in target.stringExtras) {
+                    putExtra(k, v)
+                }
+                for ((k, v) in target.intExtras) {
+                    putExtra(k, v)
+                }
+                if (launcher !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            try {
+                launcher.startActivity(intent)
+                return
+            } catch (t: Throwable) {
+                Log.d(
+                    TAG,
+                    "App keepalive target unavailable (${target.componentClass ?: target.action}): ${t.message}",
+                )
+            }
+        }
+        Log.w(TAG, "Failed to open any app keepalive settings target")
     }
 
     private fun safeEmitEvent(kind: String, payload: JSONObject) {

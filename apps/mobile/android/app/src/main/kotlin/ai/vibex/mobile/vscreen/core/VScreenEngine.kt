@@ -278,6 +278,9 @@ object VScreenEngine {
             destroySession("disabled_by_user")
         }
         try {
+            if (enabled) {
+                com.longbridge.nsh.ConnectionService.ensureRunningIfDesired(context)
+            }
             com.longbridge.nsh.ConnectionService.refreshPowerLocks()
         } catch (_: Throwable) {
         }

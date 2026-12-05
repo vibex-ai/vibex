@@ -217,6 +217,26 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeTakeConnectionServi
     crate::host::take_connection_service()
 }
 
+/// Returns whether the runtime currently wants the foreground connection
+/// service running.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeConnectionServiceDesired(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) -> jni::sys::jboolean {
+    jni::sys::jboolean::from(crate::host::is_connection_service_active())
+}
+
+/// Signals that the device woke from lockscreen / sleep and should check
+/// connection liveness immediately.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeConnectionWake(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) {
+    crate::host::note_connection_wake();
+}
+
 fn jstring_from_str(mut env: EnvUnowned<'_>, value: &str) -> jni::sys::jstring {
     let mut out = std::ptr::null_mut();
     env.with_env(|env| -> jni::errors::Result<()> {

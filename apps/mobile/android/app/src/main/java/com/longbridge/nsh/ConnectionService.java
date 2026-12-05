@@ -5,12 +5,17 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ServiceInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+
+import ai.vibex.mobile.NativeHost;
 
 /**
  * Keeps the process — and the authenticated desktop connection — runnable
@@ -40,6 +45,37 @@ public final class ConnectionService extends Service {
 
     private PowerManager.WakeLock cpuWakeLock;
     private WifiManager.WifiLock wifiLock;
+    private BroadcastReceiver screenWakeReceiver;
+
+    public static boolean isRunning() {
+        return activeInstance != null;
+    }
+
+    public static void ensureRunningIfDesired(Context context) {
+        if (isRunning()) {
+            refreshPowerLocks();
+            return;
+        }
+        boolean desired = false;
+        try {
+            desired = NativeHost.nativeConnectionServiceDesired();
+        } catch (Throwable ignored) {
+            desired = false;
+        }
+        if (!desired) {
+            return;
+        }
+        String text = DEFAULT_CONTENT_TEXT;
+        String channelName = DEFAULT_CHANNEL_NAME;
+        String channelDesc = DEFAULT_CHANNEL_DESCRIPTION;
+        try {
+            text = NativeHost.nativeConnectionServiceText();
+            channelName = NativeHost.nativeConnectionServiceChannelName();
+            channelDesc = NativeHost.nativeConnectionServiceChannelDescription();
+        } catch (Throwable ignored) {
+        }
+        start(context, text, channelName, channelDesc);
+    }
 
     public static void start(
             Context context,
@@ -85,27 +121,51 @@ public final class ConnectionService extends Service {
         activeInstance = this;
         ensureChannel(DEFAULT_CHANNEL_NAME, DEFAULT_CHANNEL_DESCRIPTION);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(this);
+        registerScreenWakeReceiver();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP_AI.equals(intent.getAction())) {
             ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.stopAiFromNotification();
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
-        String contentText = intent == null
-                ? DEFAULT_CONTENT_TEXT
-                : nonBlankOrDefault(
-                        intent.getStringExtra(EXTRA_CONTENT_TEXT), DEFAULT_CONTENT_TEXT);
-        String channelName = intent == null
-                ? DEFAULT_CHANNEL_NAME
-                : nonBlankOrDefault(
-                        intent.getStringExtra(EXTRA_CHANNEL_NAME), DEFAULT_CHANNEL_NAME);
-        String channelDescription = intent == null
-                ? DEFAULT_CHANNEL_DESCRIPTION
-                : nonBlankOrDefault(
-                        intent.getStringExtra(EXTRA_CHANNEL_DESCRIPTION),
-                        DEFAULT_CHANNEL_DESCRIPTION);
+        if (intent == null) {
+            boolean desired = false;
+            try {
+                desired = NativeHost.nativeConnectionServiceDesired();
+            } catch (Throwable ignored) {
+                desired = false;
+            }
+            if (!desired) {
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+        }
+        String contentText;
+        String channelName;
+        String channelDescription;
+        if (intent != null) {
+            contentText = nonBlankOrDefault(
+                    intent.getStringExtra(EXTRA_CONTENT_TEXT), DEFAULT_CONTENT_TEXT);
+            channelName = nonBlankOrDefault(
+                    intent.getStringExtra(EXTRA_CHANNEL_NAME), DEFAULT_CHANNEL_NAME);
+            channelDescription = nonBlankOrDefault(
+                    intent.getStringExtra(EXTRA_CHANNEL_DESCRIPTION), DEFAULT_CHANNEL_DESCRIPTION);
+        } else {
+            String text = DEFAULT_CONTENT_TEXT;
+            String name = DEFAULT_CHANNEL_NAME;
+            String desc = DEFAULT_CHANNEL_DESCRIPTION;
+            try {
+                text = NativeHost.nativeConnectionServiceText();
+                name = NativeHost.nativeConnectionServiceChannelName();
+                desc = NativeHost.nativeConnectionServiceChannelDescription();
+            } catch (Throwable ignored) {
+            }
+            contentText = nonBlankOrDefault(text, DEFAULT_CONTENT_TEXT);
+            channelName = nonBlankOrDefault(name, DEFAULT_CHANNEL_NAME);
+            channelDescription = nonBlankOrDefault(desc, DEFAULT_CHANNEL_DESCRIPTION);
+        }
         ensureChannel(channelName, channelDescription);
         Intent open = new Intent(this, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -127,9 +187,65 @@ public final class ConnectionService extends Service {
                 .setOngoing(true)
                 .setShowWhen(false)
                 .build();
-        startForeground(NOTIFICATION_ID, notification);
+        startForegroundCompat(notification);
         syncPowerLocks();
-        return START_NOT_STICKY;
+        return START_STICKY;
+    }
+
+    private void startForegroundCompat(Notification notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            int fullType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                    | ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+            try {
+                startForeground(NOTIFICATION_ID, notification, fullType);
+                return;
+            } catch (SecurityException ignored) {
+                startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
+                return;
+            }
+        }
+        startForeground(NOTIFICATION_ID, notification);
+    }
+
+    private void registerScreenWakeReceiver() {
+        if (screenWakeReceiver != null) {
+            return;
+        }
+        screenWakeReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                syncPowerLocks();
+                try {
+                    NativeHost.nativeConnectionWake();
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenWakeReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenWakeReceiver, filter);
+            }
+        } catch (Throwable ignored) {
+            screenWakeReceiver = null;
+        }
+    }
+
+    private void unregisterScreenWakeReceiver() {
+        if (screenWakeReceiver != null) {
+            try {
+                unregisterReceiver(screenWakeReceiver);
+            } catch (Throwable ignored) {
+            }
+            screenWakeReceiver = null;
+        }
     }
 
     @Override
@@ -145,6 +261,7 @@ public final class ConnectionService extends Service {
         if (activeInstance == this) {
             activeInstance = null;
         }
+        unregisterScreenWakeReceiver();
         releasePowerLocks();
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.onServiceDestroyed();
         stopForeground(STOP_FOREGROUND_REMOVE);

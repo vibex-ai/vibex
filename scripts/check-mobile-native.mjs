@@ -158,6 +158,7 @@ function validateContract(read = source, exists = (path) => existsSync(join(ROOT
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
+    "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING",
     "android.permission.NEARBY_WIFI_DEVICES",
     "android.permission.CHANGE_WIFI_MULTICAST_STATE",
     "android.permission.REQUEST_INSTALL_PACKAGES"
@@ -165,7 +166,7 @@ function validateContract(read = source, exists = (path) => existsSync(join(ROOT
     assert(android.includes(permission), `android_permission_missing:${permission}`);
   }
   assert(
-    /<service\b(?=[^>]*android:foregroundServiceType="connectedDevice")(?=[^>]*android:stopWithTask="true")[^>]*>/u.test(
+    /<service\b(?=[^>]*android:name="com\.longbridge\.nsh\.ConnectionService")(?=[^>]*android:foregroundServiceType="remoteMessaging\|connectedDevice")(?=[^>]*android:stopWithTask="true")[^>]*>/u.test(
       android
     ),
     "android_connection_service_metadata_missing"
@@ -401,7 +402,7 @@ function runSelfTest() {
   );
   expectRejected(
     ANDROID,
-    'android:foregroundServiceType="connectedDevice"',
+    'android:foregroundServiceType="remoteMessaging|connectedDevice"',
     'android:foregroundServiceType="dataSync"',
     "self_test_accepted_a_service_without_the_connection_type"
   );
@@ -436,7 +437,8 @@ function runSelfTest() {
     ANDROID_SERVICE,
     "startForeground(",
     "startService(",
-    "self_test_accepted_a_non_foreground_service"
+    "self_test_accepted_a_non_foreground_service",
+    { all: true }
   );
   expectRejected(
     IOS_PROJECT,

@@ -212,6 +212,11 @@ static CONNECTION_SERVICE_ACTIVE: std::sync::atomic::AtomicBool =
 static CONNECTION_SERVICE_REQUEST: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(-1);
 
+/// Set when the platform wakes from sleep / lockscreen and wants the session
+/// service to verify transport liveness without tearing down a healthy socket.
+static CONNECTION_WAKE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The localized notification strings last resolved on the engine thread.
 ///
 /// `vibex_mobile_ui::copy` keeps the app's language preference in thread-local
@@ -256,6 +261,27 @@ pub fn set_connection_service(on: bool) {
     CONNECTION_SERVICE_REQUEST.store(if on { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Returns whether the mobile runtime currently wants the background
+/// connection service to be running.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "the phone hosts query desired keep-alive state")
+)]
+pub fn is_connection_service_active() -> bool {
+    CONNECTION_SERVICE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Re-emits a start request if the connection service is currently desired,
+/// allowing the platform host to restart it if the OS stopped it while idle.
+pub fn ensure_connection_service() {
+    if CONNECTION_SERVICE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        store_connection_service_copy(ConnectionServiceCopy::for_language(
+            vibex_mobile_ui::copy::language(),
+        ));
+        CONNECTION_SERVICE_REQUEST.store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Refreshes the cached notification copy for the current app language, and
 /// asks the host to update the live banner if the service is already active.
 pub fn sync_connection_service_language() {
@@ -292,6 +318,21 @@ pub fn connection_service_copy() -> ConnectionServiceCopy {
 )]
 pub fn take_connection_service() -> i32 {
     CONNECTION_SERVICE_REQUEST.swap(-1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Signals that the device woke from lockscreen / sleep and should check
+/// connection liveness immediately.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "called by the phone hosts on screen wake")
+)]
+pub fn note_connection_wake() {
+    CONNECTION_WAKE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns true once after the host reported a device wake event.
+pub fn take_connection_wake() -> bool {
+    CONNECTION_WAKE_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Names the phone the way the platform does ("Pixel 8").
@@ -867,10 +908,18 @@ mod connection_service_tests {
         // Re-syncing the same language is a no-op.
         sync_connection_service_language();
         assert_eq!(take_connection_service(), -1);
+        assert!(is_connection_service_active());
 
-        // Stopping clears active state so subsequent language changes stay idle.
+        // Ensuring the service re-emits a start request while desired.
+        ensure_connection_service();
+        assert_eq!(take_connection_service(), 1);
+
+        // Stopping clears active state so subsequent language changes or ensure calls stay idle.
         set_connection_service(false);
+        assert!(!is_connection_service_active());
         assert_eq!(take_connection_service(), 0);
+        ensure_connection_service();
+        assert_eq!(take_connection_service(), -1);
         copy::set_preference(LanguagePreference::English);
         sync_connection_service_language();
         assert_eq!(
@@ -880,5 +929,14 @@ mod connection_service_tests {
         assert_eq!(take_connection_service(), -1);
 
         copy::set_preference(previous);
+    }
+
+    #[test]
+    fn connection_wake_flag_is_consumed_once() {
+        let _ = take_connection_wake();
+        assert!(!take_connection_wake());
+        note_connection_wake();
+        assert!(take_connection_wake());
+        assert!(!take_connection_wake());
     }
 }
