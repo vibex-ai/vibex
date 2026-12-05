@@ -436,9 +436,9 @@ class VScreenAccessibilityService : AccessibilityService() {
      * explicit user action (for example the floating capsule's "Ask this screen"
      * button). Requires Android 11+ (`takeScreenshot`).
      */
-    fun captureMainScreenBitmap(onResult: (Bitmap?) -> Unit) {
+    fun captureMainScreenBitmap(onResult: (Bitmap?, Int) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            onResult(null)
+            onResult(null, -1)
             return
         }
         try {
@@ -462,18 +462,18 @@ class VScreenAccessibilityService : AccessibilityService() {
                             } catch (_: Throwable) {
                             }
                         }
-                        onResult(copy)
+                        onResult(copy, if (copy != null) 0 else -2)
                     }
 
                     override fun onFailure(errorCode: Int) {
                         Log.w(TAG, "takeScreenshot failed with errorCode=$errorCode")
-                        onResult(null)
+                        onResult(null, errorCode)
                     }
                 },
             )
         } catch (t: Throwable) {
             Log.w(TAG, "takeScreenshot threw", t)
-            onResult(null)
+            onResult(null, -3)
         }
     }
 

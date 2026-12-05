@@ -3,9 +3,16 @@ package ai.vibex.mobile.capsule
 import ai.vibex.mobile.NativeHost
 import ai.vibex.mobile.ShareIntakeHelper
 import ai.vibex.mobile.vscreen.a11y.VScreenAccessibilityService
+import ai.vibex.mobile.vscreen.priv.PrivilegeBridge
+import android.accessibilityservice.AccessibilityService
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -13,6 +20,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
@@ -23,6 +31,9 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -36,9 +47,10 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Global floating status capsule with edge-docking, fan/arc quick-action menu,
- * "Ask this screen / Crop & annotate" capture, voice shortcut, and floating
- * quick-ask composer.
+ * Global floating status capsule with animated edge-docking, monochrome
+ * vector-icon fan menu, full edge-to-edge dim scrim, "Ask this screen /
+ * Crop & annotate" capture (AccessibilityService + privileged fallback),
+ * voice shortcut, and floating quick-ask composer.
  */
 object CapsuleOverlayController {
     private const val TAG = "VibexCapsule"
@@ -53,12 +65,27 @@ object CapsuleOverlayController {
     private var activeWindowManager: WindowManager? = null
     private var usingAccessibilityOverlay = false
 
-    private var pillView: View? = null
+    private var pillRoot: FrameLayout? = null
     private var pillParams: WindowManager.LayoutParams? = null
+    private var expandedPillView: LinearLayout? = null
     private var pillDot: View? = null
     private var pillLabel: TextView? = null
+    private var dockedHandleView: FrameLayout? = null
+    private var dockedBar: View? = null
+
+    private var dotPulseAnimator: ObjectAnimator? = null
+    private var snapAnimator: ValueAnimator? = null
+
+    private data class ArcItemAnim(
+        val view: View,
+        val fromDx: Float,
+        val fromDy: Float,
+    )
 
     private var arcMenuView: View? = null
+    private var arcHubView: View? = null
+    private var arcItemAnims: List<ArcItemAnim> = emptyList()
+    private var arcClosing = false
     private var quickAskView: View? = null
 
     private var dockedHalfPill = false
@@ -70,7 +97,7 @@ object CapsuleOverlayController {
         if (!CapsulePrefs.isAutoDockEdge(ctx)) return@Runnable
         if (arcMenuView != null || quickAskView != null) return@Runnable
         if (CapsuleStatus.snapshot().state.isUrgent) return@Runnable
-        setDockedHalfPill(true)
+        setDockedHalfPill(true, animated = true)
     }
 
     private val completedResetRunnable = Runnable {
@@ -85,7 +112,7 @@ object CapsuleOverlayController {
     private val fullscreenPollRunnable = object : Runnable {
         override fun run() {
             val ctx = appContext ?: return
-            if (pillView == null || !CapsulePrefs.isHideInFullscreen(ctx)) return
+            if (pillRoot == null || !CapsulePrefs.isHideInFullscreen(ctx)) return
             val fullscreen = isSystemInImmersiveFullscreen(ctx)
             if (fullscreen != hiddenForFullscreen) {
                 hiddenForFullscreen = fullscreen
@@ -122,7 +149,7 @@ object CapsuleOverlayController {
         appContext = context.applicationContext
         mainHandler.post {
             val shouldUseA11y = VScreenAccessibilityService.isConnected()
-            if (pillView != null && shouldUseA11y != usingAccessibilityOverlay) {
+            if (pillRoot != null && shouldUseA11y != usingAccessibilityOverlay) {
                 detachAllWindows()
             }
             syncVisibility(context.applicationContext)
@@ -140,7 +167,7 @@ object CapsuleOverlayController {
                 CapsuleTileService.requestTileUpdate(app)
                 return@post
             }
-            if (pillView == null) {
+            if (pillRoot == null) {
                 attachPill(app)
             } else {
                 refreshPillVisuals()
@@ -169,7 +196,7 @@ object CapsuleOverlayController {
                 mainHandler.postDelayed(completedResetRunnable, COMPLETED_RESET_DELAY_MS)
             }
             if (snap.state.isUrgent && dockedHalfPill) {
-                setDockedHalfPill(false)
+                setDockedHalfPill(false, animated = true)
             }
             refreshPillVisuals()
             if (!snap.state.isUrgent) {
@@ -227,43 +254,102 @@ object CapsuleOverlayController {
         return null
     }
 
+    private fun screenSize(app: Context): Pair<Int, Int> {
+        val wm = activeWindowManager ?: (app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            try {
+                val bounds = wm.maximumWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        val m = app.resources.displayMetrics
+        return m.widthPixels to m.heightPixels
+    }
+
+    private fun buildFullscreenOverlayParams(
+        windowType: Int,
+        focusable: Boolean,
+    ): WindowManager.LayoutParams {
+        val flags = (if (focusable) 0 else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+        return WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            windowType,
+            flags,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+    }
+
     private fun attachPill(app: Context) {
         val (wm, windowType) = resolveOverlayHost(app) ?: return
         activeWindowManager = wm
 
-        val metrics = app.resources.displayMetrics
+        val (screenW, screenH) = screenSize(app)
         val dockedRight = CapsulePrefs.isDockedRight(app)
-        val yPx = (metrics.heightPixels * CapsulePrefs.getYFraction(app)).toInt()
+        val yPx = (screenH * CapsulePrefs.getYFraction(app))
+            .toInt()
+            .coerceIn(dp(app, 64), (screenH - dp(app, 96)).coerceAtLeast(dp(app, 64)))
 
         val layoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             windowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (dockedRight) metrics.widthPixels - dp(app, 96) else dp(app, 8)
+            x = if (dockedRight) screenW - dp(app, 86) else dp(app, 6)
             y = yPx
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
 
-        val container = LinearLayout(app).apply {
+        val root = FrameLayout(app).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        // 1. Expanded monochrome dark glass pill
+        val expanded = LinearLayout(app).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(app, 10), dp(app, 7), dp(app, 12), dp(app, 7))
-            elevation = dp(app, 6).toFloat()
+            elevation = dp(app, 8).toFloat()
             background = GradientDrawable().apply {
-                cornerRadius = dp(app, 22).toFloat()
-                setColor(0xEE18181B.toInt())
-                setStroke(dp(app, 1), 0x55FFFFFF)
+                cornerRadius = dp(app, 18).toFloat()
+                setColor(0xEB16161A.toInt())
+                setStroke(1.coerceAtLeast(dp(app, 1)), 0x2EFFFFFF)
             }
         }
 
         val dot = View(app).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(0xFF94A3B8.toInt())
+                setColor(0xFFA1A1AA.toInt())
             }
         }
         val label = TextView(app).apply {
@@ -272,30 +358,102 @@ object CapsuleOverlayController {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
         }
-        container.addView(dot, LinearLayout.LayoutParams(dp(app, 9), dp(app, 9)).apply {
+        expanded.addView(dot, LinearLayout.LayoutParams(dp(app, 7), dp(app, 7)).apply {
             marginEnd = dp(app, 6)
         })
-        container.addView(label)
+        expanded.addView(label)
 
-        attachPillTouchHandlers(app, container, layoutParams)
+        // 2. Slim flush-to-edge docked handle tab inside a generous touch target
+        val handleHitBox = FrameLayout(app).apply {
+            visibility = View.GONE
+        }
+        val handleVisual = FrameLayout(app).apply {
+            elevation = dp(app, 4).toFloat()
+            background = buildDockedHandleBackground(app, dockedRight, 0xCC16161A.toInt(), 0x29FFFFFF)
+        }
+        val bar = View(app).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(app, 2).toFloat()
+                setColor(0xCCA1A1AA.toInt())
+            }
+        }
+        handleVisual.addView(
+            bar,
+            FrameLayout.LayoutParams(dp(app, 3), dp(app, 18), Gravity.CENTER),
+        )
+        handleHitBox.addView(
+            handleVisual,
+            FrameLayout.LayoutParams(
+                dp(app, 10),
+                dp(app, 46),
+                Gravity.CENTER_VERTICAL or (if (dockedRight) Gravity.END else Gravity.START),
+            ),
+        )
+
+        root.addView(
+            expanded,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(app, 32),
+            ),
+        )
+        root.addView(
+            handleHitBox,
+            FrameLayout.LayoutParams(dp(app, 22), dp(app, 52)),
+        )
+
+        attachPillTouchHandlers(app, root, layoutParams)
 
         try {
-            wm.addView(container, layoutParams)
-            pillView = container
+            wm.addView(root, layoutParams)
+            pillRoot = root
             pillParams = layoutParams
+            expandedPillView = expanded
             pillDot = dot
             pillLabel = label
+            dockedHandleView = handleHitBox
+            dockedBar = bar
             dockedHalfPill = false
             hiddenForFullscreen = false
             hiddenForCapture = false
             refreshPillVisuals()
-            container.post { snapPillToEdge(app, dockedRight) }
+            root.alpha = 0f
+            root.scaleX = 0.85f
+            root.scaleY = 0.85f
+            root.post {
+                snapPillToEdge(app, dockedRight, animated = false)
+                root.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(200L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
             restartFullscreenWatcherIfNeeded(app)
             scheduleAutoDock()
         } catch (err: Throwable) {
             Log.w(TAG, "failed to attach capsule pill: ${err.message}")
-            pillView = null
+            pillRoot = null
             pillParams = null
+        }
+    }
+
+    private fun buildDockedHandleBackground(
+        app: Context,
+        dockedRight: Boolean,
+        fillColor: Int,
+        strokeColor: Int,
+    ): GradientDrawable {
+        val r = dp(app, 9).toFloat()
+        return GradientDrawable().apply {
+            cornerRadii = if (dockedRight) {
+                floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+            } else {
+                floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+            }
+            setColor(fillColor)
+            setStroke(1, strokeColor)
         }
     }
 
@@ -317,7 +475,7 @@ object CapsuleOverlayController {
         val longPressRunnable = Runnable {
             if (!dragging && CapsulePrefs.isLongPressVoice(app)) {
                 longPressed = true
-                dismissArcMenu()
+                dismissArcMenu(animated = false)
                 triggerVoiceFromCapsule(app)
             }
         }
@@ -325,6 +483,7 @@ object CapsuleOverlayController {
         pill.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
                     mainHandler.removeCallbacks(autoDockRunnable)
                     downRawX = event.rawX
                     downRawY = event.rawY
@@ -332,41 +491,46 @@ object CapsuleOverlayController {
                     startY = params.y
                     dragging = false
                     longPressed = false
+                    pill.animate().scaleX(0.94f).scaleY(0.94f).setDuration(80L).start()
                     mainHandler.postDelayed(longPressRunnable, longPressMs)
                     true
                 }
+
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - downRawX).toInt()
                     val dy = (event.rawY - downRawY).toInt()
                     if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         dragging = true
                         mainHandler.removeCallbacks(longPressRunnable)
-                        if (dockedHalfPill) setDockedHalfPill(false)
-                        dismissArcMenu()
+                        if (dockedHalfPill) setDockedHalfPill(false, animated = false)
+                        dismissArcMenu(animated = false)
                     }
                     if (dragging) {
-                        val metrics = app.resources.displayMetrics
-                        params.x = (startX + dx).coerceIn(0, (metrics.widthPixels - pill.width).coerceAtLeast(0))
-                        params.y = (startY + dy).coerceIn(dp(app, 28), metrics.heightPixels - dp(app, 72))
+                        val (screenW, screenH) = screenSize(app)
+                        params.x = (startX + dx).coerceIn(0, (screenW - pill.width).coerceAtLeast(0))
+                        params.y = (startY + dy).coerceIn(dp(app, 48), (screenH - dp(app, 88)).coerceAtLeast(dp(app, 48)))
                         updateViewLayoutSafe(pill, params)
                     }
                     true
                 }
+
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPressRunnable)
+                    pill.animate().scaleX(1f).scaleY(1f).setDuration(100L).start()
                     if (dragging) {
-                        val metrics = app.resources.displayMetrics
+                        val (screenW, screenH) = screenSize(app)
                         val centerX = params.x + pill.width / 2
-                        val right = centerX >= metrics.widthPixels / 2
+                        val right = centerX >= screenW / 2
                         CapsulePrefs.setDockedRight(app, right)
-                        CapsulePrefs.setYFraction(app, params.y.toFloat() / metrics.heightPixels.coerceAtLeast(1))
-                        snapPillToEdge(app, right)
+                        CapsulePrefs.setYFraction(app, params.y.toFloat() / screenH.coerceAtLeast(1))
+                        snapPillToEdge(app, right, animated = true)
                         scheduleAutoDock()
                     } else if (!longPressed && event.action == MotionEvent.ACTION_UP) {
                         handlePillTap(app)
                     }
                     true
                 }
+
                 else -> false
             }
         }
@@ -374,117 +538,242 @@ object CapsuleOverlayController {
 
     private fun handlePillTap(app: Context) {
         if (dockedHalfPill) {
-            setDockedHalfPill(false)
+            setDockedHalfPill(false, animated = true)
             scheduleAutoDock()
             return
         }
         if (CapsuleStatus.snapshot().state.isUrgent) {
-            dismissArcMenu()
+            dismissArcMenu(animated = false)
             bringVibexToFront(app)
             return
         }
         if (arcMenuView != null) {
-            dismissArcMenu()
-            scheduleAutoDock()
+            dismissArcMenu(animated = true) {
+                scheduleAutoDock()
+            }
         } else {
             showArcMenu(app)
         }
     }
 
-    private fun snapPillToEdge(app: Context, right: Boolean) {
-        val pill = pillView ?: return
-        val params = pillParams ?: return
-        val metrics = app.resources.displayMetrics
-        val w = pill.width.takeIf { it > 0 } ?: dp(app, if (dockedHalfPill) 16 else 88)
-        params.x = if (right) {
-            if (dockedHalfPill) metrics.widthPixels - w else metrics.widthPixels - w - dp(app, 8)
+    private fun targetEdgeX(app: Context, right: Boolean, widthOverride: Int? = null): Int {
+        val (screenW, _) = screenSize(app)
+        val w = widthOverride
+            ?: pillRoot?.width?.takeIf { it > 0 }
+            ?: dp(app, if (dockedHalfPill) 22 else 82)
+        return if (right) {
+            if (dockedHalfPill) screenW - w else screenW - w - dp(app, 6)
         } else {
-            if (dockedHalfPill) 0 else dp(app, 8)
+            if (dockedHalfPill) 0 else dp(app, 6)
         }
-        updateViewLayoutSafe(pill, params)
     }
 
-    private fun setDockedHalfPill(docked: Boolean) {
+    private fun snapPillToEdge(app: Context, right: Boolean, animated: Boolean) {
+        val pill = pillRoot ?: return
+        val params = pillParams ?: return
+        val targetX = targetEdgeX(app, right)
+        snapAnimator?.cancel()
+
+        if (!animated || abs(params.x - targetX) <= 2) {
+            params.x = targetX
+            updateViewLayoutSafe(pill, params)
+            return
+        }
+
+        snapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
+            duration = 210L
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { anim ->
+                val curPill = pillRoot ?: return@addUpdateListener
+                val curParams = pillParams ?: return@addUpdateListener
+                curParams.x = anim.animatedValue as Int
+                updateViewLayoutSafe(curPill, curParams)
+            }
+            start()
+        }
+    }
+
+    private fun setDockedHalfPill(docked: Boolean, animated: Boolean) {
         val app = appContext ?: return
         if (dockedHalfPill == docked) return
+        val root = pillRoot ?: return
+        val expanded = expandedPillView ?: return
+        val handle = dockedHandleView ?: return
+        val dockedRight = CapsulePrefs.isDockedRight(app)
+
         dockedHalfPill = docked
-        val pill = pillView ?: return
-        val label = pillLabel ?: return
-        val dot = pillDot ?: return
+        root.animate().cancel()
 
         if (docked) {
-            label.visibility = View.GONE
-            pill.alpha = 0.58f
-            pill.setPadding(dp(app, 4), dp(app, 18), dp(app, 4), dp(app, 18))
-            (dot.layoutParams as? LinearLayout.LayoutParams)?.marginEnd = 0
+            val swapToHandle = {
+                if (dockedHalfPill && pillRoot === root) {
+                    expanded.visibility = View.GONE
+                    val visual = handle.getChildAt(0)
+                    visual?.background = buildDockedHandleBackground(
+                        app,
+                        dockedRight,
+                        0xCC16161A.toInt(),
+                        0x29FFFFFF,
+                    )
+                    (visual?.layoutParams as? FrameLayout.LayoutParams)?.gravity =
+                        Gravity.CENTER_VERTICAL or (if (dockedRight) Gravity.END else Gravity.START)
+                    handle.visibility = View.VISIBLE
+                    root.requestLayout()
+                    root.post {
+                        snapPillToEdge(app, dockedRight, animated = false)
+                        if (animated) {
+                            val slideFrom = (if (dockedRight) 1 else -1) * dp(app, 10).toFloat()
+                            root.translationX = slideFrom
+                            root.scaleX = 1f
+                            root.alpha = 0.35f
+                            root.animate()
+                                .translationX(0f)
+                                .alpha(0.9f)
+                                .setDuration(180L)
+                                .setInterpolator(DecelerateInterpolator())
+                                .start()
+                        } else {
+                            root.translationX = 0f
+                            root.scaleX = 1f
+                            root.alpha = 0.9f
+                        }
+                    }
+                }
+            }
+            if (animated) {
+                val shift = (if (dockedRight) 1 else -1) * dp(app, 20).toFloat()
+                root.animate()
+                    .translationX(shift)
+                    .scaleX(0.72f)
+                    .alpha(0.25f)
+                    .setDuration(140L)
+                    .setInterpolator(AccelerateInterpolator())
+                    .withEndAction { swapToHandle() }
+                    .start()
+            } else {
+                swapToHandle()
+            }
         } else {
-            label.visibility = View.VISIBLE
-            pill.alpha = 1.0f
-            pill.setPadding(dp(app, 10), dp(app, 7), dp(app, 12), dp(app, 7))
-            (dot.layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(app, 6)
+            handle.visibility = View.GONE
+            expanded.visibility = View.VISIBLE
+            root.requestLayout()
+            root.post {
+                snapPillToEdge(app, dockedRight, animated = false)
+                if (animated) {
+                    val slideFrom = (if (dockedRight) 1 else -1) * dp(app, 18).toFloat()
+                    root.translationX = slideFrom
+                    root.scaleX = 0.8f
+                    root.alpha = 0.55f
+                    root.animate()
+                        .translationX(0f)
+                        .scaleX(1f)
+                        .alpha(1f)
+                        .setDuration(220L)
+                        .setInterpolator(OvershootInterpolator(0.85f))
+                        .start()
+                } else {
+                    root.translationX = 0f
+                    root.scaleX = 1f
+                    root.alpha = 1f
+                }
+            }
         }
-        pill.requestLayout()
-        pill.post { snapPillToEdge(app, CapsulePrefs.isDockedRight(app)) }
     }
 
     private fun refreshPillVisuals() {
         val app = appContext ?: return
-        val pill = pillView ?: return
+        val expanded = expandedPillView ?: return
         val dot = pillDot ?: return
         val label = pillLabel ?: return
+        val bar = dockedBar
         val snap = CapsuleStatus.snapshot()
 
-        val (dotColor, bgColor, strokeColor, text) = when (snap.state) {
-            CapsuleStatus.State.RUNNING -> Quad(
-                0xFF3B82F6.toInt(),
-                0xEE18181B.toInt(),
-                0x883B82F6.toInt(),
-                snap.summary.ifEmpty { "运行中" },
+        // Keep pill copy ultra-concise so it never stretches across the screen.
+        val (dotColor, bgColor, strokeColor, text, shouldPulse) = when (snap.state) {
+            CapsuleStatus.State.RUNNING -> PillStyle(
+                dot = 0xFF38BDF8.toInt(),
+                bg = 0xEB16161A.toInt(),
+                stroke = 0x4D38BDF8,
+                label = "运行中",
+                pulse = true,
             )
-            CapsuleStatus.State.APPROVAL_NEEDED -> Quad(
-                0xFFF59E0B.toInt(),
-                0xF2451A03.toInt(),
-                0xCCF59E0B.toInt(),
-                "待审批",
+
+            CapsuleStatus.State.APPROVAL_NEEDED -> PillStyle(
+                dot = 0xFFF59E0B.toInt(),
+                bg = 0xF02B1C06.toInt(),
+                stroke = 0x99F59E0B.toInt(),
+                label = "待审批",
+                pulse = true,
             )
-            CapsuleStatus.State.QUESTION_NEEDED -> Quad(
-                0xFFF59E0B.toInt(),
-                0xF2451A03.toInt(),
-                0xCCF59E0B.toInt(),
-                "待回答",
+
+            CapsuleStatus.State.QUESTION_NEEDED -> PillStyle(
+                dot = 0xFFF59E0B.toInt(),
+                bg = 0xF02B1C06.toInt(),
+                stroke = 0x99F59E0B.toInt(),
+                label = "待回答",
+                pulse = true,
             )
-            CapsuleStatus.State.COMPLETED -> Quad(
-                0xFF22C55E.toInt(),
-                0xEE18181B.toInt(),
-                0x8822C55E.toInt(),
-                "已完成",
+
+            CapsuleStatus.State.COMPLETED -> PillStyle(
+                dot = 0xFF22C55E.toInt(),
+                bg = 0xEB16161A.toInt(),
+                stroke = 0x5522C55E,
+                label = "已完成",
+                pulse = false,
             )
-            CapsuleStatus.State.FAILED -> Quad(
-                0xFFEF4444.toInt(),
-                0xF2450A0A.toInt(),
-                0xCCEF4444.toInt(),
-                "失败",
+
+            CapsuleStatus.State.FAILED -> PillStyle(
+                dot = 0xFFF43F5E.toInt(),
+                bg = 0xF02B0B10.toInt(),
+                stroke = 0x99F43F5E.toInt(),
+                label = "异常",
+                pulse = true,
             )
-            CapsuleStatus.State.IDLE -> Quad(
-                0xFF94A3B8.toInt(),
-                0xEE18181B.toInt(),
-                0x55FFFFFF,
-                "Vibex",
+
+            CapsuleStatus.State.IDLE -> PillStyle(
+                dot = 0xFFA1A1AA.toInt(),
+                bg = 0xEB16161A.toInt(),
+                stroke = 0x2EFFFFFF,
+                label = "Vibex",
+                pulse = false,
             )
         }
 
         (dot.background as? GradientDrawable)?.setColor(dotColor)
-        (pill.background as? GradientDrawable)?.apply {
+        (bar?.background as? GradientDrawable)?.setColor(
+            if (snap.state == CapsuleStatus.State.IDLE) 0xCCA1A1AA.toInt() else dotColor,
+        )
+        (expanded.background as? GradientDrawable)?.apply {
             setColor(bgColor)
-            setStroke(dp(app, 1), strokeColor)
+            setStroke(1, strokeColor)
         }
         label.text = text
+
+        updateDotPulse(dot, shouldPulse)
         applyPillVisibility()
-        pill.post { snapPillToEdge(app, CapsulePrefs.isDockedRight(app)) }
+        pillRoot?.post { snapPillToEdge(app, CapsulePrefs.isDockedRight(app), animated = false) }
+    }
+
+    private fun updateDotPulse(dot: View, pulse: Boolean) {
+        if (pulse) {
+            if (dotPulseAnimator?.isRunning != true) {
+                dotPulseAnimator?.cancel()
+                dotPulseAnimator = ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0.35f).apply {
+                    duration = 850L
+                    repeatMode = ValueAnimator.REVERSE
+                    repeatCount = ValueAnimator.INFINITE
+                    start()
+                }
+            }
+        } else {
+            dotPulseAnimator?.cancel()
+            dotPulseAnimator = null
+            dot.alpha = 1f
+        }
     }
 
     private fun applyPillVisibility() {
-        val pill = pillView ?: return
+        val pill = pillRoot ?: return
         pill.visibility = if (hiddenForFullscreen || hiddenForCapture) View.INVISIBLE else View.VISIBLE
     }
 
@@ -500,7 +789,7 @@ object CapsuleOverlayController {
         mainHandler.removeCallbacks(fullscreenPollRunnable)
         hiddenForFullscreen = false
         applyPillVisibility()
-        if (CapsulePrefs.isHideInFullscreen(app) && pillView != null) {
+        if (CapsulePrefs.isHideInFullscreen(app) && pillRoot != null) {
             mainHandler.postDelayed(fullscreenPollRunnable, FULLSCREEN_POLL_MS)
         }
     }
@@ -520,32 +809,34 @@ object CapsuleOverlayController {
     }
 
     // -------------------------------------------------------------------------
-    // Fan / Arc Menu
+    // Monochrome Vector-Icon Fan / Arc Menu with Spring Animations
     // -------------------------------------------------------------------------
 
     private data class ArcAction(
+        val icon: CapsuleIconKind,
         val label: String,
-        val badgeColor: Int,
+        val accentTint: Int = 0xFFF4F4F5.toInt(),
         val onClick: () -> Unit,
         val onLongClick: (() -> Unit)? = null,
     )
 
     private fun showArcMenu(app: Context) {
-        dismissArcMenu()
+        dismissArcMenu(animated = false)
         val wm = activeWindowManager ?: return
         val pParams = pillParams ?: return
-        val pill = pillView ?: return
+        val pill = pillRoot ?: return
         val windowType = if (usingAccessibilityOverlay) {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
         } else {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         }
 
-        val metrics = app.resources.displayMetrics
+        val (screenW, screenH) = screenSize(app)
         val dockedRight = CapsulePrefs.isDockedRight(app)
-        val anchorX = if (dockedRight) metrics.widthPixels - dp(app, 28) else dp(app, 28)
-        val anchorY = (pParams.y + (pill.height.takeIf { it > 0 } ?: dp(app, 36)) / 2)
-            .coerceIn(dp(app, 120), metrics.heightPixels - dp(app, 140))
+        val edgePad = dp(app, 30)
+        val anchorX = if (dockedRight) screenW - edgePad else edgePad
+        val anchorY = (pParams.y + (pill.height.takeIf { it > 0 } ?: dp(app, 34)) / 2)
+            .coerceIn(dp(app, 148), (screenH - dp(app, 156)).coerceAtLeast(dp(app, 148)))
 
         val actions = ArrayList<ArcAction>()
         val status = CapsuleStatus.snapshot().state
@@ -553,64 +844,67 @@ object CapsuleOverlayController {
             status == CapsuleStatus.State.COMPLETED ||
             status == CapsuleStatus.State.FAILED
         ) {
-            val label = if (status == CapsuleStatus.State.RUNNING) "看进度" else "看结果"
+            val label = if (status == CapsuleStatus.State.RUNNING) "进度" else "结果"
             actions.add(
-                ArcAction(label, 0xFF3B82F6.toInt(), onClick = {
-                    dismissArcMenu()
-                    bringVibexToFront(app)
-                }),
+                ArcAction(
+                    icon = CapsuleIconKind.PROGRESS,
+                    label = label,
+                    onClick = {
+                        dismissArcMenu(animated = true) {
+                            bringVibexToFront(app)
+                        }
+                    },
+                ),
             )
         }
         actions.add(
             ArcAction(
+                icon = CapsuleIconKind.ASK_SCREEN,
                 label = "问这屏",
-                badgeColor = 0xFF0EA5E9.toInt(),
                 onClick = {
-                    dismissArcMenu()
                     captureCurrentScreen(app, annotate = false)
                 },
                 onLongClick = {
-                    dismissArcMenu()
                     captureCurrentScreen(app, annotate = true)
                 },
             ),
         )
         actions.add(
             ArcAction(
+                icon = CapsuleIconKind.ANNOTATE,
                 label = "框选标注",
-                badgeColor = 0xFF8B5CF6.toInt(),
                 onClick = {
-                    dismissArcMenu()
                     captureCurrentScreen(app, annotate = true)
                 },
             ),
         )
         actions.add(
             ArcAction(
+                icon = CapsuleIconKind.VOICE,
                 label = "说话",
-                badgeColor = 0xFF10B981.toInt(),
                 onClick = {
-                    dismissArcMenu()
+                    dismissArcMenu(animated = false)
                     triggerVoiceFromCapsule(app)
                 },
             ),
         )
         actions.add(
             ArcAction(
+                icon = CapsuleIconKind.TYPE,
                 label = "打字",
-                badgeColor = 0xFF6366F1.toInt(),
                 onClick = {
-                    dismissArcMenu()
+                    dismissArcMenu(animated = false)
                     showQuickAskOverlay(app)
                 },
             ),
         )
         actions.add(
             ArcAction(
+                icon = CapsuleIconKind.HIDE,
                 label = "隐藏",
-                badgeColor = 0xFF52525B.toInt(),
+                accentTint = 0xFFA1A1AA.toInt(),
                 onClick = {
-                    dismissArcMenu()
+                    dismissArcMenu(animated = false)
                     CapsulePrefs.setEnabled(app, false)
                     detachAllWindows()
                     CapsuleTileService.requestTileUpdate(app)
@@ -620,73 +914,272 @@ object CapsuleOverlayController {
         )
 
         val backdrop = FrameLayout(app).apply {
-            setBackgroundColor(0x55000000)
+            setBackgroundColor(0x88000000.toInt())
+            alpha = 0f
             setOnClickListener {
-                dismissArcMenu()
-                scheduleAutoDock()
+                dismissArcMenu(animated = true) {
+                    scheduleAutoDock()
+                }
             }
         }
 
-        val itemSize = dp(app, 58)
-        val radius = dp(app, 108).toFloat()
+        // Hub close button anchored where the capsule was
+        val hubSize = dp(app, 42)
+        val hubBtn = FrameLayout(app).apply {
+            elevation = dp(app, 10).toFloat()
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xF518181B.toInt())
+                setStroke(1, 0x3DFFFFFF)
+            }
+            addView(
+                CapsuleIconView(app, CapsuleIconKind.CLOSE, tintColor = 0xFFE4E4E7.toInt(), strokeDp = 1.9f),
+                FrameLayout.LayoutParams(dp(app, 18), dp(app, 18), Gravity.CENTER),
+            )
+            setOnClickListener {
+                dismissArcMenu(animated = true) {
+                    scheduleAutoDock()
+                }
+            }
+            scaleX = 0.65f
+            scaleY = 0.65f
+            rotation = -45f
+            alpha = 0f
+        }
+        backdrop.addView(
+            hubBtn,
+            FrameLayout.LayoutParams(hubSize, hubSize).apply {
+                leftMargin = (anchorX - hubSize / 2).coerceIn(dp(app, 8), screenW - hubSize - dp(app, 8))
+                topMargin = (anchorY - hubSize / 2).coerceIn(dp(app, 48), screenH - hubSize - dp(app, 48))
+            },
+        )
+
+        val circleSize = dp(app, 44)
+        val itemWidth = dp(app, 58)
+        val itemHeight = dp(app, 62)
+        val radius = dp(app, if (actions.size >= 6) 118 else 108).toFloat()
         val count = actions.size
-        val startAngleDeg = if (dockedRight) 118.0 else -62.0
-        val endAngleDeg = if (dockedRight) 242.0 else 62.0
+        // Wide angular spread guarantees >= 60dp center spacing — zero overlap.
+        val halfSpreadDeg = if (count >= 6) 76.0 else 68.0
+        val startAngleDeg = if (dockedRight) 180.0 - halfSpreadDeg else -halfSpreadDeg
+        val endAngleDeg = if (dockedRight) 180.0 + halfSpreadDeg else halfSpreadDeg
+
+        val animItems = ArrayList<ArcItemAnim>(count)
 
         for ((idx, act) in actions.withIndex()) {
             val fraction = if (count <= 1) 0.5 else idx.toDouble() / (count - 1).toDouble()
             val angleRad = Math.toRadians(startAngleDeg + (endAngleDeg - startAngleDeg) * fraction)
             val cx = (anchorX + cos(angleRad) * radius).toInt()
             val cy = (anchorY + sin(angleRad) * radius).toInt()
-            val left = (cx - itemSize / 2).coerceIn(dp(app, 12), metrics.widthPixels - itemSize - dp(app, 12))
-            val top = (cy - itemSize / 2).coerceIn(dp(app, 40), metrics.heightPixels - itemSize - dp(app, 40))
+            val left = (cx - itemWidth / 2).coerceIn(dp(app, 8), screenW - itemWidth - dp(app, 8))
+            val top = (cy - circleSize / 2).coerceIn(dp(app, 48), screenH - itemHeight - dp(app, 36))
 
-            val btn = TextView(app).apply {
-                text = act.label
-                gravity = Gravity.CENTER
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                elevation = dp(app, 6).toFloat()
+            val itemCol = LinearLayout(app).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                clipChildren = false
+                clipToPadding = false
+            }
+
+            val iconCircle = FrameLayout(app).apply {
+                elevation = dp(app, 8).toFloat()
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(act.badgeColor)
-                    setStroke(dp(app, 1), 0x88FFFFFF.toInt())
+                    setColor(0xF21C1C21.toInt())
+                    setStroke(1, 0x33FFFFFF)
                 }
-                setOnClickListener { act.onClick() }
-                if (act.onLongClick != null) {
-                    setOnLongClickListener {
-                        act.onLongClick.invoke()
-                        true
-                    }
+                addView(
+                    CapsuleIconView(app, act.icon, tintColor = act.accentTint, strokeDp = 1.8f),
+                    FrameLayout.LayoutParams(dp(app, 20), dp(app, 20), Gravity.CENTER),
+                )
+            }
+
+            val microLabel = TextView(app).apply {
+                text = act.label
+                gravity = Gravity.CENTER
+                setTextColor(0xFFE4E4E7.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                setShadowLayer(4f, 0f, 1.5f, 0xCC000000.toInt())
+                maxLines = 1
+            }
+
+            itemCol.addView(iconCircle, LinearLayout.LayoutParams(circleSize, circleSize))
+            itemCol.addView(
+                microLabel,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(app, 4) },
+            )
+
+            // Tactile scale-down feedback on touch
+            itemCol.setOnTouchListener { v, ev ->
+                when (ev.action) {
+                    MotionEvent.ACTION_DOWN ->
+                        v.animate().scaleX(0.90f).scaleY(0.90f).setDuration(70L).start()
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(90L).start()
+                }
+                false
+            }
+            itemCol.setOnClickListener { act.onClick() }
+            if (act.onLongClick != null) {
+                itemCol.setOnLongClickListener {
+                    act.onLongClick.invoke()
+                    true
                 }
             }
-            val lp = FrameLayout.LayoutParams(itemSize, itemSize).apply {
-                leftMargin = left
-                topMargin = top
-            }
-            backdrop.addView(btn, lp)
+
+            val finalCenterX = left + itemWidth / 2f
+            val finalCenterY = top + circleSize / 2f
+            val fromDx = anchorX - finalCenterX
+            val fromDy = anchorY - finalCenterY
+
+            itemCol.translationX = fromDx
+            itemCol.translationY = fromDy
+            itemCol.scaleX = 0.35f
+            itemCol.scaleY = 0.35f
+            itemCol.alpha = 0f
+
+            backdrop.addView(
+                itemCol,
+                FrameLayout.LayoutParams(itemWidth, itemHeight).apply {
+                    leftMargin = left
+                    topMargin = top
+                },
+            )
+            animItems.add(ArcItemAnim(itemCol, fromDx, fromDy))
         }
 
-        val menuParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            windowType,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT,
-        )
+        val menuParams = buildFullscreenOverlayParams(windowType, focusable = false)
 
         try {
             wm.addView(backdrop, menuParams)
             arcMenuView = backdrop
+            arcHubView = hubBtn
+            arcItemAnims = animItems
+            arcClosing = false
+
+            // Smoothly hide the wide pill while the circular hub is active
+            pill.animate().alpha(0f).setDuration(120L).start()
+
+            // Fade in full edge-to-edge dim scrim
+            backdrop.animate()
+                .alpha(1f)
+                .setDuration(180L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+
+            // Spring open the center close hub
+            hubBtn.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .rotation(0f)
+                .setDuration(200L)
+                .setInterpolator(OvershootInterpolator(1.05f))
+                .start()
+
+            // Spring open fan items with subtle radial stagger
+            for ((idx, item) in animItems.withIndex()) {
+                item.view.animate()
+                    .translationX(0f)
+                    .translationY(0f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .alpha(1f)
+                    .setStartDelay((idx * 20).toLong())
+                    .setDuration(240L)
+                    .setInterpolator(OvershootInterpolator(1.05f))
+                    .start()
+            }
         } catch (err: Throwable) {
             Log.w(TAG, "failed to show arc menu: ${err.message}")
+            pill.alpha = 1f
         }
     }
 
-    private fun dismissArcMenu() {
-        val view = arcMenuView ?: return
-        arcMenuView = null
-        removeViewSafe(view)
+    private fun dismissArcMenu(animated: Boolean, onClosed: (() -> Unit)? = null) {
+        val view = arcMenuView ?: run {
+            onClosed?.invoke()
+            return
+        }
+        if (arcClosing) {
+            if (!animated) {
+                arcClosing = false
+                arcMenuView = null
+                arcHubView = null
+                arcItemAnims = emptyList()
+                removeViewSafe(view)
+                restorePillAlphaAfterMenu()
+                onClosed?.invoke()
+            }
+            return
+        }
+
+        if (!animated) {
+            arcClosing = false
+            arcMenuView = null
+            arcHubView = null
+            arcItemAnims = emptyList()
+            removeViewSafe(view)
+            restorePillAlphaAfterMenu()
+            onClosed?.invoke()
+            return
+        }
+
+        arcClosing = true
+        val hub = arcHubView
+        val items = arcItemAnims
+
+        hub?.animate()
+            ?.alpha(0f)
+            ?.scaleX(0.65f)
+            ?.scaleY(0.65f)
+            ?.rotation(45f)
+            ?.setDuration(130L)
+            ?.setInterpolator(AccelerateInterpolator())
+            ?.start()
+
+        for (item in items) {
+            item.view.animate()
+                .translationX(item.fromDx * 0.55f)
+                .translationY(item.fromDy * 0.55f)
+                .scaleX(0.45f)
+                .scaleY(0.45f)
+                .alpha(0f)
+                .setStartDelay(0L)
+                .setDuration(140L)
+                .setInterpolator(AccelerateInterpolator())
+                .start()
+        }
+
+        view.animate()
+            .alpha(0f)
+            .setDuration(155L)
+            .setInterpolator(AccelerateInterpolator())
+            .setListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (arcMenuView === view) {
+                        arcMenuView = null
+                        arcHubView = null
+                        arcItemAnims = emptyList()
+                        arcClosing = false
+                        removeViewSafe(view)
+                    }
+                    restorePillAlphaAfterMenu()
+                    onClosed?.invoke()
+                }
+            })
+            .start()
+    }
+
+    private fun restorePillAlphaAfterMenu() {
+        val pill = pillRoot ?: return
+        if (!hiddenForCapture && !hiddenForFullscreen) {
+            val targetAlpha = if (dockedHalfPill) 0.9f else 1f
+            pill.animate().alpha(targetAlpha).setDuration(140L).start()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -705,7 +1198,8 @@ object CapsuleOverlayController {
         var newSession = false
 
         val root = FrameLayout(app).apply {
-            setBackgroundColor(0x66000000)
+            setBackgroundColor(0x88000000.toInt())
+            alpha = 0f
             setOnClickListener {
                 dismissQuickAskOverlay()
                 scheduleAutoDock()
@@ -717,10 +1211,12 @@ object CapsuleOverlayController {
             setPadding(dp(app, 16), dp(app, 14), dp(app, 16), dp(app, 14))
             background = GradientDrawable().apply {
                 cornerRadius = dp(app, 20).toFloat()
-                setColor(0xFF18181B.toInt())
-                setStroke(dp(app, 1), 0x44FFFFFF)
+                setColor(0xFA18181B.toInt())
+                setStroke(1, 0x33FFFFFF)
             }
             isClickable = true
+            scaleX = 0.94f
+            scaleY = 0.94f
         }
 
         val titleRow = LinearLayout(app).apply {
@@ -745,9 +1241,9 @@ object CapsuleOverlayController {
                 newSession = !newSession
                 text = if (newSession) "新建会话" else "当前会话"
                 (background as? GradientDrawable)?.setColor(
-                    if (newSession) 0xFF3B82F6.toInt() else 0xFF27272A.toInt()
+                    if (newSession) 0xFFF4F4F5.toInt() else 0xFF27272A.toInt(),
                 )
-                setTextColor(if (newSession) Color.WHITE else 0xFFD4D4D8.toInt())
+                setTextColor(if (newSession) 0xFF18181B.toInt() else 0xFFD4D4D8.toInt())
             }
         }
         titleRow.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -783,12 +1279,12 @@ object CapsuleOverlayController {
         }
         val sendBtn = TextView(app).apply {
             text = "发送"
-            setTextColor(Color.WHITE)
+            setTextColor(0xFF18181B.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(dp(app, 18), dp(app, 8), dp(app, 18), dp(app, 8))
             background = GradientDrawable().apply {
                 cornerRadius = dp(app, 16).toFloat()
-                setColor(0xFF3B82F6.toInt())
+                setColor(0xFFF4F4F5.toInt())
             }
             setOnClickListener {
                 val prompt = input.text?.toString()?.trim().orEmpty()
@@ -801,19 +1297,25 @@ object CapsuleOverlayController {
             }
         }
         actionRow.addView(cancelBtn)
-        actionRow.addView(sendBtn, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { marginStart = dp(app, 8) })
+        actionRow.addView(
+            sendBtn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(app, 8) },
+        )
 
         card.addView(titleRow)
-        card.addView(input, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply {
-            topMargin = dp(app, 10)
-            bottomMargin = dp(app, 12)
-        })
+        card.addView(
+            input,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(app, 10)
+                bottomMargin = dp(app, 12)
+            },
+        )
         card.addView(actionRow)
 
         val cardLp = FrameLayout.LayoutParams(
@@ -826,13 +1328,7 @@ object CapsuleOverlayController {
         }
         root.addView(card, cardLp)
 
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            windowType,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
+        val lp = buildFullscreenOverlayParams(windowType, focusable = true).apply {
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
         }
@@ -840,6 +1336,13 @@ object CapsuleOverlayController {
         try {
             wm.addView(root, lp)
             quickAskView = root
+            root.animate().alpha(1f).setDuration(160L).start()
+            card.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(180L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
             input.requestFocus()
         } catch (err: Throwable) {
             Log.w(TAG, "failed to show quick ask overlay: ${err.message}")
@@ -863,7 +1366,10 @@ object CapsuleOverlayController {
 
     private fun captureCurrentScreen(app: Context, annotate: Boolean) {
         val a11y = VScreenAccessibilityService.instance
-        if (a11y == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        val hasPrivFallback = PrivilegeBridge.currentService() != null
+        val canUseA11y = a11y != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+        if (!canUseA11y && !hasPrivFallback) {
             Toast.makeText(
                 app,
                 "「问这一屏」需要开启 Vibex 无障碍服务（Android 11+）",
@@ -879,40 +1385,115 @@ object CapsuleOverlayController {
             return
         }
 
-        dismissArcMenu()
+        dismissArcMenu(animated = false)
         dismissQuickAskOverlay()
         hiddenForCapture = true
         applyPillVisibility()
 
         // Allow one compositor cycle for the capsule and arc menu to vanish cleanly.
         mainHandler.postDelayed({
-            a11y.captureMainScreenBitmap { bitmap ->
-                mainHandler.post {
-                    hiddenForCapture = false
-                    applyPillVisibility()
-                    scheduleAutoDock()
-
-                    if (bitmap == null) {
-                        Toast.makeText(app, "截屏失败，请稍后重试", Toast.LENGTH_SHORT).show()
-                        return@post
-                    }
-
-                    val staged = saveScreenshotToStaging(app, bitmap)
-                    bitmap.recycle()
-                    if (staged == null) {
-                        Toast.makeText(app, "保存截屏失败", Toast.LENGTH_SHORT).show()
-                        return@post
-                    }
-
-                    if (annotate) {
-                        ScreenAnnotateActivity.launch(app, staged.path)
+            if (canUseA11y && a11y != null) {
+                a11y.captureMainScreenBitmap { bitmap, errCode ->
+                    if (bitmap != null) {
+                        mainHandler.post {
+                            finishCaptureWithBitmap(app, bitmap, annotate)
+                        }
+                    } else if (PrivilegeBridge.currentService() != null) {
+                        Log.i(TAG, "a11y takeScreenshot failed (code=$errCode); trying privileged screencap fallback")
+                        captureViaPrivilegedFallback(app, annotate, errCode)
                     } else {
-                        ShareIntakeHelper.deliverStagedFiles(listOf(staged))
-                        bringVibexToFront(app)
+                        mainHandler.post {
+                            restoreAfterCapture()
+                            showCaptureFailureToast(app, errCode)
+                        }
                     }
                 }
+            } else {
+                captureViaPrivilegedFallback(app, annotate, -1)
             }
-        }, 140L)
+        }, 180L)
+    }
+
+    private fun captureViaPrivilegedFallback(app: Context, annotate: Boolean, a11yErrCode: Int) {
+        Thread {
+            val bitmap = try {
+                val svc = PrivilegeBridge.currentService()
+                if (svc == null) {
+                    null
+                } else {
+                    val dir = File(app.cacheDir, STAGING_DIR)
+                    if (!dir.exists()) dir.mkdirs()
+                    val tmpPng = File(dir, "screencap-tmp-${System.currentTimeMillis()}.png")
+                    try {
+                        val pfd = ParcelFileDescriptor.open(
+                            tmpPng,
+                            ParcelFileDescriptor.MODE_WRITE_ONLY or
+                                ParcelFileDescriptor.MODE_CREATE or
+                                ParcelFileDescriptor.MODE_TRUNCATE,
+                        )
+                        val ok = pfd.use { svc.captureMainDisplayToFd(it) }
+                        if (ok && tmpPng.exists() && tmpPng.length() > 64L) {
+                            BitmapFactory.decodeFile(tmpPng.absolutePath)
+                        } else {
+                            null
+                        }
+                    } finally {
+                        try {
+                            tmpPng.delete()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            } catch (err: Throwable) {
+                Log.w(TAG, "privileged screencap fallback failed: ${err.message}")
+                null
+            }
+
+            mainHandler.post {
+                if (bitmap != null) {
+                    finishCaptureWithBitmap(app, bitmap, annotate)
+                } else {
+                    restoreAfterCapture()
+                    showCaptureFailureToast(app, a11yErrCode)
+                }
+            }
+        }.start()
+    }
+
+    private fun finishCaptureWithBitmap(app: Context, bitmap: Bitmap, annotate: Boolean) {
+        restoreAfterCapture()
+        val staged = saveScreenshotToStaging(app, bitmap)
+        bitmap.recycle()
+        if (staged == null) {
+            Toast.makeText(app, "保存截屏失败", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (annotate) {
+            ScreenAnnotateActivity.launch(app, staged.path)
+        } else {
+            ShareIntakeHelper.deliverStagedFiles(listOf(staged))
+            bringVibexToFront(app)
+        }
+    }
+
+    private fun restoreAfterCapture() {
+        hiddenForCapture = false
+        applyPillVisibility()
+        restorePillAlphaAfterMenu()
+        scheduleAutoDock()
+    }
+
+    private fun showCaptureFailureToast(app: Context, errCode: Int) {
+        val msg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            errCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS
+        ) {
+            "无障碍截屏权限未刷新，请在系统无障碍中关闭再重新开启 Vibex"
+        } else if (errCode > 0) {
+            "截屏失败（代码 $errCode），请稍后重试"
+        } else {
+            "截屏失败，请确认已开启无障碍服务后重试"
+        }
+        Toast.makeText(app, msg, Toast.LENGTH_LONG).show()
     }
 
     private fun saveScreenshotToStaging(app: Context, bitmap: Bitmap): ShareIntakeHelper.StagedFile? {
@@ -943,13 +1524,20 @@ object CapsuleOverlayController {
     private fun detachAllWindows() {
         mainHandler.removeCallbacks(autoDockRunnable)
         mainHandler.removeCallbacks(fullscreenPollRunnable)
-        dismissArcMenu()
+        dotPulseAnimator?.cancel()
+        dotPulseAnimator = null
+        snapAnimator?.cancel()
+        snapAnimator = null
+        dismissArcMenu(animated = false)
         dismissQuickAskOverlay()
-        val pill = pillView
-        pillView = null
+        val pill = pillRoot
+        pillRoot = null
         pillParams = null
+        expandedPillView = null
         pillDot = null
         pillLabel = null
+        dockedHandleView = null
+        dockedBar = null
         if (pill != null) {
             removeViewSafe(pill)
         }
@@ -977,5 +1565,11 @@ object CapsuleOverlayController {
             context.resources.displayMetrics,
         ).toInt()
 
-    private data class Quad(val a: Int, val b: Int, val c: Int, val d: String)
+    private data class PillStyle(
+        val dot: Int,
+        val bg: Int,
+        val stroke: Int,
+        val label: String,
+        val pulse: Boolean,
+    )
 }

@@ -145,11 +145,13 @@ static SHARED_ATTACHMENTS: OnceLock<Mutex<Vec<SharedAttachment>>> = OnceLock::ne
 /// Whether the host has an on-device speech recognizer available.
 static VOICE_AVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Speech recognition updates reported by the platform host.
+/// Speech recognition and voice recording updates reported by the platform host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceEvent {
     Partial(String),
     Final(String),
+    Recording { elapsed_ms: u64, level: u8 },
+    AudioClip(SharedAttachment),
     Error(String),
     Ended,
 }
@@ -746,6 +748,48 @@ pub fn push_voice_error(reason: &str) {
 )]
 pub fn push_voice_ended() {
     push_voice_event(VoiceEvent::Ended);
+}
+
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "called by the platform hosts")
+)]
+pub fn push_voice_recording(elapsed_ms: u64, level: u8) {
+    push_voice_event(VoiceEvent::Recording {
+        elapsed_ms,
+        level: level.min(100),
+    });
+}
+
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "called by the platform hosts")
+)]
+pub fn push_voice_audio_clip(path: &str, label: &str, mime_type: &str) {
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty() || trimmed_path.contains("..") {
+        push_voice_event(VoiceEvent::Ended);
+        return;
+    }
+    let resolved_label = if label.trim().is_empty() {
+        std::path::Path::new(trimmed_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("voice.m4a")
+            .to_owned()
+    } else {
+        label.trim().to_owned()
+    };
+    let resolved_mime = if mime_type.trim().is_empty() {
+        "audio/mp4".to_owned()
+    } else {
+        mime_type.trim().to_owned()
+    };
+    push_voice_event(VoiceEvent::AudioClip(SharedAttachment {
+        path: trimmed_path.to_owned(),
+        label: resolved_label,
+        mime_type: resolved_mime,
+    }));
 }
 
 /// Drains all queued voice recognition events in order.

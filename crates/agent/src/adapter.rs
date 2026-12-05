@@ -352,6 +352,15 @@ fn extension_for_mime_type(mime_type: &str) -> &'static str {
         "image/webp" => "webp",
         "image/bmp" => "bmp",
         "image/svg+xml" => "svg",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/webm" => "webm",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "text/markdown" => "md",
+        "application/json" => "json",
         _ => "bin",
     }
 }

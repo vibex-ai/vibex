@@ -1,5 +1,6 @@
 package ai.vibex.mobile.vscreen;
 
+import android.os.ParcelFileDescriptor;
 import android.view.Surface;
 
 interface IVScreenPrivileged {
@@ -22,4 +23,5 @@ interface IVScreenPrivileged {
     String listUserProfilesJson();
     String moveTopTaskToMainJson();
     String movePackageToVirtualDisplayJson(String packageName, int userId, boolean muteAudio);
+    boolean captureMainDisplayToFd(in ParcelFileDescriptor outFd);
 }

@@ -985,6 +985,8 @@ pub struct VoiceComposerHost {
     pub available: Signal<bool>,
     pub listening: Signal<bool>,
     pub partial: Signal<String>,
+    pub recording_ms: Signal<u64>,
+    pub level: Signal<u8>,
     pub on_start: Action,
     /// Stops recognition; when `true`, submits the transcript immediately.
     pub on_stop: Rc<dyn Fn(bool)>,
@@ -5789,8 +5791,9 @@ fn voice_hold_button(
         .into_element()
 }
 
-/// Floating feedback card shown above the composer while voice recognition is
-/// active, indicating live partial text and the swipe-up Send / Cancel zones.
+/// Floating feedback bar shown above the composer while voice input is active,
+/// rendering a live audio waveform, elapsed timer, optional streaming transcript,
+/// and compact swipe-up Send / Cancel zone badges.
 fn voice_listening_overlay(
     voice: Option<VoiceComposerHost>,
     holding: Signal<bool>,
@@ -5800,21 +5803,67 @@ fn voice_listening_overlay(
         return view().w(px(0.0)).h(px(0.0)).into_element();
     };
     let partial = voice.partial;
+    let recording_ms = voice.recording_ms;
+    let level = voice.level;
     let on_stop_send = voice.on_stop.clone();
     let on_stop_fill = voice.on_stop.clone();
     let on_cancel = voice.on_cancel.clone();
 
+    let bar_weights: [f32; 5] = [0.42, 0.78, 1.0, 0.72, 0.45];
+    let mut waveform = view().flex_row().items_center().gap(px(2.5)).h(px(18.0));
+    for (idx, weight) in bar_weights.into_iter().enumerate() {
+        let phase_bias = if idx % 2 == 0 { 0.88 } else { 1.0 };
+        waveform = waveform.child(
+            view()
+                .w(px(2.5))
+                .rounded_full()
+                .h(move || {
+                    let norm = (f32::from(level.get()) / 100.0).clamp(0.0, 1.0);
+                    let scaled = (4.5 + norm * 13.5 * weight * phase_bias).clamp(4.5, 18.0);
+                    px(scaled)
+                })
+                .bg(move || theme::action_primary_label().opacity(0.92)),
+        );
+    }
+
+    let gesture_chip = move |label: &'static str, active_zone: VoiceGestureZone| {
+        view()
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded_full()
+            .bg(move || {
+                if zone.get() == active_zone {
+                    theme::action_primary_label().opacity(0.24)
+                } else {
+                    theme::action_primary_label().opacity(0.10)
+                }
+            })
+            .child(
+                text(label)
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if zone.get() == active_zone {
+                            theme::action_primary_label()
+                        } else {
+                            theme::action_primary_label().opacity(0.72)
+                        }
+                    }),
+            )
+    };
+
     view()
         .w_full()
         .flex_col()
-        .gap(px(theme::SPACING_XS))
-        .rounded(px(theme::RADIUS_COMPOSER))
-        .p(px(theme::SPACING_SM))
-        .shadow_sm()
+        .gap(px(6.0))
+        .rounded(px(16.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .shadow(theme::floating_pane_shadow())
         .bg(move || match zone.get() {
             VoiceGestureZone::Cancel => theme::accent_red(),
             VoiceGestureZone::Send => theme::accent_success(),
-            VoiceGestureZone::FillDraft => theme::composer_surface(),
+            VoiceGestureZone::FillDraft => theme::action_primary(),
         })
         .child(
             view()
@@ -5827,15 +5876,8 @@ fn voice_listening_overlay(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(svg(icon!("mic")).size(px(14.0)).text_color(
-                            move || match zone.get() {
-                                VoiceGestureZone::FillDraft => theme::action_primary(),
-                                VoiceGestureZone::Send | VoiceGestureZone::Cancel => {
-                                    theme::action_primary_label()
-                                }
-                            },
-                        ))
+                        .gap(px(8.0))
+                        .child(waveform)
                         .child(
                             text(move || match zone.get() {
                                 VoiceGestureZone::Cancel => {
@@ -5846,65 +5888,54 @@ fn voice_listening_overlay(
                                 }
                                 VoiceGestureZone::FillDraft => {
                                     if holding.get() {
-                                        copy::text(
-                                            "Release to fill draft",
-                                            "松开填入输入框",
-                                            "放開填入輸入框",
-                                        )
+                                        copy::text("Release to fill", "松开填入", "放開填入")
                                     } else {
-                                        copy::text("Listening…", "正在聆听…", "正在聆聽…")
+                                        copy::text("Listening", "正在录音", "正在錄音")
                                     }
                                 }
                             })
                             .text_size(px(theme::font_caption()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || match zone.get() {
-                                VoiceGestureZone::FillDraft => theme::foreground(),
-                                VoiceGestureZone::Send | VoiceGestureZone::Cancel => {
-                                    theme::action_primary_label()
-                                }
-                            }),
-                        ),
+                            .text_color(theme::action_primary_label),
+                        )
+                        .child(when(
+                            move || recording_ms.get() > 0,
+                            move || {
+                                text(move || {
+                                    let secs = recording_ms.get() / 1000;
+                                    SharedString::from(format!("{}:{:02}", secs / 60, secs % 60))
+                                })
+                                .text_size(px(theme::font_micro()))
+                                .text_color(move || theme::action_primary_label().opacity(0.76))
+                            },
+                        )),
                 )
                 .child(when(
                     move || holding.get(),
                     move || {
-                        text(move || match zone.get() {
-                            VoiceGestureZone::FillDraft => copy::text(
-                                "↑ Send  ↑↑ Cancel",
-                                "上滑发送 · 继续上滑取消",
-                                "上滑傳送 · 繼續上滑取消",
-                            ),
-                            VoiceGestureZone::Send => {
-                                copy::text("↑↑ Cancel", "继续上滑取消", "繼續上滑取消")
-                            }
-                            VoiceGestureZone::Cancel => copy::text("Cancel", "取消", "取消"),
-                        })
-                        .text_size(px(theme::font_micro()))
-                        .text_color(move || match zone.get() {
-                            VoiceGestureZone::FillDraft => theme::text_muted(),
-                            VoiceGestureZone::Send | VoiceGestureZone::Cancel => {
-                                theme::action_primary_label()
-                            }
-                        })
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(gesture_chip(
+                                copy::text("↑ Send", "↑ 发送", "↑ 傳送"),
+                                VoiceGestureZone::Send,
+                            ))
+                            .child(gesture_chip(
+                                copy::text("↑↑ Cancel", "↑↑ 取消", "↑↑ 取消"),
+                                VoiceGestureZone::Cancel,
+                            ))
                     },
                 )),
         )
-        .child(
-            text(move || {
-                let text = partial.get();
-                if text.trim().is_empty() {
-                    SharedString::from(copy::text("Speak now…", "请开始说话…", "請開始說話…"))
-                } else {
-                    SharedString::from(text)
-                }
-            })
-            .text_size(px(theme::font_body()))
-            .text_color(move || match zone.get() {
-                VoiceGestureZone::FillDraft => theme::text_secondary(),
-                VoiceGestureZone::Send | VoiceGestureZone::Cancel => theme::action_primary_label(),
-            }),
-        )
+        .child(when(
+            move || !partial.get().trim().is_empty(),
+            move || {
+                text(move || SharedString::from(partial.get()))
+                    .text_size(px(theme::font_detail()))
+                    .text_color(move || theme::action_primary_label().opacity(0.92))
+            },
+        ))
         .child(when(
             move || !holding.get(),
             move || {
@@ -5916,7 +5947,7 @@ fn voice_listening_overlay(
                     .flex_row()
                     .items_center()
                     .justify_end()
-                    .gap(px(theme::SPACING_SM))
+                    .gap(px(6.0))
                     .pt(px(2.0))
                     .child(
                         button()
@@ -5924,11 +5955,13 @@ fn voice_listening_overlay(
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded_full()
-                            .bg(theme::fill)
+                            .bg(move || theme::action_primary_label().opacity(0.12))
                             .child(
                                 text(copy::text("Cancel", "取消", "取消"))
-                                    .text_size(px(theme::font_caption()))
-                                    .text_color(theme::text_secondary),
+                                    .text_size(px(theme::font_micro()))
+                                    .text_color(move || {
+                                        theme::action_primary_label().opacity(0.84)
+                                    }),
                             ),
                     )
                     .child(
@@ -5937,11 +5970,11 @@ fn voice_listening_overlay(
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded_full()
-                            .bg(theme::fill)
+                            .bg(move || theme::action_primary_label().opacity(0.16))
                             .child(
                                 text(copy::text("Insert", "填入", "填入"))
-                                    .text_size(px(theme::font_caption()))
-                                    .text_color(theme::foreground),
+                                    .text_size(px(theme::font_micro()))
+                                    .text_color(theme::action_primary_label),
                             ),
                     )
                     .child(
@@ -5950,11 +5983,11 @@ fn voice_listening_overlay(
                             .px(px(12.0))
                             .py(px(4.0))
                             .rounded_full()
-                            .bg(theme::action_primary)
+                            .bg(theme::accent_success)
                             .child(
                                 text(copy::text("Send", "发送", "傳送"))
-                                    .text_size(px(theme::font_caption()))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(theme::font_micro()))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::action_primary_label),
                             ),
                     )

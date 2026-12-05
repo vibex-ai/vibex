@@ -12,6 +12,7 @@ import android.hardware.display.VirtualDisplay
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.PersistableBundle
 import android.os.Process
 import android.os.SystemClock
@@ -848,6 +849,30 @@ class VScreenPrivilegedService(private val context: Context) : IVScreenPrivilege
                 }
             }
             .toString()
+    }
+
+    override fun captureMainDisplayToFd(outFd: ParcelFileDescriptor?): Boolean {
+        enforceCallerUid()
+        if (outFd == null) return false
+        return try {
+            var wrote = 0L
+            ParcelFileDescriptor.AutoCloseOutputStream(outFd).use { os ->
+                val proc = ProcessBuilder("screencap", "-p").start()
+                try {
+                    proc.inputStream.use { input ->
+                        wrote = input.copyTo(os)
+                    }
+                    os.flush()
+                    val exit = proc.waitFor()
+                    exit == 0 && wrote > 64L
+                } finally {
+                    proc.destroy()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "captureMainDisplayToFd failed: ${t.message}")
+            false
+        }
     }
 
     private fun moveRootTaskToDisplayInternal(taskId: Int, targetDisplayId: Int): Boolean {

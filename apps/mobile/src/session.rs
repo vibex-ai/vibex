@@ -628,6 +628,8 @@ pub struct SessionService {
     voice_available: Signal<bool>,
     voice_listening: Signal<bool>,
     voice_partial: Signal<String>,
+    voice_recording_ms: Signal<u64>,
+    voice_level: Signal<u8>,
     voice_auto_send: Rc<Cell<bool>>,
     voice_cancelled: Rc<Cell<bool>>,
     voice_last_partial: Rc<RefCell<String>>,
@@ -948,6 +950,8 @@ impl SessionService {
             voice_available: signal(crate::host::voice_available()),
             voice_listening: signal(false),
             voice_partial: signal(String::new()),
+            voice_recording_ms: signal(0),
+            voice_level: signal(0),
             voice_auto_send: Rc::new(Cell::new(false)),
             voice_cancelled: Rc::new(Cell::new(false)),
             voice_last_partial: Rc::new(RefCell::new(String::new())),
@@ -1920,6 +1924,8 @@ impl SessionService {
                 available: self.voice_available,
                 listening: self.voice_listening,
                 partial: self.voice_partial,
+                recording_ms: self.voice_recording_ms,
+                level: self.voice_level,
                 on_start: {
                     let service = self.clone();
                     Rc::new(move || service.start_voice_input())
@@ -3805,6 +3811,8 @@ impl SessionService {
         self.voice_cancelled.set(false);
         self.voice_auto_send.set(false);
         self.voice_partial.set(String::new());
+        self.voice_recording_ms.set(0);
+        self.voice_level.set(0);
         self.voice_last_partial.borrow_mut().clear();
         if crate::host::request_voice_start() {
             self.voice_listening.set(true);
@@ -3821,6 +3829,8 @@ impl SessionService {
     pub fn stop_voice_input(&self, auto_send: bool) {
         self.voice_auto_send.set(auto_send);
         self.voice_listening.set(false);
+        self.voice_recording_ms.set(0);
+        self.voice_level.set(0);
         crate::host::request_voice_stop();
     }
 
@@ -3829,6 +3839,8 @@ impl SessionService {
         self.voice_auto_send.set(false);
         self.voice_listening.set(false);
         self.voice_partial.set(String::new());
+        self.voice_recording_ms.set(0);
+        self.voice_level.set(0);
         self.voice_last_partial.borrow_mut().clear();
         crate::host::request_voice_cancel();
     }
@@ -3844,9 +3856,39 @@ impl SessionService {
                     self.voice_partial.set(text);
                 }
             }
+            crate::host::VoiceEvent::Recording { elapsed_ms, level } => {
+                if self.voice_cancelled.get() || !self.voice_listening.get_untracked() {
+                    return;
+                }
+                self.voice_recording_ms.set(elapsed_ms);
+                self.voice_level.set(level);
+            }
+            crate::host::VoiceEvent::AudioClip(clip) => {
+                self.voice_listening.set(false);
+                self.voice_partial.set(String::new());
+                self.voice_recording_ms.set(0);
+                self.voice_level.set(0);
+                self.voice_last_partial.borrow_mut().clear();
+                let auto_send = self.voice_auto_send.replace(false);
+                if self.voice_cancelled.replace(false) {
+                    let _ = std::fs::remove_file(&clip.path);
+                    return;
+                }
+                self.receive_shared_attachments(vec![clip]);
+                if auto_send
+                    && self.active.get_untracked().is_some()
+                    && !self.editing.get_untracked()
+                    && !self.sending.get_untracked()
+                {
+                    let draft = self.draft.get_untracked();
+                    self.send(&draft);
+                }
+            }
             crate::host::VoiceEvent::Final(text) => {
                 self.voice_listening.set(false);
                 self.voice_partial.set(String::new());
+                self.voice_recording_ms.set(0);
+                self.voice_level.set(0);
                 let fallback = std::mem::take(&mut *self.voice_last_partial.borrow_mut());
                 let auto_send = self.voice_auto_send.replace(false);
                 if self.voice_cancelled.replace(false) {
@@ -3864,6 +3906,8 @@ impl SessionService {
             crate::host::VoiceEvent::Error(reason) => {
                 self.voice_listening.set(false);
                 self.voice_partial.set(String::new());
+                self.voice_recording_ms.set(0);
+                self.voice_level.set(0);
                 self.voice_last_partial.borrow_mut().clear();
                 self.voice_auto_send.set(false);
                 if !self.voice_cancelled.replace(false) {
@@ -3873,6 +3917,8 @@ impl SessionService {
             crate::host::VoiceEvent::Ended => {
                 self.voice_listening.set(false);
                 self.voice_partial.set(String::new());
+                self.voice_recording_ms.set(0);
+                self.voice_level.set(0);
                 let fallback = std::mem::take(&mut *self.voice_last_partial.borrow_mut());
                 let auto_send = self.voice_auto_send.replace(false);
                 if self.voice_cancelled.replace(false) {

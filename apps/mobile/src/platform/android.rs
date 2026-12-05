@@ -234,6 +234,37 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeVoiceEnded(
     host::push_voice_ended();
 }
 
+/// Reports live voice recording elapsed time (ms) and normalized level (0..=100).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeVoiceRecording(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    elapsed_ms: jni::sys::jlong,
+    level: jni::sys::jint,
+) {
+    host::push_voice_recording(elapsed_ms.max(0) as u64, level.clamp(0, 100) as u8);
+}
+
+/// Reports a staged audio clip recorded when system speech recognition is unavailable.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeVoiceAudioClip(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    path: JString<'_>,
+    label: JString<'_>,
+    mime_type: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        host::push_voice_audio_clip(
+            &path.to_string(),
+            &label.to_string(),
+            &mime_type.to_string(),
+        );
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
 /// Reports one local-network discovery event as the bridge's JSON contract.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeDiscoveryEvent(

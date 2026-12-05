@@ -55,6 +55,12 @@ public final class NativeHost {
     /** Reports that speech recognition stopped cleanly with no further results. */
     public static native void nativeVoiceEnded();
 
+    /** Reports live recording elapsed time (ms) and normalized audio level (0..100). */
+    public static native void nativeVoiceRecording(long elapsedMs, int level);
+
+    /** Reports a recorded voice clip staged on disk when system STT is unavailable. */
+    public static native void nativeVoiceAudioClip(String path, String label, String mimeType);
+
     /** One local-network discovery event, as the JSON contract describes. */
     public static native void nativeDiscoveryEvent(String value);
 
