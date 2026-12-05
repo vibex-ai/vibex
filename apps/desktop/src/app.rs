@@ -116595,31 +116595,49 @@ impl Render for VibexWorkbench {
         );
         self.sync_composer_terminal_surface_activity(cx);
         let strings = self.strings();
-        let content = match self.runtime_status.clone() {
+        let startup_loading = self
+            .startup_loading
+            .then(|| startup_loading_overlay(self.startup_loading_indicator_visible, cx));
+        let onboarding_overlay = (!self.startup_loading && self.onboarding.open)
+            .then(|| onboarding::render_onboarding_overlay(self, window, cx));
+        // Full-screen opaque covers (`startup_loading_overlay` and
+        // `onboarding_overlay`) hide the entire workbench. Skip mounting the
+        // hidden shell and chrome underneath so startup avoids off-screen
+        // layout/paint work and Windows `gpui-fast-windows` cannot leak a
+        // rounded-clip border quad over the cover.
+        let opaque_cover_active = startup_loading.is_some() || onboarding_overlay.is_some();
+        let content = (!opaque_cover_active).then(|| match self.runtime_status.clone() {
             RuntimeStatus::Failed { code, message } => {
                 self.render_runtime_failure(code, message, strings, cx)
             }
             RuntimeStatus::Starting | RuntimeStatus::Ready => {
                 self.render_shell(visibility, strings, window, cx)
             }
+        });
+        let title_bar = (!opaque_cover_active).then(|| self.render_title_bar(window, cx));
+        let floating_sidebar = (!opaque_cover_active)
+            .then(|| self.render_floating_sidebar(visibility, window, cx))
+            .flatten();
+        let command_palette_overlay = (!opaque_cover_active)
+            .then(|| self.render_command_palette_overlay(window, cx))
+            .flatten();
+        let inline_composer_attachments = if opaque_cover_active {
+            Vec::new()
+        } else {
+            self.render_inline_composer_attachments(cx)
         };
-        let floating_sidebar = self.render_floating_sidebar(visibility, window, cx);
-        let command_palette_overlay = self.render_command_palette_overlay(window, cx);
-        let inline_composer_attachments = self.render_inline_composer_attachments(cx);
-        let suggestion_target = self
-            .suggestion_context
-            .as_ref()
-            .map(|context| context.target);
+        let suggestion_target = (!opaque_cover_active)
+            .then(|| {
+                self.suggestion_context
+                    .as_ref()
+                    .map(|context| context.target)
+            })
+            .flatten();
         let composer_suggestion_overlay =
             suggestion_target.map(|target| self.render_composer_suggestions(target, window, cx));
-        let attachment_image_preview = self.render_attachment_image_preview(window, cx);
-        let onboarding_overlay = self
-            .onboarding
-            .open
-            .then(|| onboarding::render_onboarding_overlay(self, window, cx));
-        let startup_loading = self
-            .startup_loading
-            .then(|| startup_loading_overlay(self.startup_loading_indicator_visible, cx));
+        let attachment_image_preview = (!opaque_cover_active)
+            .then(|| self.render_attachment_image_preview(window, cx))
+            .flatten();
         // The developer HUD floats over the middle of the workbench: a
         // full-window layer centres it there, so the HUD needs no measuring and
         // a collapsed HUD stays as centred as an expanded one. The drag offset
@@ -116670,19 +116688,23 @@ impl Render for VibexWorkbench {
                 )
                 .into_any_element()
         });
+        let fps_hud = if opaque_cover_active { None } else { fps_hud };
         // A user wallpaper is the bottom layer of the window: the image, the
         // veil that keeps text legible over it, and — underneath — an opaque
         // plate of the theme's own page color, so the window is never
         // translucent to whatever sits behind it. A `Contain` fit's letterbox
         // lands on that plate, which is the same color the veil is mixed from.
-        let wallpaper_layer = self.background_image_path().map(|path| {
-            appearance_background::wallpaper_layer(
-                &self.ui_state.appearance.background_image,
-                &path,
-                cx.theme().is_dark(),
-            )
-        });
-        let page_background = if wallpaper_layer.is_some() {
+        let wallpaper_layer = (!opaque_cover_active)
+            .then(|| self.background_image_path())
+            .flatten()
+            .map(|path| {
+                appearance_background::wallpaper_layer(
+                    &self.ui_state.appearance.background_image,
+                    &path,
+                    cx.theme().is_dark(),
+                )
+            });
+        let page_background = if wallpaper_layer.is_some() || opaque_cover_active {
             theme::page_plate(cx.theme().is_dark())
         } else {
             cx.theme().background
@@ -116799,10 +116821,10 @@ impl Render for VibexWorkbench {
                 self.ui_state.appearance.interface_font.weight as f32,
             ))
             .when_some(wallpaper_layer, |this, layer| this.child(layer))
-            .child(content)
+            .when_some(content, |this, content| this.child(content))
             // The chrome floats over the shell, so it paints after it — and
             // before the overlay layers, which still cover the bar.
-            .child(self.render_title_bar(window, cx))
+            .when_some(title_bar, |this, bar| this.child(bar))
             .when_some(fps_hud, |this, hud| this.child(hud))
             .children(inline_composer_attachments)
             .when_some(floating_sidebar, |this, sidebar| this.child(sidebar))
@@ -129487,6 +129509,31 @@ mod tests {
         assert!(release.contains("STARTUP_LOADING_MIN_DURATION"));
         assert!(release.contains("startup_loading_release_task"));
         assert!(release.contains("background_executor().timer(remaining)"));
+    }
+
+    #[test]
+    fn opaque_full_screen_covers_skip_mounting_hidden_workbench_shell() {
+        let source = include_str!("app.rs");
+        let render = source
+            .split_once("impl Render for VibexWorkbench")
+            .and_then(|(_, tail)| tail.split_once("\n}\n\nimpl VibexWorkbench"))
+            .map(|(body, _)| body)
+            .expect("workbench renderer should remain inspectable");
+
+        assert!(
+            render.contains(
+                "let opaque_cover_active = startup_loading.is_some() || onboarding_overlay.is_some();"
+            ),
+            "startup loading and onboarding both act as opaque full-screen covers"
+        );
+        assert!(
+            render.contains("let content = (!opaque_cover_active).then("),
+            "the hidden workbench shell must not mount under an opaque full-screen cover"
+        );
+        assert!(
+            render.contains("let title_bar = (!opaque_cover_active).then("),
+            "the hidden title bar must not mount under an opaque full-screen cover"
+        );
     }
 
     #[test]
