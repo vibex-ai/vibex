@@ -1,27 +1,24 @@
 //! The appearance settings theme controls.
 //!
-//! Each appearance gets its own picker, because the two choices are
-//! independent: a user can keep the product default for dark while running a
-//! warm palette in light. A picker lists only the themes authored for its own
-//! appearance, since adopting a palette built for the opposite one would paint
-//! unreadable text.
+//! Each appearance gets its own palette slot, because light and dark choices
+//! are independent: a user can pair Vibex Dark with a warm light palette, or
+//! apply a matching light/dark family in one click.
 //!
-//! An appearance's picker is a dropdown whose rows — and whose closed trigger —
-//! carry the palette swatch, so the catalog stays scannable without a wall of
-//! chips inside the settings panel.
-//!
-//! The appearance control is a row of preview cards rather than a segmented
-//! icon strip: each card paints a miniature workbench in the palette its mode
-//! resolves to, so the choice is legible before it is made instead of only
-//! after the window has repainted. The cards sit outside the settings panel and
-//! share its width three ways, which is what makes the previews readable.
+//! The color-scheme control renders three unified preview cards (`System`,
+//! `Light`, `Dark`) showing a miniature Vibex workbench in the active palettes
+//! before the user commits. Below it, the theme palette grid groups paired
+//! light/dark families alongside standalone light and dark themes using crisp
+//! layered UI swatches so every built-in and custom theme stays scannable.
+
+use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Hsla, IntoElement, Role, SharedString,
+    AnyElement, App, ClickEvent, Hsla, IntoElement, MouseButton, Role, SharedString,
     StatefulInteractiveElement as _, Window, div, prelude::*, px, relative,
 };
 use gpui_component::{
-    IndexPath, StyledExt as _, h_flex, searchable_list::SearchableListItem, v_flex,
+    Icon, IconName, IndexPath, StyledExt as _, h_flex, searchable_list::SearchableListItem,
+    tooltip::Tooltip, v_flex,
 };
 use vibex_desktop_model::{ThemeMode, ThemeSelection};
 use vibex_ui::{GpuiThemeDefinition, GpuiThemeMode, resolve_selection, themes_for};
@@ -127,39 +124,43 @@ pub fn selected_theme_index(mode: GpuiThemeMode, selection: &ThemeSelection) -> 
         .map(|row| IndexPath::default().row(row))
 }
 
-/// Card metrics for the appearance control.
+/// Card metrics for the appearance mode picker.
 ///
-/// The three cards share the settings page's width, so the height follows from
-/// [`mode_card_height`]. The face metrics are authored for a card of
-/// [`MODE_CARD_REFERENCE_HEIGHT`] and scale with it, which keeps the miniature
-/// workbench in proportion at every window size.
+/// The three cards share the settings page's width, so the preview viewport's
+/// height follows from [`mode_card_height`]. The miniature workbench metrics
+/// are authored for [`MODE_CARD_REFERENCE_HEIGHT`] and scale proportionally so
+/// the preview stays crisp at every dialog width.
 const MODE_CARD_ASPECT: f32 = 1.65;
 const MODE_CARD_GAP: f32 = 12.0;
-const MODE_CARD_REFERENCE_HEIGHT: f32 = 64.0;
-const MODE_CARD_MIN_HEIGHT: f32 = 56.0;
-const MODE_CARD_RADIUS: f32 = 8.0;
-const MODE_CARD_PADDING: f32 = 3.0;
+const MODE_CARD_REFERENCE_HEIGHT: f32 = 88.0;
+const MODE_CARD_MIN_HEIGHT: f32 = 72.0;
+const MODE_CARD_RADIUS: f32 = 12.0;
+const MODE_CARD_PADDING: f32 = 8.0;
+const MODE_PREVIEW_RADIUS: f32 = 7.0;
 const MODE_LABEL_GAP: f32 = 8.0;
 
-/// The height one appearance card takes when the row is `available_width`
-/// wide. Cards flex to a third of the row, so the height follows from that
-/// width to hold the authored aspect ratio.
+/// The height one appearance preview viewport takes when the row is
+/// `available_width` wide. Cards flex to a third of the row, so the height
+/// follows from that width to hold the authored aspect ratio.
 pub fn mode_card_height(available_width: f32) -> f32 {
     let card_width = ((available_width - 2.0 * MODE_CARD_GAP) / 3.0).max(1.0);
     (card_width / MODE_CARD_ASPECT).max(MODE_CARD_MIN_HEIGHT)
 }
 
-/// Metrics for one miniature workbench face.
+/// Metrics for one miniature Vibex workbench preview face.
 #[derive(Clone, Copy)]
 struct FaceMetrics {
     padding: f32,
     gap: f32,
     sidebar_width: f32,
+    header_height: f32,
     bar_height: f32,
     bar_gap: f32,
     bar_radius: f32,
     panel_padding: f32,
     panel_radius: f32,
+    composer_height: f32,
+    send_pill_width: f32,
 }
 
 impl FaceMetrics {
@@ -168,40 +169,34 @@ impl FaceMetrics {
             padding: self.padding * scale,
             gap: self.gap * scale,
             sidebar_width: self.sidebar_width * scale,
-            bar_height: self.bar_height * scale,
-            bar_gap: self.bar_gap * scale,
-            bar_radius: self.bar_radius * scale,
+            header_height: self.header_height * scale,
+            bar_height: (self.bar_height * scale).max(2.0),
+            bar_gap: (self.bar_gap * scale).max(2.0),
+            bar_radius: (self.bar_radius * scale).max(1.0),
             panel_padding: self.panel_padding * scale,
-            panel_radius: self.panel_radius * scale,
+            panel_radius: (self.panel_radius * scale).max(2.0),
+            composer_height: (self.composer_height * scale).max(10.0),
+            send_pill_width: (self.send_pill_width * scale).max(10.0),
         }
     }
 }
 
-/// A face that fills a whole mode card.
+/// Authored miniature Vibex workbench metrics at [`MODE_CARD_REFERENCE_HEIGHT`].
 const FULL_FACE: FaceMetrics = FaceMetrics {
-    padding: 5.0,
+    padding: 6.0,
     gap: 5.0,
-    sidebar_width: 16.0,
+    sidebar_width: 34.0,
+    header_height: 11.0,
     bar_height: 3.0,
-    bar_gap: 3.0,
+    bar_gap: 3.5,
     bar_radius: 1.5,
     panel_padding: 5.0,
-    panel_radius: 3.0,
+    panel_radius: 4.0,
+    composer_height: 14.0,
+    send_pill_width: 14.0,
 };
 
-/// A face at half card width, for the two halves of the system card.
-const SPLIT_FACE: FaceMetrics = FaceMetrics {
-    padding: 3.0,
-    gap: 3.0,
-    sidebar_width: 9.0,
-    bar_height: 2.0,
-    bar_gap: 2.0,
-    bar_radius: 1.0,
-    panel_padding: 3.0,
-    panel_radius: 2.0,
-};
-
-/// One rounded line inside a preview face.
+/// One rounded skeleton line inside a preview face.
 fn preview_bar(width: f32, metrics: FaceMetrics, color: Hsla) -> AnyElement {
     div()
         .w(relative(width))
@@ -212,35 +207,50 @@ fn preview_bar(width: f32, metrics: FaceMetrics, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// A miniature workbench in `definition`'s palette: the navigation column
-/// beside one raised surface.
+/// A miniature Vibex workbench rendered in `definition`'s palette:
+/// sidebar rail on the left, header strip + conversation cards + bottom
+/// composer with accent send pill on the right.
 fn preview_face(definition: &'static GpuiThemeDefinition, metrics: FaceMetrics) -> AnyElement {
     let token = |name: &str| theme::semantic_color_for(definition, name);
     let background = token("background");
+    let sidebar = token("sidebar");
+    let sidebar_accent = token("sidebar-accent");
     let card = token("card");
     let border = token("border");
+    let primary = token("primary");
     let line = token("muted-foreground");
-    let sidebar_line = line.opacity(0.40);
-    let content_line = line.opacity(0.55);
+    let sidebar_line = line.opacity(0.36);
+    let content_line = line.opacity(0.46);
+    let strong_line = line.opacity(0.68);
 
     div()
         .size_full()
         .flex()
         .flex_row()
-        .gap(px(metrics.gap))
-        .p(px(metrics.padding))
         .bg(background)
         .overflow_hidden()
         .child(
             div()
                 .w(px(metrics.sidebar_width))
+                .h_full()
                 .flex_none()
                 .flex()
                 .flex_col()
                 .gap(px(metrics.bar_gap))
-                .child(preview_bar(1.0, metrics, sidebar_line))
-                .child(preview_bar(0.72, metrics, sidebar_line))
-                .child(preview_bar(0.88, metrics, sidebar_line)),
+                .p(px(metrics.padding))
+                .bg(sidebar)
+                .border_r_1()
+                .border_color(border.opacity(0.75))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(metrics.bar_height * 2.2))
+                        .rounded(px(metrics.bar_radius * 1.6))
+                        .bg(sidebar_accent),
+                )
+                .child(preview_bar(0.84, metrics, sidebar_line))
+                .child(preview_bar(0.66, metrics, sidebar_line))
+                .child(preview_bar(0.78, metrics, sidebar_line)),
         )
         .child(
             div()
@@ -249,16 +259,331 @@ fn preview_face(definition: &'static GpuiThemeDefinition, metrics: FaceMetrics) 
                 .h_full()
                 .flex()
                 .flex_col()
-                .gap(px(metrics.bar_gap))
-                .p(px(metrics.panel_padding))
-                .rounded(px(metrics.panel_radius))
-                .border_1()
-                .border_color(border)
-                .bg(card)
                 .overflow_hidden()
-                .child(preview_bar(0.86, metrics, content_line))
-                .child(preview_bar(1.0, metrics, content_line))
-                .child(preview_bar(0.62, metrics, content_line)),
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(metrics.header_height))
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(metrics.padding))
+                        .border_b_1()
+                        .border_color(border.opacity(0.65))
+                        .child(preview_bar(0.34, metrics, strong_line))
+                        .child(
+                            div()
+                                .w(px(metrics.bar_height * 2.4))
+                                .h(px(metrics.bar_height))
+                                .rounded(px(metrics.bar_radius))
+                                .bg(sidebar_line),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap(px(metrics.gap))
+                        .p(px(metrics.padding))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(metrics.bar_gap))
+                                .child(
+                                    div().w_full().flex().flex_row().justify_end().child(
+                                        div()
+                                            .w(relative(0.46))
+                                            .h(px(metrics.bar_height * 2.0))
+                                            .rounded(px(metrics.panel_radius))
+                                            .bg(sidebar_accent.opacity(0.9)),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(metrics.bar_gap))
+                                        .p(px(metrics.panel_padding))
+                                        .rounded(px(metrics.panel_radius))
+                                        .border_1()
+                                        .border_color(border.opacity(0.8))
+                                        .bg(card)
+                                        .child(preview_bar(0.76, metrics, strong_line))
+                                        .child(preview_bar(0.94, metrics, content_line)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(metrics.composer_height))
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(metrics.panel_padding))
+                                .rounded(px(metrics.panel_radius))
+                                .border_1()
+                                .border_color(border.opacity(0.85))
+                                .bg(card)
+                                .child(preview_bar(0.48, metrics, sidebar_line))
+                                .child(
+                                    div()
+                                        .w(px(metrics.send_pill_width))
+                                        .h(px(metrics.bar_height * 1.9))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(primary),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// One coherent miniature Vibex workbench split down the middle between the
+/// light palette (left) and dark palette (right) for the System mode card.
+fn split_preview_face(
+    light: &'static GpuiThemeDefinition,
+    dark: &'static GpuiThemeDefinition,
+    metrics: FaceMetrics,
+) -> AnyElement {
+    let light_token = |name: &str| theme::semantic_color_for(light, name);
+    let dark_token = |name: &str| theme::semantic_color_for(dark, name);
+
+    let l_bg = light_token("background");
+    let l_sidebar = light_token("sidebar");
+    let l_sidebar_accent = light_token("sidebar-accent");
+    let l_card = light_token("card");
+    let l_border = light_token("border");
+    let l_line = light_token("muted-foreground");
+
+    let d_bg = dark_token("background");
+    let d_card = dark_token("card");
+    let d_border = dark_token("border");
+    let d_primary = dark_token("primary");
+    let d_accent = dark_token("sidebar-accent");
+    let d_line = dark_token("muted-foreground");
+
+    div()
+        .size_full()
+        .flex()
+        .flex_row()
+        .overflow_hidden()
+        .child(
+            // Left half: light workbench sidebar + left edge of chat & composer.
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_row()
+                .bg(l_bg)
+                .border_r_1()
+                .border_color(l_border.opacity(0.8))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(metrics.sidebar_width))
+                        .h_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(metrics.bar_gap))
+                        .p(px(metrics.padding))
+                        .bg(l_sidebar)
+                        .border_r_1()
+                        .border_color(l_border.opacity(0.75))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(metrics.bar_height * 2.2))
+                                .rounded(px(metrics.bar_radius * 1.6))
+                                .bg(l_sidebar_accent),
+                        )
+                        .child(preview_bar(0.84, metrics, l_line.opacity(0.36)))
+                        .child(preview_bar(0.64, metrics, l_line.opacity(0.36)))
+                        .child(preview_bar(0.76, metrics, l_line.opacity(0.36))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(metrics.header_height))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .pl(px(metrics.padding))
+                                .border_b_1()
+                                .border_color(l_border.opacity(0.65))
+                                .child(preview_bar(0.72, metrics, l_line.opacity(0.65))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .gap(px(metrics.gap))
+                                .pl(px(metrics.padding))
+                                .py(px(metrics.padding))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(metrics.bar_gap))
+                                        .p(px(metrics.panel_padding))
+                                        .rounded_tl(px(metrics.panel_radius))
+                                        .rounded_bl(px(metrics.panel_radius))
+                                        .border_t_1()
+                                        .border_b_1()
+                                        .border_l_1()
+                                        .border_color(l_border.opacity(0.8))
+                                        .bg(l_card)
+                                        .child(preview_bar(0.90, metrics, l_line.opacity(0.65)))
+                                        .child(preview_bar(0.75, metrics, l_line.opacity(0.45))),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(metrics.composer_height))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .pl(px(metrics.panel_padding))
+                                        .rounded_tl(px(metrics.panel_radius))
+                                        .rounded_bl(px(metrics.panel_radius))
+                                        .border_t_1()
+                                        .border_b_1()
+                                        .border_l_1()
+                                        .border_color(l_border.opacity(0.85))
+                                        .bg(l_card)
+                                        .child(preview_bar(0.78, metrics, l_line.opacity(0.36))),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            // Right half: dark workbench continuation with card & accent send pill.
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(d_bg)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(metrics.header_height))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .pr(px(metrics.padding))
+                        .border_b_1()
+                        .border_color(d_border.opacity(0.65))
+                        .child(
+                            div()
+                                .w(px(metrics.bar_height * 2.4))
+                                .h(px(metrics.bar_height))
+                                .rounded(px(metrics.bar_radius))
+                                .bg(d_line.opacity(0.36)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap(px(metrics.gap))
+                        .pr(px(metrics.padding))
+                        .py(px(metrics.padding))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(metrics.bar_gap))
+                                .child(
+                                    div().w_full().flex().flex_row().justify_end().child(
+                                        div()
+                                            .w(relative(0.64))
+                                            .h(px(metrics.bar_height * 2.0))
+                                            .rounded(px(metrics.panel_radius))
+                                            .bg(d_accent.opacity(0.9)),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(metrics.bar_gap))
+                                        .p(px(metrics.panel_padding))
+                                        .rounded_tr(px(metrics.panel_radius))
+                                        .rounded_br(px(metrics.panel_radius))
+                                        .border_t_1()
+                                        .border_b_1()
+                                        .border_r_1()
+                                        .border_color(d_border.opacity(0.8))
+                                        .bg(d_card)
+                                        .child(preview_bar(0.72, metrics, d_line.opacity(0.65)))
+                                        .child(preview_bar(0.90, metrics, d_line.opacity(0.45))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(metrics.composer_height))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .pr(px(metrics.panel_padding))
+                                .rounded_tr(px(metrics.panel_radius))
+                                .rounded_br(px(metrics.panel_radius))
+                                .border_t_1()
+                                .border_b_1()
+                                .border_r_1()
+                                .border_color(d_border.opacity(0.85))
+                                .bg(d_card)
+                                .child(
+                                    div()
+                                        .w(px(metrics.send_pill_width))
+                                        .h(px(metrics.bar_height * 1.9))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(d_primary),
+                                ),
+                        ),
+                ),
         )
         .into_any_element()
 }
@@ -290,35 +615,18 @@ fn mode_palettes(selection: &ThemeSelection, mode: ThemeMode) -> ModePalettes {
     }
 }
 
-/// The preview a mode card paints: one face, or two when the mode follows the
-/// system.
+/// The preview a mode card paints: one face, or a split workbench when the mode
+/// follows the system.
 fn mode_preview(selection: &ThemeSelection, mode: ThemeMode, scale: f32) -> AnyElement {
     let palettes = mode_palettes(selection, mode);
+    let metrics = FULL_FACE.scaled(scale);
     let Some(secondary) = palettes.secondary else {
-        return preview_face(palettes.primary, FULL_FACE.scaled(scale));
+        return preview_face(palettes.primary, metrics);
     };
-    div()
-        .size_full()
-        .flex()
-        .flex_row()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(preview_face(palettes.primary, SPLIT_FACE.scaled(scale))),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(preview_face(secondary, SPLIT_FACE.scaled(scale))),
-        )
-        .into_any_element()
+    split_preview_face(palettes.primary, secondary, metrics)
 }
 
-/// The localized names painted under the three appearance cards.
+/// The localized names painted inside the three appearance cards.
 #[derive(Clone, Copy)]
 pub struct ThemeModeLabels {
     pub system: &'static str,
@@ -335,11 +643,8 @@ fn mode_options(labels: ThemeModeLabels) -> [(&'static str, ThemeMode, &'static 
     ]
 }
 
-/// One appearance card: the preview, then the mode name.
-///
-/// The card is a radio button rather than a plain click target so the current
-/// choice is announced; the selected card keeps a primary border, and the
-/// label below states the mode in words as well as in color.
+/// One unified appearance card: framed workbench preview above, mode name and
+/// selection indicator inside the card's footer.
 fn mode_card(
     id: &'static str,
     label: &'static str,
@@ -352,48 +657,70 @@ fn mode_card(
     let border = theme::semantic_color("border", is_dark);
     let primary = theme::semantic_color("primary", is_dark);
     let ring = theme::semantic_color("ring", is_dark);
+    let foreground = theme::semantic_color("foreground", is_dark);
     let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
-    let hover_border = muted_foreground.opacity(0.45);
+    let surface = theme::module_surface(is_dark);
+    let hover_border = muted_foreground.opacity(0.42);
 
     v_flex()
+        .id(id)
         .flex_1()
         .min_w_0()
-        .items_center()
+        .cursor_pointer()
+        .p(px(MODE_CARD_PADDING))
         .gap(px(MODE_LABEL_GAP))
+        .rounded(px(MODE_CARD_RADIUS))
+        .bg(if selected {
+            primary.opacity(if is_dark { 0.08 } else { 0.05 })
+        } else {
+            surface
+        })
+        .border_1()
+        .border_color(border.opacity(if is_dark { 0.65 } else { 0.85 }))
+        .when(selected, |this| this.border_2().border_color(primary))
+        .when(!selected, |this| {
+            this.hover(move |style| style.border_color(hover_border))
+        })
+        .focusable()
+        .tab_stop(true)
+        .role(Role::RadioButton)
+        .aria_label(label)
+        .aria_selected(selected)
+        .focus_visible(move |style| style.border_color(ring))
+        .on_click(on_click)
         .child(
             div()
-                .id(id)
                 .w_full()
                 .h(px(height))
-                .p(px(MODE_CARD_PADDING))
-                .rounded(px(MODE_CARD_RADIUS))
+                .rounded(px(MODE_PREVIEW_RADIUS))
                 .border_1()
-                .border_color(border)
-                .when(selected, |this| this.border_2().border_color(primary))
-                .when(!selected, |this| {
-                    this.hover(move |style| style.border_color(hover_border))
-                })
-                .focusable()
-                .tab_stop(true)
-                .role(Role::RadioButton)
-                .aria_label(label)
-                .aria_selected(selected)
-                .focus_visible(move |style| style.border_color(ring))
-                .on_click(on_click)
-                .child(
-                    div()
-                        .size_full()
-                        .rounded(px(MODE_CARD_RADIUS - MODE_CARD_PADDING))
-                        .overflow_hidden()
-                        .child(preview),
-                ),
+                .border_color(border.opacity(if is_dark { 0.55 } else { 0.72 }))
+                .overflow_hidden()
+                .child(preview),
         )
         .child(
-            div()
-                .text_xs()
-                .when(selected, |this| this.font_medium().text_color(primary))
-                .when(!selected, |this| this.text_color(muted_foreground))
-                .child(label),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .pb(px(1.0))
+                .when(selected, |this| {
+                    this.child(
+                        Icon::new(IconName::Check)
+                            .size(px(12.0))
+                            .text_color(primary),
+                    )
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .when(selected, |this| this.font_semibold().text_color(foreground))
+                        .when(!selected, |this| {
+                            this.font_medium().text_color(muted_foreground)
+                        })
+                        .child(label),
+                ),
         )
         .into_any_element()
 }
@@ -402,9 +729,9 @@ fn mode_card(
 ///
 /// `available_width` is the settings page's content width; the cards take a
 /// third of it each and derive their height from it. `on_select` receives the
-/// chosen mode. The cards state the choice in words as well as in color, and
-/// the system card paints both appearances so "follow the platform" is visible
-/// before it is chosen.
+/// chosen mode. The cards state the choice in words and an active check mark
+/// as well as in color, and the system card splits one workbench across both
+/// appearances so "follow the platform" is legible before it is chosen.
 pub fn theme_mode_picker(
     selection: &ThemeSelection,
     selected: ThemeMode,
@@ -419,7 +746,7 @@ pub fn theme_mode_picker(
         .id("theme-mode-cards")
         .role(Role::RadioGroup)
         .w_full()
-        .items_start()
+        .items_stretch()
         .gap(px(MODE_CARD_GAP))
         .children(mode_options(labels).into_iter().map(|(id, mode, label)| {
             let on_select = on_select.clone();
@@ -436,31 +763,511 @@ pub fn theme_mode_picker(
         .into_any_element()
 }
 
+/// Built-in paired theme families grouped into one dual-swatch card each.
+///
+/// Any theme not named here (standalone built-in themes or user-installed
+/// custom themes) is appended automatically as a standalone card so the grid
+/// always exposes the full catalog.
+const PAIRED_THEME_FAMILIES: &[(&str, &str, &str, &str)] = &[
+    ("vibex", "Vibex", "vibex-light", "vibex-dark"),
+    (
+        "catppuccin",
+        "Catppuccin",
+        "catppuccin-latte",
+        "catppuccin-mocha",
+    ),
+    ("gruvbox", "Gruvbox", "gruvbox-light", "gruvbox-dark"),
+    ("rose-pine", "Rosé Pine", "rose-pine-dawn", "rose-pine"),
+    (
+        "everforest",
+        "Everforest",
+        "everforest-light",
+        "everforest-dark",
+    ),
+    ("ayu", "Ayu", "ayu-light", "ayu-dark"),
+    ("kanagawa", "Kanagawa", "kanagawa-lotus", "kanagawa-wave"),
+];
+
+/// One card in the visual theme palette grid: either a paired light+dark
+/// family or a standalone single-mode theme.
+#[derive(Clone, Debug)]
+pub struct ThemePaletteCard {
+    pub id: String,
+    pub name: String,
+    pub light: Option<&'static GpuiThemeDefinition>,
+    pub dark: Option<&'static GpuiThemeDefinition>,
+}
+
+/// Builds the ordered catalog of theme palette cards covering every theme in
+/// `themes_for(Light)` and `themes_for(Dark)` (built-in and custom) once.
+pub fn theme_palette_catalog() -> Vec<ThemePaletteCard> {
+    let light_all: Vec<&'static GpuiThemeDefinition> = themes_for(GpuiThemeMode::Light).collect();
+    let dark_all: Vec<&'static GpuiThemeDefinition> = themes_for(GpuiThemeMode::Dark).collect();
+    let mut used: HashSet<&'static str> = HashSet::new();
+    let mut cards = Vec::new();
+
+    for &(slug, family_name, light_id, dark_id) in PAIRED_THEME_FAMILIES {
+        let light = light_all.iter().copied().find(|def| def.id == light_id);
+        let dark = dark_all.iter().copied().find(|def| def.id == dark_id);
+        if light.is_some() || dark.is_some() {
+            if let Some(def) = light {
+                used.insert(def.id);
+            }
+            if let Some(def) = dark {
+                used.insert(def.id);
+            }
+            cards.push(ThemePaletteCard {
+                id: slug.to_string(),
+                name: family_name.to_string(),
+                light,
+                dark,
+            });
+        }
+    }
+
+    for def in light_all {
+        if used.insert(def.id) {
+            cards.push(ThemePaletteCard {
+                id: def.id.to_string(),
+                name: def.name.to_string(),
+                light: Some(def),
+                dark: None,
+            });
+        }
+    }
+
+    for def in dark_all {
+        if used.insert(def.id) {
+            cards.push(ThemePaletteCard {
+                id: def.id.to_string(),
+                name: def.name.to_string(),
+                light: None,
+                dark: Some(def),
+            });
+        }
+    }
+
+    cards
+}
+
+/// Localized labels for tooltips, accessibility names, and mode tags in
+/// [`theme_palette_grid`].
+#[derive(Clone, Copy)]
+pub struct ThemePaletteLabels {
+    pub light_theme: &'static str,
+    pub dark_theme: &'static str,
+    pub light_short: &'static str,
+    pub dark_short: &'static str,
+}
+
+/// Crisp miniature UI swatch tile for one theme definition: sidebar rail,
+/// canvas background, raised card, accent pill, and bottom-right mode badge.
+#[allow(clippy::too_many_arguments)]
+fn palette_swatch_tile(
+    id: SharedString,
+    definition: &'static GpuiThemeDefinition,
+    mode: GpuiThemeMode,
+    active: bool,
+    tooltip_label: SharedString,
+    is_dark_shell: bool,
+    on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let token = |name: &str| theme::semantic_color_for(definition, name);
+    let sidebar = token("sidebar");
+    let sidebar_primary = token("sidebar-primary");
+    let background = token("background");
+    let card = token("card");
+    let border = token("border");
+    let primary = token("primary");
+    let muted_line = token("muted-foreground");
+
+    let shell_primary = theme::semantic_color("primary", is_dark_shell);
+    let shell_ring = theme::semantic_color("ring", is_dark_shell);
+    let shell_border = theme::semantic_color("border", is_dark_shell);
+    let mode_icon = match mode {
+        GpuiThemeMode::Light => IconName::Sun,
+        GpuiThemeMode::Dark => IconName::Moon,
+    };
+
+    div()
+        .id(id)
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(px(46.0))
+        .cursor_pointer()
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .border_1()
+        .border_color(if active {
+            shell_primary
+        } else {
+            border.opacity(0.9)
+        })
+        .when(active, |this| this.border_2().border_color(shell_primary))
+        .when(!active, |this| {
+            this.hover(move |style| style.border_color(shell_primary.opacity(0.55)))
+        })
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(tooltip_label.clone())
+        .aria_selected(active)
+        .focus_visible(move |style| style.border_color(shell_ring))
+        .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            on_select(event, window, cx);
+        })
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .flex_row()
+                .bg(background)
+                .child(
+                    // Miniature sidebar slice.
+                    div()
+                        .w(relative(0.28))
+                        .h_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .p(px(4.0))
+                        .bg(sidebar)
+                        .border_r_1()
+                        .border_color(border.opacity(0.7))
+                        .child(div().w_full().h(px(3.0)).rounded_full().bg(sidebar_primary))
+                        .child(
+                            div()
+                                .w(relative(0.75))
+                                .h(px(2.0))
+                                .rounded_full()
+                                .bg(muted_line.opacity(0.4)),
+                        )
+                        .child(
+                            div()
+                                .w(relative(0.55))
+                                .h(px(2.0))
+                                .rounded_full()
+                                .bg(muted_line.opacity(0.32)),
+                        ),
+                )
+                .child(
+                    // Miniature workspace canvas with raised card and accent bar.
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .p(px(5.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(16.0))
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(border.opacity(0.75))
+                                .bg(card)
+                                .p(px(3.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .w(relative(0.65))
+                                        .h(px(2.0))
+                                        .rounded_full()
+                                        .bg(muted_line.opacity(0.55)),
+                                )
+                                .child(
+                                    div()
+                                        .w(relative(0.45))
+                                        .h(px(2.0))
+                                        .rounded_full()
+                                        .bg(muted_line.opacity(0.35)),
+                                ),
+                        )
+                        .child(div().w(px(14.0)).h(px(4.0)).rounded_full().bg(primary)),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .right(px(4.0))
+                .bottom(px(4.0))
+                .size(px(16.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(if active {
+                    shell_primary
+                } else {
+                    shell_border.opacity(0.8)
+                })
+                .bg(if active {
+                    shell_primary
+                } else {
+                    card.opacity(0.92)
+                })
+                .child(Icon::new(mode_icon).size(px(9.5)).text_color(if active {
+                    theme::semantic_color("primary-foreground", is_dark_shell)
+                } else {
+                    muted_line.opacity(0.9)
+                })),
+        )
+        .into_any_element()
+}
+
+/// Column count for the theme palette grid at `available_width`.
+pub fn theme_palette_columns(available_width: f32) -> usize {
+    if available_width >= 560.0 {
+        3
+    } else if available_width >= 340.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Visual theme palette grid covering all paired families and standalone
+/// themes. Clicking a paired card applies both its light and dark palettes;
+/// clicking an individual swatch tile applies only that appearance slot.
+pub fn theme_palette_grid(
+    selection: &ThemeSelection,
+    labels: ThemePaletteLabels,
+    is_dark: bool,
+    available_width: f32,
+    on_select_variant: impl Fn(GpuiThemeMode, &'static str, &mut Window, &mut App) + Clone + 'static,
+    on_select_pair: impl Fn(&'static str, &'static str, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let active_light_id = selected_theme(selection, GpuiThemeMode::Light).id;
+    let active_dark_id = selected_theme(selection, GpuiThemeMode::Dark).id;
+
+    let border = theme::semantic_color("border", is_dark);
+    let primary = theme::semantic_color("primary", is_dark);
+    let ring = theme::semantic_color("ring", is_dark);
+    let foreground = theme::semantic_color("foreground", is_dark);
+    let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
+    let surface = theme::module_surface(is_dark);
+    let hover_border = muted_foreground.opacity(0.42);
+
+    let cards = theme_palette_catalog();
+    let columns = theme_palette_columns(available_width);
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for chunk in cards.chunks(columns) {
+        let mut row = h_flex().w_full().items_stretch().gap(px(10.0));
+        for card in chunk {
+            let light_active = card.light.is_some_and(|def| def.id == active_light_id);
+            let dark_active = card.dark.is_some_and(|def| def.id == active_dark_id);
+            let any_active = light_active || dark_active;
+            let both_active =
+                card.light.is_some() && card.dark.is_some() && light_active && dark_active;
+
+            let card_id = SharedString::from(format!("theme-palette-card-{}", card.id));
+            let card_name = SharedString::from(card.name.clone());
+
+            let mut swatches = h_flex().w_full().items_center().gap(px(8.0));
+            if let Some(light_def) = card.light {
+                let on_variant = on_select_variant.clone();
+                let light_id = light_def.id;
+                swatches = swatches.child(palette_swatch_tile(
+                    SharedString::from(format!("theme-swatch-light-{}", light_def.id)),
+                    light_def,
+                    GpuiThemeMode::Light,
+                    light_active,
+                    SharedString::from(format!("{}: {}", labels.light_theme, light_def.name)),
+                    is_dark,
+                    move |_, window, cx| on_variant(GpuiThemeMode::Light, light_id, window, cx),
+                ));
+            }
+            if let Some(dark_def) = card.dark {
+                let on_variant = on_select_variant.clone();
+                let dark_id = dark_def.id;
+                swatches = swatches.child(palette_swatch_tile(
+                    SharedString::from(format!("theme-swatch-dark-{}", dark_def.id)),
+                    dark_def,
+                    GpuiThemeMode::Dark,
+                    dark_active,
+                    SharedString::from(format!("{}: {}", labels.dark_theme, dark_def.name)),
+                    is_dark,
+                    move |_, window, cx| on_variant(GpuiThemeMode::Dark, dark_id, window, cx),
+                ));
+            }
+
+            let mode_badge: Option<&'static str> = match (card.light, card.dark) {
+                (Some(_), Some(_)) => None,
+                (Some(_), None) => Some(labels.light_short),
+                (None, Some(_)) => Some(labels.dark_short),
+                (None, None) => None,
+            };
+
+            let on_pair = on_select_pair.clone();
+            let on_variant = on_select_variant.clone();
+            let card_light = card.light.map(|def| def.id);
+            let card_dark = card.dark.map(|def| def.id);
+
+            row = row.child(
+                v_flex()
+                    .id(card_id)
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .p(px(10.0))
+                    .gap(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(if any_active {
+                        primary.opacity(if is_dark { 0.08 } else { 0.05 })
+                    } else {
+                        surface
+                    })
+                    .border_1()
+                    .border_color(if any_active {
+                        primary.opacity(if both_active || mode_badge.is_some() {
+                            0.85
+                        } else {
+                            0.55
+                        })
+                    } else {
+                        border.opacity(if is_dark { 0.65 } else { 0.85 })
+                    })
+                    .when(!any_active, |this| {
+                        this.hover(move |style| style.border_color(hover_border))
+                    })
+                    .focusable()
+                    .tab_stop(true)
+                    .role(Role::Button)
+                    .aria_label(card_name.clone())
+                    .aria_selected(any_active)
+                    .focus_visible(move |style| style.border_color(ring))
+                    .on_click(move |_, window, cx| match (card_light, card_dark) {
+                        (Some(light_id), Some(dark_id)) => on_pair(light_id, dark_id, window, cx),
+                        (Some(light_id), None) => {
+                            on_variant(GpuiThemeMode::Light, light_id, window, cx)
+                        }
+                        (None, Some(dark_id)) => {
+                            on_variant(GpuiThemeMode::Dark, dark_id, window, cx)
+                        }
+                        (None, None) => {}
+                    })
+                    .child(swatches)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .when(any_active, |this| {
+                                        this.font_semibold().text_color(foreground)
+                                    })
+                                    .when(!any_active, |this| {
+                                        this.font_medium().text_color(foreground.opacity(0.9))
+                                    })
+                                    .child(card_name),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_1()
+                                    .when_some(mode_badge, |this, badge| {
+                                        this.child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .text_size(px(10.0))
+                                                .text_color(muted_foreground)
+                                                .bg(border.opacity(if is_dark {
+                                                    0.35
+                                                } else {
+                                                    0.45
+                                                }))
+                                                .child(badge),
+                                        )
+                                    })
+                                    .when(any_active, |this| {
+                                        this.child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(12.0))
+                                                .text_color(primary),
+                                        )
+                                    }),
+                            ),
+                    ),
+            );
+        }
+        // Keep trailing incomplete rows aligned to the same column width.
+        for _ in chunk.len()..columns {
+            row = row.child(div().flex_1().min_w_0());
+        }
+        rows.push(row.into_any_element());
+    }
+
+    v_flex()
+        .id("theme-palette-grid")
+        .w_full()
+        .min_w_0()
+        .gap(px(10.0))
+        .children(rows)
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{Context, Render, TestAppContext};
 
-    /// Renders the appearance control on its own, so the card tree is laid out
-    /// and painted without standing up the whole settings surface.
+    /// Renders the appearance controls on their own, so the card trees are laid
+    /// out and painted without standing up the whole settings surface.
     struct ModePickerProbe {
         selection: ThemeSelection,
     }
 
     impl Render for ModePickerProbe {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().w(px(600.0)).child(theme_mode_picker(
-                &self.selection,
-                ThemeMode::System,
-                ThemeModeLabels {
-                    system: "System",
-                    light: "Light",
-                    dark: "Dark",
-                },
-                false,
-                600.0,
-                |_, _, _| {},
-            ))
+            v_flex()
+                .w(px(640.0))
+                .gap_4()
+                .child(theme_mode_picker(
+                    &self.selection,
+                    ThemeMode::System,
+                    ThemeModeLabels {
+                        system: "System",
+                        light: "Light",
+                        dark: "Dark",
+                    },
+                    false,
+                    640.0,
+                    |_, _, _| {},
+                ))
+                .child(theme_palette_grid(
+                    &self.selection,
+                    ThemePaletteLabels {
+                        light_theme: "Light theme",
+                        dark_theme: "Dark theme",
+                        light_short: "Light",
+                        dark_short: "Dark",
+                    },
+                    false,
+                    640.0,
+                    |_, _, _, _| {},
+                    |_, _, _, _| {},
+                ))
         }
     }
 
@@ -586,5 +1393,52 @@ mod tests {
             }
         }
         assert_eq!(mode_card_height(0.0), MODE_CARD_MIN_HEIGHT);
+    }
+
+    #[test]
+    fn palette_catalog_covers_every_builtin_theme_once() {
+        let catalog = theme_palette_catalog();
+        let expected: HashSet<&'static str> = themes_for(GpuiThemeMode::Light)
+            .chain(themes_for(GpuiThemeMode::Dark))
+            .map(|def| def.id)
+            .collect();
+
+        let mut seen = Vec::new();
+        for card in &catalog {
+            if let Some(light) = card.light {
+                assert_eq!(light.mode, GpuiThemeMode::Light);
+                seen.push(light.id);
+            }
+            if let Some(dark) = card.dark {
+                assert_eq!(dark.mode, GpuiThemeMode::Dark);
+                seen.push(dark.id);
+            }
+            assert!(
+                card.light.is_some() || card.dark.is_some(),
+                "card {} must represent at least one theme",
+                card.id
+            );
+        }
+
+        let unique: HashSet<&'static str> = seen.iter().copied().collect();
+        assert_eq!(
+            seen.len(),
+            unique.len(),
+            "no theme may appear twice in the palette catalog"
+        );
+        assert_eq!(
+            unique, expected,
+            "palette catalog must cover every light and dark theme"
+        );
+        assert_eq!(catalog[0].id, "vibex");
+        assert!(catalog[0].light.is_some() && catalog[0].dark.is_some());
+    }
+
+    #[test]
+    fn palette_columns_adapt_to_page_width() {
+        assert_eq!(theme_palette_columns(820.0), 3);
+        assert_eq!(theme_palette_columns(560.0), 3);
+        assert_eq!(theme_palette_columns(480.0), 2);
+        assert_eq!(theme_palette_columns(300.0), 1);
     }
 }

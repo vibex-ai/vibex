@@ -567,13 +567,16 @@ mod tests {
     fn scroll_regions_reserve_the_scrollbar_gutter() {
         /// Scroll regions whose children inset themselves by at least the
         /// gutter, so the region must not add a second one.
-        const PADDED_BY_THEIR_CONTENT: [(&str, &str); 2] = [
+        const PADDED_BY_THEIR_CONTENT: [(&str, &str); 3] = [
             // Every body under this region insets itself by at least the
             // gutter, so the region must not add a second one.
             ("office_surface.rs", "render"),
             // The home body is one column inset by `.px_6()`; the region wraps
             // it directly, so the bar already clears every child.
             ("arena/mod.rs", "home_surface"),
+            // Every settings page insets its own trailing edge by
+            // `SETTINGS_PAGE_PADDING_X` (28px), well past the 12px gutter.
+            ("app.rs", "render_page_scroll_viewport"),
         ];
 
         /// Builder calls that leave at least [`SCROLLBAR_GUTTER`] on the

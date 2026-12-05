@@ -42,7 +42,7 @@ use vibex_core::{
     OperatorUpdatePrincipalRequest,
 };
 
-use crate::app::{SETTINGS_PAGE_PADDING_X, VibexWorkbench};
+use crate::app::{SETTINGS_PAGE_MAX_WIDTH, SETTINGS_PAGE_PADDING_X, VibexWorkbench};
 use crate::hint_layer::{self, hint_notification};
 use crate::locale;
 use crate::theme;
@@ -1507,38 +1507,27 @@ impl OperatorAccessView {
     /// heading, and a step list. Here the title names the page, the sentence
     /// names the outcome, and everything else is a section below.
     fn render_page_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let foreground = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
 
         h_flex()
             .w_full()
             .min_w_0()
             .flex_wrap()
-            .items_start()
+            .items_center()
             .justify_between()
             .gap_4()
+            .px_4()
             .child(
-                v_flex()
+                div()
                     .flex_1()
                     .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .text_color(foreground)
-                            .child(locale::text(
-                                "External control",
-                                "外部控制",
-                                "外部控制",
-                            )),
-                    )
-                    .child(div().text_xs().whitespace_normal().text_color(muted).child(
-                        locale::text(
-                            "Let other apps drive Vibex: create a token, then turn on the listener.",
-                            "让其他应用操作 Vibex：创建令牌，开启监听。",
-                            "讓其他應用程式操作 Vibex：建立權杖，開啟監聽。",
-                        ),
+                    .text_xs()
+                    .whitespace_normal()
+                    .text_color(muted)
+                    .child(locale::text(
+                        "Let other apps drive Vibex: create a token, then turn on the listener.",
+                        "让其他应用操作 Vibex：创建令牌，开启监听。",
+                        "讓其他應用程式操作 Vibex：建立權杖，開啟監聽。",
                     )),
             )
             .child(
@@ -3021,17 +3010,24 @@ impl Render for OperatorAccessView {
             .id("operator-access-page")
             .w_full()
             .min_w_0()
-            .gap_6()
             .px(px(SETTINGS_PAGE_PADDING_X))
-            .py_8()
+            .py_6()
             .text_color(foreground)
-            .child(self.render_page_header(cx))
-            .when_some(self.last_issued.as_ref(), |this, banner| {
-                this.child(self.render_secret_banner(banner, cx))
-            })
-            .child(self.render_tokens_section(cx))
-            .child(self.render_listener_section(cx))
-            .child(self.render_audit_section(cx))
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(SETTINGS_PAGE_MAX_WIDTH))
+                    .mx_auto()
+                    .min_w_0()
+                    .gap_6()
+                    .child(self.render_page_header(cx))
+                    .when_some(self.last_issued.as_ref(), |this, banner| {
+                        this.child(self.render_secret_banner(banner, cx))
+                    })
+                    .child(self.render_tokens_section(cx))
+                    .child(self.render_listener_section(cx))
+                    .child(self.render_audit_section(cx)),
+            )
     }
 }
 
@@ -3047,6 +3043,8 @@ fn card(
     is_dark: bool,
     cx: &App,
 ) -> AnyElement {
+    let foreground = theme::semantic_color("foreground", is_dark);
+    let border = theme::semantic_color("border", is_dark);
     let muted = cx.theme().muted_foreground;
     v_flex()
         .w_full()
@@ -3056,8 +3054,15 @@ fn card(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .gap(px(1.0))
-                .child(div().text_sm().font_semibold().child(title))
+                .px_4()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_semibold()
+                        .text_color(foreground)
+                        .child(title),
+                )
                 .when_some(description, |this, description| {
                     this.child(
                         div()
@@ -3074,7 +3079,9 @@ fn card(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .rounded(px(10.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(border.opacity(if is_dark { 0.65 } else { 0.85 }))
                 .bg(theme::module_surface(is_dark))
                 .p_4()
                 .child(body),

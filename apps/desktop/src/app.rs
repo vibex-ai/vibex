@@ -96,6 +96,7 @@ use gpui_component::{
     scroll::{ScrollableElement as _, ScrollbarAxis},
     searchable_list::{SearchableListItem, SearchableVec},
     select::{Select, SelectDelegate, SelectEvent, SelectState},
+    slider::{Slider, SliderEvent, SliderState, SliderValue},
     switch::Switch,
     tab::{Tab, TabBar},
     tag::Tag,
@@ -230,10 +231,10 @@ use crate::usage_hover::{
 use vibex_core::AgentSubscriptionQuota;
 
 use crate::actions::{
-    GoToLineInEditor, NavigateBack, NavigateForward, NewSession, OpenCommandPalette,
-    OpenConversationFind, OpenRuntimeManager, OpenSettings, PairMobileDevice, RedoImageEdit,
-    RetryRuntime, SaveActiveFile, ToggleComposerMode, TogglePreview, ToggleRightRail,
-    ToggleSidebar, UndoImageEdit,
+    FocusSettingsSearch, GoToLineInEditor, NavigateBack, NavigateForward, NewSession,
+    OpenCommandPalette, OpenConversationFind, OpenRuntimeManager, OpenSettings, PairMobileDevice,
+    RedoImageEdit, RetryRuntime, SaveActiveFile, ToggleComposerMode, TogglePreview,
+    ToggleRightRail, ToggleSidebar, UndoImageEdit,
 };
 
 use crate::activity_indicator::ActivityIndicator;
@@ -1740,9 +1741,9 @@ const SETTINGS_ROW_LABEL_MIN_WIDTH: f32 = 220.0;
 /// the editor model clamps to.
 const AUTOSAVE_DELAY_STEP_MS: i64 = 250;
 const SETTINGS_VERTICAL_TABS_MIN_WIDTH: f32 = 768.0;
-const SETTINGS_NAVIGATION_WIDTH: f32 = 256.0;
-const SETTINGS_NAVIGATION_SEARCH_HEIGHT: f32 = 36.0;
-const SETTINGS_NAVIGATION_ROW_HEIGHT: f32 = 32.0;
+const SETTINGS_NAVIGATION_WIDTH: f32 = 236.0;
+const SETTINGS_NAVIGATION_SEARCH_HEIGHT: f32 = 32.0;
+const SETTINGS_NAVIGATION_ROW_HEIGHT: f32 = 30.0;
 const SETTINGS_NAVIGATION_SECTION_GAP: f32 = 2.0;
 const SETTINGS_NAVIGATION_GROUP_GAP: f32 = 14.0;
 /// Bundled asset paths for settings navigation rows whose glyphs live outside
@@ -1756,34 +1757,26 @@ const PHONE_SETTINGS_ICON: &str = "icons/vibex/smartphone.svg";
 const IM_CHANNELS_SETTINGS_ICON: &str = "icons/vibex/chat-circle.svg";
 const SETTINGS_SEARCH_RESULT_LIMIT: usize = 32;
 const SETTINGS_SEARCH_RESULT_MAX_HEIGHT: f32 = 480.0;
-const SETTINGS_DIALOG_MAX_WIDTH: f32 = 1160.0;
+const SETTINGS_DIALOG_MAX_WIDTH: f32 = 1200.0;
 const SETTINGS_DIALOG_MAX_HEIGHT: f32 = 900.0;
-const SETTINGS_DIALOG_RADIUS: f32 = 12.0;
+const SETTINGS_DIALOG_RADIUS: f32 = 14.0;
 /// GPUI clips children to a square, so the dialog's rounded outline never trims
 /// the content's own background. The full-bleed settings surfaces therefore
 /// round their outer corners themselves. The dialog paints its 1px border
 /// inside its bounds, which puts the content box one pixel in; shrinking the
 /// radius by the same amount keeps the two outlines concentric.
 const SETTINGS_DIALOG_CONTENT_RADIUS: f32 = SETTINGS_DIALOG_RADIUS - 1.0;
+/// Fixed top header height for the Settings dialog's breadcrumb and action bar.
+const SETTINGS_HEADER_HEIGHT: f32 = 46.0;
 /// Leading and trailing inset of every settings page. The appearance preview
 /// cards measure their row from the same value, so they line up with the panel.
 ///
 /// A settings surface with its own page body — the IM channels master–detail —
-/// reads this too, so its title shares the settings alignment spine.
-pub(crate) const SETTINGS_PAGE_PADDING_X: f32 = 70.0;
-/// Inset of the close button the dialog paints in its top-right corner.
-const SETTINGS_CLOSE_INSET: f32 = 8.0;
-/// Edge of that close button: a small ghost button is 24px square.
-const SETTINGS_CLOSE_SIZE: f32 = 24.0;
-/// Gap between the corner actions.
-const SETTINGS_CORNER_ACTION_GAP: f32 = 4.0;
-/// Right inset of the undo action: one gap to the left of the close button.
-const SETTINGS_UNDO_ACTION_RIGHT: f32 =
-    SETTINGS_CLOSE_INSET + SETTINGS_CLOSE_SIZE + SETTINGS_CORNER_ACTION_GAP;
-/// Room the narrow settings top row leaves free for the corner actions, so the
-/// search field never runs underneath them.
-const SETTINGS_CORNER_ACTIONS_WIDTH: f32 =
-    SETTINGS_UNDO_ACTION_RIGHT + SETTINGS_CLOSE_SIZE + SETTINGS_CORNER_ACTION_GAP;
+/// reads this too, so its content shares the settings alignment spine.
+pub(crate) const SETTINGS_PAGE_PADDING_X: f32 = 28.0;
+/// Maximum readable width of the centered settings column so controls never
+/// stretch awkwardly across wide dialogs.
+pub(crate) const SETTINGS_PAGE_MAX_WIDTH: f32 = 820.0;
 
 /// A route's failover prompt, with the seconds it has left.
 ///
@@ -56207,6 +56200,24 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Applies both light and dark palettes of a paired theme family in one
+    /// update so neither appearance slot lags behind.
+    fn set_theme_pair(
+        &mut self,
+        light_id: &str,
+        dark_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = &mut self.ui_state.appearance.theme_selection;
+        selection.select_light(light_id);
+        selection.select_dark(dark_id);
+        let backdrop = self.backdrop();
+        theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        self.queue_ui_state();
+        cx.notify();
+    }
+
     fn set_locale(&mut self, mode: LocaleMode, window: &mut Window, cx: &mut Context<Self>) {
         self.ui_state.appearance.locale = mode;
         locale::apply_locale(mode);
@@ -56266,13 +56277,17 @@ impl VibexWorkbench {
             .update(cx, |management, cx| management.sync_locale(window, cx));
     }
 
-    fn adjust_window_scale(&mut self, delta: i16, window: &mut Window, cx: &mut Context<Self>) {
-        self.ui_state.appearance.window_scale_percent = adjust_u16(
-            self.ui_state.appearance.window_scale_percent,
-            delta,
-            75,
-            200,
-        );
+    fn set_window_scale_percent(
+        &mut self,
+        percent: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = percent.clamp(75, 200);
+        if self.ui_state.appearance.window_scale_percent == clamped {
+            return;
+        }
+        self.ui_state.appearance.window_scale_percent = clamped;
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
         self.invalidate_timeline_layout_measurements();
@@ -56399,13 +56414,12 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    fn adjust_terminal_opacity(&mut self, delta: i16, cx: &mut Context<Self>) {
-        self.ui_state.appearance.terminal_opacity_percent = adjust_u16(
-            self.ui_state.appearance.terminal_opacity_percent,
-            delta,
-            60,
-            100,
-        );
+    fn set_terminal_opacity_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+        let clamped = percent.clamp(60, 100);
+        if self.ui_state.appearance.terminal_opacity_percent == clamped {
+            return;
+        }
+        self.ui_state.appearance.terminal_opacity_percent = clamped;
         apply_terminal_visuals(
             self.ui_state.appearance.terminal_ligatures,
             self.ui_state.appearance.terminal_opacity_percent,
@@ -57604,25 +57618,23 @@ impl VibexWorkbench {
         self.apply_background_image_change(window, cx);
     }
 
-    /// Step the veil over the image. Higher values leave more of the theme's
+    /// Set the veil over the image. Higher values leave more of the theme's
     /// page color on top of it, which is what buys contrast for the text above.
-    fn adjust_background_image_dim(
+    fn set_background_image_dim(
         &mut self,
-        delta: i16,
+        percent: u16,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let dim_percent = &mut self.ui_state.appearance.background_image.dim_percent;
-        let adjusted = adjust_u16(
-            *dim_percent,
-            delta,
+        let clamped = percent.clamp(
             BACKGROUND_IMAGE_MIN_DIM_PERCENT,
             BACKGROUND_IMAGE_MAX_DIM_PERCENT,
         );
-        if adjusted == *dim_percent {
+        if clamped == *dim_percent {
             return;
         }
-        *dim_percent = adjusted;
+        *dim_percent = clamped;
         self.apply_background_image_change(window, cx);
     }
 
@@ -57975,6 +57987,7 @@ impl VibexWorkbench {
             let is_dark = cx.theme().is_dark();
             let popover = theme::semantic_color("popover", is_dark);
             let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
+            let border = theme::semantic_color("border", is_dark);
             let settings_for_content = settings.clone();
             dialog
                 .w(px(dialog_width))
@@ -57985,7 +57998,8 @@ impl VibexWorkbench {
                 .rounded(px(SETTINGS_DIALOG_RADIUS))
                 .bg(popover)
                 .text_color(popover_foreground)
-                .border_color(popover_foreground.opacity(0.16))
+                .border_color(border)
+                .close_button(false)
                 .overlay(true)
                 .overlay_closable(true)
                 .on_close(move |_, _, cx| {
@@ -100965,6 +100979,27 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
     }
 }
 
+fn settings_section_icon(section: SettingsSection) -> Icon {
+    match section {
+        SettingsSection::General => Icon::new(IconName::Settings2),
+        SettingsSection::Appearance => Icon::new(IconName::Palette),
+        SettingsSection::Shortcuts => Icon::default().path(SHORTCUTS_SETTINGS_ICON),
+        SettingsSection::Workbench => Icon::new(IconName::LayoutDashboard),
+        SettingsSection::Session => Icon::new(IconName::Bot),
+        SettingsSection::Archived => Icon::default().path(ARCHIVED_SETTINGS_ICON),
+        SettingsSection::Terminal => Icon::new(IconName::SquareTerminal),
+        SettingsSection::Browser => Icon::new(IconName::Globe),
+        SettingsSection::Computer => Icon::default().path(COMPUTER_SETTINGS_ICON),
+        SettingsSection::Phone => Icon::default().path(PHONE_SETTINGS_ICON),
+        SettingsSection::Connections => Icon::new(IconName::Network),
+        SettingsSection::OperatorAccess => Icon::new(IconName::ExternalLink),
+        SettingsSection::Channels => Icon::default().path(IM_CHANNELS_SETTINGS_ICON),
+        SettingsSection::Data => Icon::new(IconName::HardDrive),
+        SettingsSection::Developer => Icon::new(IconName::Cpu),
+        SettingsSection::About => Icon::new(IconName::Info),
+    }
+}
+
 fn settings_search_candidates_for_query(
     query: &str,
     strings: &'static Strings,
@@ -101841,8 +101876,9 @@ struct FoundationSettings {
     /// so the search box would type into a list that never narrows.
     interface_fonts: Entity<SelectState<SearchableVec<FontChoice>>>,
     code_fonts: Entity<SelectState<SearchableVec<FontChoice>>>,
-    light_themes: Entity<SelectState<Vec<appearance_theme::ThemeOption>>>,
-    dark_themes: Entity<SelectState<Vec<appearance_theme::ThemeOption>>>,
+    window_scale_slider: Entity<SliderState>,
+    background_image_dim_slider: Entity<SliderState>,
+    terminal_opacity_slider: Entity<SliderState>,
     session_content_widths: Entity<SelectState<Vec<SessionContentWidthChoice>>>,
     reasoning_display_modes: Entity<SelectState<Vec<ReasoningDisplayChoice>>>,
     reasoning_expansion_modes: Entity<SelectState<Vec<ReasoningExpansionChoice>>>,
@@ -102079,27 +102115,26 @@ impl FoundationSettings {
             SelectState::new(SearchableVec::new(code_choices), code_selected, window, cx)
                 .searchable(true)
         });
-        let light_themes = cx.new(|cx| {
-            SelectState::new(
-                appearance_theme::theme_options(GpuiThemeMode::Light),
-                appearance_theme::selected_theme_index(
-                    GpuiThemeMode::Light,
-                    &ui_state.appearance.theme_selection,
-                ),
-                window,
-                cx,
-            )
+        let window_scale_slider = cx.new(|_| {
+            SliderState::new()
+                .min(75.0)
+                .max(200.0)
+                .step(5.0)
+                .default_value(ui_state.appearance.window_scale_percent as f32)
         });
-        let dark_themes = cx.new(|cx| {
-            SelectState::new(
-                appearance_theme::theme_options(GpuiThemeMode::Dark),
-                appearance_theme::selected_theme_index(
-                    GpuiThemeMode::Dark,
-                    &ui_state.appearance.theme_selection,
-                ),
-                window,
-                cx,
-            )
+        let background_image_dim_slider = cx.new(|_| {
+            SliderState::new()
+                .min(BACKGROUND_IMAGE_MIN_DIM_PERCENT as f32)
+                .max(BACKGROUND_IMAGE_MAX_DIM_PERCENT as f32)
+                .step(5.0)
+                .default_value(ui_state.appearance.background_image.dim_percent as f32)
+        });
+        let terminal_opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(60.0)
+                .max(100.0)
+                .step(5.0)
+                .default_value(ui_state.appearance.terminal_opacity_percent as f32)
         });
         let session_content_widths = cx.new(|cx| {
             SelectState::new(
@@ -102307,40 +102342,55 @@ impl FoundationSettings {
                 },
             )
             .detach();
-            let light_theme_workbench = workbench.clone();
+            let window_scale_workbench = workbench.clone();
             cx.subscribe_in(
-                &light_themes,
+                &window_scale_slider,
                 window,
-                move |_: &mut FoundationSettings,
-                      _,
-                      event: &SelectEvent<Vec<appearance_theme::ThemeOption>>,
-                      window,
-                      cx| {
-                    let SelectEvent::Confirm(id) = event;
-                    if let Some(id) = id.clone() {
-                        let _ = light_theme_workbench.update(cx, |this, cx| {
-                            this.set_theme_variant(GpuiThemeMode::Light, &id, window, cx)
-                        });
-                    }
+                move |_: &mut FoundationSettings, _, event: &SliderEvent, window, cx| {
+                    let (SliderEvent::Change(SliderValue::Single(value))
+                    | SliderEvent::Release(SliderValue::Single(value))) = event
+                    else {
+                        return;
+                    };
+                    let percent = value.round() as u16;
+                    let _ = window_scale_workbench.update(cx, |this, cx| {
+                        this.set_window_scale_percent(percent, window, cx)
+                    });
                     cx.notify();
                 },
             )
             .detach();
-            let dark_theme_workbench = workbench.clone();
+            let background_dim_workbench = workbench.clone();
             cx.subscribe_in(
-                &dark_themes,
+                &background_image_dim_slider,
                 window,
-                move |_: &mut FoundationSettings,
-                      _,
-                      event: &SelectEvent<Vec<appearance_theme::ThemeOption>>,
-                      window,
-                      cx| {
-                    let SelectEvent::Confirm(id) = event;
-                    if let Some(id) = id.clone() {
-                        let _ = dark_theme_workbench.update(cx, |this, cx| {
-                            this.set_theme_variant(GpuiThemeMode::Dark, &id, window, cx)
-                        });
-                    }
+                move |_: &mut FoundationSettings, _, event: &SliderEvent, window, cx| {
+                    let (SliderEvent::Change(SliderValue::Single(value))
+                    | SliderEvent::Release(SliderValue::Single(value))) = event
+                    else {
+                        return;
+                    };
+                    let percent = value.round() as u16;
+                    let _ = background_dim_workbench.update(cx, |this, cx| {
+                        this.set_background_image_dim(percent, window, cx)
+                    });
+                    cx.notify();
+                },
+            )
+            .detach();
+            let terminal_opacity_workbench = workbench.clone();
+            cx.subscribe(
+                &terminal_opacity_slider,
+                move |_: &mut FoundationSettings, _, event: &SliderEvent, cx| {
+                    let (SliderEvent::Change(SliderValue::Single(value))
+                    | SliderEvent::Release(SliderValue::Single(value))) = event
+                    else {
+                        return;
+                    };
+                    let percent = value.round() as u16;
+                    let _ = terminal_opacity_workbench.update(cx, |this, cx| {
+                        this.set_terminal_opacity_percent(percent, cx)
+                    });
                     cx.notify();
                 },
             )
@@ -102492,8 +102542,9 @@ impl FoundationSettings {
                 language_modes,
                 interface_fonts,
                 code_fonts,
-                light_themes,
-                dark_themes,
+                window_scale_slider,
+                background_image_dim_slider,
+                terminal_opacity_slider,
                 session_content_widths,
                 reasoning_display_modes,
                 reasoning_expansion_modes,
@@ -103529,6 +103580,26 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    fn focus_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn clear_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.search_selected_index = 0;
+        self.settings_render_context
+            .target_title
+            .borrow_mut()
+            .take();
+        self.settings_render_context
+            .highlighted_title
+            .borrow_mut()
+            .take();
+        cx.notify();
+    }
+
     fn on_settings_search_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -103541,6 +103612,9 @@ impl FoundationSettings {
         match event.keystroke.key.as_str() {
             "up" => self.move_settings_search_selection(-1, window, cx),
             "down" => self.move_settings_search_selection(1, window, cx),
+            "escape" if !self.search.read(cx).value().is_empty() => {
+                self.clear_settings_search(window, cx);
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -103574,12 +103648,12 @@ impl FoundationSettings {
                 rendered.push(
                     div()
                         .w_full()
-                        .px_2()
+                        .px_2p5()
                         .pt_2()
                         .pb_1()
                         .text_xs()
                         .font_medium()
-                        .text_color(muted_foreground.opacity(0.78))
+                        .text_color(muted_foreground.opacity(0.72))
                         .child(settings_section_label(candidate.section))
                         .into_any_element(),
                 );
@@ -103587,6 +103661,15 @@ impl FoundationSettings {
             let selected = index == selected_index;
             let title = candidate.title;
             let description = candidate.description;
+            let section_icon = settings_section_icon(candidate.section)
+                .size(px(14.0))
+                .flex_none()
+                .text_color(if selected {
+                    foreground
+                } else {
+                    muted_foreground.opacity(0.8)
+                });
+            let tooltip_text = SharedString::from(format!("{title} — {description}"));
             rendered.push(
                 div()
                     .id(format!("settings-search-result-{index}"))
@@ -103596,10 +103679,13 @@ impl FoundationSettings {
                     .cursor_pointer()
                     .w_full()
                     .aria_label(format!("{title}: {description}"))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.0))
-                    .when(selected, |this| this.bg(selected_background.opacity(0.62)))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(7.0))
+                    .when(selected, |this| {
+                        this.bg(selected_background.opacity(if is_dark { 0.56 } else { 0.95 }))
+                    })
                     .when(!selected, |this| {
                         this.hover(|style| style.bg(hover_background.opacity(0.44)))
                     })
@@ -103613,32 +103699,33 @@ impl FoundationSettings {
                             "enter" | "space" => {
                                 this.select_settings_search_candidate(index, candidate, window, cx)
                             }
+                            "escape" if !this.search.read(cx).value().is_empty() => {
+                                this.clear_settings_search(window, cx);
+                            }
                             _ => return,
                         }
                         cx.stop_propagation();
                     }))
                     .child(
-                        v_flex()
+                        h_flex()
                             .w_full()
                             .min_w_0()
-                            .items_start()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap_2()
+                            .child(section_icon)
                             .child(
                                 div()
-                                    .w_full()
+                                    .flex_1()
                                     .min_w_0()
-                                    .text_sm()
-                                    .text_color(foreground)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
-                                    .whitespace_normal()
-                                    .text_color(muted_foreground)
-                                    .child(description),
+                                    .when(selected, |this| {
+                                        this.font_medium().text_color(foreground)
+                                    })
+                                    .when(!selected, |this| {
+                                        this.text_color(foreground.opacity(0.9))
+                                    })
+                                    .child(title),
                             ),
                     )
                     .into_any_element(),
@@ -103652,7 +103739,7 @@ impl FoundationSettings {
                 .track_scroll(&self.search_scroll)
                 .overflow_y_scrollbar()
                 .scroll_gutter()
-                .gap_0()
+                .gap(px(2.0))
                 .py_1()
                 .children(rendered)
                 .into_any_element(),
@@ -103811,17 +103898,24 @@ impl FoundationSettings {
             select.set_items(SearchableVec::new(code_choices), window, cx);
             select.set_selected_value(&appearance.code_font.family, window, cx)
         });
-        for (mode, select) in [
-            (GpuiThemeMode::Light, &self.light_themes),
-            (GpuiThemeMode::Dark, &self.dark_themes),
+        for (slider, target) in [
+            (
+                &self.window_scale_slider,
+                appearance.window_scale_percent as f32,
+            ),
+            (
+                &self.background_image_dim_slider,
+                appearance.background_image.dim_percent as f32,
+            ),
+            (
+                &self.terminal_opacity_slider,
+                appearance.terminal_opacity_percent as f32,
+            ),
         ] {
-            select.update(cx, |select, cx| {
-                select.set_items(appearance_theme::theme_options(mode), window, cx);
-                select.set_selected_index(
-                    appearance_theme::selected_theme_index(mode, &appearance.theme_selection),
-                    window,
-                    cx,
-                );
+            slider.update(cx, |slider, cx| {
+                if (slider.value().start() - target).abs() > f32::EPSILON {
+                    slider.set_value(target, window, cx);
+                }
             });
         }
         self.terminal_shells.update(cx, |select, cx| {
@@ -103944,6 +104038,32 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    fn set_theme_variant(
+        &mut self,
+        mode: GpuiThemeMode,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .workbench
+            .update(cx, |this, cx| this.set_theme_variant(mode, id, window, cx));
+        cx.notify();
+    }
+
+    fn set_theme_pair(
+        &mut self,
+        light_id: &str,
+        dark_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.set_theme_pair(light_id, dark_id, window, cx)
+        });
+        cx.notify();
+    }
+
     fn set_locale(&mut self, mode: LocaleMode, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self
             .workbench
@@ -103970,13 +104090,6 @@ impl FoundationSettings {
         cx.notify();
     }
 
-    fn adjust_window_scale(&mut self, delta: i16, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self
-            .workbench
-            .update(cx, |this, cx| this.adjust_window_scale(delta, window, cx));
-        cx.notify();
-    }
-
     fn adjust_interface_font(
         &mut self,
         size_delta: i16,
@@ -104000,13 +104113,6 @@ impl FoundationSettings {
         let _ = self
             .workbench
             .update(cx, |this, cx| this.set_terminal_ligatures(enabled, cx));
-        cx.notify();
-    }
-
-    fn adjust_terminal_opacity(&mut self, delta: i16, cx: &mut Context<Self>) {
-        let _ = self
-            .workbench
-            .update(cx, |this, cx| this.adjust_terminal_opacity(delta, cx));
         cx.notify();
     }
 
@@ -104162,18 +104268,6 @@ impl FoundationSettings {
     ) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.set_background_image_fit(fit, window, cx)
-        });
-        cx.notify();
-    }
-
-    fn adjust_background_image_dim(
-        &mut self,
-        delta: i16,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = self.workbench.update(cx, |this, cx| {
-            this.adjust_background_image_dim(delta, window, cx)
         });
         cx.notify();
     }
@@ -104776,6 +104870,131 @@ impl FoundationSettings {
         });
     }
 
+    fn render_header(
+        &self,
+        has_changes: bool,
+        vertical_tabs: bool,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let background = theme::semantic_color("background", is_dark);
+        let foreground = theme::semantic_color("foreground", is_dark);
+        let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
+        let border = theme::semantic_color("border", is_dark);
+
+        h_flex()
+            .id("foundation-settings-header")
+            .w_full()
+            .h(px(SETTINGS_HEADER_HEIGHT))
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_6()
+            .bg(background)
+            .border_b_1()
+            .border_color(border.opacity(if is_dark { 0.55 } else { 0.72 }))
+            .when(vertical_tabs, |this| {
+                this.rounded_tr(px(SETTINGS_DIALOG_CONTENT_RADIUS))
+            })
+            .when(!vertical_tabs, |this| {
+                this.rounded_tl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
+                    .rounded_tr(px(SETTINGS_DIALOG_CONTENT_RADIUS))
+            })
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .text_color(muted_foreground)
+                            .child(strings.settings),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(13.0))
+                            .flex_none()
+                            .text_color(muted_foreground.opacity(0.65)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(foreground)
+                            .child(settings_section_label(self.active_section)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .when(has_changes, |this| {
+                        this.child(
+                            Button::new("undo-settings-changes")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Undo2)
+                                .tooltip(strings.undo_changes)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.undo_changes(window, cx)
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        Button::new("close-settings-dialog")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip(locale::text("Close (Esc)", "关闭 (Esc)", "關閉 (Esc)"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_page_scroll_viewport(
+        &self,
+        page: AnyElement,
+        vertical_tabs: bool,
+        cx: &App,
+    ) -> AnyElement {
+        div()
+            .id("foundation-settings-page-scroll")
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .flex_1()
+            .track_scroll(&self.settings_render_context.scroll)
+            .bg(theme::semantic_color("background", cx.theme().is_dark()))
+            // The page viewport owns the dialog's bottom-right (and bottom-left
+            // in narrow mode) corners, so it rounds them instead of painting
+            // over the dialog's outline.
+            .when(vertical_tabs, |this| {
+                this.rounded_br(px(SETTINGS_DIALOG_CONTENT_RADIUS))
+            })
+            .when(!vertical_tabs, |this| {
+                this.rounded_bl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
+                    .rounded_br(px(SETTINGS_DIALOG_CONTENT_RADIUS))
+            })
+            .overflow_y_scroll()
+            .pinned_scrollbar(
+                &self.settings_render_context.scroll,
+                ScrollbarAxis::Vertical,
+            )
+            .child(page)
+            .into_any_element()
+    }
+
     fn render_navigation(
         &self,
         wide: bool,
@@ -104797,9 +105016,12 @@ impl FoundationSettings {
         // Groups own their members, so a section can only change groups by
         // moving between these lists. Ordering by a `split_off` index instead
         // let a section drift into a group whose label did not describe it.
-        let sections: [(&str, &[(SettingsSection, IconName)]); 5] = [
+        // The leading core group opens directly beneath the search bar without
+        // a redundant "Basics" eyebrow.
+        type NavSectionGroup<'a> = (Option<&'a str>, &'a [(SettingsSection, IconName)]);
+        let sections: [NavSectionGroup<'_>; 5] = [
             (
-                locale::text("BASICS", "通用", "通用"),
+                None,
                 &[
                     (SettingsSection::General, IconName::Settings2),
                     (SettingsSection::Appearance, IconName::Palette),
@@ -104807,7 +105029,7 @@ impl FoundationSettings {
                 ],
             ),
             (
-                locale::text("WORKSPACE", "工作区", "工作區"),
+                Some(locale::text("WORKSPACE", "工作区", "工作區")),
                 &[
                     (SettingsSection::Workbench, IconName::LayoutDashboard),
                     (SettingsSection::Session, IconName::Bot),
@@ -104815,7 +105037,7 @@ impl FoundationSettings {
                 ],
             ),
             (
-                locale::text("TOOLS & CONTROL", "工具与控制", "工具與控制"),
+                Some(locale::text("TOOLS & CONTROL", "工具与控制", "工具與控制")),
                 &[
                     (SettingsSection::Terminal, IconName::SquareTerminal),
                     (SettingsSection::Browser, IconName::Globe),
@@ -104824,7 +105046,7 @@ impl FoundationSettings {
                 ],
             ),
             (
-                locale::text("CONNECTIONS", "连接", "連線"),
+                Some(locale::text("CONNECTIONS", "连接", "連線")),
                 &[
                     (SettingsSection::Connections, IconName::Network),
                     (SettingsSection::OperatorAccess, IconName::ExternalLink),
@@ -104832,7 +105054,7 @@ impl FoundationSettings {
                 ],
             ),
             (
-                locale::text("SYSTEM", "系统", "系統"),
+                Some(locale::text("SYSTEM", "系统", "系統")),
                 &[
                     (SettingsSection::Data, IconName::HardDrive),
                     (SettingsSection::Developer, IconName::Cpu),
@@ -104911,22 +105133,23 @@ impl FoundationSettings {
             })
             .collect::<Vec<_>>();
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        let search_empty = self.search.read(cx).value().is_empty();
         let search_surface = if search_focused {
-            background.opacity(if is_dark { 0.88 } else { 1.0 })
+            background.opacity(if is_dark { 0.90 } else { 1.0 })
         } else {
-            background.opacity(if is_dark { 0.56 } else { 0.88 })
+            background.opacity(if is_dark { 0.42 } else { 0.72 })
         };
         let search_border = if search_focused {
             ring.opacity(if is_dark { 0.78 } else { 0.72 })
         } else {
-            border.opacity(if is_dark { 0.90 } else { 1.0 })
+            border.opacity(if is_dark { 0.58 } else { 0.80 })
         };
         let search = div()
             .w_full()
             // The field keeps its height when the column runs out of room: the
             // group list below is the only part that gives way.
             .flex_none()
-            .when(wide, |this| this.px_3().pt_3().pb_2())
+            .when(wide, |this| this.px_3().pt_3().pb_2p5())
             .capture_key_down(cx.listener(Self::on_settings_search_key_down))
             .child(
                 // Single-line `Input::h` is ignored by gpui-component, so the
@@ -104961,7 +105184,18 @@ impl FoundationSettings {
                                     muted_foreground.opacity(0.75)
                                 },
                             )),
-                    ),
+                    )
+                    .when(search_empty && !search_focused, |this| {
+                        this.child(
+                            div()
+                                .pr_2()
+                                .flex_none()
+                                .opacity(0.72)
+                                .when_some(Keystroke::parse("/").ok(), |this, stroke| {
+                                    this.child(Kbd::new(stroke).outline())
+                                }),
+                        )
+                    }),
             );
         let search_results = self.render_search_results(strings, cx);
         let has_search_results = search_results.is_some();
@@ -104970,13 +105204,12 @@ impl FoundationSettings {
             return v_flex()
                 .w_full()
                 .gap_2()
-                .pl_3()
-                .pt_3()
+                .px_3()
+                .pt_2()
                 .pb_2()
-                // The dialog's top-right corner holds the close button and,
-                // while there are changes to undo, the undo action. Reserve
-                // that strip so the search field cannot run underneath them.
-                .pr(px(SETTINGS_CORNER_ACTIONS_WIDTH))
+                .border_b_1()
+                .border_color(border.opacity(0.65))
+                .bg(theme::semantic_color("sidebar", is_dark))
                 .child(search)
                 .when_some(search_results, |this, results| this.child(results))
                 .when(!has_search_results, |this| {
@@ -105008,7 +105241,7 @@ impl FoundationSettings {
                 v_flex()
                     .w_full()
                     .gap(px(SETTINGS_NAVIGATION_SECTION_GAP))
-                    .child(group_label(label))
+                    .when_some(label, |this, label| this.child(group_label(label)))
                     .children(buttons)
             }));
 
@@ -105303,7 +105536,7 @@ impl FoundationSettings {
             strings.general_description,
             vec![
                 SettingsGroup::new(
-                    locale::text("General", "常规", "一般"),
+                    locale::text("Application", "应用", "應用程式"),
                     vec![
                         setting_row(
                             strings.language,
@@ -105482,25 +105715,38 @@ impl FoundationSettings {
                 }
             },
         );
+        let palette_grid = appearance_theme::theme_palette_grid(
+            &appearance.theme_selection,
+            appearance_theme::ThemePaletteLabels {
+                light_theme: strings.light_theme,
+                dark_theme: strings.dark_theme,
+                light_short: strings.light,
+                dark_short: strings.dark,
+            },
+            cx.theme().is_dark(),
+            cards_width,
+            {
+                let this = cx.entity().downgrade();
+                move |mode, theme_id, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_theme_variant(mode, theme_id, window, cx)
+                    });
+                }
+            },
+            {
+                let this = cx.entity().downgrade();
+                move |light_id, dark_id, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_theme_pair(light_id, dark_id, window, cx)
+                    });
+                }
+            },
+        );
         let interface_font_select = settings_select(
             &self.interface_fonts,
             Some(px(240.0)),
             stacked,
             Some(strings.choose_interface_font),
-            cx,
-        );
-        let light_theme_select = settings_select(
-            &self.light_themes,
-            Some(px(240.0)),
-            stacked,
-            None::<&str>,
-            cx,
-        );
-        let dark_theme_select = settings_select(
-            &self.dark_themes,
-            Some(px(240.0)),
-            stacked,
-            None::<&str>,
             cx,
         );
         let code_font_select = settings_select(
@@ -105589,20 +105835,11 @@ impl FoundationSettings {
             background_image_rows.push(setting_row(
                 appearance_background::veil_title(),
                 appearance_background::veil_description(),
-                settings_number_stepper(
+                settings_percentage_slider(
                     "background-image-dim",
                     background_image.dim_percent,
-                    Some("%"),
-                    BACKGROUND_IMAGE_MIN_DIM_PERCENT,
-                    BACKGROUND_IMAGE_MAX_DIM_PERCENT,
-                    cx.listener(|this, _, window, cx| {
-                        this.adjust_background_image_dim(-5, window, cx)
-                    }),
-                    cx.listener(|this, _, window, cx| {
-                        this.adjust_background_image_dim(5, window, cx)
-                    }),
-                    locale::text("Show more of the image", "减少暗化", "減少暗化"),
-                    locale::text("Dim the image further", "加大暗化", "加大暗化"),
+                    &self.background_image_dim_slider,
+                    stacked,
                     cx,
                 ),
                 stacked,
@@ -105613,27 +105850,15 @@ impl FoundationSettings {
             strings.appearance,
             strings.appearance_description,
             vec![
-                // The preview cards need the page's full width, which a row
-                // inside the panel cannot give them.
                 SettingsGroup::with_leading(
-                    strings.theme,
+                    locale::text("Color scheme", "配色方案", "配色方案"),
                     mode_cards,
-                    vec![
-                        setting_row(
-                            strings.light_theme,
-                            strings.light_theme_description,
-                            light_theme_select,
-                            stacked,
-                            cx,
-                        ),
-                        setting_row(
-                            strings.dark_theme,
-                            strings.dark_theme_description,
-                            dark_theme_select,
-                            stacked,
-                            cx,
-                        ),
-                    ],
+                    vec![],
+                ),
+                SettingsGroup::with_leading(
+                    locale::text("Themes", "主题", "主題"),
+                    palette_grid,
+                    vec![],
                 ),
                 SettingsGroup::new(
                     locale::text("Background image", "背景图片", "背景圖片"),
@@ -105645,20 +105870,11 @@ impl FoundationSettings {
                         setting_row(
                             strings.window_scale,
                             strings.window_scale_description,
-                            settings_number_stepper(
+                            settings_percentage_slider(
                                 "window-scale",
                                 appearance.window_scale_percent,
-                                Some("%"),
-                                75,
-                                200,
-                                cx.listener(|this, _, window, cx| {
-                                    this.adjust_window_scale(-10, window, cx)
-                                }),
-                                cx.listener(|this, _, window, cx| {
-                                    this.adjust_window_scale(10, window, cx)
-                                }),
-                                strings.decrease_window_scale,
-                                strings.increase_window_scale,
+                                &self.window_scale_slider,
+                                stacked,
                                 cx,
                             ),
                             stacked,
@@ -105846,16 +106062,11 @@ impl FoundationSettings {
                                 "让页面透出终端背景，而不是绘制一整块不透明矩形。",
                                 "讓頁面透出終端機背景，而不是繪製一整塊不透明矩形。",
                             ),
-                            settings_number_stepper(
+                            settings_percentage_slider(
                                 "terminal-opacity",
                                 appearance.terminal_opacity_percent,
-                                Some("%"),
-                                60,
-                                100,
-                                cx.listener(|this, _, _, cx| this.adjust_terminal_opacity(-5, cx)),
-                                cx.listener(|this, _, _, cx| this.adjust_terminal_opacity(5, cx)),
-                                locale::text("More transparent", "更透明", "更透明"),
-                                locale::text("Less transparent", "更不透明", "更不透明"),
+                                &self.terminal_opacity_slider,
+                                stacked,
                                 cx,
                             ),
                             stacked,
@@ -115082,7 +115293,9 @@ impl Render for FoundationSettings {
             SettingsSection::Developer => self.render_developer_page(stacked_rows, cx),
             SettingsSection::About => self.render_about_page(stacked_rows, resolved_locale, cx),
         };
-        let undo_label = strings.undo_changes;
+        let header = self.render_header(has_changes, vertical_tabs, strings, cx);
+        let page_viewport = self.render_page_scroll_viewport(page, vertical_tabs, cx);
+        let background = theme::semantic_color("background", cx.theme().is_dark());
         let target_anchor = self
             .settings_render_context
             .target_anchor
@@ -115098,8 +115311,9 @@ impl Render for FoundationSettings {
                 .take();
         }
 
-        div()
+        let root = div()
             .id("foundation-settings")
+            .key_context("SettingsDialog")
             .track_focus(&self.focus_handle)
             .flex()
             .h_full()
@@ -115107,56 +115321,44 @@ impl Render for FoundationSettings {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &FocusSettingsSearch, window, cx| {
+                this.focus_settings_search(window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &OpenConversationFind, window, cx| {
+                this.focus_settings_search(window, cx);
+                cx.stop_propagation();
+            }))
             .on_action(cx.listener(|this, _: &InputEnter, window, cx| {
                 if this.search.read(cx).focus_handle(cx).is_focused(window) {
                     cx.stop_propagation();
                 }
             }))
-            .when(vertical_tabs, |this| {
-                this.min_h(px(320.0)).flex_row().items_start()
-            })
-            .when(!vertical_tabs, |this| this.flex_col().pr_1())
-            .gap_0()
-            .child(navigation)
-            .child(
-                div()
-                    .id("foundation-settings-page-scroll")
-                    .h_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex_1()
-                    .track_scroll(&self.settings_render_context.scroll)
-                    .bg(theme::semantic_color("background", cx.theme().is_dark()))
-                    // The page viewport owns the dialog's right (or bottom)
-                    // corners, so it rounds them instead of painting over the
-                    // dialog's outline.
-                    .when(vertical_tabs, |this| {
-                        this.rounded_tr(px(SETTINGS_DIALOG_CONTENT_RADIUS))
-                            .rounded_br(px(SETTINGS_DIALOG_CONTENT_RADIUS))
-                    })
-                    .when(!vertical_tabs, |this| {
-                        this.rounded_bl(px(SETTINGS_DIALOG_CONTENT_RADIUS))
-                            .rounded_br(px(SETTINGS_DIALOG_CONTENT_RADIUS))
-                    })
-                    .overflow_y_scroll()
-                    .child(page),
-            )
-            // The undo action belongs to the dialog's top-right corner, beside
-            // the close button, and not to the page: pinned here it stays in
-            // reach while a long page scrolls.
-            .when(has_changes, |this| {
-                this.child(
-                    Button::new("undo-settings-changes")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Undo2)
-                        .absolute()
-                        .top(px(SETTINGS_CLOSE_INSET))
-                        .right(px(SETTINGS_UNDO_ACTION_RIGHT))
-                        .tooltip(undo_label)
-                        .on_click(cx.listener(|this, _, window, cx| this.undo_changes(window, cx))),
+            .gap_0();
+
+        if vertical_tabs {
+            root.min_h(px(320.0))
+                .flex_row()
+                .items_stretch()
+                .child(navigation)
+                .child(
+                    v_flex()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex_1()
+                        .bg(background)
+                        .rounded_tr(px(SETTINGS_DIALOG_CONTENT_RADIUS))
+                        .rounded_br(px(SETTINGS_DIALOG_CONTENT_RADIUS))
+                        .child(header)
+                        .child(page_viewport),
                 )
-            })
+        } else {
+            root.flex_col()
+                .child(header)
+                .child(navigation)
+                .child(page_viewport)
+        }
     }
 }
 
@@ -116437,6 +116639,16 @@ pub fn bind_foundation_keys(cx: &mut App) {
         }
         bind_action(&mut bindings, effective, action, false, cx);
     }
+    bindings.push(KeyBinding::new(
+        "/",
+        FocusSettingsSearch,
+        Some("SettingsDialog && !Input"),
+    ));
+    bindings.push(KeyBinding::new(
+        "secondary-f",
+        FocusSettingsSearch,
+        Some("SettingsDialog"),
+    ));
     cx.bind_keys(bindings);
 }
 
@@ -116682,7 +116894,8 @@ pub(crate) fn settings_page_width(viewport_width: f32) -> f32 {
     } else {
         0.0
     };
-    (dialog_width - navigation_width - SETTINGS_PAGE_PADDING_X * 2.0).max(0.0)
+    (dialog_width - navigation_width - SETTINGS_PAGE_PADDING_X * 2.0)
+        .clamp(0.0, SETTINGS_PAGE_MAX_WIDTH)
 }
 
 /// Whether the environment asked for computer use, once.
@@ -117413,8 +117626,7 @@ impl SettingsGroup {
 /// The mark is the same one the new-session page leads with, so the two
 /// surfaces that introduce the product wear the same lockup. The version is the
 /// label the reader came for, so it sits directly under the mark instead of only
-/// in the version chips further down. The page's own title stays above this
-/// block at the page's left edge, where every other settings page puts it.
+/// in the version chips further down.
 fn about_brand_wordmark(cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
@@ -117424,9 +117636,7 @@ fn about_brand_wordmark(cx: &App) -> AnyElement {
         .w_full()
         .min_w_0()
         .items_center()
-        // The title sits a line above, so the lockup takes its own air rather
-        // than crowding the header it now follows.
-        .mt_6()
+        .mt_2()
         // The lockup is the one the new-session page leads with, so the two
         // surfaces that introduce the product wear the same mark.
         .child(startup_loading_wordmark(false, cx))
@@ -117453,14 +117663,15 @@ fn settings_page(
     settings_page_with_heading(title, Some(description), None, groups, cx)
 }
 
-/// A settings page whose header may carry more than a title and description.
+/// A settings page laid out in a centered reading column beneath the fixed
+/// dialog header bar.
 ///
-/// Every page opens with its title at the left edge of the page. The About page
-/// adds its brand lockup centered under that title; every other page passes no
-/// leading block and keeps the plain title-and-description header.
+/// The dialog's fixed breadcrumb bar already names the active section, so pages
+/// open directly with their first group — or with an optional leading hero
+/// block such as the About page's brand lockup.
 fn settings_page_with_heading(
-    title: &'static str,
-    description: Option<&'static str>,
+    _title: &'static str,
+    _description: Option<&'static str>,
     leading: Option<AnyElement>,
     groups: Vec<SettingsGroup>,
     cx: &App,
@@ -117468,69 +117679,69 @@ fn settings_page_with_heading(
     let is_dark = cx.theme().is_dark();
     let foreground = theme::semantic_color("foreground", is_dark);
     let border = theme::semantic_color("border", is_dark);
-    let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
 
     v_flex()
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        // Labeled groups need more air between them than inside one, or the
-        // page reads as a single run of panels.
-        .gap_6()
         // No page background: the scroll viewport behind it paints the surface
         // and rounds the dialog's corners, and a square page fill would cover
         // those corners again while the page is scrolled.
         .text_color(foreground)
         .px(px(SETTINGS_PAGE_PADDING_X))
-        .py_8()
+        .py_6()
         .child(
             v_flex()
                 .w_full()
+                .max_w(px(SETTINGS_PAGE_MAX_WIDTH))
+                .mx_auto()
                 .min_w_0()
-                .gap_1()
-                .child(div().text_lg().font_semibold().child(title))
-                .when_some(description, |this, description| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .whitespace_normal()
-                            .text_color(muted_foreground)
-                            .child(description),
-                    )
-                })
-                .when_some(leading, |this, leading| this.child(leading)),
-        )
-        .children(
-            groups
-                .into_iter()
-                .map(|group| settings_group(group, is_dark, border, muted_foreground)),
+                // Labeled groups need more air between them than inside one, or
+                // the page reads as a single run of panels.
+                .gap_6()
+                .when_some(leading, |this, leading| this.child(leading))
+                .children(
+                    groups
+                        .into_iter()
+                        .map(|group| settings_group(group, is_dark, border, foreground)),
+                ),
         )
         .into_any_element()
 }
 
-/// One group: its label, an optional full-width control, then its panel.
+/// One group: its label, an optional full-width control, then its bordered card.
 ///
-/// Rows sit in a rounded panel with inset separators so a group reads as one
-/// calm list instead of a stack of dividers, and the labels are what tell the
-/// reader where one subject ends and the next begins.
+/// Each row receives horizontal inset inside the card while hairline dividers
+/// span edge-to-edge, aligning section headings cleanly with the row titles
+/// beneath them.
 fn settings_group(
     group: SettingsGroup,
     is_dark: bool,
     border: Hsla,
-    muted_foreground: Hsla,
+    foreground: Hsla,
 ) -> AnyElement {
+    let divider_color = border.opacity(if is_dark { 0.45 } else { 0.65 });
+    let card_border = border.opacity(if is_dark { 0.65 } else { 0.85 });
     let mut panel_rows = Vec::with_capacity(group.rows.len().saturating_mul(2));
     for (index, row) in group.rows.into_iter().enumerate() {
         if index > 0 {
             panel_rows.push(
                 div()
                     .flex_none()
+                    .w_full()
                     .h(px(1.0))
-                    .bg(border.opacity(0.5))
+                    .bg(divider_color)
                     .into_any_element(),
             );
         }
-        panel_rows.push(row);
+        panel_rows.push(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_4()
+                .child(row)
+                .into_any_element(),
+        );
     }
 
     v_flex()
@@ -117540,9 +117751,10 @@ fn settings_group(
         .when_some(group.label, |this, label| {
             this.child(
                 div()
-                    .text_sm()
+                    .px_4()
+                    .text_size(px(15.0))
                     .font_semibold()
-                    .text_color(muted_foreground)
+                    .text_color(foreground)
                     .child(label),
             )
         })
@@ -117550,10 +117762,12 @@ fn settings_group(
         .when(!panel_rows.is_empty(), |this| {
             this.child(
                 v_flex()
-                    .rounded(px(10.0))
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(card_border)
                     .bg(theme::module_surface(is_dark))
-                    .px_4()
-                    .py_1()
                     .children(panel_rows),
             )
         })
@@ -117602,7 +117816,7 @@ fn setting_row(
             this.flex_row().items_center().justify_between()
         })
         .gap_4()
-        .py(px(14.0))
+        .py_3()
         .anchor_scroll(target_anchor)
         .when(is_highlighted, |this| {
             this.rounded(px(6.0))
@@ -117638,6 +117852,44 @@ fn setting_row(
                 .when(stacked, |this| this.flex_none().w_full())
                 .child(control),
         )
+        .into_any_element()
+}
+
+fn settings_percentage_slider(
+    id: &'static str,
+    percent: u16,
+    state: &Entity<SliderState>,
+    stacked: bool,
+    cx: &App,
+) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let foreground = theme::semantic_color("foreground", is_dark);
+    let border = theme::semantic_color("border", is_dark);
+    let input = theme::semantic_color("input", is_dark);
+
+    h_flex()
+        .id(id)
+        .items_center()
+        .gap_3()
+        .when(stacked, |this| this.w_full())
+        .when(!stacked, |this| this.w(px(220.0)).flex_none())
+        .child(
+            h_flex()
+                .w(px(48.0))
+                .h(px(26.0))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(border.opacity(if is_dark { 0.72 } else { 0.88 }))
+                .bg(input.opacity(if is_dark { 0.24 } else { 0.14 }))
+                .text_xs()
+                .font_medium()
+                .text_color(foreground)
+                .child(format!("{percent}%")),
+        )
+        .child(div().flex_1().min_w(px(120.0)).child(Slider::new(state)))
         .into_any_element()
 }
 
@@ -143017,6 +143269,53 @@ mod tests {
         cx.run_until_parked();
     }
 
+    #[gpui::test]
+    fn settings_percentage_slider_renders_cleanly(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        struct SliderProbe {
+            slider: Entity<SliderState>,
+        }
+        impl Render for SliderProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                settings_percentage_slider("test-slider", 100, &self.slider, false, cx)
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, cx| SliderProbe {
+            slider: cx.new(|_| {
+                SliderState::new()
+                    .min(75.0)
+                    .max(200.0)
+                    .step(5.0)
+                    .default_value(100.0)
+            }),
+        });
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn settings_search_shortcuts_and_appearance_controls_stay_wired() {
+        let source = include_str!("app.rs");
+        let bindings = source
+            .split_once("pub fn bind_foundation_keys(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Shortcut text is user data"))
+            .map(|(body, _)| body)
+            .expect("foundation keybindings should remain inspectable");
+        assert!(bindings.contains("Some(\"SettingsDialog && !Input\")"));
+        assert!(bindings.contains("\"secondary-f\""));
+        assert!(bindings.contains("FocusSettingsSearch"));
+
+        let appearance = source
+            .split_once("    fn render_appearance_page(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_session_page("))
+            .map(|(body, _)| body)
+            .expect("appearance page should remain inspectable");
+        assert!(appearance.contains("appearance_theme::theme_palette_grid("));
+        assert!(appearance.contains("settings_percentage_slider("));
+        assert!(appearance.contains("&self.window_scale_slider"));
+        assert!(appearance.contains("&self.terminal_opacity_slider"));
+        assert!(appearance.contains("&self.background_image_dim_slider"));
+    }
+
     #[test]
     fn settings_control_sync_uses_parent_owned_state_snapshots() {
         let source = include_str!("app.rs");
@@ -143091,8 +143390,11 @@ mod tests {
 
     #[test]
     fn settings_dialog_keeps_navigation_outside_the_page_scroll_viewport() {
-        assert_eq!(SETTINGS_DIALOG_MAX_WIDTH, 1160.0);
+        assert_eq!(SETTINGS_DIALOG_MAX_WIDTH, 1200.0);
         assert_eq!(SETTINGS_DIALOG_MAX_HEIGHT, 900.0);
+        assert_eq!(SETTINGS_PAGE_MAX_WIDTH, 820.0);
+        assert_eq!(settings_page_width(1600.0), SETTINGS_PAGE_MAX_WIDTH);
+        assert!(settings_page_width(1024.0) < SETTINGS_PAGE_MAX_WIDTH);
 
         let source = include_str!("app.rs");
         let open_settings = source
@@ -143101,6 +143403,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("settings dialog should remain inspectable");
         assert!(open_settings.contains(".h(px(dialog_height))"));
+        assert!(open_settings.contains(".close_button(false)"));
         assert!(open_settings.contains(".content(move |content, _, _|"));
         assert!(open_settings.contains(".min_h_0()"));
         assert!(open_settings.contains(".child(settings_for_content.clone())"));
@@ -143119,27 +143422,52 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\nfn locale_choices("))
             .map(|(body, _)| body)
             .expect("settings layout should remain inspectable");
-        let navigation = settings
+        let navigation_pos = settings
             .find(".child(navigation)")
             .expect("settings navigation should render before the page viewport");
-        let page_scroll = settings
-            .find(".id(\"foundation-settings-page-scroll\")")
+        let page_viewport_pos = settings
+            .find(".child(page_viewport)")
             .expect("settings page should own a dedicated scroll viewport");
-        assert!(navigation < page_scroll);
-        let page_viewport = &settings[page_scroll..];
+        let header_pos = settings
+            .find(".child(header)")
+            .expect("settings dialog should render its fixed header above the scroll viewport");
+        assert!(navigation_pos < page_viewport_pos);
+        assert!(header_pos < page_viewport_pos);
+        assert!(settings.contains(".id(\"foundation-settings\")"));
+        assert!(settings.contains(".key_context(\"SettingsDialog\")"));
+        assert!(settings.contains("FocusSettingsSearch"));
+        assert!(settings.contains("OpenConversationFind"));
+        assert!(settings.contains(".overflow_hidden()"));
+
+        let header = source
+            .split_once("    fn render_header(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_page_scroll_viewport("))
+            .map(|(body, _)| body)
+            .expect("settings header should remain inspectable");
+        assert!(header.contains("foundation-settings-header"));
+        assert!(header.contains("SETTINGS_HEADER_HEIGHT"));
+        assert!(header.contains("IconName::ChevronRight"));
+        assert!(header.contains("close-settings-dialog"));
+        assert!(header.contains("window.close_dialog(cx)"));
+        assert!(header.contains(".rounded_tr(px(SETTINGS_DIALOG_CONTENT_RADIUS))"));
+
+        let page_viewport = source
+            .split_once("    fn render_page_scroll_viewport(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_navigation("))
+            .map(|(body, _)| body)
+            .expect("settings page viewport should remain inspectable");
+        assert!(page_viewport.contains(".id(\"foundation-settings-page-scroll\")"));
         assert!(page_viewport.contains(".h_full()"));
         assert!(page_viewport.contains(".overflow_y_scroll()"));
         assert!(!page_viewport.contains(".on_scroll(|_, _, cx| cx.stop_propagation()"));
         assert!(!page_viewport.contains(".overflow_y_scrollbar()"));
         assert!(page_viewport.contains(".track_scroll(&self.settings_render_context.scroll)"));
+        assert!(page_viewport.contains(".pinned_scrollbar("));
+        assert!(page_viewport.contains("ScrollbarAxis::Vertical"));
         // GPUI only clips children to a square, so every settings surface that
         // reaches the dialog's outline has to round those corners itself.
-        assert!(page_viewport.contains(".rounded_tr(px(SETTINGS_DIALOG_CONTENT_RADIUS))"));
         assert!(page_viewport.contains(".rounded_br(px(SETTINGS_DIALOG_CONTENT_RADIUS))"));
         assert!(page_viewport.contains(".rounded_bl(px(SETTINGS_DIALOG_CONTENT_RADIUS))"));
-        let settings_root = &settings[..page_scroll];
-        assert!(settings_root.contains(".id(\"foundation-settings\")"));
-        assert!(settings_root.contains(".overflow_hidden()"));
 
         let navigation = source
             .split_once("    fn render_navigation(")
@@ -145861,9 +146189,9 @@ mod tests {
 
     #[test]
     fn settings_navigation_keeps_grouped_large_targets() {
-        assert_eq!(SETTINGS_NAVIGATION_WIDTH, 256.0);
-        assert_eq!(SETTINGS_NAVIGATION_SEARCH_HEIGHT, 36.0);
-        assert_eq!(SETTINGS_NAVIGATION_ROW_HEIGHT, 32.0);
+        assert_eq!(SETTINGS_NAVIGATION_WIDTH, 236.0);
+        assert_eq!(SETTINGS_NAVIGATION_SEARCH_HEIGHT, 32.0);
+        assert_eq!(SETTINGS_NAVIGATION_ROW_HEIGHT, 30.0);
         assert_eq!(SETTINGS_NAVIGATION_SECTION_GAP, 2.0);
         assert_eq!(SETTINGS_NAVIGATION_GROUP_GAP, 14.0);
         assert_eq!(SETTINGS_ROW_INLINE_MIN_PAGE_WIDTH, 588.0);
@@ -145887,7 +146215,7 @@ mod tests {
         // A group carries its own members, so no index can silently hand a
         // section to a group whose label does not describe it.
         assert!(!navigation.contains("split_off("));
-        assert!(navigation.contains("locale::text(\"BASICS\", \"通用\", \"通用\")"));
+        assert!(!navigation.contains("locale::text(\"BASICS\", \"通用\", \"通用\")"));
         assert!(navigation.contains("locale::text(\"WORKSPACE\", \"工作区\", \"工作區\")"));
         assert!(
             navigation
@@ -145937,6 +146265,7 @@ mod tests {
         assert!(search_field.contains(".h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))"));
         assert!(search_field.contains(".appearance(false)"));
         assert!(search_field.contains(".cleanable(true)"));
+        assert!(search_field.contains("Keystroke::parse(\"/\")"));
         assert!(navigation.contains("let label = settings_section_label(section)"));
         // Sections with dedicated Vibex/Lucide glyphs resolve explicitly
         // bundled asset paths rather than unbundled gpui_kit_assets variants.
@@ -146512,20 +146841,30 @@ mod tests {
             .map(|(body, _)| body)
             .expect("settings page should remain inspectable");
         assert!(settings.contains("has_changes"));
-        assert!(settings.contains("undo-settings-changes"));
-        assert!(settings.contains(".absolute()"));
-        assert!(settings.contains(".top(px(SETTINGS_CLOSE_INSET))"));
-        assert!(settings.contains(".right(px(SETTINGS_UNDO_ACTION_RIGHT))"));
-        // The action sits beside the dialog's close button, outside the page
-        // scroll viewport, so it stays in the corner while the page scrolls.
-        let page_scroll = settings
-            .find(".id(\"foundation-settings-page-scroll\")")
+        assert!(settings.contains("self.render_header(has_changes"));
+        // The header sits above and outside the page scroll viewport, so undo
+        // stays reachable beside the close action while a long page scrolls.
+        let header_pos = settings
+            .find(".child(header)")
+            .expect("settings page should render its fixed header");
+        let viewport_pos = settings
+            .find(".child(page_viewport)")
             .expect("settings page should own a dedicated scroll viewport");
-        let undo = settings
-            .find("undo-settings-changes")
-            .expect("the undo action should stay available");
-        assert!(undo > page_scroll);
+        assert!(header_pos < viewport_pos);
         assert!(!settings.contains("SettingsDialogTitle"));
+
+        let header = source
+            .split_once("    fn render_header(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_page_scroll_viewport("))
+            .map(|(body, _)| body)
+            .expect("settings header should remain inspectable");
+        let undo_pos = header
+            .find("undo-settings-changes")
+            .expect("the undo action should live in the fixed header");
+        let close_pos = header
+            .find("close-settings-dialog")
+            .expect("the close action should live in the fixed header");
+        assert!(undo_pos < close_pos);
 
         let open_settings = source
             .split_once("    fn open_settings(")

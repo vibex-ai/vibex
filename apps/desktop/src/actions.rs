@@ -20,6 +20,11 @@ pub struct ToggleComposerMode;
 #[action(namespace = vibex, no_json)]
 pub struct OpenSettings;
 
+/// Moves focus to the Settings dialog's search input.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct FocusSettingsSearch;
+
 /// Opens the runtime manager panel anchored beside the title bar's runtime
 /// button.
 #[derive(Action, Clone, PartialEq)]

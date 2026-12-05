@@ -1090,26 +1090,19 @@ impl Render for ImChannelsView {
             .debug_selector(|| "im-channels-header".to_string())
             .justify_between()
             .flex_wrap()
-            .items_start()
+            .items_center()
             .gap_4()
             .child(
-                v_flex()
+                div()
                     .flex_1()
                     .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .text_color(foreground)
-                            .child(locale::text("IM channels", "IM 频道", "IM 頻道")),
-                    )
-                    .child(div().text_xs().whitespace_normal().text_color(muted).child(
-                        locale::text(
-                            "Chat with Vibex and approve tool calls from Telegram.",
-                            "通过 Telegram 与 Vibex 对话并批准工具调用。",
-                            "透過 Telegram 與 Vibex 對話並批准工具呼叫。",
-                        ),
+                    .text_xs()
+                    .whitespace_normal()
+                    .text_color(muted)
+                    .child(locale::text(
+                        "Chat with Vibex and approve tool calls from Telegram.",
+                        "通过 Telegram 与 Vibex 对话并批准工具调用。",
+                        "透過 Telegram 與 Vibex 對話並批准工具呼叫。",
                     )),
             )
             .child(
@@ -1205,7 +1198,7 @@ impl Render for ImChannelsView {
                 SETTINGS_PAGE_PADDING_X
             }))
             .pr(px(SETTINGS_PAGE_PADDING_X))
-            .py_8()
+            .py_6()
             .text_color(foreground)
             .when(split, |this| this.h_full().min_h_0())
             .child(header)
@@ -2086,6 +2079,7 @@ fn empty_state(
 ) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let muted = cx.theme().muted_foreground;
+    let border = theme::semantic_color("border", is_dark);
     v_flex()
         .w_full()
         .min_w_0()
@@ -2094,7 +2088,9 @@ fn empty_state(
         .gap_3()
         .px_6()
         .py_8()
-        .rounded(px(10.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(border.opacity(if is_dark { 0.65 } else { 0.85 }))
         .bg(theme::module_surface(is_dark))
         .child(
             Icon::default()
@@ -2387,7 +2383,7 @@ mod tests {
             detail_area.size
         );
         cx.simulate_event(ScrollEvent {
-            position: point(detail_area.center().x, detail_area.top() + px(40.0)),
+            position: detail_area.center(),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-80.0))),
             modifiers: Default::default(),
             touch_phase: gpui::TouchPhase::Moved,
