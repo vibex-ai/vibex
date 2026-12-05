@@ -11,9 +11,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use gpui::{
-    Anchor, AnyElement, App, Context, Decorations, Entity, FocusHandle, IntoElement, KeyDownEvent,
-    MouseButton, Render, ScrollHandle, SharedString, Task, WeakEntity, Window, WindowControlArea,
-    div, prelude::*, px,
+    Anchor, AnyElement, App, BoxShadow, Context, Decorations, Entity, FocusHandle, IntoElement,
+    KeyDownEvent, MouseButton, Render, ScrollHandle, SharedString, Task, WeakEntity, Window,
+    WindowControlArea, div, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -26,6 +26,7 @@ use gpui_component::{
     notification::NotificationType,
     scroll::ScrollbarAxis,
     switch::Switch,
+    tooltip::Tooltip,
     v_flex,
 };
 use vibex_core::{
@@ -53,10 +54,12 @@ use crate::spinner::Spinner;
 use crate::theme;
 
 const PRIMARY_FEATURED_AGENT_IDS: &[&str] = &["claude", "codex"];
+const ECOSYSTEM_AGENT_IDS: &[&str] = &["claude", "codex", "gemini", "opencode", "qwen"];
 const HISTORY_PREVIEW_FOLDER_LIMIT: usize = 3;
-const WIZARD_MAX_WIDTH: f32 = 580.0;
-const COMPACT_HEADER_BREAKPOINT: f32 = 560.0;
-const NARROW_PADDING_BREAKPOINT: f32 = 520.0;
+const WIZARD_CARD_MAX_WIDTH: f32 = 640.0;
+const WIZARD_CARD_MAX_HEIGHT: f32 = 600.0;
+const WELCOME_GRID_BREAKPOINT: f32 = 460.0;
+const CLOSE_BEHAVIOR_GRID_BREAKPOINT: f32 = 440.0;
 
 /// Steps in the first-launch onboarding flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -304,16 +307,33 @@ pub fn selected_history_import_items(
     selections
 }
 
-fn wizard_layout_metrics(viewport_width: f32) -> (f32, f32, bool) {
-    let content_pad_x = if viewport_width < NARROW_PADDING_BREAKPOINT {
-        20.0
-    } else {
-        28.0
-    };
-    let content_width =
-        (viewport_width - content_pad_x * 2.0).clamp(280.0, WIZARD_MAX_WIDTH - content_pad_x * 2.0);
-    let show_named_steps = viewport_width >= COMPACT_HEADER_BREAKPOINT;
-    (content_pad_x, content_width, show_named_steps)
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WizardLayoutMetrics {
+    outer_pad_x: f32,
+    outer_pad_y: f32,
+    card_pad_x: f32,
+    card_height: f32,
+    content_width: f32,
+}
+
+impl WizardLayoutMetrics {
+    fn for_viewport(viewport_width: f32, viewport_height: f32) -> Self {
+        let outer_pad_x = if viewport_width < 680.0 { 16.0 } else { 28.0 };
+        let outer_pad_y = if viewport_height < 680.0 { 12.0 } else { 28.0 };
+        let card_pad_x = if viewport_width < 540.0 { 20.0 } else { 28.0 };
+        let card_width = (viewport_width - outer_pad_x * 2.0).clamp(300.0, WIZARD_CARD_MAX_WIDTH);
+        let content_width = (card_width - card_pad_x * 2.0).max(260.0);
+        let available_height = (viewport_height - TITLE_BAR_HEIGHT - outer_pad_y * 2.0).max(280.0);
+        let card_height = available_height.min(WIZARD_CARD_MAX_HEIGHT);
+
+        Self {
+            outer_pad_x,
+            outer_pad_y,
+            card_pad_x,
+            card_height,
+            content_width,
+        }
+    }
 }
 
 /// Renders the full-window onboarding takeover covering the desktop workbench.
@@ -324,14 +344,19 @@ pub(crate) fn render_onboarding_overlay(
 ) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let page_plate = theme::page_plate(is_dark);
+    let ambient_top = cx
+        .theme()
+        .primary
+        .opacity(if is_dark { 0.08 } else { 0.05 });
     let viewport = window.viewport_size();
-    let viewport_width = f32::from(viewport.width);
+    let metrics =
+        WizardLayoutMetrics::for_viewport(f32::from(viewport.width), f32::from(viewport.height));
     let step = workbench.onboarding.step;
     let reentry = workbench.onboarding.reentry;
     let focus_handle = workbench.onboarding.focus_handle.clone();
 
     let chrome = render_window_chrome_strip(window, cx);
-    let wizard = render_wizard_shell(workbench, step, reentry, viewport_width, cx);
+    let wizard = render_wizard_sheet(workbench, step, reentry, metrics, cx);
 
     v_flex()
         .id("vibex-onboarding-overlay")
@@ -351,6 +376,20 @@ pub(crate) fn render_onboarding_overlay(
         .occlude()
         .bg(page_plate)
         .text_color(cx.theme().foreground)
+        // Subtle top atmospheric wash so large monitors feel calm and grounded.
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(340.0))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(ambient_top, 0.0),
+                    linear_color_stop(ambient_top.opacity(0.0), 1.0),
+                )),
+        )
         .child(chrome)
         .child(wizard)
         .into_any_element()
@@ -365,6 +404,7 @@ fn render_window_chrome_strip(window: &Window, cx: &App) -> AnyElement {
 
     h_flex()
         .id("onboarding-title-bar")
+        .relative()
         .w_full()
         .h(px(TITLE_BAR_HEIGHT))
         .flex_none()
@@ -410,84 +450,132 @@ fn render_window_chrome_strip(window: &Window, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn render_wizard_shell(
+fn wizard_card_shadow(is_dark: bool, cx: &App) -> Vec<BoxShadow> {
+    let ink = if is_dark {
+        gpui::black()
+    } else {
+        cx.theme().foreground
+    };
+    vec![
+        BoxShadow::new(
+            px(0.0),
+            px(2.0),
+            ink.opacity(if is_dark { 0.42 } else { 0.06 }),
+        )
+        .blur_radius(px(6.0)),
+        BoxShadow::new(
+            px(0.0),
+            px(20.0),
+            ink.opacity(if is_dark { 0.45 } else { 0.10 }),
+        )
+        .blur_radius(px(48.0))
+        .spread_radius(px(-12.0)),
+    ]
+}
+
+fn recessed_surface(cx: &App) -> gpui::Div {
+    let is_dark = cx.theme().is_dark();
+    let card_bg = theme::semantic_color("card", is_dark);
+    let bg = mix(
+        card_bg,
+        cx.theme().secondary,
+        if is_dark { 0.55 } else { 0.50 },
+    );
+    v_flex()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(bg)
+        .border_1()
+        .border_color(cx.theme().border.opacity(if is_dark { 0.62 } else { 0.78 }))
+}
+
+fn render_wizard_sheet(
     workbench: &VibexWorkbench,
     step: OnboardingStep,
     reentry: bool,
-    viewport_width: f32,
+    metrics: WizardLayoutMetrics,
     cx: &mut Context<VibexWorkbench>,
 ) -> AnyElement {
-    let (content_pad_x, content_width, show_named_steps) = wizard_layout_metrics(viewport_width);
+    let is_dark = cx.theme().is_dark();
+    let card_bg = theme::semantic_color("card", is_dark);
+    let sidebar_bg = theme::semantic_color("sidebar", is_dark);
+    let footer_bg = mix(card_bg, sidebar_bg, if is_dark { 0.45 } else { 0.35 });
 
-    let head = render_wizard_header(step, reentry, show_named_steps, cx);
+    let head = render_wizard_header(step, reentry, cx);
     let body = match step {
-        OnboardingStep::Welcome => render_welcome_step(reentry, cx),
-        OnboardingStep::Appearance => render_appearance_step(workbench, content_width, cx),
+        OnboardingStep::Welcome => render_welcome_step(metrics.content_width, cx),
+        OnboardingStep::Appearance => render_appearance_step(workbench, metrics.content_width, cx),
         OnboardingStep::Agents => render_agents_step(workbench, cx),
         OnboardingStep::Workspace => render_workspace_step(workbench, cx),
     };
     let foot = render_wizard_footer(workbench, step, reentry, cx);
-
     let scroll_handle = workbench.onboarding.scroll_handle.clone();
 
     v_flex()
         .id("onboarding-wizard-shell")
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
+        .items_center()
+        .justify_center()
+        .px(px(metrics.outer_pad_x))
+        .py(px(metrics.outer_pad_y))
         .child(
-            div().w_full().flex_none().pt(px(8.0)).pb(px(12.0)).child(
-                div()
-                    .w_full()
-                    .max_w(px(WIZARD_MAX_WIDTH))
-                    .mx_auto()
-                    .px(px(content_pad_x))
-                    .child(head),
-            ),
-        )
-        .child(
-            div()
-                .id("onboarding-content-scroll")
-                .relative()
-                .flex_1()
-                .min_h_0()
+            v_flex()
+                .id("onboarding-wizard-card")
                 .w_full()
-                .track_scroll(&scroll_handle)
-                .overflow_y_scroll()
-                .pinned_scrollbar(&scroll_handle, ScrollbarAxis::Vertical)
+                .max_w(px(WIZARD_CARD_MAX_WIDTH))
+                .h(px(metrics.card_height))
+                .max_h_full()
+                .rounded(px(18.0))
+                .overflow_hidden()
+                .bg(card_bg)
+                .border_1()
+                .border_color(cx.theme().border.opacity(if is_dark { 0.72 } else { 0.85 }))
+                .shadow(wizard_card_shadow(is_dark, cx))
                 .child(
-                    v_flex()
+                    div()
                         .w_full()
-                        .min_h_full()
-                        .items_center()
-                        .justify_center()
+                        .flex_none()
+                        .px(px(metrics.card_pad_x))
+                        .py(px(16.0))
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.45))
+                        .child(head),
+                )
+                .child(
+                    div()
+                        .id("onboarding-content-scroll")
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .track_scroll(&scroll_handle)
+                        .overflow_y_scroll()
+                        .pinned_scrollbar(&scroll_handle, ScrollbarAxis::Vertical)
                         .child(
                             v_flex()
                                 .id("onboarding-step-column")
                                 .w_full()
-                                .max_w(px(WIZARD_MAX_WIDTH))
-                                .px(px(content_pad_x))
+                                .min_h_full()
+                                .justify_center()
+                                .px(px(metrics.card_pad_x))
                                 .py(px(24.0))
                                 .child(body),
                         ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .px(px(metrics.card_pad_x))
+                        .py(px(14.0))
+                        .bg(footer_bg)
+                        .border_t_1()
+                        .border_color(cx.theme().border.opacity(0.45))
+                        .child(foot),
                 ),
-        )
-        .child(
-            div().w_full().flex_none().pb(px(24.0)).child(
-                div()
-                    .w_full()
-                    .max_w(px(WIZARD_MAX_WIDTH))
-                    .mx_auto()
-                    .px(px(content_pad_x))
-                    .child(
-                        div()
-                            .w_full()
-                            .pt(px(16.0))
-                            .border_t_1()
-                            .border_color(cx.theme().border.opacity(0.5))
-                            .child(foot),
-                    ),
-            ),
         )
         .into_any_element()
 }
@@ -495,158 +583,66 @@ fn render_wizard_shell(
 fn render_wizard_header(
     step: OnboardingStep,
     reentry: bool,
-    show_named_steps: bool,
     cx: &mut Context<VibexWorkbench>,
 ) -> AnyElement {
-    let is_dark = cx.theme().is_dark();
-    let card_bg = theme::semantic_color("card", is_dark);
     let skip_label = if reentry {
         locale::text("Close", "关闭", "關閉")
     } else {
         locale::text("Skip", "跳过", "略過")
     };
 
-    let stepper: AnyElement = if show_named_steps {
-        h_flex()
-            .items_center()
-            .gap(px(2.0))
-            .p(px(3.0))
-            .rounded(px(10.0))
-            .bg(cx
-                .theme()
-                .secondary
-                .opacity(if is_dark { 0.55 } else { 0.7 }))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.55))
-            .children(OnboardingStep::ALL.into_iter().map(|candidate| {
-                let active = candidate == step;
-                let completed = candidate < step;
-                let hover_bg = cx.theme().accent.opacity(0.42);
-                let active_border = cx.theme().border.opacity(0.75);
-
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "onboarding-step-bar-{}",
-                        candidate.index()
-                    )))
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(8.0))
-                    .py(px(4.5))
-                    .rounded(px(7.0))
-                    .when(active, |this| {
-                        this.bg(card_bg).border_1().border_color(active_border)
-                    })
-                    .when(!active, |this| {
-                        this.border_1()
-                            .border_color(gpui::transparent_black())
-                            .hover(move |this| this.bg(hover_bg))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_onboarding_step(candidate, cx);
-                    }))
-                    .child(
-                        div()
-                            .size(px(16.0))
-                            .rounded_full()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(if active {
-                                cx.theme().primary
-                            } else if completed {
-                                cx.theme().primary.opacity(0.15)
-                            } else {
-                                cx.theme().background.opacity(0.8)
-                            })
-                            .when(!active && !completed, |this| {
-                                this.border_1().border_color(cx.theme().border.opacity(0.8))
-                            })
-                            .child(if completed {
-                                Icon::new(IconName::Check)
-                                    .size(px(10.0))
-                                    .text_color(cx.theme().primary)
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_semibold()
-                                    .text_color(if active {
-                                        cx.theme().primary_foreground
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
-                                    .child(format!("{}", candidate.index() + 1))
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .text_size(px(12.0))
-                            .when(active, |this| this.font_medium())
-                            .text_color(if active {
-                                cx.theme().foreground
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .child(candidate.short_label()),
-                    )
-                    .into_any_element()
-            }))
-            .into_any_element()
-    } else {
-        h_flex()
-            .items_center()
-            .gap(px(6.0))
-            .children(OnboardingStep::ALL.into_iter().map(|candidate| {
-                let active = candidate == step;
-                let completed = candidate < step;
-                let bar_color = if active {
-                    cx.theme().primary
-                } else if completed {
-                    cx.theme().foreground.opacity(0.32)
-                } else {
-                    cx.theme().border
-                };
-                div()
-                    .id(SharedString::from(format!(
-                        "onboarding-step-bar-{}",
-                        candidate.index()
-                    )))
-                    .py(px(6.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_onboarding_step(candidate, cx);
-                    }))
-                    .child(
-                        div()
-                            .h(px(4.0))
-                            .w(px(if active { 28.0 } else { 16.0 }))
-                            .rounded_full()
-                            .bg(bar_color),
-                    )
-                    .into_any_element()
-            }))
-            .child(
-                div()
-                    .pl(px(6.0))
-                    .text_size(px(11.5))
-                    .font_medium()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("{} / {}", step.index() + 1, ONBOARDING_STEP_COUNT)),
-            )
-            .into_any_element()
-    };
-
     h_flex()
         .w_full()
-        .min_h(px(32.0))
+        .min_h(px(26.0))
         .items_center()
         .justify_between()
         .gap(px(12.0))
-        .child(stepper)
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(6.0))
+                .children(OnboardingStep::ALL.into_iter().map(|candidate| {
+                    let active = candidate == step;
+                    let completed = candidate < step;
+                    let bar_color = if active {
+                        cx.theme().primary
+                    } else if completed {
+                        cx.theme().foreground.opacity(0.32)
+                    } else {
+                        cx.theme().border
+                    };
+                    let tooltip_label = SharedString::from(candidate.short_label());
+
+                    div()
+                        .id(SharedString::from(format!(
+                            "onboarding-step-bar-{}",
+                            candidate.index()
+                        )))
+                        .py(px(6.0))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(tooltip_label.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_onboarding_step(candidate, cx);
+                        }))
+                        .child(
+                            div()
+                                .h(px(4.0))
+                                .w(px(if active { 28.0 } else { 16.0 }))
+                                .rounded_full()
+                                .bg(bar_color),
+                        )
+                        .into_any_element()
+                }))
+                .child(
+                    div()
+                        .pl(px(6.0))
+                        .text_size(px(11.5))
+                        .font_medium()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{} / {}", step.index() + 1, ONBOARDING_STEP_COUNT)),
+                ),
+        )
         .child(
             Button::new("onboarding-skip-top")
                 .xsmall()
@@ -657,6 +653,21 @@ fn render_wizard_header(
                 })),
         )
         .into_any_element()
+}
+
+fn primary_forward_button(id: &'static str, label: &'static str, cx: &App) -> Button {
+    Button::new(id).primary().child(
+        h_flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_color(cx.theme().primary_foreground)
+            .child(div().text_size(px(13.0)).font_medium().child(label))
+            .child(
+                Icon::new(IconName::ArrowRight)
+                    .size(px(13.5))
+                    .text_color(cx.theme().primary_foreground),
+            ),
+    )
 }
 
 fn render_wizard_footer(
@@ -670,21 +681,36 @@ fn render_wizard_footer(
             .w_full()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(render_language_dropdown(workbench, cx))
             .child(
-                Button::new("onboarding-welcome-remote")
-                    .small()
-                    .ghost()
-                    .icon(Icon::default().path("icons/vibex/server.svg"))
-                    .label(locale::text("Connect remote", "连接远程", "連線遠端"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.complete_onboarding_with_action(
-                            Some(OnboardingPostAction::OpenConnectionsSettings),
-                            window,
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("onboarding-welcome-remote")
+                            .small()
+                            .ghost()
+                            .icon(Icon::default().path("icons/vibex/server.svg"))
+                            .label(locale::text("Connect remote", "连接远程", "連線遠端"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.complete_onboarding_with_action(
+                                    Some(OnboardingPostAction::OpenConnectionsSettings),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        primary_forward_button(
+                            "onboarding-welcome-start",
+                            locale::text("Get started", "开始设置", "開始設定"),
                             cx,
-                        );
-                    })),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_onboarding_step(OnboardingStep::Appearance, cx);
+                        })),
+                    ),
             )
             .into_any_element();
     }
@@ -701,7 +727,7 @@ fn render_wizard_footer(
         .w_full()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(div().when_some(prev, |this, prev_step| {
             this.child(
                 Button::new("onboarding-prev-step")
@@ -715,18 +741,16 @@ fn render_wizard_footer(
             )
         }))
         .child(match next {
-            Some(next_step) => Button::new("onboarding-next-step")
-                .primary()
-                .label(locale::text("Continue", "继续", "繼續"))
-                .icon(IconName::ArrowRight)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_onboarding_step(next_step, cx);
-                }))
-                .into_any_element(),
-            None => Button::new("onboarding-finish")
-                .primary()
-                .label(finish_label)
-                .icon(IconName::ArrowRight)
+            Some(next_step) => primary_forward_button(
+                "onboarding-next-step",
+                locale::text("Continue", "继续", "繼續"),
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_onboarding_step(next_step, cx);
+            }))
+            .into_any_element(),
+            None => primary_forward_button("onboarding-finish", finish_label, cx)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.complete_onboarding_with_action(None, window, cx);
                 }))
@@ -807,11 +831,11 @@ fn render_language_dropdown(
 fn render_step_header(title: &'static str, lead: &'static str, cx: &App) -> AnyElement {
     v_flex()
         .w_full()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .child(
             div()
-                .text_size(px(24.0))
-                .line_height(px(30.0))
+                .text_size(px(22.0))
+                .line_height(px(28.0))
                 .font_semibold()
                 .text_color(cx.theme().foreground)
                 .child(title),
@@ -819,129 +843,219 @@ fn render_step_header(title: &'static str, lead: &'static str, cx: &App) -> AnyE
         .child(
             div()
                 .w_full()
-                .text_size(px(13.5))
-                .line_height(px(21.0))
+                .text_size(px(13.0))
+                .line_height(px(20.0))
                 .text_color(cx.theme().muted_foreground)
                 .child(lead),
         )
         .into_any_element()
 }
 
-fn surface_panel(cx: &App) -> gpui::Div {
+fn render_welcome_step(content_width: f32, cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let card_bg = theme::semantic_color("card", is_dark);
-    v_flex()
-        .w_full()
-        .rounded(px(12.0))
-        .bg(card_bg)
-        .border_1()
-        .border_color(cx.theme().border.opacity(if is_dark { 0.72 } else { 0.85 }))
-}
+    let primary = cx.theme().primary;
+    let mark_bg = mix(card_bg, primary, if is_dark { 0.14 } else { 0.08 });
+    let horizontal_grid = content_width >= WELCOME_GRID_BREAKPOINT;
 
-fn render_welcome_step(reentry: bool, cx: &mut Context<VibexWorkbench>) -> AnyElement {
-    let is_dark = cx.theme().is_dark();
-    let card_bg = theme::semantic_color("card", is_dark);
+    let highlights = [
+        (
+            "icons/vibex/sparkles.svg",
+            locale::text("Multi-Agent", "多 Agent 协同", "多 Agent 協作"),
+            locale::text(
+                "Run Claude, Codex, Gemini and more side by side in one timeline.",
+                "并行调度 Claude、Codex、Gemini 等编程 Agent。",
+                "並行調度 Claude、Codex、Gemini 等程式 Agent。",
+            ),
+        ),
+        (
+            "icons/vibex/file-terminal.svg",
+            locale::text("Code & Terminal", "代码与终端", "程式碼與終端機"),
+            locale::text(
+                "Review diffs, edit files, and run commands beside every turn.",
+                "在会话旁直接审阅 Diff、编辑文件并运行终端。",
+                "在會話旁直接檢視 Diff、編輯檔案並執行終端機。",
+            ),
+        ),
+        (
+            "icons/vibex/smartphone.svg",
+            locale::text("Mobile Sync", "移动端衔接", "行動端銜接"),
+            locale::text(
+                "Approve tool calls and follow progress securely from your phone.",
+                "端到端加密连接手机，随时查看进度与审批。",
+                "端對端加密連線手機，隨時檢視進度與審批。",
+            ),
+        ),
+    ];
 
-    v_flex()
-        .w_full()
-        .items_center()
-        .gap(px(22.0))
-        .child(
-            div()
-                .size(px(56.0))
-                .rounded(px(16.0))
-                .bg(card_bg)
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.8))
-                .flex()
-                .items_center()
-                .justify_center()
+    let feature_cards: Vec<AnyElement> = highlights
+        .into_iter()
+        .map(|(icon_path, title, desc)| {
+            recessed_surface(cx)
+                .when(horizontal_grid, |this| this.flex_1().min_w_0())
+                .p(px(14.0))
+                .gap(px(10.0))
                 .child(
-                    Icon::default()
-                        .path("icons/vibex/vibex-mark.svg")
+                    div()
                         .size(px(30.0))
-                        .text_color(cx.theme().primary),
+                        .rounded(px(8.0))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.7))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::default()
+                                .path(icon_path)
+                                .size(px(15.0))
+                                .text_color(primary),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(17.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(desc),
+                        ),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    let features_section: AnyElement = if horizontal_grid {
+        h_flex()
+            .w_full()
+            .items_stretch()
+            .gap(px(10.0))
+            .children(feature_cards)
+            .into_any_element()
+    } else {
+        v_flex()
+            .w_full()
+            .gap(px(10.0))
+            .children(feature_cards)
+            .into_any_element()
+    };
+
+    let ecosystem_strip =
+        recessed_surface(cx).px(px(14.0)).py(px(10.0)).child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(h_flex().items_center().gap(px(6.0)).children(
+                    ECOSYSTEM_AGENT_IDS.iter().map(|agent_id| {
+                        div()
+                            .size(px(26.0))
+                            .rounded(px(7.0))
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.65))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(assets::agent_brand_icon(
+                                agent_id,
+                                px(14.0),
+                                Some(cx.theme().foreground),
+                            ))
+                            .into_any_element()
+                    }),
+                ))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            Icon::new(IconName::CircleCheck)
+                                .size(px(13.0))
+                                .text_color(cx.theme().success),
+                        )
+                        .child(locale::text(
+                            "Local by default · Every step is optional",
+                            "默认全本地运行 · 每一步均可跳过",
+                            "預設全程本機執行 · 每一步皆可略過",
+                        )),
                 ),
-        )
+        );
+
+    v_flex()
+        .w_full()
+        .gap(px(22.0))
         .child(
             v_flex()
                 .w_full()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(14.0))
                 .child(
                     div()
-                        .text_center()
-                        .text_size(px(30.0))
-                        .line_height(px(36.0))
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(locale::text(
-                            "Welcome to Vibex",
-                            "欢迎使用 Vibex",
-                            "歡迎使用 Vibex",
-                        )),
+                        .size(px(52.0))
+                        .rounded(px(14.0))
+                        .bg(mark_bg)
+                        .border_1()
+                        .border_color(primary.opacity(if is_dark { 0.34 } else { 0.24 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/vibex-mark.svg")
+                                .size(px(26.0))
+                                .text_color(primary),
+                        ),
                 )
                 .child(
-                    div()
-                        .max_w(px(440.0))
-                        .text_center()
-                        .text_size(px(14.0))
-                        .line_height(px(22.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(locale::text(
-                            "A local-first coding workbench for orchestrating AI Agents, reviewing code, and staying in flow across desktop and mobile.",
-                            "本地优先的 AI 编程工作台，在一个界面里协同多个 Agent、审查代码，并在桌面与移动端随时衔接。",
-                            "本機優先的 AI 程式工作台，在單一介面中協作多個 Agent、檢視程式碼，並在桌面與行動端無縫銜接。",
-                        )),
+                    v_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_center()
+                                .text_size(px(26.0))
+                                .line_height(px(32.0))
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(locale::text(
+                                    "Welcome to Vibex",
+                                    "欢迎使用 Vibex",
+                                    "歡迎使用 Vibex",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(460.0))
+                                .text_center()
+                                .text_size(px(13.5))
+                                .line_height(px(21.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text(
+                                    "A local-first coding workbench for orchestrating AI Agents, reviewing code, and staying in flow across desktop and mobile.",
+                                    "本地优先的 AI 编程工作台，在一个界面里协同多个 Agent、审查代码，并在桌面与移动端随时衔接。",
+                                    "本機優先的 AI 程式工作台，在單一介面中協作多個 Agent、檢視程式碼，並在桌面與行動端無縫銜接。",
+                                )),
+                        ),
                 ),
         )
-        .child(
-            h_flex()
-                .items_center()
-                .justify_center()
-                .gap(px(10.0))
-                .pt(px(4.0))
-                .child(
-                    Button::new("onboarding-welcome-start")
-                        .primary()
-                        .large()
-                        .label(locale::text("Get started", "开始设置", "開始設定"))
-                        .icon(IconName::ArrowRight)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_onboarding_step(OnboardingStep::Appearance, cx);
-                        })),
-                )
-                .child(
-                    Button::new("onboarding-welcome-skip-inline")
-                        .ghost()
-                        .label(if reentry {
-                            locale::text("Close", "关闭", "關閉")
-                        } else {
-                            locale::text("Skip for now", "暂时跳过", "暫時略過")
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dismiss_onboarding(window, cx);
-                        })),
-                ),
-        )
-        .child(
-            h_flex()
-                .items_center()
-                .justify_center()
-                .gap(px(7.0))
-                .text_size(px(12.0))
-                .text_color(cx.theme().muted_foreground)
-                .child(
-                    Icon::new(IconName::CircleCheck)
-                        .size(px(13.0))
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(locale::text(
-                    "Local by default. Every step is optional and editable later.",
-                    "默认全本地运行，每一步都可跳过并在设置中随时修改。",
-                    "預設全程本機執行，每一步皆可略過並隨時於設定中調整。",
-                )),
-        )
+        .child(features_section)
+        .child(ecosystem_strip)
         .into_any_element()
 }
 
@@ -954,7 +1068,8 @@ fn render_appearance_step(
     let appearance = &workbench.ui_state().appearance;
     let is_dark = cx.theme().is_dark();
     let close_behavior = workbench.ui_state().desktop_behavior.close_behavior;
-    let picker_width = content_width.max(280.0);
+    let picker_width = content_width.max(260.0);
+    let side_by_side_close = content_width >= CLOSE_BEHAVIOR_GRID_BREAKPOINT;
     let entity = cx.weak_entity();
 
     let mode_picker = appearance_theme::theme_mode_picker(
@@ -987,13 +1102,57 @@ fn render_appearance_step(
     let active_palette = resolve_selection(&appearance.theme_selection, active_mode);
     let opposite_palette = resolve_selection(&appearance.theme_selection, opposite_mode);
 
+    let background_card = render_close_behavior_card(
+        "onboarding-close-background",
+        CloseBehavior::RunInBackground,
+        close_behavior == CloseBehavior::RunInBackground,
+        locale::text("Run in background", "后台运行", "背景執行"),
+        locale::text(
+            "Keep Agents and mobile pairing active in the tray",
+            "在托盘后台保持 Agent 与移动端连接运行",
+            "於系統匣背景保持 Agent 與行動端連線運作",
+        ),
+        side_by_side_close,
+        cx,
+    );
+    let quit_card = render_close_behavior_card(
+        "onboarding-close-quit",
+        CloseBehavior::Quit,
+        close_behavior == CloseBehavior::Quit,
+        locale::text("Quit", "直接退出", "直接結束"),
+        locale::text(
+            "Exit Vibex completely when closing the window",
+            "关闭主窗口时完全退出应用",
+            "關閉主視窗時完全結束應用程式",
+        ),
+        side_by_side_close,
+        cx,
+    );
+
+    let close_options: AnyElement = if side_by_side_close {
+        h_flex()
+            .w_full()
+            .items_stretch()
+            .gap(px(10.0))
+            .child(background_card)
+            .child(quit_card)
+            .into_any_element()
+    } else {
+        v_flex()
+            .w_full()
+            .gap(px(8.0))
+            .child(background_card)
+            .child(quit_card)
+            .into_any_element()
+    };
+
     v_flex()
         .w_full()
-        .gap(px(20.0))
+        .gap(px(18.0))
         .child(render_step_header(
-            locale::text("Make it yours", "定制你的外观", "自訂你的外觀"),
+            locale::text("Appearance & window", "外观与窗口", "外觀與視窗"),
             locale::text(
-                "Pick a theme mode and palette. Every change previews across the window immediately.",
+                "Pick a theme mode and palette. Changes apply across the window immediately.",
                 "选择主题模式与配色方案，整个窗口会实时呈现切换效果。",
                 "選擇主題模式與配色方案，整個視窗會即時呈現切換效果。",
             ),
@@ -1040,35 +1199,7 @@ fn render_appearance_step(
                         .text_color(cx.theme().muted_foreground)
                         .child(strings.close_behavior),
                 )
-                .child(
-                    surface_panel(cx)
-                        .p(px(4.0))
-                        .gap(px(2.0))
-                        .child(render_close_behavior_row(
-                            "onboarding-close-background",
-                            CloseBehavior::RunInBackground,
-                            close_behavior == CloseBehavior::RunInBackground,
-                            locale::text("Run in background", "后台运行", "背景執行"),
-                            locale::text(
-                                "Keep Agents and mobile pairing active in the tray",
-                                "保持 Agent 与移动端连接在托盘后台运行",
-                                "讓 Agent 與行動端連線於系統匣背景持續運作",
-                            ),
-                            cx,
-                        ))
-                        .child(render_close_behavior_row(
-                            "onboarding-close-quit",
-                            CloseBehavior::Quit,
-                            close_behavior == CloseBehavior::Quit,
-                            locale::text("Quit", "直接退出", "直接結束"),
-                            locale::text(
-                                "Exit Vibex completely when closing the window",
-                                "关闭主窗口时直接退出应用",
-                                "關閉主視窗時直接結束應用程式",
-                            ),
-                            cx,
-                        )),
-                ),
+                .child(close_options),
         )
         .into_any_element()
 }
@@ -1146,6 +1277,11 @@ fn render_palette_pills(
 ) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let card_bg = theme::semantic_color("card", is_dark);
+    let rest_bg = mix(
+        card_bg,
+        cx.theme().secondary,
+        if is_dark { 0.55 } else { 0.45 },
+    );
 
     h_flex()
         .w_full()
@@ -1155,22 +1291,24 @@ fn render_palette_pills(
             let selected = def.id == selected_id;
             let theme_id = def.id;
             let bg = theme::semantic_color_for(def, "background");
+            let surface = theme::semantic_color_for(def, "card");
             let accent = theme::semantic_color_for(def, "sidebar-primary");
             let swatch_border = theme::semantic_color_for(def, "border");
             let chip_bg = if selected {
                 mix(
                     card_bg,
                     cx.theme().primary,
-                    if is_dark { 0.14 } else { 0.08 },
+                    if is_dark { 0.16 } else { 0.09 },
                 )
             } else {
-                card_bg
+                rest_bg
             };
             let chip_border = if selected {
                 cx.theme().primary
             } else {
-                cx.theme().border.opacity(0.8)
+                cx.theme().border.opacity(0.75)
             };
+            let hover_bg = cx.theme().accent.opacity(0.45);
 
             h_flex()
                 .id(SharedString::from(format!(
@@ -1178,21 +1316,21 @@ fn render_palette_pills(
                     def.id
                 )))
                 .items_center()
-                .gap(px(6.0))
-                .px(px(9.0))
-                .py(px(5.0))
+                .gap(px(7.0))
+                .px(px(10.0))
+                .py(px(6.0))
                 .rounded(px(9.0))
                 .bg(chip_bg)
                 .border_1()
                 .border_color(chip_border)
-                .hover(|this| this.bg(cx.theme().accent.opacity(0.45)))
+                .hover(move |this| this.bg(hover_bg))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.onboarding_set_theme_variant(mode, theme_id, window, cx);
                 }))
                 .child(
                     div()
-                        .w(px(16.0))
-                        .h(px(11.0))
+                        .w(px(20.0))
+                        .h(px(12.0))
                         .rounded(px(3.5))
                         .overflow_hidden()
                         .border_1()
@@ -1200,8 +1338,9 @@ fn render_palette_pills(
                         .flex()
                         .flex_row()
                         .bg(bg)
-                        .child(div().flex_1().h_full().bg(bg))
-                        .child(div().w(px(5.0)).h_full().bg(accent)),
+                        .child(div().w(px(7.0)).h_full().bg(bg))
+                        .child(div().flex_1().h_full().bg(surface))
+                        .child(div().w(px(4.5)).h_full().bg(accent)),
                 )
                 .child(
                     div()
@@ -1219,38 +1358,56 @@ fn render_palette_pills(
         .into_any_element()
 }
 
-fn render_close_behavior_row(
+fn render_close_behavior_card(
     id: &'static str,
     behavior: CloseBehavior,
     selected: bool,
     title: &'static str,
     description: &'static str,
+    flex_fill: bool,
     cx: &mut Context<VibexWorkbench>,
 ) -> AnyElement {
     let is_dark = cx.theme().is_dark();
-    let row_bg = if selected {
-        cx.theme()
-            .primary
-            .opacity(if is_dark { 0.12 } else { 0.07 })
+    let card_bg = theme::semantic_color("card", is_dark);
+    let base_bg = mix(
+        card_bg,
+        cx.theme().secondary,
+        if is_dark { 0.55 } else { 0.45 },
+    );
+    let tile_bg = if selected {
+        mix(
+            card_bg,
+            cx.theme().primary,
+            if is_dark { 0.14 } else { 0.08 },
+        )
     } else {
-        gpui::transparent_black()
+        base_bg
     };
+    let tile_border = if selected {
+        cx.theme().primary
+    } else {
+        cx.theme().border.opacity(if is_dark { 0.65 } else { 0.8 })
+    };
+    let hover_bg = cx.theme().accent.opacity(0.42);
 
     h_flex()
         .id(id)
-        .w_full()
-        .items_center()
+        .when(flex_fill, |this| this.flex_1().min_w_0())
+        .when(!flex_fill, |this| this.w_full())
+        .items_start()
         .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(10.0))
-        .bg(row_bg)
-        .hover(|this| this.bg(cx.theme().accent.opacity(0.42)))
+        .p(px(12.0))
+        .rounded(px(11.0))
+        .bg(tile_bg)
+        .border_1()
+        .border_color(tile_border)
+        .hover(move |this| this.bg(hover_bg))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.onboarding_set_close_behavior(behavior, cx);
         }))
         .child(
             div()
+                .mt(px(2.0))
                 .size(px(15.0))
                 .rounded_full()
                 .flex_none()
@@ -1271,7 +1428,7 @@ fn render_close_behavior_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(1.0))
+                .gap(px(3.0))
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -1282,6 +1439,7 @@ fn render_close_behavior_row(
                 .child(
                     div()
                         .text_size(px(11.5))
+                        .line_height(px(16.5))
                         .text_color(cx.theme().muted_foreground)
                         .child(description),
                 ),
@@ -1296,19 +1454,7 @@ fn render_agents_step(workbench: &VibexWorkbench, cx: &mut Context<VibexWorkbenc
     let refreshing = workbench.onboarding.refreshing_agents;
     let proxy_mode = workbench.ui_state().network_proxy.mode;
 
-    let ready_count = agents
-        .iter()
-        .filter(|agent| {
-            let installing = workbench
-                .onboarding
-                .installing_agent_ids
-                .contains(agent.id.as_str());
-            matches!(
-                agent_readiness_status(agent, installing),
-                OnboardingAgentStatus::Ready | OnboardingAgentStatus::Installed
-            )
-        })
-        .count();
+    let ready_count = count_ready_onboarding_agents(workbench, agents);
 
     let status_pill = if ready_count > 0 {
         h_flex()
@@ -1403,11 +1549,10 @@ fn render_agents_step(workbench: &VibexWorkbench, cx: &mut Context<VibexWorkbenc
                 ),
         )
         .child(if visible_agents.is_empty() {
-            surface_panel(cx)
-                .p(px(18.0))
+            recessed_surface(cx)
+                .p(px(20.0))
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
                 .child(
                     h_flex()
                         .items_center()
@@ -1426,20 +1571,18 @@ fn render_agents_step(workbench: &VibexWorkbench, cx: &mut Context<VibexWorkbenc
                 )
                 .into_any_element()
         } else {
-            surface_panel(cx)
-                .p(px(6.0))
-                .gap(px(2.0))
-                .children(
-                    visible_agents
-                        .into_iter()
-                        .map(|agent| render_agent_row(workbench, agent, cx)),
-                )
+            recessed_surface(cx)
+                .overflow_hidden()
+                .children(visible_agents.into_iter().enumerate().map(|(index, agent)| {
+                    render_agent_row(workbench, agent, index > 0, cx)
+                }))
                 .when(!secondary.is_empty(), |this| {
                     let count = secondary.len();
                     this.child(
                         div()
                             .w_full()
-                            .pt(px(4.0))
+                            .px(px(8.0))
+                            .py(px(5.0))
                             .border_t_1()
                             .border_color(cx.theme().border.opacity(0.45))
                             .child(
@@ -1490,9 +1633,29 @@ fn render_agents_step(workbench: &VibexWorkbench, cx: &mut Context<VibexWorkbenc
         .into_any_element()
 }
 
+fn count_ready_onboarding_agents(
+    workbench: &VibexWorkbench,
+    agents: &[AgentSnapshotEntry],
+) -> usize {
+    agents
+        .iter()
+        .filter(|agent| {
+            let installing = workbench
+                .onboarding
+                .installing_agent_ids
+                .contains(agent.id.as_str());
+            matches!(
+                agent_readiness_status(agent, installing),
+                OnboardingAgentStatus::Ready | OnboardingAgentStatus::Installed
+            )
+        })
+        .count()
+}
+
 fn render_agent_row(
     workbench: &VibexWorkbench,
     agent: &AgentSnapshotEntry,
+    with_top_divider: bool,
     cx: &mut Context<VibexWorkbench>,
 ) -> AnyElement {
     let agent_id_str = agent.id.as_str().to_string();
@@ -1508,6 +1671,7 @@ fn render_agent_row(
     let status = agent_readiness_status(agent, installing_locally);
     let can_local_install = workbench.onboarding_is_local_authority();
     let is_dark = cx.theme().is_dark();
+    let icon_bg = theme::semantic_color("card", is_dark);
 
     let installed_version = agent
         .managed_install
@@ -1518,7 +1682,7 @@ fn render_agent_row(
     let subtitle = if let Some(err) = local_error.as_deref() {
         err.to_string()
     } else if matches!(status, OnboardingAgentStatus::Installing) {
-        locale::text("Installing…", "正在安装…", "正在安裝…").to_string()
+        locale::text("Installing", "正在安装", "正在安裝").to_string()
     } else if let Some(version) = installed_version {
         if matches!(status, OnboardingAgentStatus::Ready) {
             format!("v{}", version.trim_start_matches('v'))
@@ -1564,7 +1728,7 @@ fn render_agent_row(
                 locale::text("Not installed locally", "尚未安装", "尚未安裝").to_string()
             }
             OnboardingAgentStatus::Installing => {
-                locale::text("Installing…", "正在安装…", "正在安裝…").to_string()
+                locale::text("Installing", "正在安装", "正在安裝").to_string()
             }
         }
     };
@@ -1574,10 +1738,14 @@ fn render_agent_row(
             .flex_none()
             .items_center()
             .gap(px(5.0))
-            .text_size(px(12.0))
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded_full()
+            .bg(cx.theme().success.opacity(0.14))
+            .text_size(px(11.5))
             .font_medium()
             .text_color(cx.theme().success)
-            .child(div().size(px(6.0)).rounded_full().bg(cx.theme().success))
+            .child(div().size(px(5.5)).rounded_full().bg(cx.theme().success))
             .child(locale::text("Ready", "就绪", "就緒"))
             .into_any_element(),
         OnboardingAgentStatus::Installed => {
@@ -1603,7 +1771,12 @@ fn render_agent_row(
             .flex_none()
             .items_center()
             .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded_full()
+            .bg(cx.theme().primary.opacity(0.12))
             .text_size(px(11.5))
+            .font_medium()
             .text_color(cx.theme().primary)
             .child(Spinner::new().small().color(cx.theme().primary))
             .child(locale::text("Installing", "安装中", "安裝中"))
@@ -1643,17 +1816,20 @@ fn render_agent_row(
         )))
         .w_full()
         .items_center()
-        .gap(px(11.0))
-        .px(px(9.0))
-        .py(px(8.0))
-        .rounded(px(10.0))
-        .hover(|this| this.bg(cx.theme().accent.opacity(if is_dark { 0.32 } else { 0.45 })))
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .when(with_top_divider, |this| {
+            this.border_t_1()
+                .border_color(cx.theme().border.opacity(0.42))
+        })
+        .hover(|this| this.bg(cx.theme().accent.opacity(if is_dark { 0.28 } else { 0.40 })))
         .child(
             div()
                 .size(px(34.0))
                 .rounded(px(9.0))
                 .flex_none()
-                .bg(cx.theme().background)
+                .bg(icon_bg)
                 .border_1()
                 .border_color(cx.theme().border.opacity(0.7))
                 .flex()
@@ -1661,7 +1837,7 @@ fn render_agent_row(
                 .justify_center()
                 .child(assets::agent_brand_icon(
                     &agent_id_str,
-                    px(19.0),
+                    px(18.0),
                     Some(cx.theme().foreground),
                 )),
         )
@@ -1669,7 +1845,7 @@ fn render_agent_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(1.0))
+                .gap(px(2.0))
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -1754,7 +1930,7 @@ fn render_workspace_step(
 
     v_flex()
         .w_full()
-        .gap(px(18.0))
+        .gap(px(16.0))
         .child(render_step_header(
             locale::text("Ready to start", "准备就绪，开始使用", "準備就緒，開始使用"),
             locale::text(
@@ -1765,14 +1941,15 @@ fn render_workspace_step(
             cx,
         ))
         .child(
-            surface_panel(cx)
+            recessed_surface(cx)
+                .overflow_hidden()
                 .child(render_workspace_folder_row(selected_path, cx))
                 .when_some(history_section, |this, section| {
                     this.child(
                         div()
                             .w_full()
                             .h(px(1.0))
-                            .bg(cx.theme().border.opacity(0.55)),
+                            .bg(cx.theme().border.opacity(0.45)),
                     )
                     .child(section)
                 })
@@ -1780,9 +1957,158 @@ fn render_workspace_step(
                     div()
                         .w_full()
                         .h(px(1.0))
-                        .bg(cx.theme().border.opacity(0.55)),
+                        .bg(cx.theme().border.opacity(0.45)),
                 )
                 .child(render_mobile_pairing_row(open_pairing, cx)),
+        )
+        .child(render_setup_summary_strip(workbench, cx))
+        .into_any_element()
+}
+
+fn render_setup_summary_strip(
+    workbench: &VibexWorkbench,
+    cx: &mut Context<VibexWorkbench>,
+) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let active_mode = if is_dark {
+        GpuiThemeMode::Dark
+    } else {
+        GpuiThemeMode::Light
+    };
+    let palette = resolve_selection(
+        &workbench.ui_state().appearance.theme_selection,
+        active_mode,
+    );
+    let swatch_bg = theme::semantic_color_for(palette, "background");
+    let swatch_accent = theme::semantic_color_for(palette, "sidebar-primary");
+
+    let agents = workbench.onboarding_agent_snapshots();
+    let ready_count = count_ready_onboarding_agents(workbench, agents);
+    let agents_value = if ready_count > 0 {
+        match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("{ready_count} 个已就绪"),
+            locale::ResolvedLocale::ZhTw => format!("{ready_count} 個已就緒"),
+            _ if ready_count == 1 => "1 ready".to_string(),
+            _ => format!("{ready_count} ready"),
+        }
+    } else {
+        locale::text("Optional", "稍后配置", "稍後設定").to_string()
+    };
+
+    let close_value = match workbench.ui_state().desktop_behavior.close_behavior {
+        CloseBehavior::RunInBackground => locale::text("Background", "后台运行", "背景執行"),
+        CloseBehavior::Quit => locale::text("Quit", "直接退出", "直接結束"),
+    };
+
+    let hover_bg = cx.theme().accent.opacity(if is_dark { 0.32 } else { 0.45 });
+
+    recessed_surface(cx)
+        .px(px(10.0))
+        .py(px(8.0))
+        .child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    h_flex()
+                        .id("onboarding-summary-appearance")
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .hover(move |this| this.bg(hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_onboarding_step(OnboardingStep::Appearance, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(10.0))
+                                .rounded(px(3.0))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .flex()
+                                .flex_row()
+                                .bg(swatch_bg)
+                                .child(div().flex_1().h_full().bg(swatch_bg))
+                                .child(div().w(px(4.0)).h_full().bg(swatch_accent)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text("Theme:", "主题：", "主題：")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(palette.name),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("onboarding-summary-agents")
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .hover(move |this| this.bg(hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_onboarding_step(OnboardingStep::Agents, cx);
+                        }))
+                        .child(div().size(px(6.0)).rounded_full().bg(if ready_count > 0 {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground.opacity(0.45)
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Agents:"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(agents_value),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("onboarding-summary-close-behavior")
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .hover(move |this| this.bg(hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_onboarding_step(OnboardingStep::Appearance, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text("Close:", "关闭：", "關閉：")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(close_value),
+                        ),
+                ),
         )
         .into_any_element()
 }
@@ -1792,6 +2118,8 @@ fn render_workspace_folder_row(
     cx: &mut Context<VibexWorkbench>,
 ) -> AnyElement {
     let has_path = selected_path.is_some();
+    let is_dark = cx.theme().is_dark();
+    let card_bg = theme::semantic_color("card", is_dark);
 
     h_flex()
         .w_full()
@@ -1806,7 +2134,13 @@ fn render_workspace_folder_row(
                 .bg(if has_path {
                     cx.theme().primary.opacity(0.14)
                 } else {
-                    cx.theme().secondary
+                    card_bg
+                })
+                .border_1()
+                .border_color(if has_path {
+                    cx.theme().primary.opacity(0.32)
+                } else {
+                    cx.theme().border.opacity(0.7)
                 })
                 .flex()
                 .items_center()
@@ -1897,6 +2231,9 @@ fn render_compact_history_section(
     workbench: &VibexWorkbench,
     cx: &mut Context<VibexWorkbench>,
 ) -> Option<AnyElement> {
+    let is_dark = cx.theme().is_dark();
+    let card_bg = theme::semantic_color("card", is_dark);
+
     match &workbench.onboarding.history_scan {
         OnboardingHistoryScanState::Idle | OnboardingHistoryScanState::Failed(_) => None,
         OnboardingHistoryScanState::Scanning => Some(
@@ -1912,9 +2249,9 @@ fn render_compact_history_section(
                         .text_size(px(12.5))
                         .text_color(cx.theme().muted_foreground)
                         .child(locale::text(
-                            "Scanning local CLI history…",
-                            "正在扫描本机 CLI 历史会话…",
-                            "正在掃描本機 CLI 歷史會話…",
+                            "Scanning local CLI history",
+                            "正在扫描本机 CLI 历史会话",
+                            "正在掃描本機 CLI 歷史會話",
                         )),
                 )
                 .into_any_element(),
@@ -1991,7 +2328,7 @@ fn render_compact_history_section(
                                     })),
                             ),
                     )
-                    .child(v_flex().w_full().gap(px(4.0)).children(
+                    .child(v_flex().w_full().gap(px(5.0)).children(
                         preview_folders.into_iter().map(|(root, count)| {
                             let checked = workbench
                                 .onboarding
@@ -2007,13 +2344,19 @@ fn render_compact_history_section(
                                 .w_full()
                                 .items_center()
                                 .gap(px(8.0))
-                                .px(px(8.0))
-                                .py(px(6.0))
+                                .px(px(9.0))
+                                .py(px(6.5))
                                 .rounded(px(8.0))
                                 .bg(if checked {
-                                    cx.theme().primary.opacity(0.08)
+                                    cx.theme().primary.opacity(0.09)
                                 } else {
-                                    cx.theme().secondary.opacity(0.55)
+                                    card_bg
+                                })
+                                .border_1()
+                                .border_color(if checked {
+                                    cx.theme().primary.opacity(0.32)
+                                } else {
+                                    cx.theme().border.opacity(0.55)
                                 })
                                 .child(
                                     Checkbox::new(SharedString::from(format!(
@@ -2069,6 +2412,9 @@ fn render_compact_history_section(
 }
 
 fn render_mobile_pairing_row(open_pairing: bool, cx: &mut Context<VibexWorkbench>) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let card_bg = theme::semantic_color("card", is_dark);
+
     h_flex()
         .w_full()
         .items_center()
@@ -2082,7 +2428,13 @@ fn render_mobile_pairing_row(open_pairing: bool, cx: &mut Context<VibexWorkbench
                 .bg(if open_pairing {
                     cx.theme().primary.opacity(0.14)
                 } else {
-                    cx.theme().secondary
+                    card_bg
+                })
+                .border_1()
+                .border_color(if open_pairing {
+                    cx.theme().primary.opacity(0.32)
+                } else {
+                    cx.theme().border.opacity(0.7)
                 })
                 .flex()
                 .items_center()
@@ -2639,17 +2991,26 @@ mod tests {
 
     #[test]
     fn wizard_layout_metrics_centers_and_adapts_to_narrow_viewports() {
-        let (pad_wide, content_wide, named_wide) = wizard_layout_metrics(1280.0);
-        assert_eq!(pad_wide, 28.0);
-        assert_eq!(content_wide, WIZARD_MAX_WIDTH - 56.0);
-        assert!(named_wide);
+        let large = WizardLayoutMetrics::for_viewport(2560.0, 1440.0);
+        assert_eq!(large.outer_pad_x, 28.0);
+        assert_eq!(large.outer_pad_y, 28.0);
+        assert_eq!(large.card_pad_x, 28.0);
+        assert_eq!(large.card_height, WIZARD_CARD_MAX_HEIGHT);
+        assert_eq!(large.content_width, WIZARD_CARD_MAX_WIDTH - 56.0);
 
-        let (pad_compact, content_compact, named_compact) = wizard_layout_metrics(480.0);
-        assert_eq!(pad_compact, 20.0);
-        assert_eq!(content_compact, 440.0);
-        assert!(!named_compact);
+        let desktop = WizardLayoutMetrics::for_viewport(1280.0, 800.0);
+        assert_eq!(desktop.card_height, WIZARD_CARD_MAX_HEIGHT);
+        assert_eq!(desktop.content_width, WIZARD_CARD_MAX_WIDTH - 56.0);
 
-        let (_, content_min, _) = wizard_layout_metrics(300.0);
-        assert_eq!(content_min, 280.0);
+        let compact = WizardLayoutMetrics::for_viewport(480.0, 540.0);
+        assert_eq!(compact.outer_pad_x, 16.0);
+        assert_eq!(compact.outer_pad_y, 12.0);
+        assert_eq!(compact.card_pad_x, 20.0);
+        assert_eq!(compact.content_width, 480.0 - 32.0 - 40.0);
+        assert!(compact.card_height < WIZARD_CARD_MAX_HEIGHT);
+
+        let narrow = WizardLayoutMetrics::for_viewport(300.0, 420.0);
+        assert_eq!(narrow.content_width, 260.0);
+        assert!(narrow.card_height >= 280.0);
     }
 }
