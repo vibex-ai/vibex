@@ -107,7 +107,10 @@ pub use managed_adapter::{
     VerifiedAcpAdapterInstallation,
 };
 pub use private_fs::{ensure_private_runtime_directory, write_private_runtime_file_atomic};
-pub use process_environment::sanitize_inherited_appimage_environment;
+pub use process_environment::{
+    WINDOWS_NODE_CHILD_PROCESS_HOOK_NAME, WINDOWS_NODE_CHILD_PROCESS_HOOK_SOURCE,
+    apply_windows_node_preload_hook_to_command, sanitize_inherited_appimage_environment,
+};
 pub use process_registry::{
     AcpProcessCrash, AcpProcessHandle, AcpProcessInstanceId, AcpProcessRegistry,
     AcpProcessSnapshot, AcpProcessStatus, MultiSessionContractEvidence, MultiSessionEvidenceKind,

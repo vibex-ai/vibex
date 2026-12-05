@@ -15006,6 +15006,20 @@ impl AcpRuntimeClient {
         );
         command.env("NO_PROXY", &effective_no_proxy);
         command.env("no_proxy", &effective_no_proxy);
+        #[cfg(windows)]
+        if let Some(hook_path) = crate::process_environment::ensure_windows_node_preload_hook()
+            && let Some(effective_node_options) =
+                crate::process_environment::resolve_windows_node_options_value(
+                    &env_overlays,
+                    &runtime_resources.env,
+                    &required_launch_env,
+                    env_unsets,
+                    &hook_path,
+                    |key| std::env::var(key).ok(),
+                )
+        {
+            command.env("NODE_OPTIONS", effective_node_options);
+        }
         if agent_id.as_str() == crate::DEEPSEEK_HARNESS_AGENT_ID {
             reap_stale_deepseek_harness_runtime_locks(&env_overlays);
         }

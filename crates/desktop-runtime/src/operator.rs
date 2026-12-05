@@ -2217,16 +2217,18 @@ impl OperatorPort for RuntimeOperatorPort {
             OperatorWslConnectionAction::DiscoverDistros => {
                 #[cfg(target_os = "windows")]
                 {
-                    let output = tokio::process::Command::new("wsl.exe")
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let mut command = tokio::process::Command::new("wsl.exe");
+                    command
                         .args(["-l", "-q"])
-                        .output()
-                        .await
-                        .map_err(|error| {
-                            VibexError::process(
-                                "wsl_discover_failed",
-                                format!("failed to run wsl.exe -l -q: {error}"),
-                            )
-                        })?;
+                        .stdin(std::process::Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW);
+                    let output = command.output().await.map_err(|error| {
+                        VibexError::process(
+                            "wsl_discover_failed",
+                            format!("failed to run wsl.exe -l -q: {error}"),
+                        )
+                    })?;
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     let distros: Vec<String> = stdout
                         .replace('\0', "")

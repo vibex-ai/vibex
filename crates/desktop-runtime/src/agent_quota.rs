@@ -341,7 +341,7 @@ impl CliLaunchSpec {
     }
 
     fn build_command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = hidden_quota_command(&self.program);
         cmd.args(&self.prefix_args).args(args);
         if !self.path_entries.is_empty() {
             let separator = if cfg!(windows) { ';' } else { ':' };
@@ -355,6 +355,13 @@ impl CliLaunchSpec {
         }
         cmd
     }
+}
+
+fn hidden_quota_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    vibex_agent_acp::sanitize_inherited_appimage_environment(cmd.as_std_mut());
+    vibex_agent_acp::apply_windows_node_preload_hook_to_command(cmd.as_std_mut());
+    cmd
 }
 
 fn push_unique_cli_spec(candidates: &mut Vec<CliLaunchSpec>, candidate: CliLaunchSpec) {
@@ -1449,7 +1456,7 @@ async fn query_antigravity_acp_server_quota(
     let session_slot = Arc::clone(&probe_session_id);
     let home_owned = home.to_path_buf();
     let result = tokio::time::timeout(ANTIGRAVITY_ACP_SERVER_TIMEOUT, async move {
-        let mut cmd = Command::new(&command.command);
+        let mut cmd = hidden_quota_command(&command.command);
         cmd.args(&command.args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -3505,5 +3512,22 @@ done
             !cli_marker.exists(),
             "external agy CLI must not be invoked when Vibex-managed ACP server returns quota"
         );
+    }
+
+    #[test]
+    fn production_quota_probes_use_hidden_quota_command() {
+        let source = include_str!("agent_quota.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("agent_quota.rs test module boundary");
+        let count = production.matches("Command::new(").count();
+        assert_eq!(
+            count, 1,
+            "every production subprocess in agent_quota.rs must go through hidden_quota_command"
+        );
+        assert!(production.contains("fn hidden_quota_command("));
+        assert!(production.contains("sanitize_inherited_appimage_environment"));
+        assert!(production.contains("apply_windows_node_preload_hook_to_command"));
     }
 }

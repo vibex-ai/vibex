@@ -244,13 +244,6 @@ async fn launch_with_pipe(config: &BrowserLaunchConfig) -> BrowserResult<Browser
         .stderr(Stdio::null());
     apply_proxy_environment(&mut command);
     detach_from_controlling_terminal(command.as_std_mut());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command
-            .as_std_mut()
-            .creation_flags(WINDOWS_CREATE_NO_WINDOW);
-    }
     // SAFETY: between fork and exec the hook only performs async-signal-safe
     // syscalls. `dup2` clears FD_CLOEXEC on the destination, so the browser
     // inherits exactly fd 3 and fd 4 and nothing else.
@@ -341,13 +334,6 @@ async fn launch_with_port(config: &BrowserLaunchConfig) -> BrowserResult<Browser
         .stderr(Stdio::null());
     apply_proxy_environment(&mut command);
     detach_from_controlling_terminal(command.as_std_mut());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command
-            .as_std_mut()
-            .creation_flags(WINDOWS_CREATE_NO_WINDOW);
-    }
 
     let child = spawn_grouped(&mut command, &config.installation.label).await?;
     let pid = child.id();
@@ -396,7 +382,13 @@ fn written_since(metadata: &std::fs::Metadata, since: SystemTime) -> bool {
 }
 
 async fn spawn_grouped(command: &mut Command, label: &str) -> BrowserResult<AsyncGroupChild> {
-    command.group().kill_on_drop(true).spawn().map_err(|error| {
+    // `command-group` starts with `creation_flags = 0` and overwrites any flags
+    // previously set on the underlying `Command` when spawning on Windows, so
+    // `CREATE_NO_WINDOW` must be set on the group builder itself.
+    let mut process_group = command.group();
+    #[cfg(windows)]
+    process_group.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    process_group.kill_on_drop(true).spawn().map_err(|error| {
         BrowserError::process("browser_spawn_failed", format!("failed to start {label}"))
             .with_diagnostic("error", error.to_string())
             .with_recovery_hint(
@@ -725,5 +717,19 @@ mod tests {
     fn an_empty_proxy_variable_is_not_a_proxy() {
         let proxy = browser_proxy_for(environment(&[("http_proxy", "  "), ("all_proxy", "")]));
         assert_eq!(proxy, BrowserProxy::default());
+    }
+
+    #[test]
+    fn spawn_grouped_applies_windows_create_no_window_on_group_builder() {
+        let source = include_str!("process.rs");
+        let body = source
+            .split("async fn spawn_grouped(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n/// The proxy configuration").next())
+            .expect("spawn_grouped function body");
+        assert!(
+            body.contains("process_group.creation_flags(WINDOWS_CREATE_NO_WINDOW)"),
+            "command-group overwrites inner Command creation_flags on Windows; spawn_grouped must set WINDOWS_CREATE_NO_WINDOW on process_group"
+        );
     }
 }

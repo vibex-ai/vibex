@@ -181,7 +181,8 @@ pub fn run_isolated_pdf_request(
             );
         }
     };
-    let mut child = match Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .arg("--native-content-pdf-worker-once")
         .arg(library_path)
         .arg(document_path)
@@ -193,9 +194,13 @@ pub fn run_isolated_pdf_request(
         .arg(fault_mode.label())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
             return failed_execution(

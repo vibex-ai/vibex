@@ -1109,6 +1109,11 @@ impl HelperEngine {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+        }
         if let Some(driver) = &self.driver {
             command.env(HELPER_DRIVER_ENV, driver);
         }

@@ -22,7 +22,11 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::timeout;
 use url::Url;
-use vibex_agent_acp::sanitize_inherited_appimage_environment;
+use vibex_agent_acp::{
+    WINDOWS_NODE_CHILD_PROCESS_HOOK_NAME as NPM_WINDOWS_CHILD_PROCESS_HOOK_NAME,
+    WINDOWS_NODE_CHILD_PROCESS_HOOK_SOURCE as NPM_WINDOWS_CHILD_PROCESS_HOOK_SOURCE,
+    sanitize_inherited_appimage_environment,
+};
 use vibex_config_switch::ProviderConfigService;
 use vibex_core::{
     AgentCommandConfig, AgentId, AgentListRequest, AgentManagedDistributionKind,
@@ -70,121 +74,8 @@ const PI_CODING_AGENT_PACKAGE: &str = "@earendil-works/pi-coding-agent";
 const PI_CODING_AGENT_VERSION: &str = "1.3.0";
 const PI_COMMAND_NAME: &str = "pi";
 const NPM_COMPANION_LAUNCHER_NAME: &str = "vibex-acp-companion-launcher.cjs";
-const NPM_WINDOWS_CHILD_PROCESS_HOOK_NAME: &str = "vibex-windows-child-process.cjs";
-const NPM_WINDOWS_CHILD_PROCESS_HOOK_SOURCE: &str = r#""use strict";
-if (process.platform === "win32") {
-  const childProcess = require("node:child_process");
-  const fs = require("node:fs");
-  const path = require("node:path");
-  const { syncBuiltinESMExports } = require("node:module");
-  const hiddenOptions = (options) => ({ ...(options ?? {}), windowsHide: true });
-
-  // npm installs every Windows command as a `.cmd` shim that re-runs `node`
-  // on the package's entry script. Spawning the shim makes Node go through
-  // `cmd.exe`, which allocates a console host per child and adds a process
-  // and a shell parse to every launch. The shim's script path is stable, so
-  // resolve it once and spawn `process.execPath` directly instead.
-  const shimCache = new Map();
-  const nodeShim = (command) => {
-    if (typeof command !== "string") return null;
-    const lower = command.toLowerCase();
-    if (!lower.endsWith(".cmd") && !lower.endsWith(".bat")) return null;
-    if (shimCache.has(command)) return shimCache.get(command);
-    let resolved = null;
-    try {
-      const source = fs.readFileSync(command, "utf8");
-      const match = source.match(/"(%dp0%[^"]*\.(?:c|m)?js)"/i);
-      if (match) {
-        const script = path.resolve(
-          path.dirname(command),
-          match[1].replace(/%dp0%/gi, "."),
-        );
-        if (fs.existsSync(script)) {
-          resolved = { command: process.execPath, args: [script] };
-        }
-      }
-    } catch {
-      // A shim that cannot be read or is not a Node launcher keeps the
-      // original command; the caller falls back to the shell path.
-    }
-    shimCache.set(command, resolved);
-    return resolved;
-  };
-  const withNodeShim = (command, args, options) => {
-    const shim = nodeShim(command);
-    if (!shim) return null;
-    return {
-      command: shim.command,
-      args: shim.args.concat(Array.isArray(args) ? args : []),
-      options: { ...hiddenOptions(options), shell: false },
-    };
-  };
-
-  const wrapSpawn = (original) => function(command, args, options) {
-    if (Array.isArray(args)) {
-      const shim = withNodeShim(command, args, options);
-      if (shim) return original.call(this, shim.command, shim.args, shim.options);
-      return original.call(this, command, args, hiddenOptions(options));
-    }
-    const shim = withNodeShim(command, [], args);
-    if (shim) return original.call(this, shim.command, shim.args, shim.options);
-    return original.call(this, command, hiddenOptions(args));
-  };
-  const wrapExecFileSync = (original) => function(file, args, options) {
-    if (Array.isArray(args)) {
-      const shim = withNodeShim(file, args, options);
-      if (shim) return original.call(this, shim.command, shim.args, shim.options);
-      return original.call(this, file, args, hiddenOptions(options));
-    }
-    const shim = withNodeShim(file, [], args);
-    if (shim) return original.call(this, shim.command, shim.args, shim.options);
-    return original.call(this, file, hiddenOptions(args));
-  };
-
-  childProcess.spawn = wrapSpawn(childProcess.spawn);
-  childProcess.spawnSync = wrapSpawn(childProcess.spawnSync);
-  childProcess.fork = wrapSpawn(childProcess.fork);
-  childProcess.execFileSync = wrapExecFileSync(childProcess.execFileSync);
-
-  const originalExec = childProcess.exec;
-  childProcess.exec = function(command, options, callback) {
-    if (typeof options === "function") {
-      return originalExec.call(this, command, hiddenOptions(), options);
-    }
-    return originalExec.call(this, command, hiddenOptions(options), callback);
-  };
-
-  const originalExecFile = childProcess.execFile;
-  childProcess.execFile = function(file, args, options, callback) {
-    if (Array.isArray(args)) {
-      if (typeof options === "function") {
-        const shim = withNodeShim(file, args, undefined);
-        if (shim) return originalExecFile.call(this, shim.command, shim.args, shim.options, options);
-        return originalExecFile.call(this, file, args, hiddenOptions(), options);
-      }
-      const shim = withNodeShim(file, args, options);
-      if (shim) return originalExecFile.call(this, shim.command, shim.args, shim.options, callback);
-      return originalExecFile.call(this, file, args, hiddenOptions(options), callback);
-    }
-    if (typeof args === "function") {
-      const shim = withNodeShim(file, [], undefined);
-      if (shim) return originalExecFile.call(this, shim.command, shim.args, shim.options, args);
-      return originalExecFile.call(this, file, [], hiddenOptions(), args);
-    }
-    const shim = withNodeShim(file, [], args);
-    if (shim) return originalExecFile.call(this, shim.command, shim.args, shim.options, options);
-    return originalExecFile.call(this, file, [], hiddenOptions(args), options);
-  };
-
-  const preloadPath = __filename.replaceAll("\\", "/");
-  const inheritedOptions = process.env.NODE_OPTIONS ?? "";
-  if (!inheritedOptions.includes(preloadPath)) {
-    const preloadOption = `--require="${preloadPath}"`;
-    process.env.NODE_OPTIONS = [inheritedOptions, preloadOption].filter(Boolean).join(" ");
-  }
-  syncBuiltinESMExports();
-}
-"#;
+const UVX_LAUNCHER_NAME: &str = "vibex-uvx-launcher.py";
+const UVX_WINDOWS_SUBPROCESS_HOOK_MARKER: &str = "vibex_windows_subprocess_hook_v1";
 const AMP_CLI_PACKAGE: &str = "@ampcode/cli";
 const CODEWHALE_CLI_PACKAGE: &str = "codewhale";
 const DEEPSEEK_HARNESS_ACP_PACKAGE: &str = "@openma/deepseek-harness-acp";
@@ -521,6 +412,7 @@ impl AgentInstallService {
             && managed_companion_installation_is_usable(&agent_id, &record)
             && managed_uvx_runtime_dependencies_are_current(&agent_id, &record)
             && windows_npm_installation_is_current(&record)
+            && windows_uvx_installation_is_current(&record)
         {
             self.config_service.reconcile_agent_acp_runtime(
                 agent_id,
@@ -550,6 +442,7 @@ impl AgentInstallService {
                 && managed_companion_installation_is_usable(&agent_id, record)
                 && managed_uvx_runtime_dependencies_are_current(&agent_id, record)
                 && windows_npm_installation_is_current(record)
+                && windows_uvx_installation_is_current(record)
         });
         let has_recorded_installation = existing.as_ref().is_some_and(|record| {
             record_matches_distribution(record, distribution_kind)
@@ -571,6 +464,7 @@ impl AgentInstallService {
                 !managed_companion_installation_is_usable(&agent_id, record)
                     || !managed_uvx_runtime_dependencies_are_current(&agent_id, record)
                     || !windows_npm_installation_is_current(record)
+                    || !windows_uvx_installation_is_current(record)
             });
         let status = match installed_version.as_deref() {
             Some(version) if version_is_newer(version, &entry.version) => {
@@ -809,6 +703,7 @@ impl AgentInstallService {
                 && record.command.as_ref().is_some_and(command_is_available)
                 && managed_uvx_runtime_dependencies_are_current(&agent_id, record)
                 && windows_npm_installation_is_current(record)
+                && windows_uvx_installation_is_current(record)
                 && latest_npm_companion(&agent_id).is_none()
                 && node_runtime.as_ref().is_none_or(|runtime| {
                     record.command.as_ref().is_some_and(|command| {
@@ -1750,6 +1645,9 @@ impl AgentInstallService {
                 .iter()
                 .map(VerifiedUvxPackage::exact_spec),
         );
+        if cfg!(windows) {
+            fingerprint_parts.push(UVX_WINDOWS_SUBPROCESS_HOOK_MARKER.to_string());
+        }
         let fingerprint_refs = fingerprint_parts
             .iter()
             .map(String::as_str)
@@ -1852,7 +1750,7 @@ impl AgentInstallService {
             }
         }
         let executable = select_uvx_entry_point(entry_point_identity, &installed_package.scripts)?;
-        let launcher = staging.join("vibex-uvx-launcher.py");
+        let launcher = staging.join(UVX_LAUNCHER_NAME);
         let launcher_source = uvx_launcher_source(&package.name, &executable)?;
         write_private_file(&launcher, launcher_source.as_bytes())?;
         ensure_regular_file(&staging, &launcher, "agent_uvx_launcher_missing")?;
@@ -3867,9 +3765,35 @@ fn uvx_launcher_source(package: &str, executable: &str) -> VibexResult<String> {
         )
         .with_diagnostic("error", error.to_string())
     })?;
+    let marker = UVX_WINDOWS_SUBPROCESS_HOOK_MARKER;
     Ok(format!(
         r#"from importlib.metadata import distribution
 import sys
+
+if sys.platform == "win32":
+    # {marker}
+    import subprocess as _vibex_subprocess
+
+    _vibex_create_no_window = getattr(_vibex_subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    _vibex_console_flags = (
+        _vibex_create_no_window
+        | getattr(_vibex_subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+        | getattr(_vibex_subprocess, "DETACHED_PROCESS", 0x00000008)
+    )
+    _vibex_orig_popen_init = _vibex_subprocess.Popen.__init__
+
+    def _vibex_hidden_popen_init(self, *args, **kwargs):
+        if len(args) > 13:
+            flags = args[13] or 0
+            if not (flags & _vibex_console_flags):
+                args = args[:13] + (flags | _vibex_create_no_window,) + args[14:]
+        else:
+            flags = kwargs.get("creationflags") or 0
+            if not (flags & _vibex_console_flags):
+                kwargs["creationflags"] = flags | _vibex_create_no_window
+        return _vibex_orig_popen_init(self, *args, **kwargs)
+
+    _vibex_subprocess.Popen.__init__ = _vibex_hidden_popen_init
 
 _distribution = distribution({package})
 _entry_point = next(
@@ -5269,6 +5193,27 @@ fn windows_npm_installation_is_current(record: &AgentManagedInstallationRecord) 
         .ok()
         .is_some_and(|source| source == NPM_WINDOWS_CHILD_PROCESS_HOOK_SOURCE.as_bytes());
     launcher_is_active && launcher_is_current && hook_is_current
+}
+
+fn windows_uvx_installation_is_current(record: &AgentManagedInstallationRecord) -> bool {
+    if !cfg!(windows) || record.state.distribution_kind != Some(AgentManagedDistributionKind::Uvx) {
+        return true;
+    }
+    let (Some(root), Some(command)) = (
+        record.install_root.as_deref().map(Path::new),
+        record.command.as_ref(),
+    ) else {
+        return false;
+    };
+    let launcher = root.join(UVX_LAUNCHER_NAME);
+    let launcher_is_active = command
+        .args
+        .first()
+        .is_some_and(|script| Path::new(script) == launcher.as_path());
+    let launcher_is_current = fs::read_to_string(&launcher)
+        .ok()
+        .is_some_and(|source| source.contains(UVX_WINDOWS_SUBPROCESS_HOOK_MARKER));
+    launcher_is_active && launcher_is_current
 }
 
 fn installation_files_are_usable(record: &AgentManagedInstallationRecord) -> bool {
@@ -6698,6 +6643,7 @@ mod tests {
         for required in [
             "windowsHide: true",
             "childProcess.spawn =",
+            "childProcess.execSync =",
             "childProcess.execFile =",
             "process.env.NODE_OPTIONS",
             "syncBuiltinESMExports()",
@@ -7131,7 +7077,24 @@ mod tests {
         let launcher = uvx_launcher_source("minion-code", "minion-code").unwrap();
         assert!(launcher.contains("distribution(\"minion-code\")"));
         assert!(launcher.contains("entry.group == \"console_scripts\""));
-        assert!(!launcher.contains("subprocess"));
+        assert!(launcher.contains("sys.exit(_entry_point.load()())"));
+        assert!(!launcher.contains("shell=True"));
+        assert!(!launcher.contains("os.system"));
+        assert!(!launcher.contains("subprocess.run"));
+        assert!(launcher.contains(UVX_WINDOWS_SUBPROCESS_HOOK_MARKER));
+        assert!(launcher.contains("CREATE_NO_WINDOW"));
+        if let Ok(output) = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import ast, sys; ast.parse(sys.argv[1])")
+            .arg(&launcher)
+            .output()
+        {
+            assert!(
+                output.status.success(),
+                "uvx launcher failed Python syntax check: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
@@ -7537,6 +7500,45 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
         .unwrap();
         record.command.as_mut().unwrap().args[0] = launcher.to_string_lossy().into_owned();
         assert!(windows_npm_installation_is_current(&record));
+    }
+
+    #[test]
+    fn windows_uvx_installations_require_the_hidden_process_launcher() {
+        if !cfg!(windows) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let python = root.join("venv/Scripts/python.exe");
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(&python, b"fixture").unwrap();
+        let launcher = root.join(UVX_LAUNCHER_NAME);
+        fs::write(&launcher, b"raise SystemExit(0)\n").unwrap();
+        let record = AgentManagedInstallationRecord {
+            agent_id: AgentId::parse("hermes").unwrap(),
+            registry_agent_id: "hermes".to_string(),
+            state: AgentManagedInstallState {
+                managed: true,
+                status: AgentManagedInstallStatus::Installed,
+                distribution_kind: Some(AgentManagedDistributionKind::Uvx),
+                installed_version: Some("0.19.0".to_string()),
+                available_version: Some("0.19.0".to_string()),
+                last_error_code: None,
+                last_error_message: None,
+                updated_at_ms: Some(1),
+            },
+            command: Some(AgentCommandConfig {
+                command: python.to_string_lossy().into_owned(),
+                args: vec![launcher.to_string_lossy().into_owned(), "acp".to_string()],
+            }),
+            install_root: Some(root.to_string_lossy().into_owned()),
+            updated_at_ms: 1,
+        };
+        assert!(!windows_uvx_installation_is_current(&record));
+
+        let current_source = uvx_launcher_source("hermes-agent", "hermes").unwrap();
+        fs::write(&launcher, current_source).unwrap();
+        assert!(windows_uvx_installation_is_current(&record));
     }
 
     #[test]

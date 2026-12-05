@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -592,7 +591,10 @@ async fn remote_web_workbench(root: &Path) -> VibexResult<E2eRegressionCheck> {
     let db_path = root.join("remote-workbench.db");
     let workspace_root = root.join("remote-workbench-workspace");
     create_remote_workspace_fixture(&workspace_root)?;
-    let git_available = Command::new("git").arg("--version").output().is_ok();
+    let git_available = crate::hidden_git_command()
+        .arg("--version")
+        .output()
+        .is_ok();
     if git_available {
         create_git_fixture(&workspace_root)?;
     }
@@ -1084,7 +1086,7 @@ fn create_git_fixture(repo: &Path) -> VibexResult<()> {
 }
 
 fn run_e2e_git_command(repo: &Path, args: &[&str]) -> VibexResult<()> {
-    let output = Command::new("git")
+    let output = crate::hidden_git_command()
         .arg("-C")
         .arg(repo)
         .args(args)

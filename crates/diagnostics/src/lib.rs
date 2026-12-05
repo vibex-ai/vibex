@@ -1180,7 +1180,7 @@ fn baseline_file_tree_search(root: &Path) -> VibexResult<PerformanceBaselineChec
 }
 
 fn baseline_git_status(root: &Path) -> VibexResult<PerformanceBaselineCheck> {
-    if Command::new("git").arg("--version").output().is_err() {
+    if hidden_git_command().arg("--version").output().is_err() {
         return Ok(PerformanceBaselineCheck {
             name: "git_status_fixture".to_string(),
             status: PerformanceBaselineCheckStatus::FollowUp,
@@ -1328,8 +1328,19 @@ fn storage_io(code: &'static str) -> impl Fn(std::io::Error) -> VibexError {
     }
 }
 
+pub(crate) fn hidden_git_command() -> Command {
+    let mut command = Command::new("git");
+    command.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
 fn run_git_command(repo: &Path, args: &[&str]) -> VibexResult<()> {
-    let output = Command::new("git")
+    let output = hidden_git_command()
         .arg("-C")
         .arg(repo)
         .args(args)

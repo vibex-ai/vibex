@@ -297,19 +297,23 @@ pub fn open_url(url: &str) -> BackendResult<()> {
     } else {
         ("xdg-open", vec![url.to_string()])
     };
-    std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    command
         .args(&arguments)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| {
-            BackendError::failed(
-                "tui_open_url_failed",
-                format!("could not open {url}: {error}"),
-            )
-        })
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    command.spawn().map(|_| ()).map_err(|error| {
+        BackendError::failed(
+            "tui_open_url_failed",
+            format!("could not open {url}: {error}"),
+        )
+    })
 }
 
 /// Open `$EDITOR` (or `$VISUAL`) on `body` and return the edited text.
@@ -615,13 +619,18 @@ fn run_clipboard_command(program: &str, args: &[String]) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().ok()?;
     // The pipe fills long before an image is done, so a reader thread drains it
     // while the parent watches the clock.
     let mut stdout = child.stdout.take()?;
