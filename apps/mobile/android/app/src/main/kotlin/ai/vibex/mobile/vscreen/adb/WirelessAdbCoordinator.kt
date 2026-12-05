@@ -29,7 +29,9 @@ object WirelessAdbCoordinator {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pairingActive = AtomicBoolean(false)
     private val networkObserverRegistered = AtomicBoolean(false)
+    private val recoveryLock = Any()
     private val recoveryInFlight = AtomicBoolean(false)
+    private val keepCapabilityDuringRecovery = AtomicBoolean(false)
     private val localTcpEnableInFlight = AtomicBoolean(false)
     private val statusMessage = AtomicReference<String?>(null)
     private val latestPairingEndpoint = AtomicReference<AdbMdnsDiscovery.Endpoint?>(null)
@@ -54,6 +56,23 @@ object WirelessAdbCoordinator {
     fun currentConnectEndpoint(): AdbMdnsDiscovery.Endpoint? = latestConnectEndpoint.get()
 
     fun isLocalTcpPortOpenCached(): Boolean = cachedLocalTcpPortOpen
+
+    internal fun isCapabilityPreservedDuringRecovery(): Boolean =
+        recoveryInFlight.get() && keepCapabilityDuringRecovery.get()
+
+    internal fun shouldDeferUnreadyOnDaemonDeath(
+        apiSupported: Boolean,
+        enabledByUser: Boolean,
+        pairingActive: Boolean,
+        localTcpEnableInFlight: Boolean,
+        localTcpPortOpen: Boolean,
+        localTcpAuthorized: Boolean,
+        adbPaired: Boolean,
+    ): Boolean {
+        if (!apiSupported || !enabledByUser) return false
+        if (pairingActive || localTcpEnableInFlight) return false
+        return localTcpPortOpen || localTcpAuthorized || adbPaired
+    }
 
     internal fun updateLocalTcpPortOpenCache(open: Boolean) {
         val prev = cachedLocalTcpPortOpen
@@ -113,12 +132,34 @@ object WirelessAdbCoordinator {
     }
 
     /**
-     * Called when the shell privileged Binder dies (for instance when `adbd` restarts after a
-     * Wi-Fi disconnect). Attempts silent background recovery over local TCP `:5555` (works
-     * on cellular) or Wireless Debugging (when Wi-Fi is available).
+     * Called when the shell privileged Binder dies (for instance when `adbd` restarts or
+     * the OEM reaps the background `app_process`). Attempts fast silent background recovery
+     * over local TCP `:5555` (works on cellular) or Wireless Debugging (when Wi-Fi is available).
+     *
+     * Returns `true` when silent recovery has been scheduled (or is already running) so the
+     * caller can avoid transiently withdrawing `android_vscreen.v1` during the short self-heal
+     * window; if recovery fails, [scheduleSilentRecovery] emits readiness `false` on exit.
      */
-    internal fun onShellDaemonDied(context: Context) {
-        scheduleSilentRecovery(context.applicationContext, delayMs = 1_500L, reason = "binder_died")
+    internal fun onShellDaemonDied(context: Context): Boolean {
+        val app = context.applicationContext
+        val canRecoverSilently = shouldDeferUnreadyOnDaemonDeath(
+            apiSupported = PrivilegeBridge.isApiSupported(),
+            enabledByUser = VScreenEngine.isEnabledByUser(app),
+            pairingActive = pairingActive.get(),
+            localTcpEnableInFlight = localTcpEnableInFlight.get(),
+            localTcpPortOpen = cachedLocalTcpPortOpen,
+            localTcpAuthorized = AdbKeyStore.isLocalTcpAuthorized(app),
+            adbPaired = AdbKeyStore.isPaired(app),
+        )
+        if (!canRecoverSilently) {
+            return false
+        }
+        return scheduleSilentRecovery(
+            app = app,
+            delayMs = 250L,
+            reason = "binder_died",
+            preserveCapability = true,
+        )
     }
 
     private fun registerWifiObserver(app: Context) {
@@ -145,9 +186,23 @@ object WirelessAdbCoordinator {
         }
     }
 
-    private fun scheduleSilentRecovery(app: Context, delayMs: Long, reason: String) {
-        if (pairingActive.get() || localTcpEnableInFlight.get()) return
-        if (!recoveryInFlight.compareAndSet(false, true)) return
+    private fun scheduleSilentRecovery(
+        app: Context,
+        delayMs: Long,
+        reason: String,
+        preserveCapability: Boolean = false,
+    ): Boolean {
+        if (pairingActive.get() || localTcpEnableInFlight.get()) return false
+        synchronized(recoveryLock) {
+            if (recoveryInFlight.get()) {
+                if (preserveCapability) {
+                    keepCapabilityDuringRecovery.set(true)
+                }
+                return true
+            }
+            recoveryInFlight.set(true)
+            keepCapabilityDuringRecovery.set(preserveCapability)
+        }
         scope.launch {
             try {
                 if (delayMs > 0) delay(delayMs)
@@ -155,7 +210,6 @@ object WirelessAdbCoordinator {
                 cachedLocalTcpPortOpen = AdbTlsClient.isLocalTcpPortListening(port)
 
                 if (!VScreenEngine.isEnabledByUser(app) || PrivilegeBridge.isReady()) {
-                    PhoneRpcDispatcher.emitReadinessChanged()
                     return@launch
                 }
 
@@ -172,14 +226,20 @@ object WirelessAdbCoordinator {
                 if (svc != null) {
                     setStatusMessage(null)
                     Log.i(TAG, "Silent recovery succeeded ($reason)")
+                } else {
+                    Log.w(TAG, "Silent recovery ($reason) could not restore privileged service")
                 }
-                PhoneRpcDispatcher.emitReadinessChanged()
             } catch (t: Throwable) {
                 Log.w(TAG, "Silent recovery ($reason) failed: ${t.message}")
             } finally {
-                recoveryInFlight.set(false)
+                synchronized(recoveryLock) {
+                    keepCapabilityDuringRecovery.set(false)
+                    recoveryInFlight.set(false)
+                }
+                PhoneRpcDispatcher.emitReadinessChanged()
             }
         }
+        return true
     }
 
     private suspend fun attemptSilentRecoveryOnce(

@@ -147,4 +147,148 @@ class VScreenEngineContractTest {
         assertEquals("Skip", numbered[1].text)
         assertFalse(numbered[1].clickable)
     }
+
+    @Test
+    fun classifiesDisplayLivenessAcrossActiveInactiveAndRestartedDaemon() {
+        assertEquals(
+            VScreenEngine.DisplayLiveness.LOCAL_INACTIVE,
+            VScreenEngine.classifyDisplayLiveness(localDisplayId = -1, serviceDisplayId = -1),
+        )
+        assertEquals(
+            VScreenEngine.DisplayLiveness.LOCAL_INACTIVE,
+            VScreenEngine.classifyDisplayLiveness(localDisplayId = 0, serviceDisplayId = 27),
+        )
+        // Restarted privileged daemon resets its VirtualDisplay to -1 while engine still held 27.
+        assertEquals(
+            VScreenEngine.DisplayLiveness.PRIVILEGED_MISMATCH,
+            VScreenEngine.classifyDisplayLiveness(localDisplayId = 27, serviceDisplayId = -1),
+        )
+        // Recreated VirtualDisplay on a different display ID also mismatches the cached local ID.
+        assertEquals(
+            VScreenEngine.DisplayLiveness.PRIVILEGED_MISMATCH,
+            VScreenEngine.classifyDisplayLiveness(localDisplayId = 27, serviceDisplayId = 29),
+        )
+        assertEquals(
+            VScreenEngine.DisplayLiveness.ACTIVE,
+            VScreenEngine.classifyDisplayLiveness(localDisplayId = 29, serviceDisplayId = 29),
+        )
+    }
+
+    @Test
+    fun detectsStaleActionEpochOnlyWhenExpectedAndCurrentDiffer() {
+        assertFalse(VScreenEngine.isExpectedEpochStale(expectedEpoch = 0L, currentEpoch = 2L))
+        assertFalse(VScreenEngine.isExpectedEpochStale(expectedEpoch = 2L, currentEpoch = 2L))
+        assertFalse(VScreenEngine.isExpectedEpochStale(expectedEpoch = 2L, currentEpoch = 0L))
+        assertTrue(VScreenEngine.isExpectedEpochStale(expectedEpoch = 2L, currentEpoch = 1L))
+        assertTrue(VScreenEngine.isExpectedEpochStale(expectedEpoch = 2L, currentEpoch = 3L))
+    }
+
+    @Test
+    fun classifiesActionFailureIntoDisplayNotActiveStaleEpochAndControlStates() {
+        val stopped = VScreenEngine.classifyActionFailure(
+            action = "tap",
+            controlState = ControlState.USER_STOPPED,
+            localDisplayId = 29,
+            serviceDisplayId = 29,
+            expectedEpoch = 2L,
+            currentEpoch = 2L,
+        )
+        assertEquals("USER_STOPPED", stopped.errorCode)
+        assertFalse(stopped.retryable)
+        assertFalse(stopped.displayLost)
+
+        val takeover = VScreenEngine.classifyActionFailure(
+            action = "tap",
+            controlState = ControlState.USER_TAKEOVER,
+            localDisplayId = 29,
+            serviceDisplayId = 29,
+            expectedEpoch = 2L,
+            currentEpoch = 2L,
+        )
+        assertEquals("USER_TAKEOVER", takeover.errorCode)
+        assertTrue(takeover.retryable)
+        assertFalse(takeover.displayLost)
+
+        val restartedDaemon = VScreenEngine.classifyActionFailure(
+            action = "tap",
+            controlState = ControlState.AI_ACTIVE,
+            localDisplayId = 29,
+            serviceDisplayId = -1,
+            expectedEpoch = 2L,
+            currentEpoch = 1L,
+        )
+        assertEquals("DISPLAY_NOT_ACTIVE", restartedDaemon.errorCode)
+        assertFalse(restartedDaemon.retryable)
+        assertTrue(restartedDaemon.displayLost)
+
+        val deadBinder = VScreenEngine.classifyActionFailure(
+            action = "swipe",
+            controlState = ControlState.AI_ACTIVE,
+            localDisplayId = 29,
+            serviceDisplayId = null,
+            expectedEpoch = 2L,
+            currentEpoch = null,
+        )
+        assertEquals("DISPLAY_NOT_ACTIVE", deadBinder.errorCode)
+        assertTrue(deadBinder.displayLost)
+
+        val staleEpoch = VScreenEngine.classifyActionFailure(
+            action = "tap",
+            controlState = ControlState.AI_ACTIVE,
+            localDisplayId = 29,
+            serviceDisplayId = 29,
+            expectedEpoch = 2L,
+            currentEpoch = 3L,
+        )
+        assertEquals("STALE_EPOCH", staleEpoch.errorCode)
+        assertTrue(staleEpoch.retryable)
+        assertFalse(staleEpoch.displayLost)
+
+        val genericFailure = VScreenEngine.classifyActionFailure(
+            action = "tap",
+            controlState = ControlState.AI_ACTIVE,
+            localDisplayId = 29,
+            serviceDisplayId = 29,
+            expectedEpoch = 2L,
+            currentEpoch = 2L,
+        )
+        assertEquals("ACTION_FAILED", genericFailure.errorCode)
+        assertFalse(genericFailure.retryable)
+        assertFalse(genericFailure.displayLost)
+    }
+
+    @Test
+    fun suppressesTransientUnreadyEventsOnlyDuringActiveRecoveryWhenEnabled() {
+        assertTrue(
+            PhoneRpcDispatcher.shouldSuppressTransientUnreadyEvent(
+                statusReady = false,
+                enabledByUser = true,
+                capabilityPreservedDuringRecovery = true,
+            ),
+        )
+        // Never suppress when recovery is no longer active.
+        assertFalse(
+            PhoneRpcDispatcher.shouldSuppressTransientUnreadyEvent(
+                statusReady = false,
+                enabledByUser = true,
+                capabilityPreservedDuringRecovery = false,
+            ),
+        )
+        // Never suppress when user disabled phone control.
+        assertFalse(
+            PhoneRpcDispatcher.shouldSuppressTransientUnreadyEvent(
+                statusReady = false,
+                enabledByUser = false,
+                capabilityPreservedDuringRecovery = true,
+            ),
+        )
+        // Ready=true updates always emit normally.
+        assertFalse(
+            PhoneRpcDispatcher.shouldSuppressTransientUnreadyEvent(
+                statusReady = true,
+                enabledByUser = true,
+                capabilityPreservedDuringRecovery = true,
+            ),
+        )
+    }
 }

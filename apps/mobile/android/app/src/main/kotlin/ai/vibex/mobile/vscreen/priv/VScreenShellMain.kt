@@ -16,6 +16,8 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.security.MessageDigest
@@ -36,9 +38,15 @@ object VScreenShellMain {
     const val PORT_FILE_PATH = "/data/local/tmp/vibex_vscreen_svc.port"
     const val PID_FILE_PATH = "/data/local/tmp/vibex_vscreen_svc.pid"
     const val LOG_FILE_PATH = "/data/local/tmp/vibex_vscreen_svc.log"
+    const val PREV_LOG_FILE_PATH = "/data/local/tmp/vibex_vscreen_svc.log.prev"
 
     @JvmStatic
     fun main(args: Array<String>) {
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            noteThrowable("uncaught exception on thread=${thread.name} pid=${Process.myPid()}", throwable)
+            kotlin.system.exitProcess(10)
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 HiddenApiBypass.addHiddenApiExemptions("")
@@ -98,10 +106,12 @@ object VScreenShellMain {
             runRebindLoop(serverSocket, shellContext, targetPackage, binder, daemonSecret, localPort)
         }
 
-        // Best-effort grant of WRITE_SECURE_SETTINGS so the host app can re-enable
-        // Wireless Debugging automatically when returning to Wi-Fi after a disconnect.
-        thread(isDaemon = true, name = "vibex-shell-perms") {
-            grantWriteSecureSettings(targetPackage)
+        // VScreenPrivilegedService already grants WRITE_SECURE_SETTINGS for the default
+        // package; only issue a separate grant when invoked for a custom target package.
+        if (targetPackage != "ai.vibex.mobile") {
+            thread(isDaemon = true, name = "vibex-shell-perms") {
+                grantWriteSecureSettings(targetPackage)
+            }
         }
 
         var delivered = deliverBinderToApp(shellContext, targetPackage, binder, initialToken, localPort)
@@ -125,7 +135,13 @@ object VScreenShellMain {
             note("could not deliver Binder to $targetPackage; staying up for loopback rebind on port $localPort")
         }
 
-        Looper.loop()
+        try {
+            Looper.loop()
+            note("Looper.loop exited normally pid=${Process.myPid()}")
+        } catch (t: Throwable) {
+            noteThrowable("Looper.loop threw pid=${Process.myPid()}", t)
+            kotlin.system.exitProcess(11)
+        }
     }
 
     private fun grantWriteSecureSettings(targetPackage: String) {
@@ -158,6 +174,16 @@ object VScreenShellMain {
         Log.i(TAG, message)
         try {
             File(LOG_FILE_PATH).appendText("$message\n")
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun noteThrowable(prefix: String, t: Throwable) {
+        Log.e(TAG, prefix, t)
+        try {
+            val sw = StringWriter()
+            t.printStackTrace(PrintWriter(sw))
+            File(LOG_FILE_PATH).appendText("$prefix: ${t.javaClass.name}: ${t.message}\n$sw\n")
         } catch (_: Throwable) {
         }
     }

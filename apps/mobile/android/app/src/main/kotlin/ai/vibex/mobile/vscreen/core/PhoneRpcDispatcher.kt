@@ -705,17 +705,35 @@ object PhoneRpcDispatcher {
         }
     }
 
+    internal fun shouldSuppressTransientUnreadyEvent(
+        statusReady: Boolean,
+        enabledByUser: Boolean,
+        capabilityPreservedDuringRecovery: Boolean,
+    ): Boolean = !statusReady && enabledByUser && capabilityPreservedDuringRecovery
+
     @JvmStatic
     fun emitReadinessChanged() {
         val ctx = appContext ?: return
         val status = VScreenEngine.buildStatusJson(ctx)
-        safeEmitEvent("phone.readiness_changed", status)
+        val suppress = shouldSuppressTransientUnreadyEvent(
+            statusReady = status.optBoolean("ready", false),
+            enabledByUser = status.optBoolean("enabled_by_user", false),
+            capabilityPreservedDuringRecovery = WirelessAdbCoordinator.isCapabilityPreservedDuringRecovery(),
+        )
+        if (!suppress) {
+            safeEmitEvent("phone.readiness_changed", status)
+        }
         syncCapabilityToRust()
     }
 
     private fun syncCapabilityToRust() {
         val ctx = appContext ?: return
-        val capable = VScreenEngine.isCapableAndReady(ctx)
+        val capable = VScreenEngine.isCapableAndReady(ctx) ||
+            (
+                PrivilegeBridge.isApiSupported() &&
+                    VScreenEngine.isEnabledByUser(ctx) &&
+                    WirelessAdbCoordinator.isCapabilityPreservedDuringRecovery()
+                )
         try {
             NativeHost.nativeSetPhoneVScreenCapable(capable)
         } catch (_: Throwable) {

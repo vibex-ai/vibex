@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
+import android.os.RemoteException
 import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
@@ -263,6 +264,77 @@ object VScreenEngine {
         return nextNodeIdAfter(ids)
     }
 
+    internal enum class DisplayLiveness {
+        ACTIVE,
+        LOCAL_INACTIVE,
+        PRIVILEGED_MISMATCH,
+    }
+
+    internal data class ActionFailureClassification(
+        val errorCode: String,
+        val errorMessage: String,
+        val retryable: Boolean,
+        val displayLost: Boolean = false,
+    )
+
+    internal fun classifyDisplayLiveness(
+        localDisplayId: Int,
+        serviceDisplayId: Int,
+    ): DisplayLiveness = when {
+        localDisplayId <= 0 -> DisplayLiveness.LOCAL_INACTIVE
+        serviceDisplayId <= 0 || serviceDisplayId != localDisplayId -> DisplayLiveness.PRIVILEGED_MISMATCH
+        else -> DisplayLiveness.ACTIVE
+    }
+
+    internal fun isExpectedEpochStale(expectedEpoch: Long, currentEpoch: Long): Boolean =
+        expectedEpoch > 0L && currentEpoch > 0L && expectedEpoch != currentEpoch
+
+    internal fun classifyActionFailure(
+        action: String,
+        controlState: ControlState,
+        localDisplayId: Int,
+        serviceDisplayId: Int?,
+        expectedEpoch: Long,
+        currentEpoch: Long?,
+    ): ActionFailureClassification {
+        if (controlState == ControlState.USER_STOPPED) {
+            return ActionFailureClassification(
+                errorCode = "USER_STOPPED",
+                errorMessage = "Action cancelled because user stopped AI control",
+                retryable = false,
+            )
+        }
+        if (controlState == ControlState.USER_TAKEOVER) {
+            return ActionFailureClassification(
+                errorCode = "USER_TAKEOVER",
+                errorMessage = "Action cancelled because user took over manual control",
+                retryable = true,
+            )
+        }
+        if (serviceDisplayId == null ||
+            classifyDisplayLiveness(localDisplayId, serviceDisplayId) != DisplayLiveness.ACTIVE
+        ) {
+            return ActionFailureClassification(
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Virtual display was closed or the privileged service restarted; call phone_launch_app to reopen it",
+                retryable = false,
+                displayLost = true,
+            )
+        }
+        if (currentEpoch != null && isExpectedEpochStale(expectedEpoch, currentEpoch)) {
+            return ActionFailureClassification(
+                errorCode = "STALE_EPOCH",
+                errorMessage = "Action epoch $expectedEpoch is stale (current epoch is $currentEpoch); call phone_observe and retry",
+                retryable = true,
+            )
+        }
+        return ActionFailureClassification(
+            errorCode = "ACTION_FAILED",
+            errorMessage = "Action '$action' did not succeed on virtual display",
+            retryable = false,
+        )
+    }
+
     fun isEnabledByUser(context: Context): Boolean =
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -347,10 +419,14 @@ object VScreenEngine {
         val batteryUnrestricted = isBatteryUnrestricted(app)
         val screenOn = isScreenInteractive(app)
         val deviceLocked = isDeviceLocked(app)
+        val svc = PrivilegeBridge.currentService()
+        if (currentDisplayId.get() > 0) {
+            reconcileDisplayWithService(svc, "privileged_display_lost")
+        }
         val displayId = currentDisplayId.get()
         val state = stateRef.get()
         val epoch = try {
-            PrivilegeBridge.currentService()?.epoch ?: 0L
+            svc?.epoch ?: 0L
         } catch (_: Throwable) {
             0L
         }
@@ -562,6 +638,10 @@ object VScreenEngine {
 
         val displayId = try {
             svc.createOrAttachDisplay(surface, targetW, targetH, targetDpi)
+        } catch (t: RemoteException) {
+            Log.e(TAG, "createOrAttachDisplay failed with Binder error", t)
+            onPrivilegedServiceLost("create_display_binder_died")
+            return Pair(null, "createOrAttachDisplay failed: ${t.message}")
         } catch (t: Throwable) {
             Log.e(TAG, "createOrAttachDisplay failed", t)
             return Pair(null, "createOrAttachDisplay failed: ${t.message}")
@@ -719,6 +799,18 @@ object VScreenEngine {
             )
         }
 
+        // Verify the privileged daemon still owns this virtual display before
+        // serving cached frames; a restarted daemon starts with displayId = -1.
+        val svc = PrivilegeBridge.currentService()
+            ?: PrivilegeBridge.ensureBound(context)
+        if (!reconcileDisplayWithService(svc, "privileged_display_lost") || svc == null) {
+            return RpcResult(
+                ok = false,
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Virtual display was closed or the privileged service restarted; call phone_launch_app to reopen it",
+            )
+        }
+
         // Brief stability wait so transitions settle before snapshot
         val budget = waitStableMs.coerceIn(0L, 1_500L)
         if (budget > 0L) {
@@ -732,11 +824,16 @@ object VScreenEngine {
             }
         }
 
-        // Refresh rotation and real-time foreground app metadata if available.
-        var epoch = 0L
-        PrivilegeBridge.currentService()?.let { svc ->
-            epoch = syncDisplayMeta(context, svc)
+        if (!reconcileDisplayWithService(svc, "privileged_display_lost")) {
+            return RpcResult(
+                ok = false,
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Virtual display was closed or the privileged service restarted; call phone_launch_app to reopen it",
+            )
         }
+
+        // Refresh rotation and real-time foreground app metadata.
+        val epoch = syncDisplayMeta(context, svc)
 
         val jpegBytes = if (includeScreenshot) {
             encodeLatestFrameJpeg(maxWidth.coerceIn(240, 1080), jpegQuality.coerceIn(30, 95))
@@ -830,18 +927,42 @@ object VScreenEngine {
 
         val svc = PrivilegeBridge.currentService()
             ?: PrivilegeBridge.ensureBound(context)
-            ?: return RpcResult(
+            ?: run {
+                onPrivilegedServiceLost("privileged_service_unavailable")
+                return RpcResult(
+                    ok = false,
+                    errorCode = "PRIVILEGE_UNAVAILABLE",
+                    errorMessage = "Privileged virtual-screen service is disconnected",
+                )
+            }
+
+        if (!reconcileDisplayWithService(svc, "privileged_display_lost")) {
+            return RpcResult(
                 ok = false,
-                errorCode = "PRIVILEGE_UNAVAILABLE",
-                errorMessage = "Shizuku privileged service is disconnected",
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Virtual display was closed or the privileged service restarted; call phone_launch_app to reopen it",
             )
+        }
 
         val currentEpoch = try {
             svc.epoch
         } catch (t: Throwable) {
-            return RpcResult(ok = false, errorCode = "IPC_ERROR", errorMessage = t.message)
+            onPrivilegedServiceLost("binder_ipc_error")
+            return RpcResult(
+                ok = false,
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Privileged virtual-screen service disconnected (${t.message}); call phone_launch_app to reopen it",
+            )
         }
         val expectedEpoch = request.optLong("expected_epoch", 0L)
+        if (isExpectedEpochStale(expectedEpoch, currentEpoch)) {
+            return RpcResult(
+                ok = false,
+                errorCode = "STALE_EPOCH",
+                errorMessage = "Action epoch $expectedEpoch is stale (current epoch is $currentEpoch); call phone_observe and retry",
+                retryable = true,
+            )
+        }
         val epoch = if (expectedEpoch > 0L) expectedEpoch else currentEpoch
 
         val action = request.optString("action", "").lowercase()
@@ -910,116 +1031,132 @@ object VScreenEngine {
 
         transitionState(ControlState.AI_ACTIVE)
         var via = "privileged_input"
-        val ok = when (action) {
-            "tap", "long_press" -> {
-                val nodeId = extractNodeId(params)
-                val coords = resolveActionCoords(displayId, nodeId, params)
-                    ?: return RpcResult(
-                        ok = false,
-                        errorCode = "INVALID_TARGET",
-                        errorMessage = "tap requires valid node_id or (x, y) coordinates",
-                    )
-                val duration = if (action == "long_press") {
-                    params.optInt("duration_ms", 650).coerceIn(400, 3000)
-                } else {
-                    params.optInt("duration_ms", 60).coerceIn(20, 400)
+        val ok = try {
+            when (action) {
+                "tap", "long_press" -> {
+                    val nodeId = extractNodeId(params)
+                    val coords = resolveActionCoords(displayId, nodeId, params)
+                        ?: return RpcResult(
+                            ok = false,
+                            errorCode = "INVALID_TARGET",
+                            errorMessage = "tap requires valid node_id or (x, y) coordinates",
+                        )
+                    val duration = if (action == "long_press") {
+                        params.optInt("duration_ms", 650).coerceIn(400, 3000)
+                    } else {
+                        params.optInt("duration_ms", 60).coerceIn(20, 400)
+                    }
+                    emitIndicator(AiIndicator("tap", coords.first, coords.second))
+                    val injected = svc.injectTap(epoch, coords.first, coords.second, duration)
+                    if (!injected && nodeId != null) {
+                        via = "a11y_click"
+                        VScreenAccessibilityService.instance?.clickNodeFallback(displayId, nodeId) == true
+                    } else {
+                        injected
+                    }
                 }
-                emitIndicator(AiIndicator("tap", coords.first, coords.second))
-                val injected = svc.injectTap(epoch, coords.first, coords.second, duration)
-                if (!injected && nodeId != null) {
-                    via = "a11y_click"
-                    VScreenAccessibilityService.instance?.clickNodeFallback(displayId, nodeId) == true
-                } else {
-                    injected
+
+                "swipe" -> {
+                    val coords = parseSwipeCoords(params)
+                        ?: return RpcResult(
+                            ok = false,
+                            errorCode = "INVALID_PARAMS",
+                            errorMessage = "swipe requires (x, y, x2, y2) or (x1, y1, x2, y2)",
+                        )
+                    val x1 = coords[0]
+                    val y1 = coords[1]
+                    val x2 = coords[2]
+                    val y2 = coords[3]
+                    val duration = params.optInt("duration_ms", 320).coerceIn(80, 2500)
+                    emitIndicator(AiIndicator("swipe", x1, y1, x2, y2))
+                    svc.injectSwipe(epoch, x1, y1, x2, y2, duration)
                 }
-            }
 
-            "swipe" -> {
-                val coords = parseSwipeCoords(params)
-                    ?: return RpcResult(
-                        ok = false,
-                        errorCode = "INVALID_PARAMS",
-                        errorMessage = "swipe requires (x, y, x2, y2) or (x1, y1, x2, y2)",
-                    )
-                val x1 = coords[0]
-                val y1 = coords[1]
-                val x2 = coords[2]
-                val y2 = coords[3]
-                val duration = params.optInt("duration_ms", 320).coerceIn(80, 2500)
-                emitIndicator(AiIndicator("swipe", x1, y1, x2, y2))
-                svc.injectSwipe(epoch, x1, y1, x2, y2, duration)
-            }
-
-            "scroll" -> {
-                val w = currentWidth.get().toFloat()
-                val h = currentHeight.get().toFloat()
-                val dir = params.optString("direction", "down").lowercase()
-                val (x1, y1, x2, y2) = when (dir) {
-                    "up" -> listOf(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.72f)
-                    "left" -> listOf(w * 0.22f, h * 0.5f, w * 0.78f, h * 0.5f)
-                    "right" -> listOf(w * 0.78f, h * 0.5f, w * 0.22f, h * 0.5f)
-                    else -> listOf(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f)
+                "scroll" -> {
+                    val w = currentWidth.get().toFloat()
+                    val h = currentHeight.get().toFloat()
+                    val dir = params.optString("direction", "down").lowercase()
+                    val (x1, y1, x2, y2) = when (dir) {
+                        "up" -> listOf(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.72f)
+                        "left" -> listOf(w * 0.22f, h * 0.5f, w * 0.78f, h * 0.5f)
+                        "right" -> listOf(w * 0.78f, h * 0.5f, w * 0.22f, h * 0.5f)
+                        else -> listOf(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f)
+                    }
+                    val duration = params.optInt("duration_ms", 350).coerceIn(80, 2500)
+                    emitIndicator(AiIndicator("swipe", x1, y1, x2, y2))
+                    svc.injectSwipe(epoch, x1, y1, x2, y2, duration)
                 }
-                val duration = params.optInt("duration_ms", 350).coerceIn(80, 2500)
-                emitIndicator(AiIndicator("swipe", x1, y1, x2, y2))
-                svc.injectSwipe(epoch, x1, y1, x2, y2, duration)
-            }
 
-            "text", "type_text" -> {
-                val text = params.optString("text", "")
-                val nodeId = extractNodeId(params)
-                val clearFirst = params.optBoolean("clear_first", false)
-                val tierResult = injectTextThreeTier(svc, epoch, displayId, nodeId, text, clearFirst)
-                via = tierResult.second
-                tierResult.first
-            }
+                "text", "type_text" -> {
+                    val text = params.optString("text", "")
+                    val nodeId = extractNodeId(params)
+                    val clearFirst = params.optBoolean("clear_first", false)
+                    val tierResult = injectTextThreeTier(svc, epoch, displayId, nodeId, text, clearFirst)
+                    via = tierResult.second
+                    tierResult.first
+                }
 
-            "key" -> {
-                val keyName = params.optString("key", "").lowercase()
-                val keyCode = mapKeyName(keyName)
-                    ?: return RpcResult(
-                        ok = false,
-                        errorCode = "INVALID_KEY",
-                        errorMessage = "Unsupported key: $keyName",
-                    )
-                svc.injectKey(epoch, keyCode)
-            }
+                "key" -> {
+                    val keyName = params.optString("key", "").lowercase()
+                    val keyCode = mapKeyName(keyName)
+                        ?: return RpcResult(
+                            ok = false,
+                            errorCode = "INVALID_KEY",
+                            errorMessage = "Unsupported key: $keyName",
+                        )
+                    svc.injectKey(epoch, keyCode)
+                }
 
-            "wait" -> {
-                val ms = params.optLong("duration_ms", 500L).coerceIn(50L, 5000L)
-                delay(ms)
-                via = "wait"
-                true
-            }
+                "wait" -> {
+                    val ms = params.optLong("duration_ms", 500L).coerceIn(50L, 5000L)
+                    delay(ms)
+                    via = "wait"
+                    true
+                }
 
-            else -> return RpcResult(
+                else -> return RpcResult(
+                    ok = false,
+                    errorCode = "UNSUPPORTED_ACTION",
+                    errorMessage = "Unsupported action: $action",
+                )
+            }
+        } catch (t: RemoteException) {
+            Log.w(TAG, "Action '$action' aborted by Binder RemoteException", t)
+            onPrivilegedServiceLost("binder_died_during_act")
+            return RpcResult(
                 ok = false,
-                errorCode = "UNSUPPORTED_ACTION",
-                errorMessage = "Unsupported action: $action",
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Privileged virtual-screen service disconnected during '$action'; call phone_launch_app to reopen it",
             )
         }
 
         if (!ok) {
-            val currentState = stateRef.get()
-            if (currentState == ControlState.USER_STOPPED) {
-                return RpcResult(
-                    ok = false,
-                    errorCode = "USER_STOPPED",
-                    errorMessage = "Action cancelled because user stopped AI control",
-                )
+            val postSvcDisplayId = try {
+                svc.displayId
+            } catch (_: Throwable) {
+                null
             }
-            if (currentState == ControlState.USER_TAKEOVER) {
-                return RpcResult(
-                    ok = false,
-                    errorCode = "USER_TAKEOVER",
-                    errorMessage = "Action cancelled because user took over manual control",
-                    retryable = true,
-                )
+            val postEpoch = try {
+                svc.epoch
+            } catch (_: Throwable) {
+                null
+            }
+            val classification = classifyActionFailure(
+                action = action,
+                controlState = stateRef.get(),
+                localDisplayId = displayId,
+                serviceDisplayId = postSvcDisplayId,
+                expectedEpoch = epoch,
+                currentEpoch = postEpoch,
+            )
+            if (classification.displayLost) {
+                onPrivilegedServiceLost("display_lost_during_act")
             }
             return RpcResult(
                 ok = false,
-                errorCode = "ACTION_FAILED",
-                errorMessage = "Action '$action' did not succeed on virtual display",
+                errorCode = classification.errorCode,
+                errorMessage = classification.errorMessage,
+                retryable = classification.retryable,
             )
         }
 
@@ -1128,11 +1265,21 @@ object VScreenEngine {
         }
         val svc = PrivilegeBridge.currentService()
             ?: PrivilegeBridge.ensureBound(context)
-            ?: return RpcResult(
+            ?: run {
+                onPrivilegedServiceLost("privileged_service_unavailable")
+                return RpcResult(
+                    ok = false,
+                    errorCode = "PRIVILEGE_UNAVAILABLE",
+                    errorMessage = "Privileged virtual-screen service is disconnected",
+                )
+            }
+        if (!reconcileDisplayWithService(svc, "privileged_display_lost")) {
+            return RpcResult(
                 ok = false,
-                errorCode = "PRIVILEGE_UNAVAILABLE",
-                errorMessage = "Privileged virtual-screen service is disconnected",
+                errorCode = "DISPLAY_NOT_ACTIVE",
+                errorMessage = "Virtual display was closed or the privileged service restarted; call phone_launch_app to reopen it",
             )
+        }
 
         val appLabel = foregroundLabel.get() ?: foregroundPackage.get() ?: "当前应用"
         if (direction == "from_user") {
@@ -1407,6 +1554,7 @@ object VScreenEngine {
         agentRequestedHandoff.set(false)
         lastMainTopPackage.set(null)
         latestFrame.set(null)
+        lastFrameAtMs.set(0L)
         transitionState(ControlState.IDLE)
         for (l in listeners) {
             try {
@@ -1414,6 +1562,63 @@ object VScreenEngine {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    /**
+     * Resets local virtual-display state when the privileged daemon dies or
+     * restarts without the previously created VirtualDisplay.
+     *
+     * Unlike [destroySession], this never calls Binder teardown on a dead or
+     * mismatched service and only notifies [Listener.onDisplayClosed] when an
+     * active display or non-idle session state was held.
+     */
+    internal fun onPrivilegedServiceLost(reason: String) {
+        val prevDisplayId = currentDisplayId.getAndSet(-1)
+        val prevState = stateRef.get()
+        val hadActiveState = prevDisplayId > 0 || prevState != ControlState.IDLE || latestFrame.get() != null
+        selfTestActive.set(false)
+        streamStop()
+        synchronized(this) {
+            stopImageDrainLocked()
+        }
+        foregroundPackage.set(null)
+        foregroundActivity.set(null)
+        foregroundLabel.set(null)
+        handedOffToMain.set(false)
+        manualTakeoverLocked.set(false)
+        agentRequestedHandoff.set(false)
+        lastMainTopPackage.set(null)
+        latestFrame.set(null)
+        lastFrameAtMs.set(0L)
+        transitionState(ControlState.IDLE)
+        if (hadActiveState) {
+            Log.w(TAG, "Resetting stale virtual-display state (prevDisplayId=$prevDisplayId, reason=$reason)")
+            for (l in listeners) {
+                try {
+                    l.onDisplayClosed(reason)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun reconcileDisplayWithService(svc: IVScreenPrivileged?, reason: String): Boolean {
+        val localDisplayId = currentDisplayId.get()
+        if (localDisplayId <= 0) return false
+        if (svc == null) {
+            onPrivilegedServiceLost(reason)
+            return false
+        }
+        val serviceDisplayId = try {
+            svc.displayId
+        } catch (_: Throwable) {
+            -1
+        }
+        if (classifyDisplayLiveness(localDisplayId, serviceDisplayId) != DisplayLiveness.ACTIVE) {
+            onPrivilegedServiceLost(reason)
+            return false
+        }
+        return true
     }
 
     suspend fun startLocalSelfTest(context: Context): RpcResult {
@@ -1615,7 +1820,7 @@ object VScreenEngine {
         skipUnchanged: Boolean,
     ): RpcResult {
         val displayId = currentDisplayId.get()
-        if (displayId <= 0) {
+        if (displayId <= 0 || !reconcileDisplayWithService(PrivilegeBridge.currentService(), "privileged_display_lost")) {
             return RpcResult(
                 ok = false,
                 errorCode = "DISPLAY_NOT_ACTIVE",

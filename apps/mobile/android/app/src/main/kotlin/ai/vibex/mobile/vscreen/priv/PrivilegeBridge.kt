@@ -7,6 +7,7 @@ import ai.vibex.mobile.vscreen.adb.AdbMdnsDiscovery
 import ai.vibex.mobile.vscreen.adb.AdbTlsClient
 import ai.vibex.mobile.vscreen.adb.WirelessAdbCoordinator
 import ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher
+import ai.vibex.mobile.vscreen.core.VScreenEngine
 import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
@@ -17,6 +18,8 @@ import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
@@ -52,6 +55,11 @@ object PrivilegeBridge {
     private var pendingShizukuBind: CompletableDeferred<IVScreenPrivileged?>? = null
     private var userServiceArgs: Shizuku.UserServiceArgs? = null
 
+    /**
+     * Single-flight guard for shell daemon rebind/bootstrap paths so concurrent
+     * RPCs and background recovery never race to `kill $(cat pidFile)` each other.
+     */
+    private val bootstrapMutex = Mutex()
     private val shellBindLock = Any()
     /**
      * Outstanding shell hand-offs, keyed by their single-use token.
@@ -73,8 +81,11 @@ object PrivilegeBridge {
         if (boundSource.get() != "shizuku") {
             boundService.set(null)
             boundSource.set("none")
-            PhoneRpcDispatcher.emitReadinessChanged()
-            lastAppContext?.let { WirelessAdbCoordinator.onShellDaemonDied(it) }
+            val recovering = lastAppContext?.let { WirelessAdbCoordinator.onShellDaemonDied(it) } == true
+            VScreenEngine.onPrivilegedServiceLost("binder_died")
+            if (!recovering) {
+                PhoneRpcDispatcher.emitReadinessChanged()
+            }
         }
     }
 
@@ -103,6 +114,7 @@ object PrivilegeBridge {
             if (boundSource.get() == "shizuku") {
                 boundService.set(null)
                 boundSource.set("none")
+                VScreenEngine.onPrivilegedServiceLost("shizuku_disconnected")
             }
             Log.w(TAG, "Shizuku privileged UserService disconnected")
             PhoneRpcDispatcher.emitReadinessChanged()
@@ -236,13 +248,24 @@ object PrivilegeBridge {
     ): IVScreenPrivileged? = withContext(Dispatchers.IO) {
         val app = context.applicationContext
         lastAppContext = app
-        if (forceWirelessAdb) {
-            if (isWirelessAdbActive()) {
-                currentService()?.let { return@withContext it }
-            }
-        } else {
-            currentService()?.let { return@withContext it }
+        existingBoundService(forceWirelessAdb)?.let { return@withContext it }
+        bootstrapMutex.withLock {
+            tryRebindRunningDaemonLocked(app, forceWirelessAdb)
         }
+    }
+
+    private fun existingBoundService(forceWirelessAdb: Boolean): IVScreenPrivileged? =
+        if (forceWirelessAdb) {
+            if (isWirelessAdbActive()) currentService() else null
+        } else {
+            currentService()
+        }
+
+    private suspend fun tryRebindRunningDaemonLocked(
+        app: Context,
+        forceWirelessAdb: Boolean = false,
+    ): IVScreenPrivileged? {
+        existingBoundService(forceWirelessAdb)?.let { return it }
         val ports = linkedSetOf<Int>()
         val savedPort = AdbKeyStore.getLastDaemonPort(app)
         if (savedPort in 1..65535) ports.add(savedPort)
@@ -251,7 +274,7 @@ object PrivilegeBridge {
             if (filePort != null && filePort in 1..65535) ports.add(filePort)
         } catch (_: Throwable) {
         }
-        if (ports.isEmpty()) return@withContext null
+        if (ports.isEmpty()) return null
 
         val secret = AdbKeyStore.getOrCreateDaemonSecret(app)
         for (port in ports) {
@@ -273,13 +296,13 @@ object PrivilegeBridge {
             if (requested) {
                 val svc = withTimeoutOrNull(3_000L) { deferred.await() }
                 if (svc != null) {
-                    return@withContext svc
+                    return svc
                 }
             } else {
                 clearShellWait(token)
             }
         }
-        null
+        return null
     }
 
     /**
@@ -293,17 +316,22 @@ object PrivilegeBridge {
     ): Pair<IVScreenPrivileged?, String?> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
         lastAppContext = app
-        if (forceWirelessAdb) {
-            if (isWirelessAdbActive()) {
-                currentService()?.let { return@withContext Pair(it, null) }
-            }
-        } else {
-            currentService()?.let { return@withContext Pair(it, null) }
+        existingBoundService(forceWirelessAdb)?.let { return@withContext Pair(it, null) }
+        bootstrapMutex.withLock {
+            bootstrapViaWirelessAdbLocked(app, endpoint, forceWirelessAdb)
         }
+    }
+
+    private suspend fun bootstrapViaWirelessAdbLocked(
+        app: Context,
+        endpoint: AdbMdnsDiscovery.Endpoint,
+        forceWirelessAdb: Boolean = false,
+    ): Pair<IVScreenPrivileged?, String?> {
+        existingBoundService(forceWirelessAdb)?.let { return Pair(it, null) }
 
         val apkPath = app.applicationInfo.sourceDir
         if (apkPath.isNullOrBlank()) {
-            return@withContext Pair(null, "Unable to locate Vibex APK path")
+            return Pair(null, "Unable to locate Vibex APK path")
         }
 
         val secret = AdbKeyStore.getOrCreateDaemonSecret(app)
@@ -317,10 +345,10 @@ object PrivilegeBridge {
             }
         } catch (t: Throwable) {
             clearShellWait(token)
-            return@withContext Pair(null, t.message ?: "Wireless ADB connection failed")
+            return Pair(null, t.message ?: "Wireless ADB connection failed")
         }
 
-        awaitBootstrapDelivery(app, token, deferred, forceWirelessAdb)
+        return awaitBootstrapDeliveryLocked(app, token, deferred, forceWirelessAdb)
     }
 
     internal enum class LocalTcpAction {
@@ -363,18 +391,37 @@ object PrivilegeBridge {
     ): Pair<IVScreenPrivileged?, String?> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
         lastAppContext = app
-        val existingService = if (forceWirelessAdb) {
-            if (isWirelessAdbActive()) currentService() else null
-        } else {
-            currentService()
+        if (!requireLocalAuth) {
+            existingBoundService(forceWirelessAdb)?.let { return@withContext Pair(it, null) }
         }
+        bootstrapMutex.withLock {
+            bootstrapViaLocalTcpLocked(
+                app = app,
+                port = port,
+                allowPrompt = allowPrompt,
+                forceWirelessAdb = forceWirelessAdb,
+                requireLocalAuth = requireLocalAuth,
+                onAwaitingUserApproval = onAwaitingUserApproval,
+            )
+        }
+    }
+
+    private suspend fun bootstrapViaLocalTcpLocked(
+        app: Context,
+        port: Int,
+        allowPrompt: Boolean = false,
+        forceWirelessAdb: Boolean = false,
+        requireLocalAuth: Boolean = false,
+        onAwaitingUserApproval: (() -> Unit)? = null,
+    ): Pair<IVScreenPrivileged?, String?> {
+        val existingService = existingBoundService(forceWirelessAdb)
         when (decideLocalTcpAction(existingService != null, requireLocalAuth)) {
             LocalTcpAction.REUSE_EXISTING -> {
-                return@withContext Pair(existingService, null)
+                return Pair(existingService, null)
             }
 
             LocalTcpAction.AUTHORIZE_ONLY -> {
-                return@withContext try {
+                return try {
                     AdbTlsClient.connectLocalTcp(
                         context = app,
                         port = port,
@@ -396,7 +443,7 @@ object PrivilegeBridge {
 
         val apkPath = app.applicationInfo.sourceDir
         if (apkPath.isNullOrBlank()) {
-            return@withContext Pair(null, "Unable to locate Vibex APK path")
+            return Pair(null, "Unable to locate Vibex APK path")
         }
 
         val secret = AdbKeyStore.getOrCreateDaemonSecret(app)
@@ -415,16 +462,16 @@ object PrivilegeBridge {
             }
         } catch (auth: AdbAuthRequiredException) {
             clearShellWait(token)
-            return@withContext Pair(null, auth.message ?: "Local ADB authorization required")
+            return Pair(null, auth.message ?: "Local ADB authorization required")
         } catch (t: Throwable) {
             clearShellWait(token)
-            return@withContext Pair(null, t.message ?: "Local TCP ADB connection failed")
+            return Pair(null, t.message ?: "Local TCP ADB connection failed")
         }
 
-        awaitBootstrapDelivery(app, token, deferred, forceWirelessAdb)
+        return awaitBootstrapDeliveryLocked(app, token, deferred, forceWirelessAdb)
     }
 
-    private suspend fun awaitBootstrapDelivery(
+    private suspend fun awaitBootstrapDeliveryLocked(
         app: Context,
         token: String,
         deferred: CompletableDeferred<IVScreenPrivileged?>,
@@ -440,7 +487,7 @@ object PrivilegeBridge {
         // ContentProvider, a ROM that dropped the external call). It publishes
         // its loopback port, so one rebind turns that into a working service
         // instead of a dead end.
-        val rebound = tryRebindRunningDaemon(app, forceWirelessAdb = forceWirelessAdb)
+        val rebound = tryRebindRunningDaemonLocked(app, forceWirelessAdb = forceWirelessAdb)
         if (rebound != null) {
             return Pair(rebound, null)
         }
@@ -462,16 +509,23 @@ object PrivilegeBridge {
         val app = context.applicationContext
         lastAppContext = app
         currentService()?.let { return it }
+        return bootstrapMutex.withLock {
+            ensureBoundLocked(app)
+        }
+    }
+
+    private suspend fun ensureBoundLocked(app: Context): IVScreenPrivileged? {
+        currentService()?.let { return it }
 
         // 1. Rebind running shell daemon if alive (works even with wireless debugging off)
-        tryRebindRunningDaemon(app)?.let { return it }
+        tryRebindRunningDaemonLocked(app)?.let { return it }
 
         // 2. Local loopback TCP ADB (works without Wi-Fi once port 5555 is open & authorized)
         val localPort = AdbKeyStore.getLocalTcpPort(app)
         val localOpen = withContext(Dispatchers.IO) { AdbTlsClient.isLocalTcpPortListening(localPort) }
         WirelessAdbCoordinator.updateLocalTcpPortOpenCache(localOpen)
         if (localOpen) {
-            val (svc, err) = bootstrapViaLocalTcp(app, localPort, allowPrompt = false)
+            val (svc, err) = bootstrapViaLocalTcpLocked(app, localPort, allowPrompt = false)
             if (svc != null) return svc
             if (err != null) {
                 Log.d(TAG, "Silent local TCP ADB bootstrap skipped: $err")
@@ -492,7 +546,7 @@ object PrivilegeBridge {
                 ep = AdbMdnsDiscovery.discoverOnce(app, AdbMdnsDiscovery.SERVICE_CONNECT, 3_000L)
             }
             if (ep != null) {
-                val (svc, _) = bootstrapViaWirelessAdb(app, ep)
+                val (svc, _) = bootstrapViaWirelessAdbLocked(app, ep)
                 if (svc != null) return svc
             }
         }
@@ -504,7 +558,7 @@ object PrivilegeBridge {
 
         // 5. Root shell bootstrap
         if (isRootAvailable()) {
-            bootstrapViaRoot(app)?.let { return it }
+            bootstrapViaRootLocked(app)?.let { return it }
         }
 
         return null
@@ -558,7 +612,7 @@ object PrivilegeBridge {
         return withTimeoutOrNull(8_000L) { deferred.await() }
     }
 
-    private suspend fun bootstrapViaRoot(context: Context): IVScreenPrivileged? = withContext(Dispatchers.IO) {
+    private suspend fun bootstrapViaRootLocked(context: Context): IVScreenPrivileged? = withContext(Dispatchers.IO) {
         val apkPath = context.applicationInfo.sourceDir ?: return@withContext null
         val secret = AdbKeyStore.getOrCreateDaemonSecret(context)
         val (token, deferred) = prepareShellWait("root")
@@ -593,7 +647,7 @@ object PrivilegeBridge {
         }
     }
 
-    private fun buildShellLaunchCommand(
+    internal fun buildShellLaunchCommand(
         packageName: String,
         apkPath: String,
         oneTimeToken: String,
@@ -603,12 +657,14 @@ object PrivilegeBridge {
         val cfg = VScreenShellMain.BOOTSTRAP_CFG_PATH
         val pidFile = VScreenShellMain.PID_FILE_PATH
         val logFile = VScreenShellMain.LOG_FILE_PATH
+        val prevLogFile = VScreenShellMain.PREV_LOG_FILE_PATH
         val mainClass = VScreenShellMain::class.java.name
         return buildString {
             append("umask 077; ")
-            // The daemon runs as shell, so a log it creates is 0600 and the app
-            // cannot read the failure detail back. Create it readable first; the
-            // launch redirect truncates it without changing its mode.
+            // Preserve the previous non-empty daemon log across automatic restarts so
+            // unexpected exits remain diagnosable, then create a world-readable log file
+            // (shell umask 077 would otherwise create it 0600 and hide failures from the app).
+            append("if [ -s '$logFile' ]; then mv '$logFile' '$prevLogFile' 2>/dev/null || true; chmod 0644 '$prevLogFile' 2>/dev/null || true; fi; ")
             append(": > '$logFile'; chmod 0644 '$logFile' 2>/dev/null || true; ")
             append("printf '%s\\n%s\\n' '$oneTimeToken' '$daemonSecret' > '$cfg'; ")
             append("if [ -f '$pidFile' ]; then kill $(cat '$pidFile') 2>/dev/null || true; fi; ")
@@ -642,8 +698,13 @@ object PrivilegeBridge {
         return if (svc.asBinder().pingBinder()) {
             svc
         } else {
-            boundService.set(null)
-            boundSource.set("none")
+            val prevSource = boundSource.getAndSet("none")
+            if (boundService.compareAndSet(svc, null)) {
+                if (prevSource != "shizuku") {
+                    lastAppContext?.let { WirelessAdbCoordinator.onShellDaemonDied(it) }
+                }
+                VScreenEngine.onPrivilegedServiceLost("binder_ping_failed")
+            }
             null
         }
     }
