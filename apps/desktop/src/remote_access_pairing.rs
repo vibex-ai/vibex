@@ -6,9 +6,9 @@ use std::{
 };
 
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, IntoElement, KeyDownEvent, Render,
-    RenderImage, Role, SharedString, Subscription, Task, WeakEntity, Window, div, img, prelude::*,
-    px,
+    Anchor, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, IntoElement,
+    KeyDownEvent, Render, RenderImage, Role, SharedString, Subscription, Task, WeakEntity, Window,
+    div, img, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, ColorName, Disableable as _, Icon, IconName, Sizable as _, Size,
@@ -816,6 +816,7 @@ struct OfferPollOutcome {
 }
 
 pub(crate) struct RemoteAccessPairing {
+    focus_handle: FocusHandle,
     controller: RemoteConnectivityController,
     remote: RemoteHandle,
     phone: Arc<PhoneRuntime>,
@@ -876,6 +877,7 @@ impl RemoteAccessPairing {
             }),
         ];
         Self {
+            focus_handle: cx.focus_handle().tab_stop(false),
             controller: runtime.remote_connectivity(),
             remote: runtime.management().remote(),
             phone: runtime.phone(),
@@ -4790,6 +4792,7 @@ impl Render for RemoteAccessPairing {
 
         v_flex()
             .id("remote-access-pairing")
+            .track_focus(&self.focus_handle)
             .w_full()
             .min_h_0()
             .gap_4()
@@ -4813,6 +4816,7 @@ pub(crate) fn open_remote_access_pairing(
         return;
     }
     let view = cx.new(|cx| RemoteAccessPairing::new(runtime, window, cx));
+    let focus_handle = view.read(cx).focus_handle.clone();
     view.update(cx, |view, cx| {
         view.dispatch_action(RemoteAccessAction::Refresh, cx)
     });
@@ -4864,6 +4868,12 @@ pub(crate) fn open_remote_access_pairing(
                 close_view.update(cx, |view, cx| view.dismiss(cx));
             })
     });
+    // `Dialog` moves initial focus to its first tab stop when the dialog
+    // container still holds focus after the first frame. Because the title row
+    // places the documentation help button ahead of the body, keep initial
+    // focus on the dialog body container so opening does not highlight the
+    // help icon while keeping Escape, focus trapping, and Tab order intact.
+    focus_handle.focus(window, cx);
 }
 
 fn pairing_dialog_max_height(viewport_height: f32) -> f32 {
@@ -6496,6 +6506,40 @@ mod tests {
         assert!(
             opener.contains("DOCS_REMOTE_MOBILE_URL"),
             "the title's help glyph must open the remote development page"
+        );
+    }
+
+    /// Because the title row places the documentation button ahead of the
+    /// dialog body, opening the dialog must claim focus on the body container
+    /// so `Dialog`'s deferred initial-focus walk does not highlight the docs
+    /// button immediately on open.
+    #[test]
+    fn opening_pairing_dialog_focuses_body_instead_of_title_docs_button() {
+        let source = include_str!("remote_access_pairing.rs");
+        let opener = source
+            .split_once("pub(crate) fn open_remote_access_pairing(")
+            .and_then(|(_, tail)| tail.split_once("\nfn pairing_dialog_max_height("))
+            .map(|(body, _)| body)
+            .expect("the pairing dialog opener should remain inspectable");
+        let open_pos = opener
+            .find("window.open_dialog(")
+            .expect("the opener should open a dialog");
+        let focus_pos = opener
+            .find("focus_handle.focus(window, cx);")
+            .expect("the opener should focus the pairing body container");
+        assert!(
+            focus_pos > open_pos,
+            "the body focus handle must be focused after window.open_dialog"
+        );
+
+        let renderer = source
+            .split_once("impl Render for RemoteAccessPairing {")
+            .and_then(|(_, tail)| tail.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("pairing renderer should remain inspectable");
+        assert!(
+            renderer.contains(".track_focus(&self.focus_handle)"),
+            "the pairing body root must track the focus handle"
         );
     }
 
