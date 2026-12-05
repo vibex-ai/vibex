@@ -96178,6 +96178,7 @@ fn auto_archive_status_label(status: &AutoArchiveStatus) -> String {
 fn archived_page_note(text: String, cx: &App) -> AnyElement {
     div()
         .w_full()
+        .px_4()
         .py(px(12.0))
         .text_xs()
         .whitespace_normal()
@@ -99819,16 +99820,6 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
             &["notification", "通知", "desktop"],
         ),
         settings_search_candidate(
-            SettingsSection::General,
-            locale::text("Update prompts", "更新提示", "更新提示"),
-            locale::text(
-                "Show update notices and the title-bar update button.",
-                "显示更新提示和标题栏更新按钮。",
-                "顯示更新提示與標題列更新按鈕。",
-            ),
-            &["update", "release", "更新", "版本"],
-        ),
-        settings_search_candidate(
             SettingsSection::Appearance,
             strings.theme,
             strings.theme_description,
@@ -100612,6 +100603,70 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
                 "檢查已簽署的 Vibex 版本。",
             ),
             &["about", "update", "release", "软件", "軟體"],
+        ),
+        settings_search_candidate(
+            SettingsSection::About,
+            locale::text("Automatic updates", "自动更新", "自動更新"),
+            locale::text(
+                "Download signed releases automatically and install them now or on quit.",
+                "发现已签名的新版本后自动下载，并可立即安装或在退出应用时安装。",
+                "發現已簽署的新版本後自動下載，並可立即安裝或在結束應用程式時安裝。",
+            ),
+            &[
+                "update",
+                "auto",
+                "download",
+                "release",
+                "自动更新",
+                "自動更新",
+            ],
+        ),
+        settings_search_candidate(
+            SettingsSection::About,
+            locale::text("Update prompts", "更新提示", "更新提示"),
+            locale::text(
+                "Show update notices and the title-bar update button.",
+                "显示更新提示和标题栏更新按钮。",
+                "顯示更新提示與標題列更新按鈕。",
+            ),
+            &["update", "prompt", "release", "更新", "提示", "版本"],
+        ),
+        settings_search_candidate(
+            SettingsSection::About,
+            locale::text("Issues & feedback", "问题与反馈", "問題與意見回饋"),
+            locale::text(
+                "Report bugs, request features, or browse open issues on GitHub.",
+                "提交 Bug、提出功能建议，或在 GitHub Issues 中查看已知问题。",
+                "回報錯誤、提出功能建議，或在 GitHub Issues 中查看已知問題。",
+            ),
+            &[
+                "issue", "issues", "bug", "feedback", "github", "问题", "問題", "反馈", "回饋",
+            ],
+        ),
+        settings_search_candidate(
+            SettingsSection::About,
+            locale::text("Contact us", "联系我们", "聯絡我們"),
+            locale::text(
+                "Reach the Vibex team and community through GitHub Discussions, the website, or docs.",
+                "通过社区讨论、官网或文档联系 Vibex 团队并获取帮助。",
+                "透過社群討論、官網或文件聯絡 Vibex 團隊並取得協助。",
+            ),
+            &[
+                "contact",
+                "support",
+                "community",
+                "discussions",
+                "website",
+                "docs",
+                "联系",
+                "聯絡",
+                "社区",
+                "社群",
+                "官网",
+                "官網",
+                "文档",
+                "文件",
+            ],
         ),
         settings_search_candidate(
             SettingsSection::About,
@@ -105519,16 +105574,6 @@ impl FoundationSettings {
             .on_click(
                 cx.listener(|this, enabled, _, cx| this.set_notifications_enabled(*enabled, cx)),
             );
-        let auto_update = Switch::new("auto-update-enabled")
-            .small()
-            .checked(desktop_behavior.auto_update)
-            .on_click(cx.listener(|this, enabled, _, cx| this.set_auto_update(*enabled, cx)));
-        let update_prompts = Switch::new("update-prompts-enabled")
-            .small()
-            .checked(desktop_behavior.show_update_prompts)
-            .on_click(
-                cx.listener(|this, enabled, _, cx| this.set_show_update_prompts(*enabled, cx)),
-            );
         settings_page(
             strings.general,
             strings.general_description,
@@ -105632,42 +105677,18 @@ impl FoundationSettings {
                     rows
                 }),
                 SettingsGroup::new(
-                    locale::text("Notifications & updates", "通知与更新", "通知與更新"),
-                    vec![
-                        setting_row(
-                            locale::text("System notifications", "系统通知", "系統通知"),
-                            locale::text(
-                                "Show desktop notifications for Agent activity.",
-                                "显示 Agent 活动的桌面通知。",
-                                "顯示 Agent 活動的桌面通知。",
-                            ),
-                            notifications,
-                            stacked,
-                            cx,
+                    locale::text("Notifications", "通知", "通知"),
+                    vec![setting_row(
+                        locale::text("System notifications", "系统通知", "系統通知"),
+                        locale::text(
+                            "Show desktop notifications for Agent activity.",
+                            "显示 Agent 活动的桌面通知。",
+                            "顯示 Agent 活動的桌面通知。",
                         ),
-                        setting_row(
-                            locale::text("Automatic updates", "自动更新", "自動更新"),
-                            locale::text(
-                                "Download a signed release as soon as it is found. Install it now, or let Vibex install it when you quit.",
-                                "发现已签名的新版本后立即下载；可立即安装，或在退出应用时自动安装。",
-                                "發現已簽署的新版本後立即下載；可立即安裝，或在結束應用程式時自動安裝。",
-                            ),
-                            auto_update,
-                            stacked,
-                            cx,
-                        ),
-                        setting_row(
-                            locale::text("Update prompts", "更新提示", "更新提示"),
-                            locale::text(
-                                "Show the title-bar update button and update panel. Background security checks remain enabled.",
-                                "显示标题栏更新按钮和更新浮层；后台安全检查始终保持启用。",
-                                "顯示標題列更新按鈕與更新浮層；背景安全檢查始終保持啟用。",
-                            ),
-                            update_prompts,
-                            stacked,
-                            cx,
-                        ),
-                    ],
+                        notifications,
+                        stacked,
+                        cx,
+                    )],
                 ),
                 SettingsGroup::new(
                     locale::text("On this computer", "本机", "本機"),
@@ -109167,6 +109188,7 @@ impl FoundationSettings {
             .w_full()
             .items_center()
             .gap_3()
+            .px_4()
             .py_8()
             .child(
                 Icon::new(IconName::Network)
@@ -109802,6 +109824,7 @@ impl FoundationSettings {
                 .w_full()
                 .min_w_0()
                 .gap_2()
+                .px_4()
                 .py(px(14.0))
                 .child(identity)
                 .child(
@@ -109821,6 +109844,7 @@ impl FoundationSettings {
                 .min_w_0()
                 .items_center()
                 .gap_4()
+                .px_4()
                 .py(px(14.0))
                 .child(identity)
                 .child(div().w(px(120.0)).flex_none().child(status))
@@ -110791,6 +110815,7 @@ impl FoundationSettings {
                 h_flex()
                     .w_full()
                     .justify_center()
+                    .px_4()
                     .py_3()
                     .child(
                         Button::new("archived-load-more")
@@ -111048,7 +111073,8 @@ impl FoundationSettings {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .pl(indent)
+                .pl(px(16.0) + indent)
+                .pr_4()
                 .py(px(10.0))
                 .border_b_1()
                 .border_color(border)
@@ -111338,7 +111364,8 @@ impl FoundationSettings {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .pl(indent)
+                .pl(px(16.0) + indent)
+                .pr_4()
                 .py(px(10.0))
                 .border_b_1()
                 .border_color(border)
@@ -111585,7 +111612,8 @@ impl FoundationSettings {
             .items_center()
             .justify_between()
             .gap_3()
-            .pl(indent)
+            .pl(px(16.0) + indent)
+            .pr_4()
             .py(px(10.0))
             .border_b_1()
             .border_color(border)
@@ -114081,16 +114109,22 @@ impl FoundationSettings {
         if degraded {
             display_rows.push(
                 div()
-                    .max_w(px(560.0))
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(locale::text(
-                        "This client is paired with a remote runtime. The panel's frames and these \
-                         display settings travel over a channel that is not implemented yet, so \
-                         the choices here apply to the next local runtime instead.",
-                        "此客户端连接的是远程 runtime。面板画面与这些显示设置所依赖的通道尚未实现，因此这里的选项会在下次使用本机 runtime 时生效。",
-                        "此客戶端連接的是遠端 runtime。面板畫面與這些顯示設定所依賴的通道尚未實作，因此這裡的選項會在下次使用本機 runtime 時生效。",
-                    ))
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .child(
+                        div()
+                            .max_w(px(560.0))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(locale::text(
+                                "This client is paired with a remote runtime. The panel's frames and these \
+                                 display settings travel over a channel that is not implemented yet, so \
+                                 the choices here apply to the next local runtime instead.",
+                                "此客户端连接的是远程 runtime。面板画面与这些显示设置所依赖的通道尚未实现，因此这里的选项会在下次使用本机 runtime 时生效。",
+                                "此客戶端連接的是遠端 runtime。面板畫面與這些顯示設定所依賴的通道尚未實作，因此這裡的選項會在下次使用本機 runtime 時生效。",
+                            )),
+                    )
                     .into_any_element(),
             );
         }
@@ -114146,8 +114180,11 @@ impl FoundationSettings {
         if import_busy || clear_busy {
             site_data_rows.push(
                 h_flex()
+                    .w_full()
                     .items_center()
                     .gap_2()
+                    .px_4()
+                    .py_3()
                     .child(Spinner::new().xsmall())
                     .child(
                         div()
@@ -114556,6 +114593,7 @@ impl FoundationSettings {
 
     fn render_about_page(
         &mut self,
+        desktop_behavior: &DesktopBehaviorUiState,
         stacked: bool,
         resolved_locale: locale::ResolvedLocale,
         cx: &mut Context<Self>,
@@ -114745,6 +114783,7 @@ impl FoundationSettings {
                     Button::new("open-update-release")
                         .small()
                         .secondary()
+                        .icon(IconName::ExternalLink)
                         .label(locale::text("Open release", "打开发行版", "開啟發行版"))
                         .on_click(move |_, _, _| {
                             let _ = open_external_url(&notes_url);
@@ -114801,6 +114840,16 @@ impl FoundationSettings {
             stacked,
             cx,
         );
+        let auto_update = Switch::new("auto-update-enabled")
+            .small()
+            .checked(desktop_behavior.auto_update)
+            .on_click(cx.listener(|this, enabled, _, cx| this.set_auto_update(*enabled, cx)));
+        let update_prompts = Switch::new("update-prompts-enabled")
+            .small()
+            .checked(desktop_behavior.show_update_prompts)
+            .on_click(
+                cx.listener(|this, enabled, _, cx| this.set_show_update_prompts(*enabled, cx)),
+            );
         let summary = format!(
             "Vibex {}\nChannel: {}\nPlatform: {} {}\nRust: {}",
             env!("CARGO_PKG_VERSION"),
@@ -114810,10 +114859,6 @@ impl FoundationSettings {
             option_env!("RUSTC_VERSION").unwrap_or("1.100.0")
         );
         let copy_summary = summary.clone();
-        // The title stays at the page's left edge like every other settings
-        // page, so the navigation and the page agree on where a reader is. The
-        // brand lockup and the installed version sit centered beneath it,
-        // because that is what this page is about.
         settings_page_with_heading(
             locale::text("About", "关于", "關於"),
             Some(locale::text(
@@ -114823,27 +114868,125 @@ impl FoundationSettings {
             )),
             Some(about_brand_wordmark(cx)),
             vec![
-                SettingsGroup::with_leading(
+                SettingsGroup::new(
                     locale::text("Software update", "软件更新", "軟體更新"),
-                    update_card,
-                    vec![setting_row(
-                        locale::text("Release notes", "发行说明", "發行說明"),
-                        locale::text(
-                            "Review changes for published releases.",
-                            "查看已发布版本的变更。",
-                            "檢視已發行版本的變更。",
+                    vec![
+                        update_card,
+                        setting_row(
+                            locale::text("Automatic updates", "自动更新", "自動更新"),
+                            locale::text(
+                                "Download a signed release as soon as it is found. Install it now, or let Vibex install it when you quit.",
+                                "发现已签名的新版本后立即下载；可立即安装，或在退出应用时自动安装。",
+                                "發現已簽署的新版本後立即下載；可立即安裝，或在結束應用程式時自動安裝。",
+                            ),
+                            auto_update,
+                            stacked,
+                            cx,
                         ),
-                        Button::new("open-releases")
-                            .small()
-                            .secondary()
-                            .label(locale::text("Open", "打开", "開啟"))
-                            .on_click(|_, _, _| {
-                                let _ =
-                                    open_external_url("https://github.com/vibex-ai/vibex/releases");
-                            }),
-                        stacked,
-                        cx,
-                    )],
+                        setting_row(
+                            locale::text("Update prompts", "更新提示", "更新提示"),
+                            locale::text(
+                                "Show the title-bar update button and update panel. Background security checks remain enabled.",
+                                "显示标题栏更新按钮和更新浮层；后台安全检查始终保持启用。",
+                                "顯示標題列更新按鈕與更新浮層；背景安全檢查始終保持啟用。",
+                            ),
+                            update_prompts,
+                            stacked,
+                            cx,
+                        ),
+                        setting_row(
+                            locale::text("Release notes", "发行说明", "發行說明"),
+                            locale::text(
+                                "Review changes for published releases.",
+                                "查看已发布版本的变更。",
+                                "檢視已發行版本的變更。",
+                            ),
+                            Button::new("open-releases")
+                                .small()
+                                .secondary()
+                                .icon(IconName::ExternalLink)
+                                .label(locale::text("Open", "打开", "開啟"))
+                                .on_click(|_, _, _| {
+                                    let _ = open_external_url(
+                                        "https://github.com/vibex-ai/vibex/releases",
+                                    );
+                                }),
+                            stacked,
+                            cx,
+                        ),
+                    ],
+                ),
+                SettingsGroup::new(
+                    locale::text("Contact & feedback", "联系与反馈", "聯絡與意見回饋"),
+                    vec![
+                        setting_row(
+                            locale::text("Issues & feedback", "问题与反馈", "問題與意見回饋"),
+                            locale::text(
+                                "Report bugs, request features, or browse open issues on GitHub.",
+                                "提交 Bug、提出功能建议，或在 GitHub Issues 中查看已知问题。",
+                                "回報錯誤、提出功能建議，或在 GitHub Issues 中查看已知問題。",
+                            ),
+                            Button::new("open-github-issues")
+                                .small()
+                                .secondary()
+                                .icon(IconName::ExternalLink)
+                                .label("GitHub Issues")
+                                .on_click(|_, _, _| {
+                                    let _ = open_external_url(
+                                        "https://github.com/vibex-ai/vibex/issues",
+                                    );
+                                }),
+                            stacked,
+                            cx,
+                        ),
+                        setting_row(
+                            locale::text("Contact us", "联系我们", "聯絡我們"),
+                            locale::text(
+                                "Reach the Vibex team and community through GitHub Discussions, the website, or docs.",
+                                "通过社区讨论、官网或文档联系 Vibex 团队并获取帮助。",
+                                "透過社群討論、官網或文件聯絡 Vibex 團隊並取得協助。",
+                            ),
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("open-contact-discussions")
+                                        .small()
+                                        .secondary()
+                                        .icon(IconName::ExternalLink)
+                                        .label(locale::text("Discussions", "社区讨论", "社群討論"))
+                                        .on_click(|_, _, _| {
+                                            let _ = open_external_url(
+                                                "https://github.com/vibex-ai/vibex/discussions",
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    Button::new("open-contact-website")
+                                        .small()
+                                        .secondary()
+                                        .icon(IconName::Globe)
+                                        .label(locale::text("Website", "官网", "官網"))
+                                        .on_click(|_, _, _| {
+                                            let _ = open_external_url("https://vibex.peatboy.com/");
+                                        }),
+                                )
+                                .child(
+                                    Button::new("open-contact-docs")
+                                        .small()
+                                        .secondary()
+                                        .icon(IconName::BookOpen)
+                                        .label(locale::text("Docs", "文档", "文件"))
+                                        .on_click(|_, _, _| {
+                                            let _ =
+                                                open_external_url("https://vibex.peatboy.com/docs");
+                                        }),
+                                ),
+                            stacked,
+                            cx,
+                        ),
+                    ],
                 ),
                 SettingsGroup::new(
                     locale::text("Version information", "版本信息", "版本資訊"),
@@ -114909,6 +115052,7 @@ impl FoundationSettings {
                             Button::new("open-license")
                                 .small()
                                 .secondary()
+                                .icon(IconName::ExternalLink)
                                 .label(locale::text("Open", "打开", "開啟"))
                                 .on_click(|_, _, _| {
                                     let _ = open_external_url(
@@ -114928,6 +115072,7 @@ impl FoundationSettings {
                             Button::new("open-source")
                                 .small()
                                 .secondary()
+                                .icon(IconName::ExternalLink)
                                 .label("GitHub")
                                 .on_click(|_, _, _| {
                                     let _ = open_external_url("https://github.com/vibex-ai/vibex");
@@ -114980,12 +115125,17 @@ impl FoundationSettings {
         let (status, description, control) = action;
         let is_dark = cx.theme().is_dark();
         let primary = theme::semantic_color("primary", is_dark);
+        let border = theme::semantic_color("border", is_dark);
         let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
         let title = locale::text("Software update", "软件更新", "軟體更新");
         let (target_anchor, is_highlighted) = settings_row_anchor(title, cx);
         let notes_scroll = self.about_notes_scroll.clone();
+        let has_body = release.is_some() || notes_source.is_some();
 
-        let mut body = v_flex().w_full().min_w_0().gap_3();
+        let mut body = v_flex()
+            .w_full()
+            .min_w_0()
+            .when(has_body, |this| this.px_4().pb_4().pt_1().gap_3());
         if let Some(release) = release {
             let mut facts = vec![(
                 locale::text("Latest version", "最新版本", "最新版本"),
@@ -115071,7 +115221,9 @@ impl FoundationSettings {
                                 }
                             })
                             .rounded(px(8.0))
-                            .bg(theme::module_surface(is_dark))
+                            .border_1()
+                            .border_color(border.opacity(if is_dark { 0.45 } else { 0.65 }))
+                            .bg(theme::semantic_color("background", is_dark))
                             .px_3()
                             .py_2()
                             .child(TextView::markdown(
@@ -115123,8 +115275,6 @@ impl FoundationSettings {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_4()
-            .py(px(14.0))
             .anchor_scroll(target_anchor)
             .child(
                 div()
@@ -115136,11 +115286,10 @@ impl FoundationSettings {
                         this.flex_row().items_center().justify_between()
                     })
                     .gap_4()
+                    .px_4()
+                    .py_3()
                     .when(is_highlighted, |this| {
-                        this.rounded(px(6.0))
-                            .px_2()
-                            .py_2()
-                            .bg(primary.opacity(if is_dark { 0.16 } else { 0.10 }))
+                        this.bg(primary.opacity(if is_dark { 0.16 } else { 0.10 }))
                     })
                     .child(
                         v_flex()
@@ -115292,7 +115441,9 @@ impl Render for FoundationSettings {
             SettingsSection::Shortcuts => self.render_shortcuts_page(stacked_rows, strings, cx),
             SettingsSection::Data => self.render_data_page(stacked_rows, cx),
             SettingsSection::Developer => self.render_developer_page(stacked_rows, cx),
-            SettingsSection::About => self.render_about_page(stacked_rows, resolved_locale, cx),
+            SettingsSection::About => {
+                self.render_about_page(&desktop_behavior, stacked_rows, resolved_locale, cx)
+            }
         };
         let header = self.render_header(has_changes, vertical_tabs, strings, cx);
         let page_viewport = self.render_page_scroll_viewport(page, vertical_tabs, cx);
@@ -117639,21 +117790,47 @@ impl SettingsGroup {
 /// in the version chips further down.
 fn about_brand_wordmark(cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
+    let border = theme::semantic_color("border", is_dark);
     let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
+    let card_border = border.opacity(if is_dark { 0.65 } else { 0.85 });
+    let pill_border = border.opacity(if is_dark { 0.55 } else { 0.75 });
 
     v_flex()
         .id("about-brand")
         .w_full()
         .min_w_0()
         .items_center()
-        .mt_2()
+        .gap_2()
+        .px_6()
+        .py_6()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(card_border)
+        .bg(theme::module_surface(is_dark))
         // The lockup is the one the new-session page leads with, so the two
         // surfaces that introduce the product wear the same mark.
         .child(startup_loading_wordmark(false, cx))
         .child(
             div()
-                .mt_2()
-                .text_sm()
+                .text_xs()
+                .text_color(muted_foreground)
+                .child(locale::text(
+                    "Local-first AI coding workbench",
+                    "本地优先的 AI 编程工作台",
+                    "本機優先的 AI 程式設計工作台",
+                )),
+        )
+        .child(
+            div()
+                .mt_1()
+                .rounded_full()
+                .border_1()
+                .border_color(pill_border)
+                .bg(theme::semantic_color("background", is_dark))
+                .px_3()
+                .py_0p5()
+                .text_xs()
+                .font_medium()
                 .text_color(muted_foreground)
                 .child(format!(
                     "{} {}",
@@ -117721,9 +117898,9 @@ fn settings_page_with_heading(
 
 /// One group: its label, an optional full-width control, then its bordered card.
 ///
-/// Each row receives horizontal inset inside the card while hairline dividers
-/// span edge-to-edge, aligning section headings cleanly with the row titles
-/// beneath them.
+/// Each row owns its own horizontal inset so search highlights fill the card
+/// edge-to-edge and clip cleanly to the card's rounded corners while hairline
+/// dividers span the full width.
 fn settings_group(
     group: SettingsGroup,
     is_dark: bool,
@@ -117744,14 +117921,7 @@ fn settings_group(
                     .into_any_element(),
             );
         }
-        panel_rows.push(
-            div()
-                .w_full()
-                .min_w_0()
-                .px_4()
-                .child(row)
-                .into_any_element(),
-        );
+        panel_rows.push(div().w_full().min_w_0().child(row).into_any_element());
     }
 
     v_flex()
@@ -117775,6 +117945,7 @@ fn settings_group(
                     .w_full()
                     .min_w_0()
                     .rounded(px(12.0))
+                    .overflow_hidden()
                     .border_1()
                     .border_color(card_border)
                     .bg(theme::module_surface(is_dark))
@@ -117826,11 +117997,11 @@ fn setting_row(
             this.flex_row().items_center().justify_between()
         })
         .gap_4()
+        .px_4()
         .py_3()
         .anchor_scroll(target_anchor)
         .when(is_highlighted, |this| {
-            this.rounded(px(6.0))
-                .bg(primary.opacity(if is_dark { 0.16 } else { 0.10 }))
+            this.bg(primary.opacity(if is_dark { 0.16 } else { 0.10 }))
         })
         .child(
             v_flex()
@@ -147568,6 +147739,68 @@ mod tests {
         assert!(notes.contains("select_notes_section(document, resolved_locale.tag())"));
         assert!(notes.contains("cached.tag == tag"));
         assert!(notes.contains("cached.locale == resolved_locale"));
+    }
+
+    #[test]
+    fn about_owns_update_toggles_and_contact_feedback_links() {
+        let source = include_str!("app.rs");
+        let general = source
+            .split_once("    fn render_general_page(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_appearance_page("))
+            .map(|(body, _)| body)
+            .expect("general settings should remain inspectable");
+        assert!(!general.contains("auto-update-enabled"));
+        assert!(!general.contains("update-prompts-enabled"));
+
+        let about = source
+            .split_once("    fn render_about_page(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Release notes Markdown for the About page")
+            })
+            .map(|(body, _)| body)
+            .expect("about settings should remain inspectable");
+        assert!(about.contains("Switch::new(\"auto-update-enabled\")"));
+        assert!(about.contains("Switch::new(\"update-prompts-enabled\")"));
+        assert!(about.contains("Button::new(\"open-github-issues\")"));
+        assert!(about.contains("https://github.com/vibex-ai/vibex/issues"));
+        assert!(about.contains("Button::new(\"open-contact-discussions\")"));
+        assert!(about.contains("Button::new(\"open-contact-website\")"));
+        assert!(about.contains("Button::new(\"open-contact-docs\")"));
+
+        let strings = locale::strings(locale::ResolvedLocale::En);
+        let candidates = settings_search_candidates(strings);
+        for title in [
+            "Automatic updates",
+            "Update prompts",
+            "Issues & feedback",
+            "Contact us",
+        ] {
+            let candidate = candidates
+                .iter()
+                .find(|candidate| candidate.title == title)
+                .unwrap_or_else(|| panic!("expected settings search candidate {title:?}"));
+            assert_eq!(candidate.section, SettingsSection::About);
+        }
+    }
+
+    #[test]
+    fn settings_search_highlight_spans_full_row_inside_clipped_card() {
+        let source = include_str!("app.rs");
+        let group = source
+            .split_once("fn settings_group(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Scroll anchor and highlight state"))
+            .map(|(body, _)| body)
+            .expect("settings_group should remain inspectable");
+        assert!(group.contains(".overflow_hidden()"));
+        assert!(group.contains("panel_rows.push(div().w_full().min_w_0().child(row)"));
+
+        let row = source
+            .split_once("fn setting_row(")
+            .and_then(|(_, tail)| tail.split_once("\nfn settings_percentage_slider("))
+            .map(|(body, _)| body)
+            .expect("setting_row should remain inspectable");
+        assert!(row.contains(".px_4()"));
+        assert!(!row.contains(".rounded(px(6.0))"));
     }
 
     #[test]
