@@ -2096,7 +2096,6 @@ fn empty_state(
 ) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let muted = cx.theme().muted_foreground;
-    let border = theme::semantic_color("border", is_dark);
     v_flex()
         .w_full()
         .min_w_0()
@@ -2106,8 +2105,6 @@ fn empty_state(
         .px_6()
         .py_8()
         .rounded(px(12.0))
-        .border_1()
-        .border_color(border.opacity(if is_dark { 0.65 } else { 0.85 }))
         .bg(theme::module_surface(is_dark))
         .child(
             Icon::default()

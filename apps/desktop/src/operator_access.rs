@@ -3046,7 +3046,6 @@ fn card(
     cx: &App,
 ) -> AnyElement {
     let foreground = theme::semantic_color("foreground", is_dark);
-    let border = theme::semantic_color("border", is_dark);
     let muted = cx.theme().muted_foreground;
     v_flex()
         .w_full()
@@ -3082,8 +3081,6 @@ fn card(
                 .w_full()
                 .min_w_0()
                 .rounded(px(12.0))
-                .border_1()
-                .border_color(border.opacity(if is_dark { 0.65 } else { 0.85 }))
                 .bg(theme::module_surface(is_dark))
                 .p_4()
                 .child(body),
