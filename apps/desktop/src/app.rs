@@ -102547,6 +102547,7 @@ struct FoundationSettings {
     archived_expanded_containers: BTreeSet<String>,
     archived_selected_items: BTreeSet<ArchivedSelectionKey>,
     archived_preview: Option<ArchivedSessionPreviewState>,
+    themes_expanded: bool,
 }
 
 /// Localized release-notes source currently shown on the About page.
@@ -103127,6 +103128,7 @@ impl FoundationSettings {
                 archived_expanded_containers: BTreeSet::new(),
                 archived_selected_items: BTreeSet::new(),
                 archived_preview: None,
+                themes_expanded: false,
             }
         })
     }
@@ -106167,9 +106169,12 @@ impl FoundationSettings {
                 dark_theme: strings.dark_theme,
                 light_short: strings.light,
                 dark_short: strings.dark,
+                show_more: locale::text("Show more themes", "展开更多主题", "展開更多主題"),
+                show_less: locale::text("Show fewer themes", "收起更多主题", "收合更多主題"),
             },
             cx.theme().is_dark(),
             cards_width,
+            self.themes_expanded,
             {
                 let this = cx.entity().downgrade();
                 move |mode, theme_id, window, cx| {
@@ -106186,6 +106191,10 @@ impl FoundationSettings {
                     });
                 }
             },
+            cx.listener(|this, _, _, cx| {
+                this.themes_expanded = !this.themes_expanded;
+                cx.notify();
+            }),
         );
         let interface_font_select = settings_select(
             &self.interface_fonts,
@@ -115551,7 +115560,6 @@ impl FoundationSettings {
         let (status, description, control) = action;
         let is_dark = cx.theme().is_dark();
         let primary = theme::semantic_color("primary", is_dark);
-        let border = theme::semantic_color("border", is_dark);
         let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
         let title = locale::text("Software update", "软件更新", "軟體更新");
         let (target_anchor, is_highlighted) = settings_row_anchor(title, cx);
@@ -115647,8 +115655,6 @@ impl FoundationSettings {
                                 }
                             })
                             .rounded(px(8.0))
-                            .border_1()
-                            .border_color(border.opacity(if is_dark { 0.45 } else { 0.65 }))
                             .bg(theme::semantic_color("background", is_dark))
                             .px_3()
                             .py_2()
@@ -118216,9 +118222,7 @@ impl SettingsGroup {
 /// in the version chips further down.
 fn about_brand_wordmark(cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
-    let border = theme::semantic_color("border", is_dark);
     let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
-    let pill_border = border.opacity(if is_dark { 0.55 } else { 0.75 });
 
     v_flex()
         .id("about-brand")
@@ -118248,8 +118252,6 @@ fn about_brand_wordmark(cx: &App) -> AnyElement {
             div()
                 .mt_1()
                 .rounded_full()
-                .border_1()
-                .border_color(pill_border)
                 .bg(theme::module_surface(is_dark))
                 .px_3()
                 .py_0p5()
@@ -118320,10 +118322,11 @@ fn settings_page_with_heading(
         .into_any_element()
 }
 
-/// One group: its label, an optional full-width control, then its bordered card.
+/// One group: its label, an optional full-width control, then its borderless
+/// tonal panel.
 ///
-/// Each row owns its own horizontal inset so search highlights fill the card
-/// edge-to-edge and clip cleanly to the card's rounded corners while hairline
+/// Each row owns its own horizontal inset so search highlights fill the panel
+/// edge-to-edge and clip cleanly to the panel's rounded corners while hairline
 /// dividers span the full width.
 fn settings_group(
     group: SettingsGroup,
@@ -118332,7 +118335,6 @@ fn settings_group(
     foreground: Hsla,
 ) -> AnyElement {
     let divider_color = border.opacity(if is_dark { 0.45 } else { 0.65 });
-    let card_border = border.opacity(if is_dark { 0.65 } else { 0.85 });
     let mut panel_rows = Vec::with_capacity(group.rows.len().saturating_mul(2));
     for (index, row) in group.rows.into_iter().enumerate() {
         if index > 0 {
@@ -118370,8 +118372,6 @@ fn settings_group(
                     .min_w_0()
                     .rounded(px(12.0))
                     .overflow_hidden()
-                    .border_1()
-                    .border_color(card_border)
                     .bg(theme::module_surface(is_dark))
                     .children(panel_rows),
             )
@@ -118469,7 +118469,6 @@ fn settings_percentage_slider(
 ) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     let foreground = theme::semantic_color("foreground", is_dark);
-    let border = theme::semantic_color("border", is_dark);
     let input = theme::semantic_color("input", is_dark);
 
     h_flex()
@@ -118486,9 +118485,7 @@ fn settings_percentage_slider(
                 .items_center()
                 .justify_center()
                 .rounded(px(6.0))
-                .border_1()
-                .border_color(border.opacity(if is_dark { 0.72 } else { 0.88 }))
-                .bg(input.opacity(if is_dark { 0.24 } else { 0.14 }))
+                .bg(input.opacity(if is_dark { 0.30 } else { 0.20 }))
                 .text_xs()
                 .font_medium()
                 .text_color(foreground)
@@ -148317,6 +148314,8 @@ mod tests {
             .map(|(body, _)| body)
             .expect("settings_group should remain inspectable");
         assert!(group.contains(".overflow_hidden()"));
+        assert!(group.contains(".bg(theme::module_surface(is_dark))"));
+        assert!(!group.contains(".border_1()"));
         assert!(group.contains("panel_rows.push(div().w_full().min_w_0().child(row)"));
 
         let row = source
@@ -148326,6 +148325,22 @@ mod tests {
             .expect("setting_row should remain inspectable");
         assert!(row.contains(".px_4()"));
         assert!(!row.contains(".rounded(px(6.0))"));
+    }
+
+    #[test]
+    fn appearance_theme_palette_grid_replaces_separate_light_and_dark_dropdowns() {
+        let source = include_str!("app.rs");
+        let appearance = source
+            .split_once("    fn render_appearance_page(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_session_page("))
+            .map(|(body, _)| body)
+            .expect("appearance settings should remain inspectable");
+        assert!(appearance.contains("theme_palette_grid("));
+        assert!(appearance.contains("self.themes_expanded"));
+        assert!(appearance.contains("this.set_theme_pair("));
+        assert!(appearance.contains("this.set_theme_variant("));
+        assert!(!appearance.contains("settings-light-theme-dropdown"));
+        assert!(!appearance.contains("settings-dark-theme-dropdown"));
     }
 
     #[test]

@@ -17,8 +17,12 @@ use gpui::{
     StatefulInteractiveElement as _, Window, div, prelude::*, px, relative,
 };
 use gpui_component::{
-    Icon, IconName, IndexPath, StyledExt as _, h_flex, searchable_list::SearchableListItem,
-    tooltip::Tooltip, v_flex,
+    Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    searchable_list::SearchableListItem,
+    tooltip::Tooltip,
+    v_flex,
 };
 use vibex_desktop_model::{ThemeMode, ThemeSelection};
 use vibex_ui::{GpuiThemeDefinition, GpuiThemeMode, resolve_selection, themes_for};
@@ -654,13 +658,12 @@ fn mode_card(
     height: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let border = theme::semantic_color("border", is_dark);
     let primary = theme::semantic_color("primary", is_dark);
     let ring = theme::semantic_color("ring", is_dark);
     let foreground = theme::semantic_color("foreground", is_dark);
     let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
     let surface = theme::module_surface(is_dark);
-    let hover_border = muted_foreground.opacity(0.42);
+    let hover_surface = surface.blend(theme::hover_wash(is_dark));
 
     v_flex()
         .id(id)
@@ -671,15 +674,18 @@ fn mode_card(
         .gap(px(MODE_LABEL_GAP))
         .rounded(px(MODE_CARD_RADIUS))
         .bg(if selected {
-            primary.opacity(if is_dark { 0.08 } else { 0.05 })
+            primary.opacity(if is_dark { 0.12 } else { 0.08 })
         } else {
             surface
         })
-        .border_1()
-        .border_color(border.opacity(if is_dark { 0.65 } else { 0.85 }))
-        .when(selected, |this| this.border_2().border_color(primary))
+        .border_2()
+        .border_color(if selected {
+            primary
+        } else {
+            gpui::transparent_black()
+        })
         .when(!selected, |this| {
-            this.hover(move |style| style.border_color(hover_border))
+            this.hover(move |style| style.bg(hover_surface))
         })
         .focusable()
         .tab_stop(true)
@@ -693,8 +699,6 @@ fn mode_card(
                 .w_full()
                 .h(px(height))
                 .rounded(px(MODE_PREVIEW_RADIUS))
-                .border_1()
-                .border_color(border.opacity(if is_dark { 0.55 } else { 0.72 }))
                 .overflow_hidden()
                 .child(preview),
         )
@@ -889,6 +893,8 @@ pub struct ThemePaletteLabels {
     pub dark_theme: &'static str,
     pub light_short: &'static str,
     pub dark_short: &'static str,
+    pub show_more: &'static str,
+    pub show_less: &'static str,
 }
 
 /// Crisp miniature UI swatch tile for one theme definition: sidebar rail,
@@ -914,7 +920,6 @@ fn palette_swatch_tile(
 
     let shell_primary = theme::semantic_color("primary", is_dark_shell);
     let shell_ring = theme::semantic_color("ring", is_dark_shell);
-    let shell_border = theme::semantic_color("border", is_dark_shell);
     let mode_icon = match mode {
         GpuiThemeMode::Light => IconName::Sun,
         GpuiThemeMode::Dark => IconName::Moon,
@@ -933,7 +938,7 @@ fn palette_swatch_tile(
         .border_color(if active {
             shell_primary
         } else {
-            border.opacity(0.9)
+            border.opacity(0.35)
         })
         .when(active, |this| this.border_2().border_color(shell_primary))
         .when(!active, |this| {
@@ -1036,12 +1041,6 @@ fn palette_swatch_tile(
                 .flex()
                 .items_center()
                 .justify_center()
-                .border_1()
-                .border_color(if active {
-                    shell_primary
-                } else {
-                    shell_border.opacity(0.8)
-                })
                 .bg(if active {
                     shell_primary
                 } else {
@@ -1067,16 +1066,31 @@ pub fn theme_palette_columns(available_width: f32) -> usize {
     }
 }
 
+/// Number of theme rows shown before the user expands the full catalog.
+pub const THEME_PALETTE_COLLAPSED_ROWS: usize = 2;
+
+/// Number of theme cards rendered for `total` cards across `columns` columns.
+pub fn theme_palette_visible_count(total: usize, columns: usize, expanded: bool) -> usize {
+    if expanded || columns == 0 {
+        total
+    } else {
+        total.min(columns.saturating_mul(THEME_PALETTE_COLLAPSED_ROWS))
+    }
+}
+
 /// Visual theme palette grid covering all paired families and standalone
 /// themes. Clicking a paired card applies both its light and dark palettes;
 /// clicking an individual swatch tile applies only that appearance slot.
+#[allow(clippy::too_many_arguments)]
 pub fn theme_palette_grid(
     selection: &ThemeSelection,
     labels: ThemePaletteLabels,
     is_dark: bool,
     available_width: f32,
+    expanded: bool,
     on_select_variant: impl Fn(GpuiThemeMode, &'static str, &mut Window, &mut App) + Clone + 'static,
     on_select_pair: impl Fn(&'static str, &'static str, &mut Window, &mut App) + Clone + 'static,
+    on_toggle_expanded: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let active_light_id = selected_theme(selection, GpuiThemeMode::Light).id;
     let active_dark_id = selected_theme(selection, GpuiThemeMode::Dark).id;
@@ -1087,13 +1101,16 @@ pub fn theme_palette_grid(
     let foreground = theme::semantic_color("foreground", is_dark);
     let muted_foreground = theme::semantic_color("muted-foreground", is_dark);
     let surface = theme::module_surface(is_dark);
-    let hover_border = muted_foreground.opacity(0.42);
+    let hover_surface = surface.blend(theme::hover_wash(is_dark));
 
     let cards = theme_palette_catalog();
     let columns = theme_palette_columns(available_width);
+    let collapsed_limit = columns.saturating_mul(THEME_PALETTE_COLLAPSED_ROWS);
+    let has_more = cards.len() > collapsed_limit;
+    let visible_count = theme_palette_visible_count(cards.len(), columns, expanded);
 
     let mut rows: Vec<AnyElement> = Vec::new();
-    for chunk in cards.chunks(columns) {
+    for chunk in cards[..visible_count].chunks(columns) {
         let mut row = h_flex().w_full().items_stretch().gap(px(10.0));
         for card in chunk {
             let light_active = card.light.is_some_and(|def| def.id == active_light_id);
@@ -1155,7 +1172,7 @@ pub fn theme_palette_grid(
                     .gap(px(8.0))
                     .rounded(px(12.0))
                     .bg(if any_active {
-                        primary.opacity(if is_dark { 0.08 } else { 0.05 })
+                        primary.opacity(if is_dark { 0.12 } else { 0.08 })
                     } else {
                         surface
                     })
@@ -1167,10 +1184,10 @@ pub fn theme_palette_grid(
                             0.55
                         })
                     } else {
-                        border.opacity(if is_dark { 0.65 } else { 0.85 })
+                        gpui::transparent_black()
                     })
                     .when(!any_active, |this| {
-                        this.hover(move |style| style.border_color(hover_border))
+                        this.hover(move |style| style.bg(hover_surface))
                     })
                     .focusable()
                     .tab_stop(true)
@@ -1255,6 +1272,26 @@ pub fn theme_palette_grid(
         .min_w_0()
         .gap(px(10.0))
         .children(rows)
+        .when(has_more, |this| {
+            this.child(
+                h_flex().w_full().justify_center().pt_1().child(
+                    Button::new("theme-palette-toggle")
+                        .small()
+                        .ghost()
+                        .icon(if expanded {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .label(if expanded {
+                            labels.show_less
+                        } else {
+                            labels.show_more
+                        })
+                        .on_click(on_toggle_expanded),
+                ),
+            )
+        })
         .into_any_element()
 }
 
@@ -1267,10 +1304,11 @@ mod tests {
     /// out and painted without standing up the whole settings surface.
     struct ModePickerProbe {
         selection: ThemeSelection,
+        expanded: bool,
     }
 
     impl Render for ModePickerProbe {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             v_flex()
                 .w(px(640.0))
                 .gap_4()
@@ -1293,11 +1331,18 @@ mod tests {
                         dark_theme: "Dark theme",
                         light_short: "Light",
                         dark_short: "Dark",
+                        show_more: "Show more themes",
+                        show_less: "Show fewer themes",
                     },
                     false,
                     640.0,
+                    self.expanded,
                     |_, _, _, _| {},
                     |_, _, _, _| {},
+                    cx.listener(|this, _, _, cx| {
+                        this.expanded = !this.expanded;
+                        cx.notify();
+                    }),
                 ))
         }
     }
@@ -1305,14 +1350,21 @@ mod tests {
     #[gpui::test]
     fn the_mode_picker_paints_every_card(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
-        let (_, cx) = cx.add_window_view(|_, _| ModePickerProbe {
+        let (view, cx) = cx.add_window_view(|_, _| ModePickerProbe {
             selection: ThemeSelection::default(),
+            expanded: false,
         });
-        for _ in 0..3 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
+        for expanded in [false, true] {
+            view.update(cx, |this, cx| {
+                this.expanded = expanded;
+                cx.notify();
             });
-            cx.run_until_parked();
+            for _ in 0..2 {
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                cx.run_until_parked();
+            }
         }
     }
 
@@ -1479,5 +1531,15 @@ mod tests {
         assert_eq!(theme_palette_columns(560.0), 3);
         assert_eq!(theme_palette_columns(480.0), 2);
         assert_eq!(theme_palette_columns(300.0), 1);
+    }
+
+    #[test]
+    fn palette_visible_count_collapses_to_two_rows_until_expanded() {
+        assert_eq!(theme_palette_visible_count(18, 3, false), 6);
+        assert_eq!(theme_palette_visible_count(18, 2, false), 4);
+        assert_eq!(theme_palette_visible_count(18, 1, false), 2);
+        assert_eq!(theme_palette_visible_count(4, 3, false), 4);
+        assert_eq!(theme_palette_visible_count(18, 3, true), 18);
+        assert_eq!(theme_palette_visible_count(18, 2, true), 18);
     }
 }

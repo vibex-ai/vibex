@@ -25604,6 +25604,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Показать меньше",
     },
     CopyRow {
+        en: "Show fewer themes",
+        ja: "テーマを折りたたむ",
+        ko: "테마 접기",
+        de: "Weniger Designs anzeigen",
+        fr: "Afficher moins de thèmes",
+        es: "Mostrar menos temas",
+        pt_br: "Mostrar menos temas",
+        ru: "Скрыть лишние темы",
+    },
+    CopyRow {
         en: "Show full message",
         ja: "メッセージ全文を表示",
         ko: "전체 메시지 표시",
@@ -25672,6 +25682,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         es: "Mostrar más de la imagen",
         pt_br: "Mostrar mais da imagem",
         ru: "Показать больше изображения",
+    },
+    CopyRow {
+        en: "Show more themes",
+        ja: "さらにテーマを表示",
+        ko: "테마 더 보기",
+        de: "Weitere Designs anzeigen",
+        fr: "Afficher plus de thèmes",
+        es: "Mostrar más temas",
+        pt_br: "Mostrar mais temas",
+        ru: "Показать больше тем",
     },
     CopyRow {
         en: "Show older",
