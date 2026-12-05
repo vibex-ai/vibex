@@ -20022,17 +20022,14 @@ fn executable_file_in_dir(dir: &Path, command: &str) -> Option<PathBuf> {
         let Ok(metadata) = std::fs::metadata(candidate) else {
             return false;
         };
-        if !metadata.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111 != 0
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
         }
         #[cfg(not(unix))]
         {
-            true
+            metadata.is_file()
         }
     })
 }
