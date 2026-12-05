@@ -1311,11 +1311,38 @@ pub struct RelayPushAdapterRequest {
     pub notification: RelayOpaqueNotification,
 }
 
+struct PcOutboundFrame {
+    source_device: Option<(RelayPeerId, RelayConnectionId)>,
+    encoded: String,
+}
+
+struct PcRoomChannels {
+    control_sender: mpsc::Sender<String>,
+    data_sender: mpsc::Sender<PcOutboundFrame>,
+    queued_bytes: std::sync::Arc<AtomicUsize>,
+    active_device_connections:
+        std::sync::Arc<std::sync::Mutex<HashMap<RelayPeerId, RelayConnectionId>>>,
+}
+
+fn is_priority_peer_control(message: &RelayControlMessage) -> bool {
+    matches!(
+        message,
+        RelayControlMessage::Hello(_)
+            | RelayControlMessage::Ready(_)
+            | RelayControlMessage::Heartbeat(_)
+            | RelayControlMessage::HeartbeatAck(_)
+            | RelayControlMessage::Error(_)
+    )
+}
+
 struct RoomState {
     connection_id: RelayConnectionId,
     pc_peer_id: RelayPeerId,
-    pc_sender: mpsc::Sender<String>,
+    pc_control_sender: mpsc::Sender<String>,
+    pc_sender: mpsc::Sender<PcOutboundFrame>,
     pc_queued_bytes: std::sync::Arc<AtomicUsize>,
+    active_device_connections:
+        std::sync::Arc<std::sync::Mutex<HashMap<RelayPeerId, RelayConnectionId>>>,
     disconnect_tx: watch::Sender<bool>,
     peers: HashMap<RelayPeerId, DeviceRoute>,
     created_at_ms: i64,
@@ -1327,6 +1354,7 @@ struct RoomState {
 }
 
 struct DeviceRoute {
+    control_sender: mpsc::Sender<String>,
     sender: mpsc::Sender<String>,
     queued_bytes: std::sync::Arc<AtomicUsize>,
     bandwidth_window: RateWindow,
@@ -2050,8 +2078,7 @@ impl RelayServerState {
         &self,
         room_id: RelayRoomId,
         peer_id: RelayPeerId,
-        pc_sender: mpsc::Sender<String>,
-        pc_queued_bytes: std::sync::Arc<AtomicUsize>,
+        channels: PcRoomChannels,
         client_ip: Option<IpAddr>,
     ) -> Result<(RelayConnectionId, watch::Receiver<bool>), RelayServerError> {
         // Charge the attempt before looking at the room table so a single
@@ -2088,8 +2115,10 @@ impl RelayServerState {
             RoomState {
                 connection_id: connection_id.clone(),
                 pc_peer_id: peer_id.clone(),
-                pc_sender,
-                pc_queued_bytes,
+                pc_control_sender: channels.control_sender,
+                pc_sender: channels.data_sender,
+                pc_queued_bytes: channels.queued_bytes,
+                active_device_connections: channels.active_device_connections,
                 disconnect_tx,
                 peers: HashMap::new(),
                 created_at_ms: now,
@@ -2121,6 +2150,7 @@ impl RelayServerState {
         &self,
         room_id: RelayRoomId,
         peer_id: RelayPeerId,
+        control_sender: mpsc::Sender<String>,
         sender: mpsc::Sender<String>,
         queued_bytes: std::sync::Arc<AtomicUsize>,
     ) -> Result<
@@ -2170,6 +2200,7 @@ impl RelayServerState {
         room.peers.insert(
             peer_id.clone(),
             DeviceRoute {
+                control_sender,
                 sender,
                 queued_bytes,
                 bandwidth_window: RateWindow {
@@ -2181,6 +2212,9 @@ impl RelayServerState {
                 last_seen_at_ms: now,
             },
         );
+        if let Ok(mut active) = room.active_device_connections.lock() {
+            active.insert(peer_id.clone(), connection_id.clone());
+        }
         room.last_seen_at_ms = now;
         info!(
             room_id = room_id.as_str(),
@@ -2204,6 +2238,11 @@ impl RelayServerState {
                 .is_some_and(|route| &route.connection_id == connection_id)
         {
             room.peers.remove(peer_id);
+            if let Ok(mut active) = room.active_device_connections.lock()
+                && active.get(peer_id) == Some(connection_id)
+            {
+                active.remove(peer_id);
+            }
             room.last_seen_at_ms = self.now_ms();
         }
     }
@@ -2244,7 +2283,9 @@ impl RelayServerState {
             ));
         }
         let now = self.now_ms();
-        if let Some(bucket) = room.sustained_bucket.as_mut()
+        let priority_control = is_priority_peer_control(&message.message);
+        if !priority_control
+            && let Some(bucket) = room.sustained_bucket.as_mut()
             && !bucket.consume(encoded.len(), now)
         {
             return Err(RelayServerError::new(
@@ -2261,6 +2302,7 @@ impl RelayServerState {
             pc = room.pc_peer_id.as_str(),
             peers = room.peers.len(),
             bytes = encoded.len(),
+            priority_control,
             "routing peer frame"
         );
         if message.sender_peer_id == room.pc_peer_id {
@@ -2274,81 +2316,117 @@ impl RelayServerState {
                         "relay recipient device is not connected",
                     )
                 })?;
-            if !allow_bandwidth(
-                &mut route.bandwidth_window,
-                now,
-                encoded.len(),
-                self.config(),
-            ) {
-                return Err(RelayServerError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    RelayErrorCode::BandwidthLimit,
-                    "relay device bandwidth limit exceeded",
-                ));
-            }
-            let size = encoded.len();
-            if !reserve_queue_bytes(
-                &route.queued_bytes,
-                size,
-                self.config().max_queue_bytes_per_connection,
-            ) {
-                return Err(RelayServerError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    RelayErrorCode::QueueLimit,
-                    "relay device queue limit exceeded",
-                ));
-            }
-            if route.sender.try_send(encoded).is_err() {
-                release_queue_bytes(&route.queued_bytes, size);
-                return Err(RelayServerError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    RelayErrorCode::QueueLimit,
-                    "relay device queue is full",
-                ));
+            if priority_control {
+                if route.control_sender.try_send(encoded).is_err() {
+                    return Err(RelayServerError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        RelayErrorCode::QueueLimit,
+                        "relay device control queue is full",
+                    ));
+                }
+            } else {
+                if !allow_bandwidth(
+                    &mut route.bandwidth_window,
+                    now,
+                    encoded.len(),
+                    self.config(),
+                ) {
+                    return Err(RelayServerError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        RelayErrorCode::BandwidthLimit,
+                        "relay device bandwidth limit exceeded",
+                    ));
+                }
+                let size = encoded.len();
+                if !reserve_queue_bytes(
+                    &route.queued_bytes,
+                    size,
+                    self.config().max_queue_bytes_per_connection,
+                ) {
+                    return Err(RelayServerError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        RelayErrorCode::QueueLimit,
+                        "relay device queue limit exceeded",
+                    ));
+                }
+                if route.sender.try_send(encoded).is_err() {
+                    release_queue_bytes(&route.queued_bytes, size);
+                    return Err(RelayServerError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        RelayErrorCode::QueueLimit,
+                        "relay device queue is full",
+                    ));
+                }
             }
         } else if message.recipient_peer_id == room.pc_peer_id {
-            if !allow_bandwidth(
-                &mut room.bandwidth_window,
-                now,
-                encoded.len(),
-                self.config(),
-            ) {
-                return Err(RelayServerError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    RelayErrorCode::BandwidthLimit,
-                    "relay PC bandwidth limit exceeded",
-                ));
-            }
-            let size = encoded.len();
-            if !reserve_queue_bytes(
-                &room.pc_queued_bytes,
-                size,
-                self.config().max_queue_bytes_per_connection,
-            ) {
-                tracing::warn!(
-                    target: "vibex_relay_server::route",
-                    room_id = message.room_id.as_str(),
-                    bytes = size,
-                    "relay PC queue limit exceeded; frame dropped"
-                );
-                return Err(RelayServerError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    RelayErrorCode::QueueLimit,
-                    "relay PC queue limit exceeded",
-                ));
-            }
-            if room.pc_sender.try_send(encoded).is_err() {
-                release_queue_bytes(&room.pc_queued_bytes, size);
-                tracing::warn!(
-                    target: "vibex_relay_server::route",
-                    room_id = message.room_id.as_str(),
-                    "relay PC queue is full; frame dropped"
-                );
-                return Err(RelayServerError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    RelayErrorCode::QueueLimit,
-                    "relay PC queue is full",
-                ));
+            if priority_control {
+                if room.pc_control_sender.try_send(encoded).is_err() {
+                    tracing::warn!(
+                        target: "vibex_relay_server::route",
+                        room_id = message.room_id.as_str(),
+                        "relay PC control queue is full; frame dropped"
+                    );
+                    return Err(RelayServerError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        RelayErrorCode::QueueLimit,
+                        "relay PC control queue is full",
+                    ));
+                }
+            } else {
+                if !allow_bandwidth(
+                    &mut room.bandwidth_window,
+                    now,
+                    encoded.len(),
+                    self.config(),
+                ) {
+                    return Err(RelayServerError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        RelayErrorCode::BandwidthLimit,
+                        "relay PC bandwidth limit exceeded",
+                    ));
+                }
+                let size = encoded.len();
+                if !reserve_queue_bytes(
+                    &room.pc_queued_bytes,
+                    size,
+                    self.config().max_queue_bytes_per_connection,
+                ) {
+                    tracing::warn!(
+                        target: "vibex_relay_server::route",
+                        room_id = message.room_id.as_str(),
+                        bytes = size,
+                        "relay PC queue limit exceeded; frame dropped"
+                    );
+                    return Err(RelayServerError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        RelayErrorCode::QueueLimit,
+                        "relay PC queue limit exceeded",
+                    ));
+                }
+                let source_device = room
+                    .peers
+                    .get(&message.sender_peer_id)
+                    .map(|route| (message.sender_peer_id.clone(), route.connection_id.clone()));
+                if room
+                    .pc_sender
+                    .try_send(PcOutboundFrame {
+                        source_device,
+                        encoded,
+                    })
+                    .is_err()
+                {
+                    release_queue_bytes(&room.pc_queued_bytes, size);
+                    tracing::warn!(
+                        target: "vibex_relay_server::route",
+                        room_id = message.room_id.as_str(),
+                        "relay PC queue is full; frame dropped"
+                    );
+                    return Err(RelayServerError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        RelayErrorCode::QueueLimit,
+                        "relay PC queue is full",
+                    ));
+                }
             }
         } else {
             return Err(RelayServerError::new(
@@ -2515,7 +2593,14 @@ impl RelayServerState {
                 )
                 .with_correlation_id(correlation_id));
             }
-            if room.pc_sender.try_send(encoded).is_err() {
+            if room
+                .pc_sender
+                .try_send(PcOutboundFrame {
+                    source_device: None,
+                    encoded,
+                })
+                .is_err()
+            {
                 release_queue_bytes(&room.pc_queued_bytes, size);
                 room.pending.remove(&correlation_id);
                 return Err(RelayServerError::new(
@@ -3478,14 +3563,23 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
         .await;
         return;
     }
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(128);
+    let (control_tx, mut control_rx) = mpsc::channel::<String>(64);
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<PcOutboundFrame>(128);
     let queued_bytes = std::sync::Arc::new(AtomicUsize::new(0));
+    let active_device_connections = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<
+        RelayPeerId,
+        RelayConnectionId,
+    >::new()));
     let (connection_id, mut room_disconnect) = match state
         .register_room(
             room_id.clone(),
             peer_id,
-            outbound_tx.clone(),
-            queued_bytes.clone(),
+            PcRoomChannels {
+                control_sender: control_tx.clone(),
+                data_sender: outbound_tx.clone(),
+                queued_bytes: queued_bytes.clone(),
+                active_device_connections: active_device_connections.clone(),
+            },
             client_ip,
         )
         .await
@@ -3510,29 +3604,34 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
     let writer_room_id = room_id.clone();
     let mut writer_exhausted = state.subscribe_traffic_exhausted();
     let mut writer_room_disconnect = room_disconnect.clone();
+    let writer_active_devices = active_device_connections.clone();
     let mut writer = tokio::spawn(async move {
         let _done_signal = writer_done_tx;
+        let drain_data_queue =
+            |rx: &mut mpsc::Receiver<PcOutboundFrame>, queued: &std::sync::Arc<AtomicUsize>| {
+                rx.close();
+                while let Ok(pending) = rx.try_recv() {
+                    release_queue_bytes(queued, pending.encoded.len());
+                }
+            };
         loop {
             tokio::select! {
                 biased;
                 _ = wait_until_traffic_exhausted(&mut writer_exhausted) => {
-                    outbound_rx.close();
-                    while let Ok(pending) = outbound_rx.try_recv() {
-                        release_queue_bytes(&queued_bytes, pending.len());
-                    }
+                    control_rx.close();
+                    drain_data_queue(&mut outbound_rx, &queued_bytes);
                     send_error_and_close(&mut ws_sender, traffic_limit_exceeded_error()).await;
                     break;
                 }
                 _ = wait_until_room_expired(&mut writer_room_disconnect) => {
-                    outbound_rx.close();
-                    while let Ok(pending) = outbound_rx.try_recv() {
-                        release_queue_bytes(&queued_bytes, pending.len());
-                    }
+                    control_rx.close();
+                    drain_data_queue(&mut outbound_rx, &queued_bytes);
                     send_error_and_close(&mut ws_sender, room_expired_error()).await;
                     break;
                 }
-                maybe_encoded = outbound_rx.recv() => {
-                    let Some(encoded) = maybe_encoded else {
+                maybe_control = control_rx.recv() => {
+                    let Some(encoded) = maybe_control else {
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
                         let _ = timeout(Duration::from_millis(150), ws_sender.close()).await;
                         break;
                     };
@@ -3543,25 +3642,67 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                             writer_state.charge_room_daily_traffic(&writer_room_id, bytes, client_ip)
                         })
                     {
-                        release_queue_bytes(&queued_bytes, bytes);
-                        outbound_rx.close();
-                        while let Ok(pending) = outbound_rx.try_recv() {
-                            release_queue_bytes(&queued_bytes, pending.len());
-                        }
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
                         send_error_and_close(&mut ws_sender, err).await;
                         break;
                     }
                     if !writer_state.record_traffic_bytes(bytes) {
-                        release_queue_bytes(&queued_bytes, bytes);
-                        outbound_rx.close();
-                        while let Ok(pending) = outbound_rx.try_recv() {
-                            release_queue_bytes(&queued_bytes, pending.len());
-                        }
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
                         send_error_and_close(&mut ws_sender, traffic_limit_exceeded_error()).await;
                         break;
                     }
                     if !matches!(
                         timeout(ws_write_timeout, ws_sender.send(Message::Text(encoded.into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
+                        break;
+                    }
+                }
+                maybe_frame = outbound_rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        control_rx.close();
+                        let _ = timeout(Duration::from_millis(150), ws_sender.close()).await;
+                        break;
+                    };
+                    let bytes = frame.encoded.len();
+                    if let Some((source_peer, source_conn)) = frame.source_device.as_ref() {
+                        let still_active = writer_active_devices
+                            .lock()
+                            .map(|active| active.get(source_peer) == Some(source_conn))
+                            .unwrap_or(true);
+                        if !still_active {
+                            // The device that queued this frame has disconnected
+                            // or reconnected on a newer socket; drop stale data
+                            // in memory instead of draining it over the PC link.
+                            release_queue_bytes(&queued_bytes, bytes);
+                            continue;
+                        }
+                    }
+                    if let Err(err) = writer_state
+                        .charge_client_ip_traffic(client_ip, bytes)
+                        .and_then(|()| {
+                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes, client_ip)
+                        })
+                    {
+                        release_queue_bytes(&queued_bytes, bytes);
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
+                        send_error_and_close(&mut ws_sender, err).await;
+                        break;
+                    }
+                    if !writer_state.record_traffic_bytes(bytes) {
+                        release_queue_bytes(&queued_bytes, bytes);
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
+                        send_error_and_close(&mut ws_sender, traffic_limit_exceeded_error()).await;
+                        break;
+                    }
+                    if !matches!(
+                        timeout(ws_write_timeout, ws_sender.send(Message::Text(frame.encoded.into()))).await,
                         Ok(Ok(()))
                     ) {
                         // The frame was reserved but never written. Release it, and
@@ -3570,10 +3711,8 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                         // counter at the limit, which makes the room reject every
                         // later frame with relay_queue_limit.
                         release_queue_bytes(&queued_bytes, bytes);
-                        outbound_rx.close();
-                        while let Ok(pending) = outbound_rx.try_recv() {
-                            release_queue_bytes(&queued_bytes, pending.len());
-                        }
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
                         break;
                     }
                     release_queue_bytes(&queued_bytes, bytes);
@@ -3635,7 +3774,7 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                                 if let Ok(encoded) = serde_json::to_string(
                                     &RelayControlMessage::Error(err.relay_error()),
                                 ) {
-                                    let _ = outbound_tx.try_send(encoded);
+                                    let _ = control_tx.try_send(encoded);
                                 }
                                 break;
                             }
@@ -3646,7 +3785,7 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                                 &state,
                                 &room_id,
                                 &connection_id,
-                                &outbound_tx,
+                                &control_tx,
                                 text.as_str(),
                                 client_ip,
                             )
@@ -3665,6 +3804,7 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
     }
 
     state.unregister_room(&room_id, &connection_id).await;
+    drop(control_tx);
     drop(outbound_tx);
     if timeout(Duration::from_millis(200), &mut writer)
         .await
@@ -3687,12 +3827,14 @@ async fn handle_device_socket_parts(
     hello: RelayHandshakeHello,
     client_ip: Option<IpAddr>,
 ) {
+    let (control_tx, mut control_rx) = mpsc::channel::<String>(64);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(128);
     let queued_bytes = std::sync::Arc::new(AtomicUsize::new(0));
     let (connection_id, mut room_disconnect, mut device_disconnect) = match state
         .register_device(
             room_id.clone(),
             peer_id.clone(),
+            control_tx.clone(),
             outbound_tx.clone(),
             queued_bytes.clone(),
         )
@@ -3735,6 +3877,13 @@ async fn handle_device_socket_parts(
     let writer_peer_id = peer_id.clone();
     let mut writer = tokio::spawn(async move {
         let _done_signal = writer_done_tx;
+        let drain_data_queue =
+            |rx: &mut mpsc::Receiver<String>, queued: &std::sync::Arc<AtomicUsize>| {
+                rx.close();
+                while let Ok(pending) = rx.try_recv() {
+                    release_queue_bytes(queued, pending.len());
+                }
+            };
         let mut ping_interval = device_ping_period.map(|period| {
             let mut interval =
                 tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -3745,10 +3894,8 @@ async fn handle_device_socket_parts(
             tokio::select! {
                 biased;
                 _ = wait_until_traffic_exhausted(&mut writer_exhausted) => {
-                    outbound_rx.close();
-                    while let Ok(pending) = outbound_rx.try_recv() {
-                        release_queue_bytes(&queued_bytes, pending.len());
-                    }
+                    control_rx.close();
+                    drain_data_queue(&mut outbound_rx, &queued_bytes);
                     send_peer_error_and_close(
                         &mut ws_sender,
                         writer_room_id.clone(),
@@ -3760,10 +3907,8 @@ async fn handle_device_socket_parts(
                     break;
                 }
                 _ = writer_device_disconnect.changed() => {
-                    outbound_rx.close();
-                    while let Ok(pending) = outbound_rx.try_recv() {
-                        release_queue_bytes(&queued_bytes, pending.len());
-                    }
+                    control_rx.close();
+                    drain_data_queue(&mut outbound_rx, &queued_bytes);
                     let _ = timeout(Duration::from_millis(200), ws_sender.close()).await;
                     break;
                 }
@@ -3779,15 +3924,60 @@ async fn handle_device_socket_parts(
                         timeout(ws_write_timeout, ws_sender.send(Message::Ping(Vec::new().into()))).await,
                         Ok(Ok(()))
                     ) {
-                        outbound_rx.close();
-                        while let Ok(pending) = outbound_rx.try_recv() {
-                            release_queue_bytes(&queued_bytes, pending.len());
-                        }
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
+                        break;
+                    }
+                }
+                maybe_control = control_rx.recv() => {
+                    let Some(encoded) = maybe_control else {
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
+                        break;
+                    };
+                    let bytes = encoded.len();
+                    if let Err(err) = writer_state
+                        .charge_client_ip_traffic(client_ip, bytes)
+                        .and_then(|()| {
+                            writer_state.charge_room_daily_traffic(&writer_room_id, bytes, client_ip)
+                        })
+                    {
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
+                        send_peer_error_and_close(
+                            &mut ws_sender,
+                            writer_room_id.clone(),
+                            writer_pc_peer_id.clone(),
+                            writer_peer_id.clone(),
+                            err,
+                        )
+                        .await;
+                        break;
+                    }
+                    if !writer_state.record_traffic_bytes(bytes) {
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
+                        send_peer_error_and_close(
+                            &mut ws_sender,
+                            writer_room_id.clone(),
+                            writer_pc_peer_id.clone(),
+                            writer_peer_id.clone(),
+                            traffic_limit_exceeded_error(),
+                        )
+                        .await;
+                        break;
+                    }
+                    if !matches!(
+                        timeout(ws_write_timeout, ws_sender.send(Message::Text(encoded.into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
                         break;
                     }
                 }
                 maybe_encoded = outbound_rx.recv() => {
                     let Some(encoded) = maybe_encoded else {
+                        control_rx.close();
                         break;
                     };
                     let bytes = encoded.len();
@@ -3798,10 +3988,8 @@ async fn handle_device_socket_parts(
                         })
                     {
                         release_queue_bytes(&queued_bytes, bytes);
-                        outbound_rx.close();
-                        while let Ok(pending) = outbound_rx.try_recv() {
-                            release_queue_bytes(&queued_bytes, pending.len());
-                        }
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
                         send_peer_error_and_close(
                             &mut ws_sender,
                             writer_room_id.clone(),
@@ -3814,10 +4002,8 @@ async fn handle_device_socket_parts(
                     }
                     if !writer_state.record_traffic_bytes(bytes) {
                         release_queue_bytes(&queued_bytes, bytes);
-                        outbound_rx.close();
-                        while let Ok(pending) = outbound_rx.try_recv() {
-                            release_queue_bytes(&queued_bytes, pending.len());
-                        }
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
                         send_peer_error_and_close(
                             &mut ws_sender,
                             writer_room_id.clone(),
@@ -3838,10 +4024,8 @@ async fn handle_device_socket_parts(
                         // counter at the limit, which makes the room reject every
                         // later frame with relay_queue_limit.
                         release_queue_bytes(&queued_bytes, bytes);
-                        outbound_rx.close();
-                        while let Ok(pending) = outbound_rx.try_recv() {
-                            release_queue_bytes(&queued_bytes, pending.len());
-                        }
+                        control_rx.close();
+                        drain_data_queue(&mut outbound_rx, &queued_bytes);
                         break;
                     }
                     release_queue_bytes(&queued_bytes, bytes);
@@ -3858,6 +4042,7 @@ async fn handle_device_socket_parts(
         message: RelayControlMessage::Hello(hello),
     };
     if state.route_peer_message(registration).await.is_err() {
+        drop(control_tx);
         drop(outbound_tx);
         if timeout(Duration::from_millis(200), &mut writer)
             .await
@@ -3917,7 +4102,7 @@ async fn handle_device_socket_parts(
                                 recipient_peer_id: peer_id.clone(),
                                 message: RelayControlMessage::Error(err.relay_error()),
                             }) {
-                                let _ = outbound_tx.try_send(encoded);
+                                let _ = control_tx.try_send(encoded);
                             }
                             break;
                         }
@@ -3953,7 +4138,7 @@ async fn handle_device_socket_parts(
                                     recipient_peer_id: peer_id.clone(),
                                     message: RelayControlMessage::Error(error.relay_error()),
                                 }) {
-                                    let _ = outbound_tx.try_send(encoded);
+                                    let _ = control_tx.try_send(encoded);
                                 }
                                 break;
                             }
@@ -3991,6 +4176,7 @@ async fn handle_device_socket_parts(
             }
         }
     }
+    drop(control_tx);
     drop(outbound_tx);
     if timeout(Duration::from_millis(200), &mut writer)
         .await
@@ -4021,7 +4207,7 @@ async fn handle_pc_text(
     state: &RelayServerState,
     room_id: &RelayRoomId,
     connection_id: &RelayConnectionId,
-    outbound_tx: &mpsc::Sender<String>,
+    control_tx: &mpsc::Sender<String>,
     text: &str,
     client_ip: Option<IpAddr>,
 ) -> bool {
@@ -4031,7 +4217,7 @@ async fn handle_pc_text(
                 if let Ok(encoded) = serde_json::to_string(&RelayControlMessage::Error(
                     room_expired_error().relay_error(),
                 )) {
-                    let _ = outbound_tx.try_send(encoded);
+                    let _ = control_tx.try_send(encoded);
                 }
                 return false;
             }
@@ -4053,7 +4239,7 @@ async fn handle_pc_text(
                     if let Ok(encoded) = serde_json::to_string(&RelayControlMessage::Error(
                         room_expired_error().relay_error(),
                     )) {
-                        let _ = outbound_tx.try_send(encoded);
+                        let _ = control_tx.try_send(encoded);
                     }
                     return false;
                 }
@@ -4081,7 +4267,7 @@ async fn handle_pc_text(
                 if let Ok(encoded) = serde_json::to_string(&RelayControlMessage::Error(
                     room_expired_error().relay_error(),
                 )) {
-                    let _ = outbound_tx.try_send(encoded);
+                    let _ = control_tx.try_send(encoded);
                 }
                 return false;
             }
@@ -4095,7 +4281,7 @@ async fn handle_pc_text(
                 acknowledged_at_ms: unix_timestamp_ms(),
             });
             if let Ok(encoded) = serde_json::to_string(&ack) {
-                let _ = outbound_tx.try_send(encoded);
+                let _ = control_tx.try_send(encoded);
             }
         }
         RelayControlMessage::Encrypted(frame) => {
@@ -4340,22 +4526,30 @@ mod tests {
         let state = RelayServerState::new(test_config());
         let room_id = RelayRoomId::new();
         let pc_peer_id = RelayPeerId::new();
+        let (pc_control_sender, _) = mpsc::channel(1);
         let (pc_sender, _) = mpsc::channel(1);
+        let active_devices = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
         let (pc_connection, _room_disconnect) = state
             .register_room(
                 room_id.clone(),
                 pc_peer_id,
-                pc_sender,
-                std::sync::Arc::new(AtomicUsize::new(0)),
+                PcRoomChannels {
+                    control_sender: pc_control_sender,
+                    data_sender: pc_sender,
+                    queued_bytes: std::sync::Arc::new(AtomicUsize::new(0)),
+                    active_device_connections: active_devices,
+                },
                 None,
             )
             .await
             .unwrap();
+        let (device_control_sender, _) = mpsc::channel(1);
         let (device_sender, _) = mpsc::channel(1);
         let (_, mut disconnect, _device_disconnect) = state
             .register_device(
                 room_id.clone(),
                 RelayPeerId::new(),
+                device_control_sender,
                 device_sender,
                 std::sync::Arc::new(AtomicUsize::new(0)),
             )
@@ -4370,6 +4564,143 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn priority_control_bypasses_full_pc_data_queue_and_tracks_device_connection_churn() {
+        let state = RelayServerState::new(test_config());
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+        let device_peer_id = RelayPeerId::new();
+        let (pc_control_tx, mut pc_control_rx) = mpsc::channel(4);
+        let (pc_data_tx, mut pc_data_rx) = mpsc::channel(1);
+        let pc_queued_bytes = std::sync::Arc::new(AtomicUsize::new(0));
+        let active_devices = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (pc_connection, _room_disconnect) = state
+            .register_room(
+                room_id.clone(),
+                pc_peer_id.clone(),
+                PcRoomChannels {
+                    control_sender: pc_control_tx.clone(),
+                    data_sender: pc_data_tx,
+                    queued_bytes: pc_queued_bytes,
+                    active_device_connections: active_devices.clone(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (dev_ctrl_1, _) = mpsc::channel(4);
+        let (dev_data_1, _) = mpsc::channel(4);
+        let (dev_conn_1, _, _) = state
+            .register_device(
+                room_id.clone(),
+                device_peer_id.clone(),
+                dev_ctrl_1,
+                dev_data_1,
+                std::sync::Arc::new(AtomicUsize::new(0)),
+            )
+            .await
+            .unwrap();
+
+        // Fill the 1-slot PC data queue with an encrypted payload from device connection #1.
+        let data_frame = RelayPeerMessage {
+            room_id: room_id.clone(),
+            sender_peer_id: device_peer_id.clone(),
+            recipient_peer_id: pc_peer_id.clone(),
+            message: RelayControlMessage::Encrypted(RelayEncryptedFrame {
+                sender_peer_id: device_peer_id.clone(),
+                recipient_peer_id: pc_peer_id.clone(),
+                correlation_id: None,
+                ..encrypted_frame(room_id.clone(), RelayFrameKind::Event, "Y2lwaGVy")
+            }),
+        };
+        state.route_peer_message(data_frame.clone()).await.unwrap();
+        // Second data frame is rejected while the data channel is full.
+        assert_eq!(
+            state.route_peer_message(data_frame).await.unwrap_err().code,
+            RelayErrorCode::QueueLimit
+        );
+
+        // Even while the PC data queue is completely full, a PC HeartbeatAck and
+        // a reconnecting device's Hello MUST still enqueue on the priority control channel.
+        let hb_text = serde_json::to_string(&RelayControlMessage::Heartbeat(RelayHeartbeat {
+            room_id: room_id.clone(),
+            peer_id: pc_peer_id.clone(),
+            connection_id: Some(pc_connection.clone()),
+            sequence: 7,
+            sent_at_ms: unix_timestamp_ms(),
+        }))
+        .unwrap();
+        assert!(
+            handle_pc_text(
+                &state,
+                &room_id,
+                &pc_connection,
+                &pc_control_tx,
+                &hb_text,
+                None
+            )
+            .await
+        );
+        let ack_raw = pc_control_rx
+            .try_recv()
+            .expect("HeartbeatAck must bypass full PC data queue");
+        assert!(matches!(
+            serde_json::from_str::<RelayControlMessage>(&ack_raw).unwrap(),
+            RelayControlMessage::HeartbeatAck(ack) if ack.sequence == 7
+        ));
+
+        let hello_msg = RelayPeerMessage {
+            room_id: room_id.clone(),
+            sender_peer_id: device_peer_id.clone(),
+            recipient_peer_id: pc_peer_id.clone(),
+            message: RelayControlMessage::Hello(RelayHandshakeHello {
+                role: RelayPeerRole::Device,
+                ..RelayHandshakeHello::new(room_id.clone(), device_peer_id.clone(), "device-public")
+            }),
+        };
+        state.route_peer_message(hello_msg).await.unwrap();
+        let hello_raw = pc_control_rx
+            .try_recv()
+            .expect("device Hello must bypass full PC data queue");
+        assert!(matches!(
+            serde_json::from_str::<RelayPeerMessage>(&hello_raw)
+                .unwrap()
+                .message,
+            RelayControlMessage::Hello(_)
+        ));
+
+        // When the queued data frame is inspected after the device reconnects on a new
+        // connection_id, its source_device no longer matches active_device_connections.
+        let queued = pc_data_rx.try_recv().expect("queued data frame");
+        assert_eq!(
+            queued.source_device,
+            Some((device_peer_id.clone(), dev_conn_1.clone()))
+        );
+        let (dev_ctrl_2, _) = mpsc::channel(4);
+        let (dev_data_2, _) = mpsc::channel(4);
+        let (dev_conn_2, _, _) = state
+            .register_device(
+                room_id.clone(),
+                device_peer_id.clone(),
+                dev_ctrl_2,
+                dev_data_2,
+                std::sync::Arc::new(AtomicUsize::new(0)),
+            )
+            .await
+            .unwrap();
+        assert_ne!(dev_conn_1, dev_conn_2);
+        assert_eq!(
+            active_devices.lock().unwrap().get(&device_peer_id),
+            Some(&dev_conn_2)
+        );
+
+        state
+            .unregister_device(&room_id, &device_peer_id, &dev_conn_2)
+            .await;
+        assert!(!active_devices.lock().unwrap().contains_key(&device_peer_id));
     }
 
     #[tokio::test]

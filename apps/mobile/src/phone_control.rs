@@ -11,16 +11,18 @@ use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use vibex_core::{
     REMOTE_CAPABILITY_ANDROID_VSCREEN_STREAM_V1, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
-    REMOTE_PHONE_STREAM_ID_PREFIX, RemoteBinaryFrame, RemoteBinaryFrameHeader,
-    RemoteBinaryFrameKind, RemoteDeviceEventV2, RemoteDeviceRpcErrorV2, RemoteDeviceRpcRequestV2,
-    RemoteDeviceRpcResponseV2, RemoteProtocolVersion, RequestId, unix_timestamp_ms,
+    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_PHONE_STREAM_ID_PREFIX, RemoteBinaryFrame,
+    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteDeviceEventV2, RemoteDeviceRpcErrorV2,
+    RemoteDeviceRpcRequestV2, RemoteDeviceRpcResponseV2, RemotePhoneFrameAckV2,
+    RemoteProtocolVersion, RequestId, unix_timestamp_ms,
 };
 use vibex_mobile_ui::screens::settings::{PhoneAppPolicyEntry, PhoneControlUiState};
-use vibex_remote_client::RemoteTransport;
+use vibex_remote_client::{RemoteConnectionState, RemoteTransport};
 
 static ACTIVE_TRANSPORT: OnceLock<Mutex<Option<Arc<dyn RemoteTransport>>>> = OnceLock::new();
 /// Whether the Kotlin side currently has a live stream open.
@@ -104,13 +106,22 @@ pub fn vscreen_stream_supported() -> bool {
     cfg!(target_os = "android")
 }
 
-/// Updates the `android_vscreen.v1` capability advertisement in Remote v2 `Hello`.
+/// Updates the `android_vscreen.v1` and `phone_frame_ack.v1` capability
+/// advertisements in Remote v2 `Hello`.
 pub fn set_vscreen_capable(capable: bool) {
     vibex_remote_client::set_extra_client_capability(REMOTE_CAPABILITY_ANDROID_VSCREEN_V1, capable);
+    vibex_remote_client::set_extra_client_capability(REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, capable);
 }
 
-/// Registers the reverse device-RPC handler on the active `RemoteTransport`.
+/// Registers the reverse device-RPC and live frame-ack handlers on the active
+/// `RemoteTransport`.
 pub fn attach_transport(transport: Arc<dyn RemoteTransport>) {
+    if vscreen_stream_supported() {
+        vibex_remote_client::set_extra_client_capability(
+            REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
+            true,
+        );
+    }
     if let Ok(mut guard) = transport_slot().lock() {
         *guard = Some(Arc::clone(&transport));
     }
@@ -118,16 +129,45 @@ pub fn attach_transport(transport: Arc<dyn RemoteTransport>) {
     transport.set_device_rpc_handler(Some(Arc::new(move |request: RemoteDeviceRpcRequestV2| {
         handle_incoming_rpc(Arc::clone(&handler_transport), request);
     })));
+    transport.set_phone_frame_ack_handler(Some(Arc::new(on_frame_ack)));
 }
 
-/// Clears the active `RemoteTransport` binding when a session disconnects.
+/// Clears the active `RemoteTransport` binding when a session detaches.
 pub fn detach_transport() {
     live_stream_sender().clear();
     if let Ok(mut guard) = transport_slot().lock()
         && let Some(existing) = guard.take()
     {
         existing.set_device_rpc_handler(None);
+        existing.set_phone_frame_ack_handler(None);
     }
+    stop_stream_locally();
+}
+
+/// Stops any active live-preview stream when the mobile transport drops or
+/// begins reconnecting so the encoder pump does not keep feeding stale frames
+/// into a broken or freshly re-established Relay socket.
+pub fn on_transport_disconnected() {
+    live_stream_sender().clear();
+    stop_stream_locally();
+}
+
+fn stop_stream_locally() {
+    if !STREAMING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if let Ok(mut guard) = state_slot().lock() {
+        guard.streaming = false;
+    }
+    bump_revision();
+    #[cfg(target_os = "android")]
+    {
+        let _ = android_jni::handle_local_action("stop_stream", "");
+    }
+}
+
+fn on_frame_ack(ack: RemotePhoneFrameAckV2) {
+    live_stream_sender().flow.on_ack(ack);
 }
 
 fn handle_incoming_rpc(transport: Arc<dyn RemoteTransport>, request: RemoteDeviceRpcRequestV2) {
@@ -269,6 +309,9 @@ fn emit_readiness_with_stream(streaming: bool) {
     let Some(transport) = transport_slot().lock().ok().and_then(|guard| guard.clone()) else {
         return;
     };
+    if transport.state().state != RemoteConnectionState::Online {
+        return;
+    }
     let payload = {
         let guard = match state_slot().lock() {
             Ok(guard) => guard,
@@ -319,6 +362,12 @@ pub fn set_streaming(streaming: bool) {
 pub fn is_streaming() -> bool {
     STREAMING.load(Ordering::Relaxed)
 }
+
+const RELAY_MAX_IN_FLIGHT_FRAMES: u64 = 1;
+const DIRECT_MAX_IN_FLIGHT_FRAMES: u64 = 2;
+const RELAY_FRAME_ACK_TIMEOUT: Duration = Duration::from_secs(12);
+const DIRECT_FRAME_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const LEGACY_RELAY_MIN_FRAME_INTERVAL: Duration = Duration::from_millis(1_000);
 
 struct PendingLiveFrame<T> {
     target: T,
@@ -381,16 +430,192 @@ impl<T> LatestLiveFrameQueue<T> {
             *guard = None;
         }
     }
+}
 
-    async fn next_frame(&self) -> (T, RemoteBinaryFrame) {
+impl<T: Clone> LatestLiveFrameQueue<T> {
+    fn peek_meta(&self) -> Option<(T, String)> {
+        self.pending.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|item| (item.target.clone(), item.stream_id.clone()))
+        })
+    }
+
+    async fn wait_for_pending_meta(&self) -> (T, String) {
         loop {
             let notified = self.notify.notified();
-            if let Some(item) = self.take_pending() {
-                return item;
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(meta) = self.peek_meta() {
+                return meta;
             }
             notified.await;
         }
     }
+}
+
+#[derive(Default)]
+struct FlowControlState {
+    stream_id: Option<String>,
+    sent_sequence: u64,
+    acked_sequence: u64,
+    last_sent_at: Option<Instant>,
+    generation: u64,
+}
+
+/// End-to-end live-preview flow controller.
+///
+/// Over Relay, a mobile client can push encrypted JPEGs faster than the Relay
+/// room or PC socket drains them, starving heartbeats and reverse device RPCs.
+/// When the paired desktop advertises `phone_frame_ack.v1`, this controller
+/// bounds in-flight live frames (`1` over Relay, `2` over Direct) so the next
+/// frame is sent only after the PC actually receives the previous one. Against
+/// older desktops that do not emit `FrameAck`, Relay traffic falls back to
+/// conservative pacing so it still avoids saturating the Relay queue.
+struct LiveFrameFlowControl {
+    state: Mutex<FlowControlState>,
+    notify: tokio::sync::Notify,
+}
+
+impl LiveFrameFlowControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FlowControlState::default()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn on_ack(&self, ack: RemotePhoneFrameAckV2) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.stream_id.as_deref() == Some(ack.stream_id.as_str()) {
+                state.acked_sequence = state.acked_sequence.max(ack.sequence);
+            } else {
+                // Ack arrived just before `record_sent` updated the new stream_id.
+                state.stream_id = Some(ack.stream_id);
+                state.sent_sequence = 0;
+                state.acked_sequence = ack.sequence;
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn record_sent(&self, stream_id: &str, sequence: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.last_sent_at = Some(Instant::now());
+            if state.stream_id.as_deref() != Some(stream_id) {
+                state.stream_id = Some(stream_id.to_string());
+                state.acked_sequence = 0;
+            }
+            state.sent_sequence = state.sent_sequence.max(sequence);
+        }
+    }
+
+    fn reset(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.stream_id = None;
+            state.sent_sequence = 0;
+            state.acked_sequence = 0;
+            state.last_sent_at = None;
+            state.generation = state.generation.wrapping_add(1);
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Waits until the next frame for `stream_id` is permitted to enter the
+    /// transport. Returns `false` if `reset()` fired while waiting (meaning the
+    /// stream was stopped or the transport disconnected).
+    async fn wait_for_send_window(
+        &self,
+        stream_id: &str,
+        ack_enabled: bool,
+        is_relay: bool,
+        ack_timeout: Duration,
+        legacy_relay_interval: Duration,
+    ) -> bool {
+        let start_generation = match self.state.lock() {
+            Ok(state) => state.generation,
+            Err(_) => return false,
+        };
+
+        if ack_enabled {
+            let max_in_flight = if is_relay {
+                RELAY_MAX_IN_FLIGHT_FRAMES
+            } else {
+                DIRECT_MAX_IN_FLIGHT_FRAMES
+            };
+            let deadline = tokio::time::Instant::now() + ack_timeout;
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let Ok(state) = self.state.lock() else {
+                        return false;
+                    };
+                    if state.generation != start_generation {
+                        return false;
+                    }
+                    let same_stream = state.stream_id.as_deref() == Some(stream_id);
+                    let in_flight = if same_stream {
+                        state.sent_sequence.saturating_sub(state.acked_sequence)
+                    } else {
+                        0
+                    };
+                    if in_flight < max_in_flight {
+                        return true;
+                    }
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    // Soft fallback so a lost ack never wedges live preview permanently.
+                    return self
+                        .state
+                        .lock()
+                        .map(|state| state.generation == start_generation)
+                        .unwrap_or(false);
+                }
+            }
+        }
+
+        if is_relay {
+            let remaining = {
+                let Ok(state) = self.state.lock() else {
+                    return false;
+                };
+                if state.generation != start_generation {
+                    return false;
+                }
+                state
+                    .last_sent_at
+                    .and_then(|last| legacy_relay_interval.checked_sub(last.elapsed()))
+            };
+            if let Some(wait) = remaining
+                && !wait.is_zero()
+            {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = notified => {}
+                }
+                return self
+                    .state
+                    .lock()
+                    .map(|state| state.generation == start_generation)
+                    .unwrap_or(false);
+            }
+        }
+
+        true
+    }
+}
+
+fn server_supports_frame_ack(transport: &dyn RemoteTransport) -> bool {
+    transport.server_info().is_some_and(|info| {
+        info.capabilities
+            .iter()
+            .any(|cap| cap == REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1)
+    })
 }
 
 fn normalize_stream_id(stream_id: String) -> String {
@@ -428,6 +653,7 @@ fn build_live_phone_frame(stream_id: String, sequence: u64, jpeg: Vec<u8>) -> Re
 
 struct LiveStreamSender {
     queue: LatestLiveFrameQueue<Arc<dyn RemoteTransport>>,
+    flow: LiveFrameFlowControl,
     worker_started: std::sync::atomic::AtomicBool,
 }
 
@@ -435,6 +661,7 @@ impl LiveStreamSender {
     fn new() -> Self {
         Self {
             queue: LatestLiveFrameQueue::new(),
+            flow: LiveFrameFlowControl::new(),
             worker_started: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -448,9 +675,44 @@ impl LiveStreamSender {
             crate::runtime::handle().spawn(async move {
                 let sender = live_stream_sender();
                 loop {
-                    let (transport, frame) = sender.queue.next_frame().await;
-                    if let Err(err) = transport.send_binary(frame).await {
-                        log::debug!("dropped a live phone frame: {err}");
+                    let (transport, stream_id) = sender.queue.wait_for_pending_meta().await;
+                    let is_relay = transport.is_relay_route();
+                    let ack_enabled = server_supports_frame_ack(transport.as_ref());
+                    let ack_timeout = if is_relay {
+                        RELAY_FRAME_ACK_TIMEOUT
+                    } else {
+                        DIRECT_FRAME_ACK_TIMEOUT
+                    };
+                    if !sender
+                        .flow
+                        .wait_for_send_window(
+                            &stream_id,
+                            ack_enabled,
+                            is_relay,
+                            ack_timeout,
+                            LEGACY_RELAY_MIN_FRAME_INTERVAL,
+                        )
+                        .await
+                    {
+                        continue;
+                    }
+                    let Some((transport, frame)) = sender.queue.take_pending() else {
+                        continue;
+                    };
+                    if transport.state().state != RemoteConnectionState::Online {
+                        sender.clear();
+                        continue;
+                    }
+                    let frame_stream_id = frame.header.stream_id.clone();
+                    let sequence = frame.header.sequence;
+                    match transport.send_binary(frame).await {
+                        Ok(()) => {
+                            sender.flow.record_sent(&frame_stream_id, sequence);
+                        }
+                        Err(err) => {
+                            log::debug!("dropped a live phone frame: {err}");
+                            sender.clear();
+                        }
                     }
                 }
             });
@@ -459,6 +721,7 @@ impl LiveStreamSender {
 
     fn clear(&self) {
         self.queue.clear();
+        self.flow.reset();
     }
 }
 
@@ -871,5 +1134,138 @@ mod tests {
         queue.enqueue(2, "99".to_string(), vec![100]);
         queue.clear();
         assert!(queue.take_pending().is_none());
+    }
+
+    #[tokio::test]
+    async fn live_frame_flow_control_enforces_relay_window_and_unblocks_on_ack() {
+        let flow = Arc::new(LiveFrameFlowControl::new());
+        let stream_id = format!("{REMOTE_PHONE_STREAM_ID_PREFIX}1");
+
+        // First frame enters immediately.
+        assert!(
+            flow.wait_for_send_window(
+                &stream_id,
+                true,
+                true,
+                Duration::from_secs(2),
+                Duration::from_millis(500),
+            )
+            .await
+        );
+        flow.record_sent(&stream_id, 1);
+
+        // Second frame over Relay blocks because window is 1.
+        let flow_waiter = Arc::clone(&flow);
+        let waiter_stream_id = stream_id.clone();
+        let waiter = tokio::spawn(async move {
+            flow_waiter
+                .wait_for_send_window(
+                    &waiter_stream_id,
+                    true,
+                    true,
+                    Duration::from_secs(2),
+                    Duration::from_millis(500),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !waiter.is_finished(),
+            "Relay flow control must hold the second frame until FrameAck arrives"
+        );
+
+        // Matching FrameAck unblocks immediately.
+        flow.on_ack(RemotePhoneFrameAckV2 {
+            stream_id: stream_id.clone(),
+            sequence: 1,
+        });
+        let allowed = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("waiter should wake immediately after FrameAck")
+            .unwrap();
+        assert!(allowed);
+
+        // Switching to a different stream_id opens window immediately even if old stream unacked.
+        flow.record_sent(&stream_id, 2);
+        let new_stream = format!("{REMOTE_PHONE_STREAM_ID_PREFIX}2");
+        assert!(
+            flow.wait_for_send_window(
+                &new_stream,
+                true,
+                true,
+                Duration::from_millis(100),
+                Duration::from_millis(500),
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn live_frame_flow_control_direct_window_and_reset_cancellation() {
+        let flow = Arc::new(LiveFrameFlowControl::new());
+        let stream_id = format!("{REMOTE_PHONE_STREAM_ID_PREFIX}7");
+
+        // Direct allows 2 frames in flight.
+        flow.record_sent(&stream_id, 1);
+        assert!(
+            flow.wait_for_send_window(
+                &stream_id,
+                true,
+                false,
+                Duration::from_secs(2),
+                Duration::from_millis(500),
+            )
+            .await
+        );
+        flow.record_sent(&stream_id, 2);
+
+        // 3rd frame blocks until reset() cancels it.
+        let flow_waiter = Arc::clone(&flow);
+        let waiter_stream_id = stream_id.clone();
+        let waiter = tokio::spawn(async move {
+            flow_waiter
+                .wait_for_send_window(
+                    &waiter_stream_id,
+                    true,
+                    false,
+                    Duration::from_secs(2),
+                    Duration::from_millis(500),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished());
+
+        flow.reset();
+        let allowed = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("reset() must wake blocked sender immediately")
+            .unwrap();
+        assert!(!allowed);
+    }
+
+    #[tokio::test]
+    async fn live_frame_flow_control_legacy_relay_paces_without_ack() {
+        let flow = LiveFrameFlowControl::new();
+        let stream_id = format!("{REMOTE_PHONE_STREAM_ID_PREFIX}9");
+        flow.record_sent(&stream_id, 1);
+
+        let started = Instant::now();
+        let allowed = flow
+            .wait_for_send_window(
+                &stream_id,
+                false,
+                true,
+                Duration::from_secs(2),
+                Duration::from_millis(60),
+            )
+            .await;
+        assert!(allowed);
+        assert!(
+            started.elapsed() >= Duration::from_millis(45),
+            "legacy Relay mode without FrameAck must enforce conservative frame pacing"
+        );
     }
 }

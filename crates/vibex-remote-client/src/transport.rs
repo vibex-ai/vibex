@@ -32,10 +32,11 @@ use vibex_core::{
     RemoteBinaryFrame, RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse,
     RemoteClaimPairingOfferRequest, RemoteClaimPairingOfferResponse, RemoteCloseCode,
     RemoteControlMessageV2, RemoteDeviceEventV2, RemoteDeviceRpcRequestV2,
-    RemoteDeviceRpcResponseV2, RemoteEventV2, RemoteHello, RemoteJsonMessageV2, RemotePing,
-    RemoteProtocolVersionRange, RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteServerInfoV2,
-    RemoteStreamCursor, RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
-    RemoteWsTicketRequest, RemoteWsTicketResponse, RequestId, VibexError, unix_timestamp_ms,
+    RemoteDeviceRpcResponseV2, RemoteEventV2, RemoteHello, RemoteJsonMessageV2,
+    RemotePhoneFrameAckV2, RemotePing, RemoteProtocolVersionRange, RemoteRpcRequestV2,
+    RemoteRpcResponseV2, RemoteServerInfoV2, RemoteStreamCursor, RemoteSubscribeRequestV2,
+    RemoteSubscriptionAcceptedV2, RemoteTimeoutClass, RemoteWsTicketRequest,
+    RemoteWsTicketResponse, RequestId, VibexError, unix_timestamp_ms,
 };
 use vibex_relay::{
     RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1, RELAY_CRYPTO_SUITE_V2, RelayCryptoSuite, RelayKeypair,
@@ -1403,6 +1404,10 @@ pub trait RemoteTransport: BackendBound {
     fn clear_unknown_mutation(&self, _request_id: &RequestId) {}
     fn acknowledge_domain_resync(&self, _domain: &str, _generation: u64, _sequence: u64) {}
     fn set_device_rpc_handler(&self, _handler: Option<DeviceRpcHandler>) {}
+    fn set_phone_frame_ack_handler(&self, _handler: Option<PhoneFrameAckHandler>) {}
+    fn is_relay_route(&self) -> bool {
+        false
+    }
     fn send_device_rpc_response(
         &self,
         _response: RemoteDeviceRpcResponseV2,
@@ -1428,6 +1433,11 @@ pub trait RemoteTransport: BackendBound {
 pub type DeviceRpcHandler = Arc<dyn Fn(RemoteDeviceRpcRequestV2) + Send + Sync>;
 #[cfg(target_family = "wasm")]
 pub type DeviceRpcHandler = std::rc::Rc<dyn Fn(RemoteDeviceRpcRequestV2)>;
+
+#[cfg(not(target_family = "wasm"))]
+pub type PhoneFrameAckHandler = Arc<dyn Fn(RemotePhoneFrameAckV2) + Send + Sync>;
+#[cfg(target_family = "wasm")]
+pub type PhoneFrameAckHandler = std::rc::Rc<dyn Fn(RemotePhoneFrameAckV2)>;
 
 static EXTRA_CLIENT_CAPABILITIES: std::sync::OnceLock<Mutex<Vec<String>>> =
     std::sync::OnceLock::new();
@@ -1513,6 +1523,7 @@ struct TransportInner {
     binary_events: Shared<Mutex<VecDeque<RemoteTransportEvent>>>,
     binary_event_waiters: Shared<Mutex<VecDeque<BinaryEventWaiter>>>,
     device_rpc_handler: Shared<Mutex<Option<DeviceRpcHandler>>>,
+    phone_frame_ack_handler: Shared<Mutex<Option<PhoneFrameAckHandler>>>,
     state: Shared<Mutex<RemoteConnectionSnapshot>>,
     sync: Shared<Mutex<DomainSyncEngine>>,
     server_info: Shared<Mutex<Option<RemoteServerInfoV2>>>,
@@ -1599,6 +1610,7 @@ impl TransportInner {
             binary_events: Shared::new(Mutex::new(VecDeque::new())),
             binary_event_waiters: Shared::new(Mutex::new(VecDeque::new())),
             device_rpc_handler: Shared::new(Mutex::new(None)),
+            phone_frame_ack_handler: Shared::new(Mutex::new(None)),
             state: Shared::new(Mutex::new(RemoteConnectionSnapshot::default())),
             sync: Shared::new(Mutex::new(sync)),
             server_info: Shared::new(Mutex::new(None)),
@@ -3448,6 +3460,12 @@ impl RemoteTransport for DirectWebSocketTransport {
         }
     }
 
+    fn set_phone_frame_ack_handler(&self, handler: Option<PhoneFrameAckHandler>) {
+        if let Ok(mut slot) = self.inner.phone_frame_ack_handler.lock() {
+            *slot = handler;
+        }
+    }
+
     fn send_device_rpc_response(
         &self,
         response: RemoteDeviceRpcResponseV2,
@@ -3803,6 +3821,16 @@ impl RemoteTransport for RelayE2eeTransport {
         if let Ok(mut slot) = self.inner.device_rpc_handler.lock() {
             *slot = handler;
         }
+    }
+
+    fn set_phone_frame_ack_handler(&self, handler: Option<PhoneFrameAckHandler>) {
+        if let Ok(mut slot) = self.inner.phone_frame_ack_handler.lock() {
+            *slot = handler;
+        }
+    }
+
+    fn is_relay_route(&self) -> bool {
+        true
     }
 
     fn send_device_rpc_response(
@@ -5465,6 +5493,17 @@ fn dispatch_control(inner: &Shared<TransportInner>, control: RemoteControlMessag
         });
         return false;
     }
+    if let RemoteControlMessageV2::FrameAck(ack) = control {
+        let handler = inner
+            .phone_frame_ack_handler
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(handler) = handler {
+            handler(ack);
+        }
+        return false;
+    }
     if deliver_control_to_waiter(inner, &control) {
         return false;
     }
@@ -5840,6 +5879,7 @@ pub struct AutoRemoteTransport {
     reselection_abort: Shared<Mutex<Option<(u64, tokio::task::AbortHandle)>>>,
     app_backgrounded: Shared<AtomicBool>,
     device_rpc_handler: Shared<Mutex<Option<DeviceRpcHandler>>>,
+    phone_frame_ack_handler: Shared<Mutex<Option<PhoneFrameAckHandler>>>,
 }
 
 impl fmt::Debug for AutoRemoteTransport {
@@ -5884,6 +5924,7 @@ impl AutoRemoteTransport {
             reselection_abort: Shared::new(Mutex::new(None)),
             app_backgrounded: Shared::new(AtomicBool::new(false)),
             device_rpc_handler: Shared::new(Mutex::new(None)),
+            phone_frame_ack_handler: Shared::new(Mutex::new(None)),
         })
     }
 
@@ -6014,6 +6055,12 @@ impl AutoRemoteTransport {
             .ok()
             .and_then(|slot| slot.clone());
         transport.set_device_rpc_handler(handler);
+        let frame_ack_handler = self
+            .phone_frame_ack_handler
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        transport.set_phone_frame_ack_handler(frame_ack_handler);
         *self.selected.lock().await = Some(transport.clone());
         if let Ok(mut active) = self.active.lock() {
             *active = route;
@@ -6703,6 +6750,22 @@ impl RemoteTransport for AutoRemoteTransport {
                 selected.set_device_rpc_handler(handler);
             }
         });
+    }
+
+    fn set_phone_frame_ack_handler(&self, handler: Option<PhoneFrameAckHandler>) {
+        if let Ok(mut slot) = self.phone_frame_ack_handler.lock() {
+            *slot = handler.clone();
+        }
+        let transport = self.clone();
+        spawn_background(async move {
+            if let Ok(selected) = transport.selected().await {
+                selected.set_phone_frame_ack_handler(handler);
+            }
+        });
+    }
+
+    fn is_relay_route(&self) -> bool {
+        matches!(self.active_route(), ActiveRemoteRoute::Relay)
     }
 
     fn send_device_rpc_response(
@@ -7785,5 +7848,35 @@ mod tests {
         ));
 
         let _ = server.await;
+    }
+
+    #[test]
+    fn dispatch_control_routes_frame_ack_without_polluting_queues() {
+        let mut config = test_config("http://127.0.0.1:9");
+        config.allow_insecure_local_dev = true;
+        let transport = DirectWebSocketTransport::new(config).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<RemotePhoneFrameAckV2>::new()));
+        let seen_clone = Arc::clone(&seen);
+        transport.set_phone_frame_ack_handler(Some(Arc::new(move |ack| {
+            seen_clone.lock().unwrap().push(ack);
+        })));
+
+        let is_close = dispatch_control(
+            &transport.inner,
+            RemoteControlMessageV2::FrameAck(RemotePhoneFrameAckV2 {
+                stream_id: "phone-stream-1".to_string(),
+                sequence: 42,
+            }),
+        );
+        assert!(!is_close);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[RemotePhoneFrameAckV2 {
+                stream_id: "phone-stream-1".to_string(),
+                sequence: 42,
+            }]
+        );
+        assert!(transport.inner.events.lock().unwrap().is_empty());
+        assert!(transport.inner.control_queue.lock().unwrap().is_empty());
     }
 }

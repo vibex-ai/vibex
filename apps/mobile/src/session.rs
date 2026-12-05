@@ -2115,6 +2115,7 @@ impl SessionService {
                 break;
             }
             let Some(listed) = listed else {
+                crate::phone_control::on_transport_disconnected();
                 let web = self.web.clone();
                 let _ = crate::runtime::handle()
                     .spawn(async move { web.transport().disconnect().await })
@@ -2126,6 +2127,7 @@ impl SessionService {
                 // Do not enter the idle stream loop stuck in `Offline` when the
                 // initial session listing failed with a non-transient transport
                 // error; tear down the broken socket and reconnect.
+                crate::phone_control::on_transport_disconnected();
                 let web = self.web.clone();
                 let _ = crate::runtime::handle()
                     .spawn(async move { web.transport().disconnect().await })
@@ -2245,6 +2247,7 @@ impl SessionService {
                 }
                 heartbeat = timer(HEARTBEAT_INTERVAL);
             }
+            crate::phone_control::on_transport_disconnected();
             if !self.alive.get() {
                 break;
             }

@@ -352,6 +352,10 @@ object PhoneRpcDispatcher {
                 VScreenEngine.userStop("mobile_ui_emergency_stop")
             }
 
+            "stop_stream" -> {
+                VScreenEngine.streamStop()
+            }
+
             "set_app_access_mode" -> {
                 val parts = (arg ?: "").split('|', limit = 2)
                 if (parts.size == 2) {

@@ -492,6 +492,13 @@ pub struct RemoteCloseReason {
     pub retry: RemoteRetryClass,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePhoneFrameAckV2 {
+    pub stream_id: String,
+    pub sequence: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RemoteControlMessageV2 {
@@ -507,6 +514,7 @@ pub enum RemoteControlMessageV2 {
     Detached(RemoteDetachRequestV2),
     ResyncRequired(RemoteResyncRequired),
     Close(RemoteCloseReason),
+    FrameAck(RemotePhoneFrameAckV2),
     Unknown,
 }
 
@@ -545,6 +553,7 @@ impl<'de> Deserialize<'de> for RemoteControlMessageV2 {
             "detached" => decode!(RemoteDetachRequestV2, Detached),
             "resync_required" => decode!(RemoteResyncRequired, ResyncRequired),
             "close" => decode!(RemoteCloseReason, Close),
+            "frame_ack" => decode!(RemotePhoneFrameAckV2, FrameAck),
             _ => Ok(Self::Unknown),
         }
     }
@@ -653,6 +662,11 @@ pub const REMOTE_CAPABILITY_ANDROID_VSCREEN_STREAM_V1: &str = "android_vscreen.s
 
 /// The device can merge on-device OCR boxes into a sparse accessibility tree.
 pub const REMOTE_CAPABILITY_ANDROID_VSCREEN_OCR_V1: &str = "android_vscreen.ocr.v1";
+
+/// End-to-end flow-control acknowledgement for live phone preview frames
+/// (`RemoteControlMessageV2::FrameAck`). Both client and gateway advertise it so
+/// older builds see zero wire changes.
+pub const REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1: &str = "phone_frame_ack.v1";
 
 /// Stream id prefix a live phone screen frame carries. A frame with a request id
 /// belongs to one `observe` call; one with this prefix belongs to an open

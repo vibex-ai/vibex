@@ -32,12 +32,12 @@ use tokio::task::JoinHandle;
 use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
-    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PHONE_STREAM_ID_PREFIX,
-    REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
-    RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
-    RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame, RemoteBinaryFrameHeader,
-    RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest, RemoteClaimPairingCodeRequest,
-    RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
+    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_LOCAL_LAN_TLS_HOSTNAME,
+    REMOTE_PHONE_STREAM_ID_PREFIX, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
+    RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
+    RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
+    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest,
+    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
     RemoteClaimPairingOfferResponse, RemoteCloseCode, RemoteCloseReason, RemoteControlMessageV2,
     RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceEventV2,
     RemoteDeviceLanPairingResponse, RemoteDeviceListResponse, RemoteDevicePermissionLevel,
@@ -46,9 +46,9 @@ use vibex_core::{
     RemoteLanPairingRequestAccepted, RemoteLanPairingStatusRequest, RemoteLanPairingStatusResponse,
     RemoteLanPairingWindowSnapshot, RemoteLiveEventEnvelope, RemoteMutationContract,
     RemoteOperationKind, RemotePairingCandidate, RemotePairingOfferSummary, RemotePairingTransport,
-    RemotePing, RemoteProtocolError, RemoteProtocolVersion, RemoteProtocolVersionRange,
-    RemoteResyncRequired, RemoteRetryClass, RemoteRpcRequestV2, RemoteRpcResponseV2,
-    RemoteRpcResultMetadata, RemoteServerInfoV2, RemoteSubscribeRequestV2,
+    RemotePhoneFrameAckV2, RemotePing, RemoteProtocolError, RemoteProtocolVersion,
+    RemoteProtocolVersionRange, RemoteResyncRequired, RemoteRetryClass, RemoteRpcRequestV2,
+    RemoteRpcResponseV2, RemoteRpcResultMetadata, RemoteServerInfoV2, RemoteSubscribeRequestV2,
     RemoteSubscriptionAcceptedV2, RemoteTimeoutClass, RemoteWsTicketRequest,
     RemoteWsTicketResponse, RemoteZeroConfigLanPairingHello, RequestId, TerminalId, VibexError,
     VibexResult, VibexSessionId, WorkspaceId, remote_permissions_for_level, unix_timestamp_ms,
@@ -1953,7 +1953,7 @@ impl RemoteGateway {
             ));
         }
         let connection = open_migrated_database(&self.inner.db_path)?;
-        RemoteTrustService::authenticate(&connection, proof.clone())?;
+        RemoteTrustService::verify_active_proof(&connection, proof)?;
         Ok(proof)
     }
 
@@ -2683,6 +2683,38 @@ struct RelayLivePreviewPolicy {
     server_allowed: bool,
 }
 
+const RELAY_LIVE_PREVIEW_MAX_FPS: u64 = 2;
+const RELAY_LIVE_PREVIEW_MAX_WIDTH: u64 = 360;
+const RELAY_LIVE_PREVIEW_MAX_JPEG_QUALITY: u64 = 45;
+
+/// Steps down live-preview stream parameters when crossing the Relay so a slow
+/// PC downlink cannot saturate the Relay queue and starve control RPCs.
+fn clamp_relay_stream_start_params(params: &mut Option<JsonValue>) {
+    let mut map = match params.take() {
+        Some(JsonValue::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let fps = map
+        .get("fps")
+        .and_then(JsonValue::as_u64)
+        .map(|v| v.clamp(1, RELAY_LIVE_PREVIEW_MAX_FPS))
+        .unwrap_or(RELAY_LIVE_PREVIEW_MAX_FPS);
+    let max_width = map
+        .get("max_width")
+        .and_then(JsonValue::as_u64)
+        .map(|v| v.clamp(240, RELAY_LIVE_PREVIEW_MAX_WIDTH))
+        .unwrap_or(RELAY_LIVE_PREVIEW_MAX_WIDTH);
+    let jpeg_quality = map
+        .get("jpeg_quality")
+        .and_then(JsonValue::as_u64)
+        .map(|v| v.clamp(30, RELAY_LIVE_PREVIEW_MAX_JPEG_QUALITY))
+        .unwrap_or(RELAY_LIVE_PREVIEW_MAX_JPEG_QUALITY);
+    map.insert("fps".to_string(), JsonValue::from(fps));
+    map.insert("max_width".to_string(), JsonValue::from(max_width));
+    map.insert("jpeg_quality".to_string(), JsonValue::from(jpeg_quality));
+    *params = Some(JsonValue::Object(map));
+}
+
 /// Rate-limit identity of the current request, inserted by the security
 /// perimeter so authentication handlers can record failures for the peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3279,7 +3311,7 @@ impl ConnectionRegistry {
     async fn call_device_rpc(
         &self,
         device_id: &DeviceId,
-        request: RemoteDeviceRpcRequestV2,
+        mut request: RemoteDeviceRpcRequestV2,
         relay_live_preview: RelayLivePreviewPolicy,
     ) -> VibexResult<DeviceRpcCallOutcome> {
         let (connection_id, outbound, is_relay) = {
@@ -3345,6 +3377,7 @@ impl ConnectionRegistry {
                     "live phone preview is disabled over the Relay on this runtime",
                 ));
             }
+            clamp_relay_stream_start_params(&mut request.params);
         }
 
         let request_key = request.request_id.as_str().to_string();
@@ -3408,6 +3441,15 @@ impl ConnectionRegistry {
                 ))
             }
         }
+    }
+
+    fn device_has_capability(&self, device_id: &DeviceId, capability: &str) -> bool {
+        let Ok(connections) = self.connections.lock() else {
+            return false;
+        };
+        connections.values().any(|conn| {
+            &conn.device_id == device_id && conn.capabilities.iter().any(|cap| cap == capability)
+        })
     }
 
     fn subscribe_device_events(&self) -> broadcast::Receiver<InboundDeviceEvent> {
@@ -4814,6 +4856,7 @@ async fn handle_control(
         | RemoteControlMessageV2::Attached(_)
         | RemoteControlMessageV2::Detached(_)
         | RemoteControlMessageV2::ResyncRequired(_)
+        | RemoteControlMessageV2::FrameAck(_)
         | RemoteControlMessageV2::Unknown => {
             close_with_reason(
                 outbound,
@@ -5610,15 +5653,33 @@ async fn handle_active_binary(
                     .header
                     .total_size
                     .map(|total| serde_json::json!({ "totalSize": total }));
+                let ack_stream_id = frame.header.stream_id.clone();
+                let ack_sequence = frame.header.sequence;
+                let device_id = auth.device_id;
                 let _ = state.registry.phone_frames.send(InboundPhoneFrame {
-                    device_id: auth.device_id,
+                    device_id: device_id.clone(),
                     stream_id: frame.header.stream_id,
-                    sequence: frame.header.sequence,
+                    sequence: ack_sequence,
                     jpeg: frame.payload,
                     meta,
                     received_at_ms: unix_timestamp_ms(),
                 });
-                sequences.insert(key, frame.header.sequence);
+                sequences.insert(key, ack_sequence);
+                if state
+                    .registry
+                    .device_has_capability(&device_id, REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1)
+                {
+                    let _ = send_json(
+                        outbound,
+                        RemoteJsonMessageV2::Control(RemoteControlMessageV2::FrameAck(
+                            RemotePhoneFrameAckV2 {
+                                stream_id: ack_stream_id,
+                                sequence: ack_sequence,
+                            },
+                        )),
+                    )
+                    .await;
+                }
                 return Ok(());
             };
             let _attached =
@@ -7147,6 +7208,7 @@ fn gateway_capabilities() -> Vec<String> {
         "revision_cas",
         "resync_required",
         "single_use_ws_ticket",
+        REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
     ]
     .into_iter()
     .map(str::to_string)
@@ -10268,6 +10330,181 @@ mod tests {
         )
         .await
         .expect("direct frame must remain allowed");
+    }
+
+    #[tokio::test]
+    async fn live_phone_frame_emits_frame_ack_only_for_capable_devices_and_relay_clamps_stream_start()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("phone-live-ack.db");
+        let identity_path = dir.path().join("identity.json");
+        let gateway = RemoteGateway::new(
+            RemoteGatewayConfig::default(),
+            RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled()),
+            &db_path,
+            &identity_path,
+        );
+        let proof = pair_test_device(&db_path, RemoteDevicePermissionLevel::FullControl, None);
+        let state = gateway_state_for_test(&gateway);
+        let connection = open_migrated_database(&db_path).unwrap();
+        let auth = RemoteTrustService::authenticate(&connection, proof.clone()).unwrap();
+        let audit_query = vibex_core::RemoteAuditListRequest {
+            device_id: Some(auth.device_id.clone()),
+            limit: Some(100),
+        };
+        let initial_audit_count = vibex_db::RemoteAuditRepository::list(&connection, &audit_query)
+            .unwrap()
+            .len();
+
+        // verify_active_proof checks the device without writing extra DeviceAuthenticated rows.
+        RemoteTrustService::verify_active_proof(&connection, &proof).unwrap();
+        let after_verify_count = vibex_db::RemoteAuditRepository::list(&connection, &audit_query)
+            .unwrap()
+            .len();
+        assert_eq!(initial_audit_count, after_verify_count);
+
+        // Register the device on Relay WITHOUT phone_frame_ack.v1 first -> no FrameAck emitted.
+        let (relay_tx, mut relay_rx) = mpsc::channel(4);
+        let relay_conn = RequestId::new();
+        state
+            .registry
+            .register_relay_with_outbound(
+                relay_conn.clone(),
+                auth.device_id.clone(),
+                relay_tx,
+                vec![REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string()],
+                8,
+                "chal-1".to_string(),
+            )
+            .unwrap();
+
+        let ticket = WsTicketRecord {
+            proof: proof.clone(),
+            auth: auth.clone(),
+            expires_at_ms: unix_timestamp_ms() + 60_000,
+            proof_challenge: "chal-1".to_string(),
+            relay_authenticated: true,
+        };
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(4);
+        let mut sequences = HashMap::new();
+        let encode_frame = |seq: u64| {
+            let payload = vec![0xFF, 0xD8, seq as u8, 0xFF, 0xD9];
+            RemoteBinaryFrame {
+                header: RemoteBinaryFrameHeader {
+                    protocol_version: RemoteProtocolVersionRange::v2().max,
+                    kind: RemoteBinaryFrameKind::PhoneScreenFrame,
+                    stream_id: format!("{REMOTE_PHONE_STREAM_ID_PREFIX}ack-test"),
+                    request_id: None,
+                    generation: 1,
+                    sequence: seq,
+                    offset: 0,
+                    total_size: Some(payload.len() as u64),
+                    snapshot: false,
+                    end_of_stream: false,
+                    checksum_sha256: None,
+                    payload_length: payload.len() as u32,
+                },
+                payload,
+            }
+            .encode()
+            .unwrap()
+        };
+
+        handle_active_binary(
+            &state,
+            &ticket,
+            &encode_frame(1),
+            &outbound_tx,
+            &mut sequences,
+        )
+        .await
+        .unwrap();
+        assert!(
+            outbound_rx.try_recv().is_err(),
+            "old client without phone_frame_ack.v1 must not receive FrameAck"
+        );
+
+        // Once the device advertises phone_frame_ack.v1, live frames emit FrameAck.
+        state.registry.update_relay_device_capabilities(
+            &auth.device_id,
+            "chal-1",
+            vec![
+                REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string(),
+                REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1.to_string(),
+            ],
+        );
+        handle_active_binary(
+            &state,
+            &ticket,
+            &encode_frame(2),
+            &outbound_tx,
+            &mut sequences,
+        )
+        .await
+        .unwrap();
+        let ack_frame = outbound_rx
+            .try_recv()
+            .expect("capable client must receive FrameAck");
+        let OutboundFrame::Text(ack_text) = ack_frame else {
+            panic!("expected text FrameAck");
+        };
+        assert_eq!(
+            serde_json::from_str::<RemoteJsonMessageV2>(&ack_text).unwrap(),
+            RemoteJsonMessageV2::Control(RemoteControlMessageV2::FrameAck(RemotePhoneFrameAckV2 {
+                stream_id: format!("{REMOTE_PHONE_STREAM_ID_PREFIX}ack-test"),
+                sequence: 2,
+            }))
+        );
+
+        // Relay stream_start RPC must clamp fps/max_width/jpeg_quality to Relay-safe caps.
+        let req = RemoteDeviceRpcRequestV2::new(
+            "device.phone.stream_start",
+            Some(serde_json::json!({
+                "fps": 10,
+                "max_width": 720,
+                "jpeg_quality": 72,
+                "skip_unchanged": true
+            })),
+            5_000,
+            None,
+        );
+        let req_id = req.request_id.clone();
+        let registry = state.registry.clone();
+        let device_id = auth.device_id.clone();
+        let call_task = tokio::spawn(async move {
+            registry
+                .call_device_rpc(
+                    &device_id,
+                    req,
+                    RelayLivePreviewPolicy {
+                        local_allowed: true,
+                        server_allowed: true,
+                    },
+                )
+                .await
+        });
+        let OutboundFrame::Text(sent) = relay_rx.recv().await.expect("stream_start sent") else {
+            panic!("expected text stream_start");
+        };
+        let RemoteJsonMessageV2::DeviceRpcRequest(sent_req) = serde_json::from_str(&sent).unwrap()
+        else {
+            panic!("expected DeviceRpcRequest");
+        };
+        let params = sent_req.params.expect("clamped params");
+        assert_eq!(params["fps"], RELAY_LIVE_PREVIEW_MAX_FPS);
+        assert_eq!(params["max_width"], RELAY_LIVE_PREVIEW_MAX_WIDTH);
+        assert_eq!(params["jpeg_quality"], RELAY_LIVE_PREVIEW_MAX_JPEG_QUALITY);
+        assert_eq!(params["skip_unchanged"], true);
+
+        state.registry.complete_device_rpc(
+            &auth.device_id,
+            RemoteDeviceRpcResponseV2::success(
+                req_id,
+                Some(serde_json::json!({"ok": true})),
+                false,
+            ),
+        );
+        call_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

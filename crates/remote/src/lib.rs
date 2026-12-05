@@ -1735,6 +1735,44 @@ impl RemoteTrustService {
         })
     }
 
+    /// Verifies an already-authenticated session's proof without appending a
+    /// new `DeviceAuthenticated` audit log row on every frame or heartbeat.
+    /// Revoked devices and invalid tokens are still rejected and audited.
+    pub fn verify_active_proof(
+        conn: &DbConnection,
+        proof: &RemoteAuthProof,
+    ) -> VibexResult<RemoteAuthContext> {
+        let Some(device) = RemoteDeviceRepository::get(conn, &proof.device_id)? else {
+            return Err(remote_error(
+                "remote_device_unknown",
+                "remote device is unknown",
+            ));
+        };
+
+        if device.detail.status == RemoteDeviceStatus::Revoked {
+            Self::audit_auth_failure(conn, Some(device.detail.device_id.clone()), "revoked")?;
+            return Err(remote_error(
+                "remote_device_revoked",
+                "remote device is revoked",
+            ));
+        }
+
+        if device.auth_secret_hash != hash_secret(&proof.auth_token) {
+            Self::audit_auth_failure(conn, Some(device.detail.device_id.clone()), "invalid token")?;
+            return Err(remote_error(
+                "remote_auth_invalid",
+                "remote authentication failed",
+            ));
+        }
+
+        Ok(RemoteAuthContext {
+            device_id: device.detail.device_id,
+            display_name: device.detail.display_name,
+            permission_level: device.detail.permission_level,
+            authenticated_at_ms: unix_timestamp_ms(),
+        })
+    }
+
     pub fn revoke_device(
         conn: &DbConnection,
         request: RemoteRevokeDeviceRequest,
