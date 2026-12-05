@@ -40636,13 +40636,14 @@ impl VibexWorkbench {
             return;
         };
         let session_id = message.session_id.clone();
-        let queue_paused = self
-            .composer_queue_paused_session_ids
-            .contains(session_id.as_str());
         let queue_has_messages = self
             .composer_queue
             .iter()
             .any(|queued| queued.session_id == session_id);
+        let queue_paused = queue_has_messages
+            && self
+                .composer_queue_paused_session_ids
+                .contains(session_id.as_str());
         if message.scheduled_at_ms.is_some()
             || session_running
             || queue_paused
@@ -40667,9 +40668,13 @@ impl VibexWorkbench {
             }
             return;
         }
+        // The user sent directly from the composer while the session is idle
+        // and has no queued messages, so this is an explicit send that goes
+        // out immediately even when the previous turn was interrupted or
+        // stopped abnormally.
         self.dispatch_composer_message(
             message,
-            ComposerQueueDispatchBehavior::Automatic,
+            ComposerQueueDispatchBehavior::ExplicitSend,
             window,
             cx,
         );
@@ -41738,10 +41743,11 @@ impl VibexWorkbench {
             return false;
         };
         let message = self.composer_queue.remove(index);
+        let session_id = message.session_id.clone();
         self.composer_queue_dispatch_fences.insert(
-            message.session_id.as_str().to_string(),
+            session_id.as_str().to_string(),
             ComposerQueueDispatchFence {
-                session_id: message.session_id.clone(),
+                session_id: session_id.clone(),
                 message_id,
                 awaits_turn: message.command_invocation.is_none(),
             },
@@ -41762,6 +41768,8 @@ impl VibexWorkbench {
             self.composer_queue
                 .insert(index.min(self.composer_queue.len()), message);
             self.release_composer_queue_fence(message_id);
+        } else {
+            self.clear_empty_composer_queue_pause(session_id.as_str());
         }
         // The send left the queue, so its name no longer stands and the
         // persisted queue must not bring the message back on the next launch.
@@ -42253,10 +42261,7 @@ impl VibexWorkbench {
             .iter()
             .any(|message| message.session_id == session_id)
         {
-            self.composer_queue_paused_session_ids
-                .remove(session_id.as_str());
-            self.composer_queue_ready_after_continuation_session_ids
-                .remove(session_id.as_str());
+            self.clear_empty_composer_queue_pause(session_id.as_str());
         } else {
             self.maybe_dispatch_next_composer_queue_message(
                 Some(&session_id),
@@ -42266,6 +42271,21 @@ impl VibexWorkbench {
             );
         }
         cx.notify();
+    }
+
+    fn clear_empty_composer_queue_pause(&mut self, session_id: &str) {
+        if !self
+            .composer_queue
+            .iter()
+            .any(|message| message.session_id.as_str() == session_id)
+        {
+            let cleared_pause = self.composer_queue_paused_session_ids.remove(session_id);
+            self.composer_queue_ready_after_continuation_session_ids
+                .remove(session_id);
+            if cleared_pause {
+                self.publish_sidebar_invalidation();
+            }
+        }
     }
 
     fn move_composer_queue_message_relative(
@@ -46516,6 +46536,7 @@ impl VibexWorkbench {
                     );
                     if injected {
                         this.composer_queue.retain(|queued| queued.id != message_id);
+                        this.clear_empty_composer_queue_pause(session_id.as_str());
                         this.set_session_turn_pending(&session_id, true);
                         // The adapter answered `Injected`: the message joined a
                         // turn the authority is running, so that turn's settle
@@ -139249,6 +139270,44 @@ mod tests {
         assert!(source.contains("native_steering_probed_generations"));
         assert!(source.contains("fn maybe_probe_native_steering("));
         assert!(source.contains("native_steering_supported("));
+    }
+
+    #[test]
+    fn paused_composer_queue_holds_new_messages_and_clears_when_drained() {
+        let source = include_str!("app.rs");
+        let submit = source
+            .split_once("    fn submit_composer(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn take_composer_message("))
+            .map(|(body, _)| body)
+            .expect("Composer submission should remain inspectable");
+        let explicit_dispatch = source
+            .split_once("    fn dispatch_explicit_queue_message(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Whether the pre-send queue is still waiting")
+            })
+            .map(|(body, _)| body)
+            .expect("explicit queue dispatch should remain inspectable");
+        let delete = source
+            .split_once("    fn delete_composer_queue_message(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn clear_empty_composer_queue_pause("))
+            .map(|(body, _)| body)
+            .expect("queue delete should remain inspectable");
+        let native_steer = source
+            .split_once("    fn native_steer_composer_queue_message(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn continue_session("))
+            .map(|(body, _)| body)
+            .expect("native steer handler should remain inspectable");
+
+        // A paused queue with held messages keeps new composer sends behind the
+        // held entries instead of jumping ahead of them.
+        assert!(submit.contains("let queue_paused = queue_has_messages"));
+        assert!(submit.contains("|| queue_paused"));
+
+        // Draining the last held message by any path clears the pause state so
+        // the next turn's queue does not inherit a ghost pause.
+        assert!(explicit_dispatch.contains("self.clear_empty_composer_queue_pause("));
+        assert!(delete.contains("self.clear_empty_composer_queue_pause("));
+        assert!(native_steer.contains("this.clear_empty_composer_queue_pause("));
     }
 
     #[test]

@@ -1266,6 +1266,7 @@ impl VibexWorkbench {
         {
             self.composer_queue_edit_in_composer = None;
         }
+        self.clear_empty_composer_queue_pause(session_id);
         self.publish_sidebar_invalidation();
         self.composer_queue_changed();
         true
