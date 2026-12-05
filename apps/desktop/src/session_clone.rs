@@ -3282,12 +3282,10 @@ impl SessionCloneDialog {
                 root_path,
                 ..
             } => format!("{project_name} ({root_path})"),
-            TargetWorkspaceChoice::Directory => locale::text(
-                "Choose an existing project…",
-                "选择已有项目…",
-                "選擇現有專案…",
-            )
-            .to_string(),
+            TargetWorkspaceChoice::Directory => {
+                locale::text("Choose an existing project", "选择已有项目", "選擇現有專案")
+                    .to_string()
+            }
         };
         let selected_workspace_id = match &self.workspace_choice {
             TargetWorkspaceChoice::Existing { workspace_id, .. } => Some(workspace_id.clone()),
@@ -3430,7 +3428,7 @@ impl SessionCloneDialog {
                                 .secondary()
                                 .disabled(disabled)
                                 .icon(IconName::FolderOpen)
-                                .label(locale::text("Browse…", "浏览…", "瀏覽…"))
+                                .label(locale::text("Browse", "浏览", "瀏覽"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_target_directory_picker(window, cx);
                                 })),

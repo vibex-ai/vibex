@@ -2894,9 +2894,11 @@ impl OperatorAccessView {
             .iter()
             .map(|record| {
                 let (color, label) = match record.outcome {
-                    OperatorAuditOutcome::Ok => (success, "ok"),
-                    OperatorAuditOutcome::Denied => (warning, "denied"),
-                    OperatorAuditOutcome::Error => (danger, "error"),
+                    OperatorAuditOutcome::Ok => (success, locale::text("OK", "成功", "成功")),
+                    OperatorAuditOutcome::Denied => {
+                        (warning, locale::text("Denied", "已拒绝", "已拒絕"))
+                    }
+                    OperatorAuditOutcome::Error => (danger, locale::text("Error", "错误", "錯誤")),
                 };
                 let who = match record.principal_id.as_ref() {
                     Some(pid) => names

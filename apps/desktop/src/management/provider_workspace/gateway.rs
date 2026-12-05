@@ -174,7 +174,7 @@ impl ManagementCenter {
                     }
                 };
                 menu.item(
-                    PopupMenuItem::new(management_locale_text("Rename…", "重命名…", "重新命名…"))
+                    PopupMenuItem::new(management_locale_text("Rename", "重命名", "重新命名"))
                         .icon(Icon::default().path("icons/vibex/pencil.svg"))
                         .on_click(rename),
                 )
@@ -543,18 +543,18 @@ impl ManagementCenter {
                     )
                     .item(
                         PopupMenuItem::new(management_locale_text(
-                            "Replace Key…",
-                            "更换 Key…",
-                            "更換 Key…",
+                            "Replace Key",
+                            "更换 Key",
+                            "更換 Key",
                         ))
                         .on_click(replace),
                     )
                     .separator()
                     .item(
                         PopupMenuItem::new(management_locale_text(
-                            "Remove Key…",
-                            "移除 Key…",
-                            "移除 Key…",
+                            "Remove Key",
+                            "移除 Key",
+                            "移除 Key",
                         ))
                         .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                         .on_click(remove),
@@ -611,7 +611,7 @@ impl ManagementCenter {
                             )))
                             .small()
                             .secondary()
-                            .label(management_locale_text("Replace…", "更换…", "更換…"))
+                            .label(management_locale_text("Replace", "更换", "更換"))
                             .disabled(pending)
                             .on_click(cx.listener({
                                 let profile = upstream.model_provider_profile_id.clone();
@@ -1060,7 +1060,7 @@ impl ManagementCenter {
                             row.child(
                                 Button::new("management-gateway-token-limit-clear")
                                     .ghost()
-                                    .label(management_locale_text("Remove…", "移除…", "移除…"))
+                                    .label(management_locale_text("Remove", "移除", "移除"))
                                     .disabled(pending)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_clear_gateway_token_limit(window, cx)

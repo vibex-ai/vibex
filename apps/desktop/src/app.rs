@@ -23896,7 +23896,7 @@ impl VibexWorkbench {
                 Button::new("runtime-detail-edit")
                     .xsmall()
                     .ghost()
-                    .label(locale::text("Edit…", "编辑…", "編輯…"))
+                    .label(locale::text("Edit", "编辑", "編輯"))
                     .disabled(switching)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_ssh_profile_edit_dialog(&edit_profile, None, window, cx)
@@ -59400,9 +59400,9 @@ impl VibexWorkbench {
         if can_clone_to_instance {
             menu = menu.item(
                 PopupMenuItem::new(locale::text(
-                    "Clone to Instance…",
-                    "克隆到其他实例…",
-                    "複製到其他執行個體…",
+                    "Clone to Instance",
+                    "克隆到其他实例",
+                    "複製到其他執行個體",
                 ))
                 .icon(Icon::new(IconName::Copy))
                 .disabled(deletion_pending || archive_pending)
@@ -59983,9 +59983,9 @@ impl VibexWorkbench {
                                     .justify_center()
                                     .icon(sidebar_icon("icons/vibex/monitor.svg"))
                                     .label(locale::text(
-                                        "Clone to Instance…",
-                                        "克隆到实例…",
-                                        "複製到執行個體…",
+                                        "Clone to Instance",
+                                        "克隆到实例",
+                                        "複製到執行個體",
                                     ))
                                     .disabled(!single_project)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -60441,9 +60441,9 @@ impl VibexWorkbench {
             .when(has_clone_targets, |menu| {
                 menu.item(
                     PopupMenuItem::new(locale::text(
-                        "Clone Project to Instance…",
-                        "克隆项目到实例…",
-                        "複製專案到執行個體…",
+                        "Clone Project to Instance",
+                        "克隆项目到实例",
+                        "複製專案到執行個體",
                     ))
                     .icon(sidebar_icon("icons/vibex/monitor.svg"))
                     .on_click(move |_, window, cx| {
@@ -60656,9 +60656,9 @@ impl VibexWorkbench {
         .when(has_clone_targets, |menu| {
             menu.item(
                 PopupMenuItem::new(locale::text(
-                    "Clone Folder to Instance…",
-                    "克隆文件夹到实例…",
-                    "複製資料夾到執行個體…",
+                    "Clone Folder to Instance",
+                    "克隆文件夹到实例",
+                    "複製資料夾到執行個體",
                 ))
                 .icon(sidebar_icon("icons/vibex/monitor.svg"))
                 .disabled(!has_project_scope)
@@ -63424,9 +63424,9 @@ impl VibexWorkbench {
             .when(has_clone_targets, |menu| {
                 menu.item(
                     PopupMenuItem::new(locale::text(
-                        "Clone Group to Instance…",
-                        "克隆会话组到实例…",
-                        "複製會話組到執行個體…",
+                        "Clone Group to Instance",
+                        "克隆会话组到实例",
+                        "複製會話組到執行個體",
                     ))
                     .icon(sidebar_icon("icons/vibex/monitor.svg"))
                     .on_click(move |_, window, cx| {
@@ -65928,9 +65928,9 @@ impl VibexWorkbench {
         ));
         let fork_label = batch_label(locale::text("Fork session", "分叉会话", "分支會話"));
         let context_clone_label = batch_label(locale::text(
-            "Clone to Instance…",
-            "克隆到实例…",
-            "複製到執行個體…",
+            "Clone to Instance",
+            "克隆到实例",
+            "複製到執行個體",
         ));
         let archive_label = batch_label(locale::text("Archive", "归档", "封存"));
         let delete_label = batch_label(strings.sidebar_delete);
@@ -105582,7 +105582,7 @@ impl FoundationSettings {
                             Button::new("settings-reopen-onboarding")
                                 .small()
                                 .outline()
-                                .label(locale::text("Open…", "打开…", "開啟…"))
+                                .label(locale::text("Open", "打开", "開啟"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let workbench = this.workbench.clone();
                                     this.close_settings_and_dialogs(window, cx);
@@ -113762,7 +113762,9 @@ impl FoundationSettings {
         let preview_row = setting_row(
             locale::text("Live preview", "实时画面", "即時畫面"),
             locale::text(
-                "Watch the phone move while the Agent drives it, instead of one still per step.                  Frames are only sent while the preview panel is on screen, and a frame whose                  pixels did not change is skipped.",
+                "Watch the phone move while the Agent drives it, instead of one still per step. \
+                 Frames are only sent while the preview panel is on screen, and a frame whose \
+                 pixels did not change is skipped.",
                 "在 Agent 操作手机时实时看到画面，而不是每一步只看一张截图。只有预览面板打开时才会推帧，画面没变时会跳过。",
                 "在 Agent 操作手機時即時看到畫面，而不是每一步只看一張截圖。只有預覽面板開啟時才會推幀，畫面沒變時會跳過。",
             ),
@@ -113872,7 +113874,8 @@ impl FoundationSettings {
         let width_row = setting_row(
             locale::text("Preview size", "预览尺寸", "預覽尺寸"),
             locale::text(
-                "The longest edge of a preview frame. Smaller frames cost less bandwidth and                  are still enough to see what the Agent is doing.",
+                "The longest edge of a preview frame. Smaller frames cost less bandwidth and \
+                 are still enough to see what the Agent is doing.",
                 "预览画面的最长边。尺寸越小流量越省，看清 Agent 在做什么依然足够。",
                 "預覽畫面的最長邊。尺寸越小流量越省，看清 Agent 在做什麼依然足夠。",
             ),
@@ -114112,7 +114115,7 @@ impl FoundationSettings {
                 .small()
                 .secondary()
                 .icon(Icon::default().path("icons/vibex/import.svg"))
-                .label(locale::text("Choose profile…", "选择配置…", "選擇設定檔…"))
+                .label(locale::text("Choose profile", "选择配置", "選擇設定檔"))
                 .disabled(degraded || import_busy || clear_busy)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_browser_login_import_dialog(window, cx)

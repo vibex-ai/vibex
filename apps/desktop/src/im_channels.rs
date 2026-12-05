@@ -945,7 +945,24 @@ impl ImChannelsView {
     fn channel_kind_label(&self, kind: ImChannelKind) -> &'static str {
         match kind {
             ImChannelKind::Telegram => "Telegram",
-            ImChannelKind::Lark => "Lark",
+            ImChannelKind::Lark => locale::text("Lark", "飞书 / Lark", "飛書 / Lark"),
+        }
+    }
+
+    fn principal_status_label(status: vibex_core::ImPrincipalStatus) -> &'static str {
+        match status {
+            vibex_core::ImPrincipalStatus::Pending => locale::text("Pending", "待确认", "待確認"),
+            vibex_core::ImPrincipalStatus::Active => locale::text("Active", "有效", "有效"),
+            vibex_core::ImPrincipalStatus::Revoked => locale::text("Revoked", "已撤销", "已撤銷"),
+        }
+    }
+
+    fn binding_status_label(status: vibex_core::ImBindingStatus) -> &'static str {
+        match status {
+            vibex_core::ImBindingStatus::Active => locale::text("Active", "有效", "有效"),
+            vibex_core::ImBindingStatus::Paused => locale::text("Paused", "已暂停", "已暫停"),
+            vibex_core::ImBindingStatus::Stale => locale::text("Stale", "已过期", "已過期"),
+            vibex_core::ImBindingStatus::Revoked => locale::text("Revoked", "已撤销", "已撤銷"),
         }
     }
 
@@ -1743,7 +1760,7 @@ impl ImChannelsView {
                         .items_center()
                         .child(row_text(
                             principal.display_name.clone(),
-                            Some(format!("{:?}", principal.status)),
+                            Some(Self::principal_status_label(principal.status).to_string()),
                             cx,
                         ))
                         .child(
@@ -1813,10 +1830,10 @@ impl ImChannelsView {
                         .child(row_text(
                             title,
                             Some(format!(
-                                "{} {} · {:?}{thread}",
+                                "{} {} · {}{thread}",
                                 locale::text("Chat", "聊天", "聊天"),
                                 binding.external_chat_id,
-                                binding.status
+                                Self::binding_status_label(binding.status),
                             )),
                             cx,
                         ))

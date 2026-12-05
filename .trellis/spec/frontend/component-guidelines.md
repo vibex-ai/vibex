@@ -1959,3 +1959,4 @@ is the copy-pasteable reference and is kept compiling by a test.
 - Do not create separate Claude and Codex timeline component trees.
 - Do not put destructive actions in icon-only buttons.
 - Do not make mobile controls depend on hover.
+- Do not append a trailing ellipsis (`…` or `...`) to buttons, menu items, or dropdown trigger labels — even when clicking opens a dialog, confirmation, picker, or separate flow. Use clean verb/noun labels (`Open`, `打开`, `Browse`, `Delete`, `Edit`) instead.

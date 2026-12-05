@@ -596,7 +596,7 @@ fn render_left_footer(
                     .small()
                     .ghost()
                     .icon(Icon::default().path("icons/vibex/server.svg"))
-                    .label(locale::text("Connect remote…", "连接远程…", "連線遠端…"))
+                    .label(locale::text("Connect remote", "连接远程", "連線遠端"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.complete_onboarding_with_action(
                             Some(OnboardingPostAction::OpenConnectionsSettings),
@@ -1339,9 +1339,9 @@ fn render_agents_left(workbench: &VibexWorkbench, cx: &mut Context<VibexWorkbenc
                                 .ghost()
                                 .icon(Icon::default().path("icons/vibex/plug-zap.svg"))
                                 .label(if proxy_mode == NetworkProxyMode::Custom {
-                                    locale::text("Proxy (Custom)…", "代理（自定义）…", "代理（自訂）…")
+                                    locale::text("Proxy (Custom)", "代理（自定义）", "代理（自訂）")
                                 } else {
-                                    locale::text("Proxy…", "代理…", "代理…")
+                                    locale::text("Proxy", "代理", "代理")
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     open_onboarding_proxy_dialog(this, window, cx);
@@ -1549,7 +1549,7 @@ fn render_agent_row(
             )))
             .xsmall()
             .outline()
-            .label(locale::text("Configure…", "去配置…", "去設定…"))
+            .label(locale::text("Configure", "去配置", "去設定"))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.complete_onboarding_with_action(
                     Some(OnboardingPostAction::OpenAgentAuth(
@@ -1842,9 +1842,9 @@ fn render_workspace_folder_row(
                         .xsmall()
                         .outline()
                         .label(if has_path {
-                            locale::text("Change…", "更换…", "更換…")
+                            locale::text("Change", "更换", "更換")
                         } else {
-                            locale::text("Choose…", "选择…", "選擇…")
+                            locale::text("Choose", "选择", "選擇")
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.onboarding_open_directory_picker(window, cx);
@@ -1946,7 +1946,7 @@ fn render_compact_history_section(
                                 Button::new("onboarding-history-review-all")
                                     .xsmall()
                                     .ghost()
-                                    .label(locale::text("Review all…", "查看全部…", "檢視全部…"))
+                                    .label(locale::text("Review all", "查看全部", "檢視全部"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.onboarding_open_history_import_dialog(window, cx);
                                     })),

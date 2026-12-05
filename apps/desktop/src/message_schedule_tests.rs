@@ -458,7 +458,7 @@ impl Render for SchedulePopoverHost {
             .trigger(
                 Button::new("open-schedule")
                     .debug_selector(|| "open-schedule".into())
-                    .label("Schedule…"),
+                    .label("Schedule"),
             )
             .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                 if *open {

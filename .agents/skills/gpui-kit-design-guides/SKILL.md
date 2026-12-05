@@ -55,6 +55,10 @@ A floor, not a substitute for the guide.
 - **Overlays.** Escape dismisses the topmost surface and returns focus to its
   trigger.
 - **Copy.** Name the object and the verb: `Delete "Roadmap"?` with a `Delete`
-  button, not `Are you sure?` with `OK`.
+  button, not `Are you sure?` with `OK`. **Vibex override:** ignore the upstream
+  trailing-ellipsis rule for commands — do **not** append `…` or `...` to
+  buttons, menu items, or dropdown trigger labels, even when they open a dialog,
+  picker, or separate flow (use `Open` / `打开`, `Browse` / `浏览`, `Delete` /
+  `删除`, not `Open…` / `打开…`).
 
 Finish by running the Design review checklist against the work.

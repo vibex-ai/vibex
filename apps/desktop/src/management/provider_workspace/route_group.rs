@@ -215,9 +215,9 @@ impl ManagementCenter {
                 .separator()
                 .item(
                     PopupMenuItem::new(management_locale_text(
-                        "Delete route group…",
-                        "删除路由组…",
-                        "刪除路由組…",
+                        "Delete route group",
+                        "删除路由组",
+                        "刪除路由組",
                     ))
                     .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                     .on_click(delete),

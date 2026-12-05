@@ -178,9 +178,9 @@ impl App {
                     )
                 } else {
                     locale.text(
-                        "  Stop task and workers…",
-                        "  停止任务及成员…",
-                        "  停止任務及成員…",
+                        "  Stop task and workers",
+                        "  停止任务及成员",
+                        "  停止任務及成員",
                     )
                 };
                 rows.push(row(label.to_string(), action));

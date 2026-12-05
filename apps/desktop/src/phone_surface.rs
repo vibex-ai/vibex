@@ -76,6 +76,41 @@ enum SurfacePhase {
     Failed,
 }
 
+/// Status or error message rendered inside the preview body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SurfaceMessage {
+    StreamUnsupported,
+    RelayServerDisabled,
+    RelayRouteDisabled,
+    Custom(SharedString),
+}
+
+impl SurfaceMessage {
+    fn display(&self) -> SharedString {
+        match self {
+            Self::StreamUnsupported => locale::text(
+                "This phone cannot stream live frames; the timeline still shows each step.",
+                "此手机不支持实时画面，时间线仍会显示每一步截图。",
+                "此手機不支援即時畫面，時間軸仍會顯示每一步截圖。",
+            )
+            .into(),
+            Self::RelayServerDisabled => locale::text(
+                "Live phone preview is disabled by this Relay server. Switch to a Direct connection or use a self-hosted Relay that allows live preview.",
+                "当前中继服务器已禁止手机实时画面。请切换直连（局域网 / Tailscale）或使用开放实时预览的自建中继。",
+                "目前中繼伺服器已禁止手機即時畫面。請切換直連（區域網路 / Tailscale）或使用開放即時畫面的自建中繼。",
+            )
+            .into(),
+            Self::RelayRouteDisabled => locale::text(
+                "Live phone preview is disabled over Relay. Switch to LAN or allow Relay live preview in Settings › Phone control.",
+                "当前已禁止通过 Relay 传输手机实时画面。请切换局域网连接或在 设置 › 手机控制 中开启 Relay 实时画面。",
+                "目前已禁止透過 Relay 傳輸手機即時畫面。請切換區域網路連線或在 設定 › 手機控制 中開啟 Relay 即時畫面。",
+            )
+            .into(),
+            Self::Custom(message) => message.clone(),
+        }
+    }
+}
+
 /// The phone live-preview panel.
 pub struct PhoneSurface {
     runtime: Arc<PhoneRuntime>,
@@ -86,7 +121,7 @@ pub struct PhoneSurface {
     /// Agent's work it is showing rather than only which device.
     agent_session_id: Option<String>,
     phase: SurfacePhase,
-    message: Option<SharedString>,
+    message: Option<SurfaceMessage>,
     /// The frame on screen. Latest-value: a new frame replaces this one.
     frame: Option<Arc<RenderImage>>,
     /// Replaced textures waiting for `Window::drop_image` during the next render
@@ -220,14 +255,7 @@ impl PhoneSurface {
                         surface.stream = None;
                         surface.stream_requested = false;
                         surface.phase = SurfacePhase::Unsupported;
-                        surface.message = Some(
-                            locale::text(
-                                "This phone cannot stream live frames; the timeline still shows each step.",
-                                "此手机不支持实时画面，时间线仍会显示每一步截图。",
-                                "此手機不支援即時畫面，時間軸仍會顯示每一步截圖。",
-                            )
-                            .into(),
-                        );
+                        surface.message = Some(SurfaceMessage::StreamUnsupported);
                     }
                     Err((code, err))
                         if code == "remote_relay_server_live_preview_disabled"
@@ -236,14 +264,7 @@ impl PhoneSurface {
                         surface.stream = None;
                         surface.stream_requested = false;
                         surface.phase = SurfacePhase::Unsupported;
-                        surface.message = Some(
-                            locale::text(
-                                "Live phone preview is disabled by this Relay server. Switch to a Direct connection or use a self-hosted Relay that allows live preview.",
-                                "当前中继服务器已禁止手机实时画面。请切换直连（局域网 / Tailscale）或使用开放实时预览的自建中继。",
-                                "目前中繼伺服器已禁止手機即時畫面。請切換直連（區域網路 / Tailscale）或使用開放即時畫面的自建中繼。",
-                            )
-                            .into(),
-                        );
+                        surface.message = Some(SurfaceMessage::RelayServerDisabled);
                     }
                     Err((code, err))
                         if code == "remote_relay_live_preview_disabled"
@@ -253,20 +274,13 @@ impl PhoneSurface {
                         surface.stream = None;
                         surface.stream_requested = false;
                         surface.phase = SurfacePhase::Unsupported;
-                        surface.message = Some(
-                            locale::text(
-                                "Live phone preview is disabled over Relay. Switch to LAN or allow Relay live preview in Settings › Phone control.",
-                                "当前已禁止通过 Relay 传输手机实时画面。请切换局域网连接或在 设置 › 手机控制 中开启 Relay 实时画面。",
-                                "目前已禁止透過 Relay 傳輸手機即時畫面。請切換區域網路連線或在 設定 › 手機控制 中開啟 Relay 即時畫面。",
-                            )
-                            .into(),
-                        );
+                        surface.message = Some(SurfaceMessage::RelayRouteDisabled);
                     }
                     Err((_, err)) => {
                         surface.stream = None;
                         surface.stream_requested = false;
                         surface.phase = SurfacePhase::Failed;
-                        surface.message = Some(SharedString::from(err));
+                        surface.message = Some(SurfaceMessage::Custom(SharedString::from(err)));
                     }
                 }
                 cx.notify();
@@ -393,7 +407,7 @@ impl PhoneSurface {
                 // want to see the phone after stopping the Agent, so frames keep
                 // coming and only the Agent's authority ends.
                 if let Err(err) = stopped {
-                    surface.message = Some(SharedString::from(err));
+                    surface.message = Some(SurfaceMessage::Custom(SharedString::from(err)));
                 }
                 cx.notify();
             });
@@ -513,14 +527,18 @@ impl PhoneSurface {
 
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(frame) = self.frame.clone() else {
-            let text = self.message.clone().unwrap_or_else(|| {
-                locale::text(
-                    "Waiting for the first frame…",
-                    "正在等待第一帧…",
-                    "正在等待第一幀…",
-                )
-                .into()
-            });
+            let text = self
+                .message
+                .as_ref()
+                .map(SurfaceMessage::display)
+                .unwrap_or_else(|| {
+                    locale::text(
+                        "Waiting for the first frame…",
+                        "正在等待第一帧…",
+                        "正在等待第一幀…",
+                    )
+                    .into()
+                });
             return div()
                 .flex()
                 .flex_1()
@@ -586,9 +604,9 @@ impl Render for PhoneSurface {
                         .justify_between()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(SharedString::from(format!("{frames} frames")))
+                        .child(SharedString::from(format_frame_count(frames)))
                         .child(SharedString::from(if last > 0 {
-                            format!("last {}", relative_age(last))
+                            format_last_frame(last)
                         } else {
                             String::new()
                         })),
@@ -613,13 +631,54 @@ fn decode_frame(jpeg: &[u8]) -> Option<(Arc<RenderImage>, (u32, u32))> {
     Some((Arc::new(RenderImage::new(vec![frame])), (width, height)))
 }
 
+fn format_frame_count(frames: u64) -> String {
+    format_frame_count_for(locale::current_locale(), frames)
+}
+
+fn format_frame_count_for(current: locale::ResolvedLocale, frames: u64) -> String {
+    match current {
+        locale::ResolvedLocale::ZhCn => format!("{frames} 帧"),
+        locale::ResolvedLocale::ZhTw => format!("{frames} 幀"),
+        locale::ResolvedLocale::En => format!("{frames} frames"),
+        other => vibex_ui::locale_copy::fill(
+            other.shared(),
+            "{frames} frames",
+            &[("frames", frames.to_string())],
+        ),
+    }
+}
+
+fn format_last_frame(at_ms: i64) -> String {
+    format_last_frame_for(locale::current_locale(), at_ms)
+}
+
+fn format_last_frame_for(current: locale::ResolvedLocale, at_ms: i64) -> String {
+    let age = relative_age_for(current, at_ms);
+    match current {
+        locale::ResolvedLocale::ZhCn | locale::ResolvedLocale::ZhTw => format!("最近 {age}"),
+        locale::ResolvedLocale::En => format!("last {age}"),
+        other => vibex_ui::locale_copy::fill(other.shared(), "last {age}", &[("age", age)]),
+    }
+}
+
 /// A short "how long ago" for the frame counter.
-fn relative_age(at_ms: i64) -> String {
+fn relative_age_for(current: locale::ResolvedLocale, at_ms: i64) -> String {
     let elapsed = (unix_timestamp_ms() - at_ms).max(0);
     if elapsed < 1_000 {
-        "now".to_string()
+        locale::text_for(current, "now", "刚刚", "剛剛").to_string()
     } else {
-        format!("{}s ago", elapsed / 1_000)
+        let seconds = elapsed / 1_000;
+        match current {
+            locale::ResolvedLocale::ZhCn | locale::ResolvedLocale::ZhTw => {
+                format!("{seconds} 秒前")
+            }
+            locale::ResolvedLocale::En => format!("{seconds}s ago"),
+            other => vibex_ui::locale_copy::fill(
+                other.shared(),
+                "{seconds}s ago",
+                &[("seconds", seconds.to_string())],
+            ),
+        }
     }
 }
 
@@ -671,8 +730,19 @@ mod tests {
 
     #[test]
     fn the_frame_age_is_reported_without_a_clock() {
-        assert_eq!(relative_age(unix_timestamp_ms()), "now");
-        assert!(relative_age(unix_timestamp_ms() - 5_000).contains("s ago"));
+        let now = unix_timestamp_ms();
+        assert_eq!(relative_age_for(locale::ResolvedLocale::En, now), "now");
+        assert!(relative_age_for(locale::ResolvedLocale::En, now - 5_000).contains("s ago"));
+        assert_eq!(relative_age_for(locale::ResolvedLocale::ZhCn, now), "刚刚");
+        assert!(relative_age_for(locale::ResolvedLocale::ZhCn, now - 5_000).contains("秒前"));
+        assert_eq!(
+            format_frame_count_for(locale::ResolvedLocale::Ja, 12),
+            "12 フレーム"
+        );
+        assert_eq!(
+            format_last_frame_for(locale::ResolvedLocale::Ja, now),
+            "最新 たった今"
+        );
     }
 
     /// The frame loop must not reach for a Tokio timer.

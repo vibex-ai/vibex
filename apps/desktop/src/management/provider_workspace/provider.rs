@@ -301,9 +301,9 @@ impl ManagementCenter {
                 .separator()
                 .item(
                     PopupMenuItem::new(management_locale_text(
-                        "Delete Provider…",
-                        "删除供应商…",
-                        "刪除供應商…",
+                        "Delete Provider",
+                        "删除供应商",
+                        "刪除供應商",
                     ))
                     .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                     .on_click(delete),
@@ -1007,26 +1007,26 @@ impl ManagementCenter {
                 )
                 .item(
                     PopupMenuItem::new(management_locale_text(
-                        "Replace Key…",
-                        "更换 Key…",
-                        "更換 Key…",
+                        "Replace Key",
+                        "更换 Key",
+                        "更換 Key",
                     ))
                     .on_click(replace),
                 )
                 .item(
                     PopupMenuItem::new(management_locale_text(
-                        "Scope and proxy…",
-                        "范围与代理…",
-                        "範圍與代理…",
+                        "Scope and proxy",
+                        "范围与代理",
+                        "範圍與代理",
                     ))
                     .on_click(scope),
                 )
                 .separator()
                 .item(
                     PopupMenuItem::new(management_locale_text(
-                        "Remove Key…",
-                        "移除 Key…",
-                        "移除 Key…",
+                        "Remove Key",
+                        "移除 Key",
+                        "移除 Key",
                     ))
                     .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                     .on_click(remove),
@@ -2048,7 +2048,7 @@ impl ManagementCenter {
                 )))
                 .small()
                 .danger()
-                .label(management_locale_text("Delete…", "删除…", "刪除…"))
+                .label(management_locale_text("Delete", "删除", "刪除"))
                 .disabled(self.mutation.is_some())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.confirm_delete_shared_provider(id.clone(), label.clone(), window, cx)

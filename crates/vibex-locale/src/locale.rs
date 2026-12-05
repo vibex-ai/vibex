@@ -246,4 +246,66 @@ mod tests {
             "Start something new with"
         );
     }
+
+    #[test]
+    fn copy_rows_are_sorted_and_cover_phone_operator_and_im_surfaces() {
+        let rows = crate::locale_copy::COPY_ROWS;
+        for pair in rows.windows(2) {
+            assert!(
+                pair[0].en < pair[1].en,
+                "COPY_ROWS must stay strictly sorted for binary search: {:?} >= {:?}",
+                pair[0].en,
+                pair[1].en
+            );
+        }
+
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        for key in [
+            "TOOLS & CONTROL",
+            "CONNECTIONS",
+            "Phone control",
+            "Live preview",
+            "Relay live preview",
+            "Preview size",
+            "Any route",
+            "Direct only",
+            "Bandwidth",
+            "Stills only",
+            "Waiting for the first frame…",
+            "{frames} frames",
+            "last {age}",
+            "External control",
+            "Access tokens",
+            "Create token",
+            "Permissions and limits",
+            "Recent activity",
+            "IM channels",
+            "IM channels (beta)",
+            "Add a Telegram bot",
+            "Paired identities",
+            "Session bindings",
+            "Default session for /new",
+            "Reply language",
+            "Connected to {bot} in {title}.",
+            "Connected to {bot}.",
+        ] {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for {key:?}"));
+            for locale in added_locales {
+                assert_ne!(
+                    row.get(locale),
+                    key,
+                    "{key:?} must be translated for {locale:?}"
+                );
+            }
+        }
+    }
 }
