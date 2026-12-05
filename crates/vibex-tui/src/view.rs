@@ -10585,8 +10585,11 @@ fn render_approval(
         return;
     };
 
+    let localized_title =
+        vibex_ui::permission_copy::localize_permission_title(strings.locale, &approval.title)
+            .unwrap_or_else(|| approval.title.clone());
     let mut lines = vec![
-        Line::from(Span::styled(approval.title.clone(), theme.strong())),
+        Line::from(Span::styled(localized_title, theme.strong())),
         Line::from(vec![
             Span::styled(format!("{}: ", strings.approval_risk()), theme.muted()),
             Span::styled(risk, theme.warning()),
@@ -10594,12 +10597,17 @@ fn render_approval(
         Line::from(""),
     ];
     for (label, value) in approval.details.iter().take(6) {
+        let localized_label =
+            vibex_ui::permission_copy::localize_permission_detail_label(strings.locale, label);
+        let localized_value =
+            vibex_ui::permission_copy::localize_permission_detail_value(strings.locale, value);
         lines.push(Line::from(vec![
-            Span::styled(format!("{label}: "), theme.muted()),
+            Span::styled(format!("{localized_label}: "), theme.muted()),
             Span::styled(
                 truncate_to_width(
-                    value,
-                    usize::from(layout.content.width).saturating_sub(label.len() + 4),
+                    &localized_value,
+                    usize::from(layout.content.width)
+                        .saturating_sub(display_width(&localized_label) + 4),
                     "…",
                 ),
                 theme.base(),

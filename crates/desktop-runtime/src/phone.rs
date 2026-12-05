@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use vibex_core::{
     DeviceId, PermissionActionDetail, PermissionRequest, PermissionRequestStatus,
-    PermissionResponseKind, PermissionRiskCategory, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
-    RemoteDeviceRpcRequestV2, RequestId, VibexError, VibexResult, VibexSessionId,
-    unix_timestamp_ms,
+    PermissionResolution, PermissionResponseKind, PermissionRiskCategory,
+    REMOTE_CAPABILITY_ANDROID_VSCREEN_V1, RemoteDeviceRpcRequestV2, RequestId, VibexError,
+    VibexResult, VibexSessionId, unix_timestamp_ms,
 };
 use vibex_db::{PermissionRepository, RemoteDeviceRepository};
 use vibex_phone::{
@@ -881,6 +881,35 @@ impl PhoneRuntime {
             self.policy.release_lease(&lease.device_id, None);
         }
     }
+
+    async fn last_always_allow(&self, request_id: &RequestId) -> bool {
+        let database_path = self.agent.manager().database_path().to_path_buf();
+        let request_id = request_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(connection) = vibex_db::open_database(&database_path) else {
+                return false;
+            };
+            let Ok(mut statement) = connection
+                .prepare("SELECT resolution_json FROM permission_requests WHERE request_id = ?1")
+            else {
+                return false;
+            };
+            let Ok(value) =
+                statement.query_row([request_id.as_str()], |row| row.get::<_, Option<String>>(0))
+            else {
+                return false;
+            };
+            value.as_deref().is_some_and(resolution_is_always_allow)
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+fn resolution_is_always_allow(resolution_json: &str) -> bool {
+    serde_json::from_str::<PermissionResolution>(resolution_json)
+        .map(|resolution| resolution.response == PermissionResponseKind::AlwaysAllowForSession)
+        .unwrap_or_else(|_| resolution_json.contains("always_allow"))
 }
 
 struct PhoneRuntimeHost {
@@ -992,7 +1021,10 @@ impl PhoneMcpHost for PhoneRuntimeHost {
             .flatten();
             match resolved.map(|r| r.status) {
                 Some(PermissionRequestStatus::Approved) => {
-                    return PhonePermissionDecision::AllowForSession;
+                    return match self.runtime.last_always_allow(&permission.id).await {
+                        true => PhonePermissionDecision::AllowForSession,
+                        false => PhonePermissionDecision::ApproveOnce,
+                    };
                 }
                 Some(PermissionRequestStatus::Denied) | Some(PermissionRequestStatus::Expired) => {
                     return PhonePermissionDecision::Deny;
@@ -1192,5 +1224,29 @@ mod frame_tests {
         // The oldest five went first.
         assert!(names[0].starts_with("0000000000005"));
         tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[test]
+    fn resolution_parser_distinguishes_one_off_from_session_allow() {
+        let one_off = PermissionResolution {
+            request_id: RequestId::new(),
+            session_id: VibexSessionId::new(),
+            response: PermissionResponseKind::Approve,
+            responder_device_id: None,
+            provider_resolution_id: None,
+            note: Some("note mentioning always_allow should not fool parser".to_string()),
+            resolved_at_ms: 1_700_000_000_000,
+            responder: None,
+        };
+        let always = PermissionResolution {
+            response: PermissionResponseKind::AlwaysAllowForSession,
+            ..one_off.clone()
+        };
+        assert!(!resolution_is_always_allow(
+            &serde_json::to_string(&one_off).unwrap()
+        ));
+        assert!(resolution_is_always_allow(
+            &serde_json::to_string(&always).unwrap()
+        ));
     }
 }

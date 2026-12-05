@@ -296,6 +296,9 @@ mod tests {
             "Reply language",
             "Connected to {bot} in {title}.",
             "Connected to {bot}.",
+            "Device",
+            "Isolated Android virtual screen (main screen untouched)",
+            "Launch {app} on {device}?",
         ] {
             let row = crate::locale_copy::row_for(key)
                 .unwrap_or_else(|| panic!("missing locale_copy row for {key:?}"));

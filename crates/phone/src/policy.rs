@@ -240,8 +240,6 @@ struct DeviceLease {
     /// Canonical node bounds from the latest observation, used when `phone_act`
     /// targets a `node_id`.
     last_nodes: HashMap<u32, PhoneRect>,
-    /// Packages approved for the duration of this agent session.
-    approved_packages: HashSet<String>,
     /// Upright logical size of the last observed frame, so an action's
     /// coordinates can be placed on that frame in a UI.
     display_size: Option<(u32, u32)>,
@@ -260,6 +258,11 @@ struct LoopTracker {
 #[derive(Debug, Default)]
 pub struct PhonePolicy {
     leases: Mutex<HashMap<String, DeviceLease>>,
+    /// Packages approved with "Always allow for session", keyed by
+    /// `(agent_session_id, device_id)`. Kept separate from the transient
+    /// `DeviceLease` so reconnects, display closures, idle resets, or
+    /// `phone_session_end` calls do not wipe a session's remembered grants.
+    session_approved_packages: Mutex<HashMap<(String, String), HashSet<String>>>,
     loops: Mutex<HashMap<(String, String), LoopTracker>>,
     extra_blocked_packages: Mutex<HashSet<String>>,
     /// Per-package access modes reported by the phone's own app policy page.
@@ -425,7 +428,6 @@ impl PhonePolicy {
                 foreground_package: None,
                 foreground_app_label: None,
                 last_nodes: HashMap::new(),
-                approved_packages: HashSet::new(),
                 display_size: None,
                 updated_at_ms: now,
             },
@@ -434,19 +436,34 @@ impl PhonePolicy {
     }
 
     pub fn is_package_approved(&self, device_id: &str, agent_session_id: &str, pkg: &str) -> bool {
-        let guard = self.leases.lock().unwrap();
-        guard.get(device_id).is_some_and(|lease| {
-            lease.agent_session_id == agent_session_id && lease.approved_packages.contains(pkg)
-        })
+        let normalized = pkg.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return false;
+        }
+        let guard = self.session_approved_packages.lock().unwrap();
+        guard
+            .get(&(agent_session_id.to_string(), device_id.to_string()))
+            .is_some_and(|packages| packages.contains(&normalized))
     }
 
     pub fn remember_package_approval(&self, device_id: &str, agent_session_id: &str, pkg: &str) {
-        let mut guard = self.leases.lock().unwrap();
-        if let Some(lease) = guard.get_mut(device_id)
-            && lease.agent_session_id == agent_session_id
-        {
-            lease.approved_packages.insert(pkg.to_string());
+        let normalized = pkg.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
         }
+        self.session_approved_packages
+            .lock()
+            .unwrap()
+            .entry((agent_session_id.to_string(), device_id.to_string()))
+            .or_default()
+            .insert(normalized);
+    }
+
+    pub fn clear_session_approvals(&self, agent_session_id: &str) {
+        self.session_approved_packages
+            .lock()
+            .unwrap()
+            .retain(|(session_id, _), _| session_id != agent_session_id);
     }
 
     pub fn update_after_launch(
@@ -840,5 +857,43 @@ mod ocr_provenance_tests {
         // Self package can NEVER be overridden.
         policy.remember_package_policy_override(VIBEX_ANDROID_PACKAGE, PhoneAppAccessMode::Allowed);
         assert!(policy.check_package_allowed(VIBEX_ANDROID_PACKAGE).is_err());
+    }
+
+    #[test]
+    fn session_package_approvals_survive_lease_release_and_stay_scoped() {
+        let policy = PhonePolicy::new();
+        policy
+            .ensure_lease("dev-1", "PJD110", "session-a")
+            .expect("acquire initial lease");
+        policy.remember_package_approval("dev-1", "session-a", "com.sankuai.meituan");
+
+        assert!(policy.is_package_approved("dev-1", "session-a", "com.sankuai.meituan"));
+        assert!(policy.is_package_approved("dev-1", "session-a", "  COM.SANKUAI.MEITUAN "));
+
+        // Lease releases (disconnect, display close, idle, phone_session_end)
+        // must not forget the session's "Always allow for session" grant.
+        assert!(policy.release_lease("dev-1", None));
+        assert!(policy.is_package_approved("dev-1", "session-a", "com.sankuai.meituan"));
+
+        policy
+            .ensure_lease("dev-1", "PJD110", "session-a")
+            .expect("re-acquire lease");
+        assert!(policy.is_package_approved("dev-1", "session-a", "com.sankuai.meituan"));
+
+        assert_eq!(
+            policy.release_all_for_session("session-a"),
+            vec!["dev-1".to_string()]
+        );
+        assert!(policy.is_package_approved("dev-1", "session-a", "com.sankuai.meituan"));
+
+        // Grants do not leak to another session or another device.
+        assert!(!policy.is_package_approved("dev-1", "session-b", "com.sankuai.meituan"));
+        assert!(!policy.is_package_approved("dev-2", "session-a", "com.sankuai.meituan"));
+
+        // Clearing approvals for one session leaves other sessions intact.
+        policy.remember_package_approval("dev-1", "session-b", "com.sankuai.meituan");
+        policy.clear_session_approvals("session-a");
+        assert!(!policy.is_package_approved("dev-1", "session-a", "com.sankuai.meituan"));
+        assert!(policy.is_package_approved("dev-1", "session-b", "com.sankuai.meituan"));
     }
 }

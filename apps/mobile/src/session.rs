@@ -13173,17 +13173,27 @@ fn permission_pending(request: &PermissionRequest) -> PendingPermission {
             })
             .collect()
     };
+    let locale = copy::language().locale();
     PendingPermission {
         request_id: request.id.as_str().to_owned(),
-        title: request.title.clone(),
+        title: vibex_ui::permission_copy::localize_permission_title(locale, &request.title)
+            .unwrap_or_else(|| request.title.clone()),
         details: request
             .details
             .iter()
             .map(|detail| {
+                let label = vibex_ui::permission_copy::localize_permission_detail_label(
+                    locale,
+                    &detail.label,
+                );
                 if detail.value.trim().is_empty() {
-                    detail.label.clone()
+                    label
                 } else {
-                    format!("{}: {}", detail.label, detail.value)
+                    let value = vibex_ui::permission_copy::localize_permission_detail_value(
+                        locale,
+                        &detail.value,
+                    );
+                    format!("{label}: {value}")
                 }
             })
             .take(6)

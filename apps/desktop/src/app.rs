@@ -84640,7 +84640,7 @@ impl VibexWorkbench {
                                                 .flex_1()
                                                 .text_xs()
                                                 .text_color(cx.theme().foreground.opacity(0.82))
-                                                .child(value.clone()),
+                                                .child(permission_detail_value(value)),
                                         )
                                 })),
                         )
@@ -91759,6 +91759,12 @@ fn permission_request_display_title(request: &vibex_core::PermissionRequest) -> 
         }
         .to_string();
     }
+    if let Some(localized) = vibex_ui::permission_copy::localize_permission_title(
+        locale::current_locale().shared(),
+        &request.title,
+    ) {
+        return localized;
+    }
     request.title.clone()
 }
 
@@ -91850,16 +91856,17 @@ fn normalize_permission_detail_label(label: &str) -> String {
 }
 
 fn permission_detail_label(label: &str) -> String {
-    match normalize_permission_detail_label(label).as_str() {
-        "cwd" | "workdir" | "workingdirectory" => {
-            locale::text("Working directory", "工作目录", "工作目錄").to_string()
-        }
-        "args" | "arguments" => locale::text("Arguments", "参数", "參數").to_string(),
-        label if label.contains("env") => {
-            locale::text("Environment", "环境变量", "環境變數").to_string()
-        }
-        _ => label.to_string(),
-    }
+    vibex_ui::permission_copy::localize_permission_detail_label(
+        locale::current_locale().shared(),
+        label,
+    )
+}
+
+fn permission_detail_value(value: &str) -> String {
+    vibex_ui::permission_copy::localize_permission_detail_value(
+        locale::current_locale().shared(),
+        value,
+    )
 }
 
 fn permission_response_label(kind: PermissionResponseKind) -> &'static str {

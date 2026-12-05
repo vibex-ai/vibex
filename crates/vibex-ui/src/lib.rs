@@ -13,6 +13,7 @@ pub mod git;
 pub use vibex_locale::{locale, locale_copy};
 pub mod management;
 pub mod markdown;
+pub mod permission_copy;
 pub mod shell;
 pub mod team;
 pub mod terminal;
