@@ -236,8 +236,16 @@ async fn read_cookies_through_browser(
         &staging.join("Local State"),
         false,
     )?;
-    for name in ["Cookies", "Cookies-journal", "Cookies-wal"] {
+    for name in ["Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm"] {
         copy_file(&source_profile.join(name), &profile_copy.join(name), false)?;
+    }
+    let source_network = source_profile.join("Network");
+    if source_network.is_dir() {
+        let copy_network = profile_copy.join("Network");
+        fs::create_dir_all(&copy_network).map_err(|error| copy_failed(&copy_network, error))?;
+        for name in ["Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm"] {
+            copy_file(&source_network.join(name), &copy_network.join(name), false)?;
+        }
     }
 
     let installation = BrowserInstallation {
@@ -983,13 +991,15 @@ mod live_tests {
             )
             .await
             .expect("write the source localStorage entry");
-        // A killed browser loses whatever it had not written down yet, so the
-        // source is closed the way a browser is meant to close.
+        // A killed browser loses whatever it had not written down yet, so wait
+        // for the process to exit cleanly after `Browser.close` before falling
+        // back to a forced shutdown.
         let _ = connection
             .command("Browser.close", json!({}), deadline())
             .await;
-        tokio::time::sleep(Duration::from_millis(750)).await;
-        process.shutdown().await;
+        process
+            .wait_for_exit_or_shutdown(Duration::from_secs(10))
+            .await;
     }
 
     fn source_profile(root: &Path) -> SourceProfile {
@@ -1066,7 +1076,10 @@ mod live_tests {
             .import_from_source(&request, &source, &staging, std::time::Instant::now())
             .await
             .expect("import");
-        assert!(report.cookies_imported >= 1, "no cookie was imported");
+        assert!(
+            report.cookies_imported >= 1,
+            "no cookie was imported: {report:?}"
+        );
         assert!(
             report.local_storage_entries >= 1,
             "no localStorage entry was imported"

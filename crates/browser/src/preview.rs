@@ -88,6 +88,12 @@ impl LocalPreviewServer {
     /// previewed file, so its parent is the canonical directory the server is
     /// confined to.
     pub fn bind(root: PathBuf) -> BrowserResult<Self> {
+        let root = root.canonicalize().map_err(|_| {
+            BrowserError::validation(
+                "browser_preview_root_invalid",
+                "a local preview needs an existing directory",
+            )
+        })?;
         if !root.is_dir() {
             return Err(BrowserError::validation(
                 "browser_preview_root_invalid",
@@ -142,7 +148,14 @@ impl LocalPreviewServer {
     /// The relative path is percent-encoded segment by segment, so a file name
     /// with a space, `#` or non-ASCII character reaches the server as written.
     pub fn url_for(&self, file: &Path) -> Option<String> {
-        let relative = file.strip_prefix(&self.root).ok()?;
+        let canonical;
+        let relative = match file.strip_prefix(&self.root) {
+            Ok(relative) => relative,
+            Err(_) => {
+                canonical = file.canonicalize().ok()?;
+                canonical.strip_prefix(&self.root).ok()?
+            }
+        };
         let mut url = url::Url::parse(&format!("http://{}/", self.address)).ok()?;
         {
             let mut segments = url.path_segments_mut().ok()?;

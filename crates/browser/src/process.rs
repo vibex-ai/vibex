@@ -170,6 +170,21 @@ impl BrowserProcess {
         self.terminate().await;
     }
 
+    /// Waits for the browser to exit on its own before forcing the process group down.
+    ///
+    /// Used after `Browser.close` when the caller needs the browser to finish
+    /// flushing its on-disk profile stores instead of being killed mid-flush.
+    pub async fn wait_for_exit_or_shutdown(mut self, timeout: Duration) {
+        match tokio::time::timeout(timeout, self.child.wait()).await {
+            Ok(_) => {
+                self.connection.mark_closed("browser_process_stopped");
+            }
+            Err(_) => {
+                self.terminate().await;
+            }
+        }
+    }
+
     async fn terminate(&mut self) {
         self.connection.mark_closed("browser_process_stopped");
         let _ = &self.connection;

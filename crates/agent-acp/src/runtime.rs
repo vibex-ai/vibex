@@ -27425,20 +27425,31 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
 
     #[test]
     fn acp_fs_write_roots_cover_workspace_state_home_and_temp() {
+        let base = std::env::temp_dir();
+        let workspace = base.join("vibex-workspace");
+        let codex_home = base.join("vibex-codex-home");
+        let home = base.join("vibex-someone");
+        let unrelated = base.join("vibex-unrelated");
         let overlays = vec![
-            ("CODEX_HOME".to_string(), "/tmp/codex-home".to_string()),
-            ("HOME".to_string(), "/home/someone".to_string()),
+            (
+                "CODEX_HOME".to_string(),
+                codex_home.to_string_lossy().into_owned(),
+            ),
+            ("HOME".to_string(), home.to_string_lossy().into_owned()),
             ("SOME_HOME".to_string(), "relative/path".to_string()),
-            ("UNRELATED".to_string(), "/tmp/unrelated".to_string()),
+            (
+                "UNRELATED".to_string(),
+                unrelated.to_string_lossy().into_owned(),
+            ),
         ];
-        let roots = acp_fs_write_roots(Path::new("/tmp/workspace"), &overlays);
-        assert!(roots.contains(&PathBuf::from("/tmp/workspace")));
+        let roots = acp_fs_write_roots(&workspace, &overlays);
+        assert!(roots.contains(&workspace));
         assert!(roots.contains(&std::env::temp_dir()));
-        assert!(roots.contains(&PathBuf::from("/tmp/codex-home")));
+        assert!(roots.contains(&codex_home));
         // `HOME` would readmit the whole profile, and non-absolute or
         // unrelated values are never roots.
-        assert!(!roots.contains(&PathBuf::from("/home/someone")));
-        assert!(!roots.contains(&PathBuf::from("/tmp/unrelated")));
+        assert!(!roots.contains(&home));
+        assert!(!roots.contains(&unrelated));
     }
 
     #[test]

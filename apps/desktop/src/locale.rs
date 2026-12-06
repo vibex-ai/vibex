@@ -1,4 +1,7 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::OnceLock;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use vibex_desktop_model::LocaleMode;
@@ -120,7 +123,31 @@ impl ResolvedLocale {
 /// `text()` is called around a thousand times per rendered frame. The answer
 /// only changes when [`apply_locale`] runs, so it is resolved once there and
 /// read back as a plain atomic afterwards.
+#[cfg(not(test))]
 static CURRENT_LOCALE: AtomicU8 = AtomicU8::new(ResolvedLocale::En.code());
+
+#[cfg(test)]
+thread_local! {
+    static CURRENT_LOCALE: Cell<u8> = const { Cell::new(ResolvedLocale::En.code()) };
+}
+
+fn store_current_locale(code: u8) {
+    #[cfg(not(test))]
+    CURRENT_LOCALE.store(code, Ordering::Relaxed);
+    #[cfg(test)]
+    CURRENT_LOCALE.with(|slot| slot.set(code));
+}
+
+fn load_current_locale() -> u8 {
+    #[cfg(not(test))]
+    {
+        CURRENT_LOCALE.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    {
+        CURRENT_LOCALE.with(Cell::get)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Strings {
@@ -2536,7 +2563,7 @@ static STRINGS_RU: Strings = Strings {
 
 pub fn apply_locale(mode: LocaleMode) -> ResolvedLocale {
     let locale = resolve_locale(mode, system_locale());
-    CURRENT_LOCALE.store(locale.code(), Ordering::Relaxed);
+    store_current_locale(locale.code());
     gpui_component::set_locale(locale.tag());
     locale
 }
@@ -2546,7 +2573,7 @@ pub fn apply_locale(mode: LocaleMode) -> ResolvedLocale {
 /// Reads the value [`apply_locale`] stored; the system tag is not re-parsed on
 /// every lookup.
 pub fn current_locale() -> ResolvedLocale {
-    ResolvedLocale::from_code(CURRENT_LOCALE.load(Ordering::Relaxed))
+    ResolvedLocale::from_code(load_current_locale())
 }
 
 /// The process-wide locale in the shared, platform-neutral form.

@@ -157097,6 +157097,14 @@ mod route_picker_tests {
 
     #[gpui::test]
     fn onboarding_full_window_flow_renders_and_transitions_cleanly(cx: &mut gpui::TestAppContext) {
+        struct LocaleResetGuard;
+        impl Drop for LocaleResetGuard {
+            fn drop(&mut self) {
+                locale::apply_locale(LocaleMode::En);
+            }
+        }
+        let _reset = LocaleResetGuard;
+
         cx.update(gpui_component::init);
         cx.update(hint_layer::init);
         cx.update(|cx| cx.set_reduce_motion(true));
