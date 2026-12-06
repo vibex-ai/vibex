@@ -67,25 +67,28 @@ use vibex_core::{
     ProviderNativeImportPreview, ProviderNativeImportPreviewRequest, ProviderProfile,
     ProviderProfileId, ProviderProfileSummary, ProviderRunHealthProbesRequest,
     ProviderRunHealthProbesResult, ProviderUsageListRequest, ProviderUsageSummary,
-    RemoteActionClass, RemoteAgentAuthContextListRequest, RemoteAgentAuthContextListResponse,
-    RemoteAgentAuthContextMutationResponse, RemoteAgentAuthLogoutPreviewRequest,
-    RemoteAgentAuthLogoutPreviewResponse, RemoteAgentAuthMethodListRequest,
-    RemoteAgentAuthMethodListResponse, RemoteAgentAuthenticateContextRequest,
-    RemoteAgentAuthenticateContextResponse, RemoteAgentAuthenticationOperationRequest,
-    RemoteAgentAuthenticationOperationResponse, RemoteAgentCancelContextAuthenticationRequest,
-    RemoteAgentCancelRuntimeSwitchRequest, RemoteAgentCancelRuntimeSwitchResponse,
-    RemoteAgentCreateSessionRequest, RemoteAgentCreateSessionResponse,
-    RemoteAgentCreateTerminalSessionRequest, RemoteAgentCreateTerminalSessionResponse,
-    RemoteAgentDeepLinkResolveRequest, RemoteAgentDeepLinkResolveResponse,
-    RemoteAgentDismissUiSurfaceRequest, RemoteAgentDismissUiSurfaceResponse,
-    RemoteAgentDownloadSessionCloneArtifactChunkRequest,
-    RemoteAgentDownloadSessionCloneArtifactChunkResponse,
-    RemoteAgentExportSessionCloneBundleRequest, RemoteAgentExportSessionCloneBundleResponse,
-    RemoteAgentForkSessionRequest, RemoteAgentForkSessionResponse,
-    RemoteAgentForwardAuthCallbackRequest, RemoteAgentForwardAuthCallbackResponse,
-    RemoteAgentImportSessionCloneBundleRequest, RemoteAgentImportSessionCloneBundleResponse,
-    RemoteAgentInterruptRequest, RemoteAgentInterruptResponse, RemoteAgentLogoutAuthContextRequest,
+    ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse, ReadUiSurfaceSnapshotRequest,
+    ReadUiSurfaceSnapshotResponse, RemoteActionClass, RemoteAgentAuthContextListRequest,
+    RemoteAgentAuthContextListResponse, RemoteAgentAuthContextMutationResponse,
+    RemoteAgentAuthLogoutPreviewRequest, RemoteAgentAuthLogoutPreviewResponse,
+    RemoteAgentAuthMethodListRequest, RemoteAgentAuthMethodListResponse,
+    RemoteAgentAuthenticateContextRequest, RemoteAgentAuthenticateContextResponse,
+    RemoteAgentAuthenticationOperationRequest, RemoteAgentAuthenticationOperationResponse,
+    RemoteAgentCancelContextAuthenticationRequest, RemoteAgentCancelRuntimeSwitchRequest,
+    RemoteAgentCancelRuntimeSwitchResponse, RemoteAgentCreateSessionRequest,
+    RemoteAgentCreateSessionResponse, RemoteAgentCreateTerminalSessionRequest,
+    RemoteAgentCreateTerminalSessionResponse, RemoteAgentDeepLinkResolveRequest,
+    RemoteAgentDeepLinkResolveResponse, RemoteAgentDismissUiSurfaceRequest,
+    RemoteAgentDismissUiSurfaceResponse, RemoteAgentDownloadSessionCloneArtifactChunkRequest,
+    RemoteAgentDownloadSessionCloneArtifactChunkResponse, RemoteAgentExportSessionCloneBundleRequest,
+    RemoteAgentExportSessionCloneBundleResponse, RemoteAgentForkSessionRequest,
+    RemoteAgentForkSessionResponse, RemoteAgentForwardAuthCallbackRequest,
+    RemoteAgentForwardAuthCallbackResponse, RemoteAgentImportSessionCloneBundleRequest,
+    RemoteAgentImportSessionCloneBundleResponse, RemoteAgentInterruptRequest,
+    RemoteAgentInterruptResponse, RemoteAgentLogoutAuthContextRequest,
     RemoteAgentMessageSubmissionRequest, RemoteAgentMessageSubmissionResponse,
+    RemoteAgentReadUiSurfaceHtmlRequest, RemoteAgentReadUiSurfaceHtmlResponse,
+    RemoteAgentReadUiSurfaceSnapshotRequest, RemoteAgentReadUiSurfaceSnapshotResponse,
     RemoteAgentRefreshAuthModelsRequest, RemoteAgentRenameSessionRequest,
     RemoteAgentRenameSessionResponse, RemoteAgentReplaceUserMessageRequest,
     RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
@@ -1944,6 +1947,55 @@ impl AgentBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<RemoteAgentDismissUiSurfaceResponse>(value)?.item)
+        })
+    }
+
+    fn read_ui_surface_html(
+        &self,
+        request: ReadUiSurfaceHtmlRequest,
+    ) -> BackendFuture<'_, ReadUiSurfaceHtmlResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteAgentRequest::ReadUiSurfaceHtml(RemoteAgentReadUiSurfaceHtmlRequest {
+                    auth: this.auth(),
+                    request,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentReadUiSurfaceHtmlResponse>(value)?.response)
+        })
+    }
+
+    fn read_ui_surface_snapshot(
+        &self,
+        request: ReadUiSurfaceSnapshotRequest,
+    ) -> BackendFuture<'_, ReadUiSurfaceSnapshotResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::ReadUiSurfaceSnapshot(
+                RemoteAgentReadUiSurfaceSnapshotRequest {
+                    auth: this.auth(),
+                    request,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentReadUiSurfaceSnapshotResponse>(value)?.response)
         })
     }
 

@@ -112,6 +112,12 @@ enum OutboundCall {
         buttons: Vec<ImButton>,
         markdown: bool,
     },
+    SendImage {
+        png_bytes: Vec<u8>,
+        filename: String,
+        caption_markdown: String,
+        buttons: Vec<ImButton>,
+    },
     Edit {
         message_id: String,
         text: String,
@@ -190,6 +196,32 @@ impl Outbox {
         wait.await.map_err(|_| ImError::Internal)?
     }
 
+    pub(crate) async fn send_image(
+        &self,
+        target: ImTarget,
+        png_bytes: Vec<u8>,
+        filename: String,
+        caption_markdown: String,
+        buttons: Vec<ImButton>,
+        priority: OutboundPriority,
+    ) -> ImResult<ImSentMessage> {
+        let (reply, wait) = oneshot::channel();
+        self.enqueue(OutboxJob {
+            chat_id: target.chat_id.clone(),
+            target,
+            call: OutboundCall::SendImage {
+                png_bytes,
+                filename,
+                caption_markdown,
+                buttons,
+            },
+            priority,
+            reply,
+        })
+        .await?;
+        wait.await.map_err(|_| ImError::Internal)?
+    }
+
     pub(crate) async fn edit(
         &self,
         target: ImTarget,
@@ -244,6 +276,16 @@ async fn deliver(
                 } else {
                     adapter.send_text(&job.target, text, buttons).await
                 }
+            }
+            OutboundCall::SendImage {
+                png_bytes,
+                filename,
+                caption_markdown,
+                buttons,
+            } => {
+                adapter
+                    .send_image(&job.target, png_bytes, filename, caption_markdown, buttons)
+                    .await
             }
             OutboundCall::Edit {
                 message_id,

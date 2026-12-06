@@ -22,7 +22,7 @@ use std::{
 use futures_channel::mpsc::{UnboundedSender, unbounded};
 use futures_util::StreamExt as _;
 use nsh_core::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::pairing::PairingService;
 
@@ -510,6 +510,91 @@ pub fn take_update_url() -> Option<String> {
     UPDATE_URL
         .get()
         .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
+}
+
+/// Payload handed to the native iOS/Android host to open a Tier-2 sandboxed HTML WebView Sheet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlSheetRequest {
+    pub surface_id: String,
+    pub revision: u32,
+    pub title: String,
+    pub html: String,
+}
+
+/// Action message posted back from a sandboxed mobile WebView Sheet via `window.vibex.sendAction`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "consumed when native WebView posts bridge actions")]
+pub struct HtmlSheetAction {
+    pub surface_id: String,
+    pub revision: u32,
+    pub action_id: String,
+    pub values_json: String,
+}
+
+static HTML_SHEET_JSON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static HTML_SHEET_ACTIONS: OnceLock<Mutex<VecDeque<HtmlSheetAction>>> = OnceLock::new();
+
+/// Queues a sandboxed HTML WebView Sheet to be presented by the native iOS/Android shell.
+pub fn request_html_sheet(request: HtmlSheetRequest) {
+    let Ok(json) = serde_json::to_string(&request) else {
+        return;
+    };
+    *HTML_SHEET_JSON
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(json);
+}
+
+/// Takes the pending sandboxed HTML WebView Sheet payload JSON, if one is queued.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "polled by the iOS and Android shells")
+)]
+pub fn take_html_sheet_json() -> Option<String> {
+    HTML_SHEET_JSON
+        .get()
+        .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
+}
+
+/// Records an interactive action sent from the native sandboxed WebView Sheet.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "invoked by iOS/Android WebView bridge callbacks")
+)]
+pub fn push_html_sheet_action(
+    surface_id: &str,
+    revision: u32,
+    action_id: &str,
+    values_json: &str,
+) {
+    if surface_id.trim().is_empty() {
+        return;
+    }
+    let queue = HTML_SHEET_ACTIONS.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.len() >= 32 {
+        guard.pop_front();
+    }
+    guard.push_back(HtmlSheetAction {
+        surface_id: surface_id.to_owned(),
+        revision,
+        action_id: action_id.to_owned(),
+        values_json: values_json.to_owned(),
+    });
+}
+
+/// Drains queued WebView Sheet actions posted by the native host.
+#[allow(dead_code, reason = "available to session pollers and tests")]
+pub fn take_html_sheet_actions() -> Vec<HtmlSheetAction> {
+    HTML_SHEET_ACTIONS
+        .get()
+        .and_then(|slot| {
+            slot.lock()
+                .ok()
+                .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
+        })
+        .unwrap_or_default()
 }
 
 /// Records a launcher shortcut asking for a new session.

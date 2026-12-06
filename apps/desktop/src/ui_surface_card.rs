@@ -1,6 +1,13 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use gpui::{AnyElement, ClipboardItem, Context, Entity, SharedString, WeakEntity, Window, div, prelude::*, px, relative};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use gpui::{
+    AnyElement, ClipboardItem, Context, Entity, Image, ImageFormat, ObjectFit, SharedString,
+    WeakEntity, Window, div, img, prelude::*, px, relative,
+};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -10,9 +17,10 @@ use gpui_component::{
 };
 use vibex_backend::MutationRequest;
 use vibex_core::{
-    DismissUiSurfaceRequest, TimelinePayload, UiButtonKind, UiGap, UiInteractionMode, UiNode,
-    UiNodeKind, UiSemanticTone, UiSpecDocument, UiStackDirection, UiSurfaceActionPayload,
-    UiSurfacePayload, UiSurfaceStatus,
+    DismissUiSurfaceRequest, ReadUiSurfaceHtmlRequest, ReadUiSurfaceSnapshotRequest,
+    TimelinePayload, UiButtonKind, UiChartKind, UiGap, UiInteractionMode, UiNode, UiNodeKind,
+    UiNumber, UiSemanticTone, UiSpecDocument, UiStackDirection, UiSurfaceActionPayload,
+    UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus,
 };
 use vibex_desktop_model::TimelineRow;
 use vibex_ui::{ResolvedUiSurface, UiSurfaceFormState, resolve_session_ui_surfaces};
@@ -23,6 +31,16 @@ use crate::locale;
 pub(super) enum UiSurfaceInputEntity {
     Single(Entity<InputState>),
     Multi(Entity<TextareaState>),
+}
+
+#[derive(Clone)]
+pub(super) enum UiSurfaceSnapshotEntry {
+    Loading,
+    Ready {
+        image: Arc<Image>,
+        png_bytes: Vec<u8>,
+    },
+    Failed,
 }
 
 impl VibexWorkbench {
@@ -72,6 +90,14 @@ impl VibexWorkbench {
             .is_some_and(|form| form.expanded_after_settled);
         if settled && !expanded {
             return 44.0;
+        }
+        if surface.mode == UiSurfaceMode::Html {
+            let has_snapshot = surface
+                .html_meta
+                .as_ref()
+                .and_then(|meta| meta.snapshot_artifact_id.as_ref())
+                .is_some();
+            return if has_snapshot { 310.0 } else { 180.0 };
         }
         let node_count = surface
             .spec
@@ -287,6 +313,567 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn ui_surface_preview_dir(&self) -> PathBuf {
+        let base = self
+            .config
+            .as_ref()
+            .map(|config| config.home_dir.clone())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".vibex")))
+            .unwrap_or_else(|| PathBuf::from(".vibex"));
+        base.join("ui-surface-preview")
+    }
+
+    fn ui_surface_safe_filename(surface_id: &str) -> String {
+        let safe: String = surface_id
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+            .take(64)
+            .collect();
+        if safe.is_empty() {
+            "surface".to_string()
+        } else {
+            safe
+        }
+    }
+
+    fn write_ui_surface_preview_html(
+        &self,
+        surface_id: &str,
+        html: &str,
+    ) -> Result<PathBuf, String> {
+        let dir = self.ui_surface_preview_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("failed to prepare preview directory: {err}"))?;
+        let path = dir.join(format!("{}.html", Self::ui_surface_safe_filename(surface_id)));
+        std::fs::write(&path, html.as_bytes())
+            .map_err(|err| format!("failed to write preview HTML: {err}"))?;
+        Ok(path)
+    }
+
+    fn ensure_ui_surface_snapshot_loaded(
+        &mut self,
+        surface: &UiSurfacePayload,
+        cx: &mut Context<Self>,
+    ) {
+        let has_snapshot = surface
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.snapshot_artifact_id.as_ref())
+            .is_some();
+        if !has_snapshot {
+            return;
+        }
+        let cache_key = format!("{}:{}", surface.surface_id, surface.revision);
+        if self.ui_surface_snapshots.contains_key(&cache_key) {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        self.ui_surface_snapshots
+            .insert(cache_key.clone(), UiSurfaceSnapshotEntry::Loading);
+
+        let request = ReadUiSurfaceSnapshotRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: Some(surface.revision),
+        };
+        let generation = self.session_generation;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().read_ui_surface_snapshot(request).await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.session_generation != generation {
+                        return;
+                    }
+                    let entry = match outcome {
+                        Ok(Ok(response)) => BASE64_STANDARD
+                            .decode(response.png_base64.as_bytes())
+                            .ok()
+                            .filter(|bytes| !bytes.is_empty())
+                            .map(|png_bytes| {
+                                let image = Arc::new(Image::from_bytes(
+                                    ImageFormat::Png,
+                                    png_bytes.clone(),
+                                ));
+                                UiSurfaceSnapshotEntry::Ready {
+                                    image,
+                                    png_bytes,
+                                }
+                            })
+                            .unwrap_or(UiSurfaceSnapshotEntry::Failed),
+                        _ => UiSurfaceSnapshotEntry::Failed,
+                    };
+                    this.ui_surface_snapshots.insert(cache_key, entry);
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn open_ui_surface_in_preview(
+        &mut self,
+        surface: UiSurfacePayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let is_dark = cx.theme().is_dark();
+        let cache_key = format!(
+            "{}:{}:{}",
+            surface.surface_id,
+            surface.revision,
+            if is_dark { "dark" } else { "light" }
+        );
+        if let Some(html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
+            match self.write_ui_surface_preview_html(surface.surface_id.as_str(), &html) {
+                Ok(path) => {
+                    self.code_workbench.update(cx, |workbench, cx| {
+                        workbench.open_ui_surface_html_preview(path, window, cx);
+                    });
+                    self.reveal_code_preview(cx);
+                }
+                Err(error) => {
+                    self.agent_error = Some(error);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        let surface_id_str = surface.surface_id.to_string();
+        let request = ReadUiSurfaceHtmlRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: Some(surface.revision),
+            dark_mode: Some(is_dark),
+        };
+        let generation = self.session_generation;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().read_ui_surface_html(request).await
+        });
+        cx.spawn_in(window, async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                if this.session_generation != generation {
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(response)) => {
+                        this.ui_surface_html_cache
+                            .insert(cache_key, response.html.clone());
+                        match this.write_ui_surface_preview_html(&surface_id_str, &response.html) {
+                            Ok(path) => {
+                                this.code_workbench.update(cx, |workbench, cx| {
+                                    workbench.open_ui_surface_html_preview(path, window, cx);
+                                });
+                                this.reveal_code_preview(cx);
+                            }
+                            Err(error) => {
+                                this.agent_error = Some(error);
+                            }
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                    }
+                    Err(error) => {
+                        this.agent_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy_ui_surface_html_source(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
+        let is_dark = cx.theme().is_dark();
+        let cache_key = format!(
+            "{}:{}:{}",
+            surface.surface_id,
+            surface.revision,
+            if is_dark { "dark" } else { "light" }
+        );
+        if let Some(html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
+            cx.write_to_clipboard(ClipboardItem::new_string(html));
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let request = ReadUiSurfaceHtmlRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: Some(surface.revision),
+            dark_mode: Some(is_dark),
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().read_ui_surface_html(request).await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| match outcome {
+                    Ok(Ok(response)) => {
+                        this.ui_surface_html_cache
+                            .insert(cache_key, response.html.clone());
+                        cx.write_to_clipboard(ClipboardItem::new_string(response.html));
+                    }
+                    Ok(Err(error)) => {
+                        this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.agent_error = Some(error.to_string());
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
+    }
+
+    fn export_ui_surface_png(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
+        let cache_key = format!("{}:{}", surface.surface_id, surface.revision);
+        let Some(UiSurfaceSnapshotEntry::Ready { png_bytes, .. }) =
+            self.ui_surface_snapshots.get(&cache_key)
+        else {
+            return;
+        };
+        let exports_dir = self.ui_surface_preview_dir().join("exports");
+        if let Err(error) = std::fs::create_dir_all(&exports_dir) {
+            self.agent_error = Some(format!("failed to create export directory: {error}"));
+            cx.notify();
+            return;
+        }
+        let filename = format!(
+            "{}-r{}.png",
+            Self::ui_surface_safe_filename(surface.surface_id.as_str()),
+            surface.revision
+        );
+        let export_path = exports_dir.join(filename);
+        if let Err(error) = std::fs::write(&export_path, png_bytes) {
+            self.agent_error = Some(format!("failed to export PNG snapshot: {error}"));
+            cx.notify();
+            return;
+        }
+        let _ = crate::platform::reveal_path_in_file_manager(&export_path);
+    }
+
+    fn open_ui_surface_external(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
+        let is_dark = cx.theme().is_dark();
+        let cache_key = format!(
+            "{}:{}:{}",
+            surface.surface_id,
+            surface.revision,
+            if is_dark { "dark" } else { "light" }
+        );
+        if let Some(html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
+            match self.write_ui_surface_preview_html(surface.surface_id.as_str(), &html) {
+                Ok(path) => {
+                    if let Err(error) = crate::platform::open_path_with_default_app(&path) {
+                        self.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    self.agent_error = Some(error);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let surface_id_str = surface.surface_id.to_string();
+        let request = ReadUiSurfaceHtmlRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: Some(surface.revision),
+            dark_mode: Some(is_dark),
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().read_ui_surface_html(request).await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    match outcome {
+                        Ok(Ok(response)) => {
+                            this.ui_surface_html_cache
+                                .insert(cache_key, response.html.clone());
+                            match this.write_ui_surface_preview_html(&surface_id_str, &response.html)
+                            {
+                                Ok(path) => {
+                                    if let Err(error) =
+                                        crate::platform::open_path_with_default_app(&path)
+                                    {
+                                        this.agent_error =
+                                            Some(format!("{}: {}", error.code, error.message));
+                                    }
+                                }
+                                Err(error) => {
+                                    this.agent_error = Some(error);
+                                }
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        }
+                        Err(error) => {
+                            this.agent_error = Some(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    fn render_html_ui_surface_card(
+        &mut self,
+        row: &TimelineRow,
+        surface: UiSurfacePayload,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_ui_surface_snapshot_loaded(&surface, cx);
+
+        let surface_id = surface.surface_id.to_string();
+        let cache_key = format!("{surface_id}:{}", surface.revision);
+        let snapshot_state = self.ui_surface_snapshots.get(&cache_key).cloned();
+        let has_ready_png = matches!(snapshot_state, Some(UiSurfaceSnapshotEntry::Ready { .. }));
+
+        let origin_label = if surface.origin_label.trim().is_empty() {
+            "Agent Canvas".to_string()
+        } else {
+            surface.origin_label.clone()
+        };
+
+        let preview_surface = surface.clone();
+        let thumb_surface = surface.clone();
+        let copy_html_surface = surface.clone();
+        let export_png_surface = surface.clone();
+        let external_surface = surface.clone();
+
+        let summary_excerpt: String = surface
+            .fallback_markdown
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(4)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap(px(2.0))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(cx.theme().info.opacity(0.14))
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().info)
+                                    .child(origin_label),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(surface.title.clone()),
+                            )
+                            .when(surface.revision > 1, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("v{}", surface.revision)),
+                                )
+                            }),
+                    )
+                    .when_some(surface.subtitle.clone(), |this, subtitle| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(subtitle),
+                        )
+                    }),
+            )
+            .child(
+                Button::new(format!("ui-html-open-preview:{surface_id}"))
+                    .small()
+                    .primary()
+                    .icon(IconName::ExternalLink)
+                    .label(locale::text("Open in Preview", "在预览中打开", "在預覽中開啟"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_ui_surface_in_preview(preview_surface.clone(), window, cx);
+                    })),
+            );
+
+        let snapshot_block: Option<AnyElement> = match snapshot_state {
+            Some(UiSurfaceSnapshotEntry::Ready { image, .. }) => Some(
+                div()
+                    .id(format!("ui-html-thumb:{surface_id}"))
+                    .w_full()
+                    .max_h(px(220.0))
+                    .overflow_hidden()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_ui_surface_in_preview(thumb_surface.clone(), window, cx);
+                    }))
+                    .child(
+                        img(image)
+                            .w_full()
+                            .max_h(px(220.0))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element(),
+            ),
+            Some(UiSurfaceSnapshotEntry::Loading) => Some(
+                div()
+                    .w_full()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary.opacity(0.45))
+                    .px_3()
+                    .py_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(locale::text(
+                        "Loading canvas snapshot…",
+                        "正在加载画布快照…",
+                        "正在載入畫布快照…",
+                    ))
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
+
+        let footer = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border.opacity(0.6))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(locale::text(
+                        "Sandboxed HTML · Offline CSP",
+                        "沙箱 HTML · 离线安全策略",
+                        "沙箱 HTML · 離線安全策略",
+                    )),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(format!("ui-html-copy-src:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Copy)
+                            .label(locale::text("Copy HTML", "复制源码", "複製原始碼"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_ui_surface_html_source(copy_html_surface.clone(), cx);
+                            })),
+                    )
+                    .when(has_ready_png, |this| {
+                        this.child(
+                            Button::new(format!("ui-html-export-png:{surface_id}"))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::File)
+                                .label(locale::text("Export PNG", "导出 PNG", "匯出 PNG"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.export_ui_surface_png(export_png_surface.clone(), cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(format!("ui-html-open-ext:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Globe)
+                            .label(locale::text("Open External", "外部打开", "外部開啟"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_ui_surface_external(external_surface.clone(), cx);
+                            })),
+                    ),
+            );
+
+        v_flex()
+            .id(row.id.clone())
+            .w_full()
+            .min_w_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary.opacity(0.32))
+            .px_3()
+            .py_2p5()
+            .gap_2p5()
+            .child(header)
+            .when_some(snapshot_block, |this, block| this.child(block))
+            .when(!summary_excerpt.is_empty(), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .line_height(relative(1.45))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(summary_excerpt),
+                )
+            })
+            .child(footer)
+            .into_any_element()
+    }
+
     pub(super) fn render_ui_surface_card(
         &mut self,
         row: &TimelineRow,
@@ -297,6 +884,9 @@ impl VibexWorkbench {
             return self.render_fallback_process_row(row, cx);
         };
         let surface = resolved.payload.clone();
+        if surface.mode == UiSurfaceMode::Html {
+            return self.render_html_ui_surface_card(row, surface, cx);
+        }
         let surface_id = surface.surface_id.to_string();
         let is_waiting = resolved.is_waiting();
         let is_settled = resolved.collapsed_by_default();
@@ -1335,6 +1925,899 @@ impl VibexWorkbench {
                 }))
                 .into_any_element()
             }
+            UiNodeKind::Tabs { default_tab, tabs } => {
+                let active_id = self
+                    .ui_surface_forms
+                    .get(surface_id)
+                    .map(|form| {
+                        form.active_tab(&node.id, default_tab.as_deref(), tabs)
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| {
+                        default_tab
+                            .clone()
+                            .or_else(|| tabs.first().map(|t| t.id.clone()))
+                            .unwrap_or_default()
+                    });
+                let sid = surface_id.to_string();
+                let nid = node.id.clone();
+                let tab_buttons: Vec<_> = tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tab)| {
+                        let is_active = tab.id == active_id;
+                        let sid = sid.clone();
+                        let nid = nid.clone();
+                        let tid = tab.id.clone();
+                        let btn =
+                            Button::new(format!("ui-surface-tab:{surface_id}:{}:{idx}", node.id))
+                                .xsmall()
+                                .label(tab.label.clone());
+                        let btn = if is_active {
+                            btn.primary()
+                        } else {
+                            btn.secondary()
+                        };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            let form = this.ui_surface_forms.entry(sid.clone()).or_default();
+                            form.set_active_tab(nid.clone(), tid.clone());
+                            cx.notify();
+                        }))
+                    })
+                    .collect();
+                let active_children: Vec<AnyElement> = tabs
+                    .iter()
+                    .find(|tab| tab.id == active_id)
+                    .or_else(|| tabs.first())
+                    .map(|tab| {
+                        tab.children
+                            .iter()
+                            .map(|child| {
+                                self.render_ui_node(
+                                    surface,
+                                    child,
+                                    interactive,
+                                    settled_action,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_1()
+                            .pb_1()
+                            .border_b_1()
+                            .border_color(cx.theme().border.opacity(0.65))
+                            .children(tab_buttons),
+                    )
+                    .children(active_children)
+                    .into_any_element()
+            }
+            UiNodeKind::Chart {
+                kind,
+                title,
+                labels,
+                series,
+                unit,
+            } => {
+                let kind_badge = match kind {
+                    UiChartKind::Bar => "Bar",
+                    UiChartKind::Line => "Line",
+                    UiChartKind::Area => "Area",
+                    UiChartKind::Pie => "Pie",
+                };
+                let unit_suffix = unit.as_deref().unwrap_or("");
+                let mut container = v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.75))
+                    .bg(cx.theme().background.opacity(0.55))
+                    .p_2p5();
+                container = container.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(title.clone().unwrap_or_else(|| format!("{kind_badge} Chart"))),
+                        )
+                        .child(
+                            div()
+                                .rounded_full()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .text_xs()
+                                .bg(cx.theme().secondary)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(kind_badge),
+                        ),
+                );
+                if labels.is_empty() || series.is_empty() {
+                    return container
+                        .child(
+                            div()
+                                .w_full()
+                                .py_3()
+                                .text_center()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("No chart data"),
+                        )
+                        .into_any_element();
+                }
+
+                if series.len() > 1 || matches!(kind, UiChartKind::Line | UiChartKind::Area) {
+                    container = container.child(h_flex().flex_wrap().gap_3().children(
+                        series.iter().map(|s| {
+                            let color = ui_chart_color(s.color_slot, cx);
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().size(px(8.0)).rounded_full().bg(color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(s.name.clone()),
+                                )
+                        }),
+                    ));
+                }
+
+                match kind {
+                    UiChartKind::Bar => {
+                        let mut max_abs = 0.0_f64;
+                        let mut has_negative = false;
+                        for s in series {
+                            for v in &s.values {
+                                let x = v.get();
+                                if x < 0.0 {
+                                    has_negative = true;
+                                }
+                                max_abs = max_abs.max(x.abs());
+                            }
+                        }
+                        let scale = if max_abs <= f64::EPSILON { 1.0 } else { max_abs };
+                        container = container.children(labels.iter().enumerate().map(|(idx, lbl)| {
+                            let bars = series.iter().map(|s| {
+                                let val = s.values.get(idx).copied().unwrap_or_else(|| UiNumber::new(0.0).unwrap());
+                                let frac = (val.get().abs() / scale).clamp(0.0, 1.0) as f32;
+                                let color = ui_chart_color(s.color_slot, cx);
+                                let track = if has_negative {
+                                    let neg_frac = if val.get() < 0.0 { frac } else { 0.0 };
+                                    let pos_frac = if val.get() > 0.0 { frac } else { 0.0 };
+                                    h_flex()
+                                        .flex_1()
+                                        .h(px(10.0))
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary.opacity(0.65))
+                                        .overflow_hidden()
+                                        .child(
+                                            h_flex()
+                                                .w(relative(0.5))
+                                                .h_full()
+                                                .justify_end()
+                                                .border_r_1()
+                                                .border_color(cx.theme().border)
+                                                .child(
+                                                    div()
+                                                        .w(relative(neg_frac))
+                                                        .h_full()
+                                                        .bg(color.opacity(0.85)),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .w(relative(0.5))
+                                                .h_full()
+                                                .justify_start()
+                                                .child(div().w(relative(pos_frac)).h_full().bg(color)),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .h(px(10.0))
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary.opacity(0.65))
+                                        .overflow_hidden()
+                                        .child(div().w(relative(frac)).h_full().bg(color))
+                                        .into_any_element()
+                                };
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(track)
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(72.0))
+                                            .text_right()
+                                            .text_xs()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!("{val}{unit_suffix}")),
+                                    )
+                            });
+                            v_flex()
+                                .w_full()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(lbl.clone()),
+                                )
+                                .children(bars)
+                        }));
+                    }
+                    UiChartKind::Line | UiChartKind::Area => {
+                        let mut min_v = f64::INFINITY;
+                        let mut max_v = f64::NEG_INFINITY;
+                        for s in series {
+                            for v in &s.values {
+                                min_v = min_v.min(v.get());
+                                max_v = max_v.max(v.get());
+                            }
+                        }
+                        if !min_v.is_finite() || !max_v.is_finite() {
+                            min_v = 0.0;
+                            max_v = 1.0;
+                        }
+                        let span = if (max_v - min_v).abs() <= f64::EPSILON {
+                            1.0
+                        } else {
+                            max_v - min_v
+                        };
+                        let is_area = matches!(kind, UiChartKind::Area);
+                        let primary = &series[0];
+                        let primary_color = ui_chart_color(primary.color_slot, cx);
+                        let plot_h = 84.0_f32;
+                        let columns = labels.iter().enumerate().map(|(idx, lbl)| {
+                            let val = primary
+                                .values
+                                .get(idx)
+                                .copied()
+                                .unwrap_or_else(|| UiNumber::new(min_v).unwrap());
+                            let norm = ((val.get() - min_v) / span).clamp(0.0, 1.0) as f32;
+                            let bar_h = (norm * (plot_h - 10.0)).max(2.0);
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(plot_h))
+                                        .flex()
+                                        .flex_col()
+                                        .justify_end()
+                                        .items_center()
+                                        .border_b_1()
+                                        .border_color(cx.theme().border.opacity(0.6))
+                                        .child(
+                                            div()
+                                                .size(px(6.0))
+                                                .rounded_full()
+                                                .bg(primary_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(if is_area { relative(0.75) } else { relative(0.16) })
+                                                .h(px(bar_h))
+                                                .bg(if is_area {
+                                                    primary_color.opacity(0.28)
+                                                } else {
+                                                    primary_color.opacity(0.55)
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(lbl.clone()),
+                                )
+                        });
+                        container = container
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Min: {}{unit_suffix}",
+                                        UiNumber::new(min_v).unwrap()
+                                    ))
+                                    .child(format!(
+                                        "Max: {}{unit_suffix}",
+                                        UiNumber::new(max_v).unwrap()
+                                    )),
+                            )
+                            .child(h_flex().w_full().min_w_0().gap_1().children(columns));
+                    }
+                    UiChartKind::Pie => {
+                        let primary = &series[0];
+                        let total: f64 = labels
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, _)| {
+                                primary
+                                    .values
+                                    .get(idx)
+                                    .map(|v| v.get().max(0.0))
+                                    .unwrap_or(0.0)
+                            })
+                            .sum();
+                        let safe_total = if total <= f64::EPSILON { 1.0 } else { total };
+                        container = container.child(
+                            h_flex()
+                                .w_full()
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(cx.theme().secondary)
+                                .overflow_hidden()
+                                .children(labels.iter().enumerate().map(|(idx, _)| {
+                                    let v = primary
+                                        .values
+                                        .get(idx)
+                                        .map(|n| n.get().max(0.0))
+                                        .unwrap_or(0.0);
+                                    let frac = (v / safe_total).clamp(0.0, 1.0) as f32;
+                                    let color = ui_chart_color(((idx % 6) + 1) as u8, cx);
+                                    div().w(relative(frac)).h_full().bg(color)
+                                })),
+                        );
+                        container = container.children(labels.iter().enumerate().map(|(idx, lbl)| {
+                            let val = primary
+                                .values
+                                .get(idx)
+                                .copied()
+                                .unwrap_or_else(|| UiNumber::new(0.0).unwrap());
+                            let pct = if total <= f64::EPSILON {
+                                0.0
+                            } else {
+                                (val.get().max(0.0) / total) * 100.0
+                            };
+                            let color = ui_chart_color(((idx % 6) + 1) as u8, cx);
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(div().size(px(8.0)).rounded_full().bg(color))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .child(lbl.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{val}{unit_suffix} ({pct:.1}%)")),
+                                )
+                        }));
+                    }
+                }
+                container.into_any_element()
+            }
+            UiNodeKind::Progress {
+                label,
+                value,
+                max,
+                display_value,
+                tone,
+            } => {
+                let frac = (value.get() / max.get()).clamp(0.0, 1.0) as f32;
+                let pct = (frac * 100.0).round() as u32;
+                let readout = display_value
+                    .clone()
+                    .unwrap_or_else(|| format!("{pct}%"));
+                let fill_color = ui_tone_color(*tone, cx);
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(label.clone().unwrap_or_else(|| "Progress".to_string())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(readout),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(cx.theme().secondary)
+                            .overflow_hidden()
+                            .child(div().w(relative(frac)).h_full().bg(fill_color)),
+                    )
+                    .into_any_element()
+            }
+            UiNodeKind::DiffSnippet {
+                path,
+                title,
+                diff,
+                ..
+            } => {
+                let header_text = title.clone().or_else(|| path.clone());
+                let open_path = path.clone();
+                let mut container = v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.75))
+                    .bg(cx.theme().background.opacity(0.7))
+                    .overflow_hidden();
+                if let Some(header) = header_text {
+                    let mut bar = h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .px_2p5()
+                        .py_1()
+                        .bg(cx.theme().secondary.opacity(0.75))
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(header),
+                        );
+                    if let Some(target_path) = open_path {
+                        bar = bar.child(
+                            Button::new(format!("ui-surface-diff-open:{surface_id}:{}", node.id))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::File)
+                                .label("Open")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_code_file(target_path.clone(), window, cx);
+                                })),
+                        );
+                    }
+                    container = container.child(bar);
+                }
+                let lines = diff.lines().take(120).map(|line| {
+                    let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                        (cx.theme().success.opacity(0.14), cx.theme().success)
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        (cx.theme().danger.opacity(0.14), cx.theme().danger)
+                    } else if line.starts_with("@@") {
+                        (cx.theme().info.opacity(0.12), cx.theme().info)
+                    } else {
+                        (gpui::transparent_black(), cx.theme().foreground)
+                    };
+                    div()
+                        .w_full()
+                        .px_2p5()
+                        .py(px(1.0))
+                        .bg(bg)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(fg)
+                        .child(line.to_string())
+                });
+                container.children(lines).into_any_element()
+            }
+            UiNodeKind::Slider {
+                state_key,
+                label,
+                description,
+                min,
+                max,
+                step,
+                default,
+                unit,
+            } => {
+                let current = if interactive {
+                    self.ui_surface_forms
+                        .get(surface_id)
+                        .map(|f| f.number_value(state_key, default.get()))
+                        .unwrap_or(default.get())
+                } else {
+                    settled_action
+                        .and_then(|a| a.values.get(state_key))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(default.get())
+                }
+                .clamp(min.get(), max.get());
+                let frac = ((current - min.get()) / (max.get() - min.get())).clamp(0.0, 1.0) as f32;
+                let suffix = unit.as_deref().unwrap_or("");
+                let current_display = UiNumber::new(current)
+                    .map(|n| format!("{n}{suffix}"))
+                    .unwrap_or_else(|| format!("{current}{suffix}"));
+                let min_v = min.get();
+                let max_v = max.get();
+                let step_v = step.get();
+                let sid_dec = surface_id.to_string();
+                let sk_dec = state_key.clone();
+                let sid_inc = surface_id.to_string();
+                let sk_inc = state_key.clone();
+                let dec_val = (current - step_v).clamp(min_v, max_v);
+                let inc_val = (current + step_v).clamp(min_v, max_v);
+                let presets = [0.0_f64, 0.25, 0.5, 0.75, 1.0];
+                let sid_preset = surface_id.to_string();
+                let sk_preset = state_key.clone();
+
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(render_field_label(label, false, cx))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .font_semibold()
+                                    .text_color(cx.theme().info)
+                                    .child(current_display),
+                            ),
+                    )
+                    .when_some(description.clone(), |this, desc| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(desc),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(format!("ui-surface-slider-dec:{surface_id}:{state_key}"))
+                                    .xsmall()
+                                    .secondary()
+                                    .label("-")
+                                    .disabled(!interactive || self.agent_action_pending || current <= min_v)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let form =
+                                            this.ui_surface_forms.entry(sid_dec.clone()).or_default();
+                                        form.set_number(sk_dec.clone(), dec_val);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(cx.theme().secondary)
+                                    .overflow_hidden()
+                                    .child(div().w(relative(frac)).h_full().bg(cx.theme().info)),
+                            )
+                            .child(
+                                Button::new(format!("ui-surface-slider-inc:{surface_id}:{state_key}"))
+                                    .xsmall()
+                                    .secondary()
+                                    .label("+")
+                                    .disabled(!interactive || self.agent_action_pending || current >= max_v)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let form =
+                                            this.ui_surface_forms.entry(sid_inc.clone()).or_default();
+                                        form.set_number(sk_inc.clone(), inc_val);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(interactive, |this| {
+                        this.child(h_flex().w_full().justify_between().gap_1().children(
+                            presets.iter().enumerate().map(|(idx, ratio)| {
+                                let raw = min_v + (max_v - min_v) * ratio;
+                                let snapped = (min_v + ((raw - min_v) / step_v).round() * step_v)
+                                    .clamp(min_v, max_v);
+                                let lbl = UiNumber::new(snapped)
+                                    .map(|n| format!("{n}{suffix}"))
+                                    .unwrap_or_default();
+                                let sid = sid_preset.clone();
+                                let sk = sk_preset.clone();
+                                Button::new(format!(
+                                    "ui-surface-slider-tick:{surface_id}:{state_key}:{idx}"
+                                ))
+                                .xsmall()
+                                .ghost()
+                                .disabled(self.agent_action_pending)
+                                .label(lbl)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let form =
+                                        this.ui_surface_forms.entry(sid.clone()).or_default();
+                                    form.set_number(sk.clone(), snapped);
+                                    cx.notify();
+                                }))
+                            }),
+                        ))
+                    })
+                    .into_any_element()
+            }
+            UiNodeKind::Switch {
+                state_key,
+                label,
+                description,
+                default,
+            } => {
+                let checked = if interactive {
+                    self.ui_surface_forms
+                        .get(surface_id)
+                        .map(|f| f.bool_value(state_key, *default))
+                        .unwrap_or(*default)
+                } else {
+                    settled_action
+                        .and_then(|a| a.values.get(state_key))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(*default)
+                };
+                let sid = surface_id.to_string();
+                let sk = state_key.clone();
+                let next_val = !checked;
+                let btn = Button::new(format!("ui-surface-switch:{surface_id}:{state_key}"))
+                    .small()
+                    .disabled(!interactive || self.agent_action_pending)
+                    .label(if checked { "On" } else { "Off" });
+                let btn = if checked {
+                    btn.primary().icon(IconName::Check)
+                } else {
+                    btn.secondary()
+                };
+
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .bg(cx.theme().background.opacity(0.45))
+                    .px_2p5()
+                    .py_1p5()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(render_field_label(label, false, cx))
+                            .when_some(description.clone(), |this, desc| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(desc),
+                                )
+                            }),
+                    )
+                    .child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                        let form = this.ui_surface_forms.entry(sid.clone()).or_default();
+                        form.set_bool(sk.clone(), next_val);
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            }
+            UiNodeKind::NumberInput {
+                state_key,
+                label,
+                description,
+                min,
+                max,
+                step,
+                unit,
+                required,
+                ..
+            } => {
+                let key = Self::ui_surface_input_key(surface_id, state_key);
+                let field_error = self
+                    .ui_surface_forms
+                    .get(surface_id)
+                    .and_then(|form| form.field_errors.get(state_key).cloned());
+                let recorded_value = settled_action
+                    .and_then(|a| a.values.get(state_key))
+                    .map(format_json_value)
+                    .or_else(|| {
+                        self.ui_surface_forms
+                            .get(surface_id)
+                            .map(|f| f.string_value(state_key))
+                    })
+                    .unwrap_or_default();
+                let step_v = step.map(UiNumber::get).unwrap_or(1.0);
+                let min_v = min.map(UiNumber::get);
+                let max_v = max.map(UiNumber::get);
+                let current_num = self
+                    .ui_surface_forms
+                    .get(surface_id)
+                    .map(|f| f.number_value(state_key, min_v.unwrap_or(0.0)))
+                    .unwrap_or(min_v.unwrap_or(0.0));
+                let suffix = unit.clone();
+                let sid_dec = surface_id.to_string();
+                let sk_dec = state_key.clone();
+                let key_dec = key.clone();
+                let sid_inc = surface_id.to_string();
+                let sk_inc = state_key.clone();
+                let key_inc = key.clone();
+
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(render_field_label(label, *required, cx))
+                    .when_some(description.clone(), |this, desc| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(desc),
+                        )
+                    })
+                    .child(if interactive {
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new(format!("ui-surface-num-dec:{surface_id}:{state_key}"))
+                                    .small()
+                                    .secondary()
+                                    .label("-")
+                                    .disabled(self.agent_action_pending)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let mut next = current_num - step_v;
+                                        if let Some(lo) = min_v {
+                                            next = next.max(lo);
+                                        }
+                                        if let Some(hi) = max_v {
+                                            next = next.min(hi);
+                                        }
+                                        let formatted = UiNumber::new(next)
+                                            .map(|n| n.to_string())
+                                            .unwrap_or_default();
+                                        let form =
+                                            this.ui_surface_forms.entry(sid_dec.clone()).or_default();
+                                        form.set_number(sk_dec.clone(), next);
+                                        if let Some(UiSurfaceInputEntity::Single(entity)) =
+                                            this.ui_surface_inputs.get(&key_dec)
+                                        {
+                                            entity.update(cx, |state, cx| {
+                                                state.set_value(formatted, window, cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(if let Some(UiSurfaceInputEntity::Single(entity)) =
+                                self.ui_surface_inputs.get(&key)
+                            {
+                                div().flex_1().child(Input::new(entity).small()).into_any_element()
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(recorded_value.clone())
+                                    .into_any_element()
+                            })
+                            .child(
+                                Button::new(format!("ui-surface-num-inc:{surface_id}:{state_key}"))
+                                    .small()
+                                    .secondary()
+                                    .label("+")
+                                    .disabled(self.agent_action_pending)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let mut next = current_num + step_v;
+                                        if let Some(lo) = min_v {
+                                            next = next.max(lo);
+                                        }
+                                        if let Some(hi) = max_v {
+                                            next = next.min(hi);
+                                        }
+                                        let formatted = UiNumber::new(next)
+                                            .map(|n| n.to_string())
+                                            .unwrap_or_default();
+                                        let form =
+                                            this.ui_surface_forms.entry(sid_inc.clone()).or_default();
+                                        form.set_number(sk_inc.clone(), next);
+                                        if let Some(UiSurfaceInputEntity::Single(entity)) =
+                                            this.ui_surface_inputs.get(&key_inc)
+                                        {
+                                            entity.update(cx, |state, cx| {
+                                                state.set_value(formatted, window, cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(suffix, |this, unit_lbl| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(unit_lbl),
+                                )
+                            })
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.6))
+                            .bg(cx.theme().secondary.opacity(0.4))
+                            .px_2p5()
+                            .py_1p5()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(if recorded_value.is_empty() {
+                                "—".to_string()
+                            } else if let Some(unit_lbl) = suffix {
+                                format!("{recorded_value} {unit_lbl}")
+                            } else {
+                                recorded_value
+                            })
+                            .into_any_element()
+                    })
+                    .when_some(field_error, |this, err| {
+                        this.child(div().text_xs().text_color(cx.theme().danger).child(err))
+                    })
+                    .into_any_element()
+            }
         }
     }
 }
@@ -1348,6 +2831,13 @@ fn collect_text_inputs(node: &UiNode, out: &mut Vec<(String, Option<String>, boo
                 collect_text_inputs(child, out);
             }
         }
+        UiNodeKind::Tabs { tabs, .. } => {
+            for tab in tabs {
+                for child in &tab.children {
+                    collect_text_inputs(child, out);
+                }
+            }
+        }
         UiNodeKind::TextInput {
             state_key,
             placeholder,
@@ -1355,6 +2845,13 @@ fn collect_text_inputs(node: &UiNode, out: &mut Vec<(String, Option<String>, boo
             ..
         } => {
             out.push((state_key.clone(), placeholder.clone(), *multiline));
+        }
+        UiNodeKind::NumberInput {
+            state_key,
+            placeholder,
+            ..
+        } => {
+            out.push((state_key.clone(), placeholder.clone(), false));
         }
         _ => {}
     }
@@ -1366,6 +2863,17 @@ fn ui_gap_px(gap: UiGap) -> f32 {
         UiGap::Sm => 8.0,
         UiGap::Md => 12.0,
         UiGap::Lg => 16.0,
+    }
+}
+
+fn ui_chart_color(slot: u8, cx: &Context<VibexWorkbench>) -> gpui::Hsla {
+    match slot {
+        1 => cx.theme().chart_1,
+        2 => cx.theme().chart_2,
+        3 => cx.theme().chart_3,
+        4 => cx.theme().chart_4,
+        5 => cx.theme().chart_5,
+        _ => cx.theme().info,
     }
 }
 

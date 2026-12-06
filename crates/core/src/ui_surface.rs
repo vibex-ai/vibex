@@ -27,7 +27,68 @@ pub const UI_SURFACE_MAX_TABLE_ROWS: usize = 100;
 pub const UI_SURFACE_MAX_OPTIONS: usize = 50;
 pub const UI_SURFACE_MAX_LABEL_CHARS: usize = 200;
 pub const UI_SURFACE_MAX_TEXT_CHARS: usize = 4_000;
+pub const UI_SURFACE_MAX_DIFF_CHARS: usize = 8_000;
 pub const UI_SURFACE_MAX_PATH_CHARS: usize = 512;
+pub const UI_SURFACE_MAX_CHART_POINTS: usize = 32;
+pub const UI_SURFACE_MAX_CHART_SERIES: usize = 6;
+pub const UI_SURFACE_MAX_TABS: usize = 8;
+pub const UI_SURFACE_MAX_HTML_ASSETS: usize = 16;
+pub const UI_SURFACE_MAX_HTML_ASSET_BYTES: usize = 2 * 1024 * 1024;
+pub const UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES: usize = 6 * 1024 * 1024;
+pub const UI_SURFACE_DEFAULT_HTML_HEIGHT_PX: u32 = 420;
+pub const UI_SURFACE_MIN_HTML_HEIGHT_PX: u32 = 160;
+pub const UI_SURFACE_MAX_HTML_HEIGHT_PX: u32 = 2400;
+
+/// Finite JSON number wrapper that normalizes `-0.0` to `0.0` so UI nodes preserve `Eq`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UiNumber(f64);
+
+impl UiNumber {
+    pub fn new(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        Some(Self(normalized))
+    }
+
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+
+    pub fn to_json_value(self) -> Value {
+        if self.0.fract() == 0.0 && self.0 >= (i64::MIN as f64) && self.0 <= (i64::MAX as f64) {
+            Value::from(self.0 as i64)
+        } else {
+            serde_json::Number::from_f64(self.0)
+                .map(Value::Number)
+                .unwrap_or_else(|| Value::from(0))
+        }
+    }
+}
+
+impl PartialEq for UiNumber {
+    fn eq(&self, other: &Self) -> bool {
+        let a = if self.0 == 0.0 { 0.0f64 } else { self.0 };
+        let b = if other.0 == 0.0 { 0.0f64 } else { other.0 };
+        a.to_bits() == b.to_bits()
+    }
+}
+
+impl Eq for UiNumber {}
+
+impl std::fmt::Display for UiNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.fract() == 0.0 && self.0.abs() < 1e15 {
+            write!(f, "{}", self.0 as i64)
+        } else {
+            let formatted = format!("{:.4}", self.0);
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            write!(f, "{trimmed}")
+        }
+    }
+}
 
 /// User-configurable Intelligent UI capability level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -212,6 +273,38 @@ pub struct UiTableColumn {
     pub label: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiChartKind {
+    #[default]
+    Bar,
+    Line,
+    Area,
+    Pie,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiChartSeries {
+    pub name: String,
+    pub values: Vec<UiNumber>,
+    /// 1-indexed semantic chart color slot (`1..=6` matching `chart-1..6` theme tokens).
+    #[serde(default = "default_chart_color_slot")]
+    pub color_slot: u8,
+}
+
+const fn default_chart_color_slot() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiTabItem {
+    pub id: String,
+    pub label: String,
+    pub children: Vec<UiNode>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiNode {
@@ -241,6 +334,11 @@ pub enum UiNodeKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subtitle: Option<String>,
         children: Vec<UiNode>,
+    },
+    Tabs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_tab: Option<String>,
+        tabs: Vec<UiTabItem>,
     },
     Divider,
     Text {
@@ -279,6 +377,37 @@ pub enum UiNodeKind {
         #[serde(default)]
         tone: UiSemanticTone,
     },
+    Chart {
+        #[serde(default)]
+        kind: UiChartKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+        #[serde(default)]
+        series: Vec<UiChartSeries>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    Progress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        value: UiNumber,
+        max: UiNumber,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_value: Option<String>,
+        #[serde(default)]
+        tone: UiSemanticTone,
+    },
+    DiffSnippet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        diff: String,
+    },
     Select {
         state_key: String,
         label: String,
@@ -312,6 +441,46 @@ pub enum UiNodeKind {
         options: Vec<UiOption>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         default: Vec<String>,
+        #[serde(default)]
+        required: bool,
+    },
+    Slider {
+        state_key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        min: UiNumber,
+        max: UiNumber,
+        step: UiNumber,
+        default: UiNumber,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+    },
+    Switch {
+        state_key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default)]
+        default: bool,
+    },
+    NumberInput {
+        state_key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<UiNumber>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<UiNumber>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<UiNumber>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<UiNumber>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
         #[serde(default)]
         required: bool,
     },
@@ -351,6 +520,11 @@ impl UiSpecDocument {
                 | UiNodeKind::Section { children, .. } => {
                     children.iter().map(count_node).sum::<usize>()
                 }
+                UiNodeKind::Tabs { tabs, .. } => tabs
+                    .iter()
+                    .flat_map(|tab| tab.children.iter())
+                    .map(count_node)
+                    .sum::<usize>(),
                 _ => 0,
             };
             1 + children
@@ -365,9 +539,17 @@ impl UiSpecDocument {
                 UiNodeKind::Stack { children, .. }
                 | UiNodeKind::Grid { children, .. }
                 | UiNodeKind::Section { children, .. } => children.iter().map(count_node).sum(),
+                UiNodeKind::Tabs { tabs, .. } => tabs
+                    .iter()
+                    .flat_map(|tab| tab.children.iter())
+                    .map(count_node)
+                    .sum(),
                 UiNodeKind::Select { .. }
                 | UiNodeKind::TextInput { .. }
-                | UiNodeKind::CheckboxGroup { .. } => 1,
+                | UiNodeKind::CheckboxGroup { .. }
+                | UiNodeKind::Slider { .. }
+                | UiNodeKind::Switch { .. }
+                | UiNodeKind::NumberInput { .. } => 1,
                 _ => 0,
             }
         }
@@ -383,6 +565,10 @@ impl UiSpecDocument {
                 | UiNodeKind::Section { children, .. } => {
                     children.iter().any(|child| visit(child, max_cols))
                 }
+                UiNodeKind::Tabs { tabs, .. } => tabs
+                    .iter()
+                    .flat_map(|tab| tab.children.iter())
+                    .any(|child| visit(child, max_cols)),
                 UiNodeKind::Table { columns, .. } => columns.len() > max_cols,
                 _ => false,
             }
@@ -399,6 +585,13 @@ impl UiSpecDocument {
                 | UiNodeKind::Section { children, .. } => {
                     for child in children {
                         visit(child, out);
+                    }
+                }
+                UiNodeKind::Tabs { tabs, .. } => {
+                    for tab in tabs {
+                        for child in &tab.children {
+                            visit(child, out);
+                        }
                     }
                 }
                 UiNodeKind::Button {
@@ -426,6 +619,13 @@ impl UiSpecDocument {
                         visit(child, out);
                     }
                 }
+                UiNodeKind::Tabs { tabs, .. } => {
+                    for tab in tabs {
+                        for child in &tab.children {
+                            visit(child, out);
+                        }
+                    }
+                }
                 UiNodeKind::Select {
                     state_key, default, ..
                 } => {
@@ -448,6 +648,23 @@ impl UiSpecDocument {
                         Value::Array(default.iter().cloned().map(Value::String).collect()),
                     );
                 }
+                UiNodeKind::Slider {
+                    state_key, default, ..
+                } => {
+                    out.insert(state_key.clone(), default.to_json_value());
+                }
+                UiNodeKind::Switch {
+                    state_key, default, ..
+                } => {
+                    out.insert(state_key.clone(), Value::Bool(*default));
+                }
+                UiNodeKind::NumberInput {
+                    state_key, default, ..
+                } => {
+                    if let Some(value) = default {
+                        out.insert(state_key.clone(), value.to_json_value());
+                    }
+                }
                 _ => {}
             }
         }
@@ -457,7 +674,7 @@ impl UiSpecDocument {
     }
 }
 
-/// Forward-compatible metadata for future rich HTML / external UI surfaces.
+/// Forward-compatible metadata for rich HTML / external UI surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiHtmlSurfaceMeta {
@@ -469,6 +686,63 @@ pub struct UiHtmlSurfaceMeta {
     pub preferred_height_px: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_height: Option<u32>,
+}
+
+/// Local image asset reference that the runtime may safely inline into a sandboxed HTML surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiHtmlAssetInput {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadUiSurfaceHtmlRequest {
+    pub session_id: VibexSessionId,
+    pub surface_id: UiSurfaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadUiSurfaceHtmlResponse {
+    pub surface_id: UiSurfaceId,
+    pub revision: u32,
+    pub title: String,
+    pub origin_label: String,
+    pub preferred_height_px: u32,
+    pub html: String,
+    pub csp: String,
+    pub fallback_markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadUiSurfaceSnapshotRequest {
+    pub session_id: VibexSessionId,
+    pub surface_id: UiSurfaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadUiSurfaceSnapshotResponse {
+    pub surface_id: UiSurfaceId,
+    pub revision: u32,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub png_base64: String,
+    pub fallback_markdown: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -542,6 +816,7 @@ pub const ALLOWED_UI_NODE_TYPES: &[&str] = &[
     "stack",
     "grid",
     "section",
+    "tabs",
     "divider",
     "text",
     "metric",
@@ -549,9 +824,15 @@ pub const ALLOWED_UI_NODE_TYPES: &[&str] = &[
     "kv",
     "table",
     "callout",
+    "chart",
+    "progress",
+    "diff_snippet",
     "select",
     "text_input",
     "checkbox_group",
+    "slider",
+    "switch",
+    "number_input",
     "button",
     "file_link",
 ];
@@ -993,6 +1274,243 @@ impl CanonicalizeContext {
                     required,
                 }
             }
+            "tabs" => {
+                let raw_tabs = obj
+                    .get("tabs")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| validation_err(format!("{path}: tabs requires 'tabs' array")))?;
+                if raw_tabs.is_empty() || raw_tabs.len() > UI_SURFACE_MAX_TABS {
+                    return Err(validation_err(format!(
+                        "{path}: 'tabs' must have 1..={UI_SURFACE_MAX_TABS} entries"
+                    )));
+                }
+                let mut seen_ids = BTreeSet::new();
+                let mut tabs = Vec::with_capacity(raw_tabs.len());
+                for (index, raw_tab) in raw_tabs.iter().enumerate() {
+                    let tab_path = format!("{path}.tabs[{index}]");
+                    let tab_obj = raw_tab.as_object().ok_or_else(|| {
+                        validation_err(format!("{tab_path}: tab entry must be an object"))
+                    })?;
+                    let label =
+                        required_inline_str(tab_obj, "label", UI_SURFACE_MAX_LABEL_CHARS, &tab_path)?;
+                    let tab_id = match tab_obj.get("id").and_then(Value::as_str) {
+                        Some(raw_id) => validate_identifier(raw_id, "id", &tab_path)?,
+                        None => format!("tab_{index}"),
+                    };
+                    if !seen_ids.insert(tab_id.clone()) {
+                        return Err(validation_err(format!(
+                            "{tab_path}: duplicate tab id '{tab_id}'"
+                        )));
+                    }
+                    let children =
+                        self.parse_children(tab_obj.get("children"), depth + 1, &tab_path, true)?;
+                    tabs.push(UiTabItem {
+                        id: tab_id,
+                        label,
+                        children,
+                    });
+                }
+                let default_tab = optional_inline_str(
+                    obj,
+                    "default_tab",
+                    UI_SURFACE_MAX_LABEL_CHARS,
+                    path,
+                )?
+                .or(optional_inline_str(
+                    obj,
+                    "defaultTab",
+                    UI_SURFACE_MAX_LABEL_CHARS,
+                    path,
+                )?)
+                .filter(|val| tabs.iter().any(|tab| tab.id == *val));
+                UiNodeKind::Tabs { default_tab, tabs }
+            }
+            "chart" => {
+                let kind = parse_chart_kind(obj.get("kind").or_else(|| obj.get("chart_kind")), path)?;
+                let title = optional_inline_str(obj, "title", UI_SURFACE_MAX_LABEL_CHARS, path)?;
+                let unit = optional_inline_str(obj, "unit", 32, path)?;
+                let (labels, series) = parse_chart_data(obj, path)?;
+                UiNodeKind::Chart {
+                    kind,
+                    title,
+                    labels,
+                    series,
+                    unit,
+                }
+            }
+            "progress" => {
+                let label = optional_inline_str(obj, "label", UI_SURFACE_MAX_LABEL_CHARS, path)?;
+                let value = parse_required_number(obj.get("value"), "value", path)?;
+                let max = match obj.get("max") {
+                    Some(raw) if !raw.is_null() => parse_required_number(Some(raw), "max", path)?,
+                    _ => UiNumber::new(100.0).unwrap(),
+                };
+                if max.get() <= 0.0 {
+                    return Err(validation_err(format!("{path}: progress 'max' must be > 0")));
+                }
+                let display_value = optional_inline_str(
+                    obj,
+                    "display_value",
+                    UI_SURFACE_MAX_LABEL_CHARS,
+                    path,
+                )?
+                .or(optional_inline_str(
+                    obj,
+                    "displayValue",
+                    UI_SURFACE_MAX_LABEL_CHARS,
+                    path,
+                )?);
+                let tone = parse_tone(obj.get("tone"), path)?;
+                UiNodeKind::Progress {
+                    label,
+                    value,
+                    max,
+                    display_value,
+                    tone,
+                }
+            }
+            "diff_snippet" => {
+                let file_path =
+                    optional_inline_str(obj, "path", UI_SURFACE_MAX_PATH_CHARS, path)?;
+                if let Some(ref p) = file_path
+                    && p.contains('\0')
+                {
+                    return Err(validation_err(format!("{path}: invalid file path")));
+                }
+                let title = optional_inline_str(obj, "title", UI_SURFACE_MAX_LABEL_CHARS, path)?;
+                let language = optional_inline_str(obj, "language", 64, path)?;
+                let diff = required_multiline_str(obj, "diff", UI_SURFACE_MAX_DIFF_CHARS, path)?;
+                UiNodeKind::DiffSnippet {
+                    path: file_path,
+                    title,
+                    language,
+                    diff,
+                }
+            }
+            "slider" => {
+                let state_key = self.register_state_key(
+                    required_key_str(obj, "state_key", "stateKey", path)?,
+                    path,
+                )?;
+                let label = required_inline_str(obj, "label", UI_SURFACE_MAX_LABEL_CHARS, path)?;
+                let description =
+                    optional_inline_str(obj, "description", UI_SURFACE_MAX_SUBTITLE_CHARS, path)?;
+                let min = match obj.get("min") {
+                    Some(raw) if !raw.is_null() => parse_required_number(Some(raw), "min", path)?,
+                    _ => UiNumber::new(0.0).unwrap(),
+                };
+                let max = match obj.get("max") {
+                    Some(raw) if !raw.is_null() => parse_required_number(Some(raw), "max", path)?,
+                    _ => UiNumber::new(100.0).unwrap(),
+                };
+                if min.get() >= max.get() {
+                    return Err(validation_err(format!(
+                        "{path}: slider 'min' ({min}) must be less than 'max' ({max})"
+                    )));
+                }
+                let step = match obj.get("step") {
+                    Some(raw) if !raw.is_null() => parse_required_number(Some(raw), "step", path)?,
+                    _ => UiNumber::new(1.0).unwrap(),
+                };
+                if step.get() <= 0.0 {
+                    return Err(validation_err(format!(
+                        "{path}: slider 'step' must be greater than 0"
+                    )));
+                }
+                let raw_default = match obj.get("default") {
+                    Some(raw) if !raw.is_null() => {
+                        parse_required_number(Some(raw), "default", path)?.get()
+                    }
+                    _ => min.get(),
+                };
+                let default = UiNumber::new(raw_default.clamp(min.get(), max.get())).unwrap();
+                let unit = optional_inline_str(obj, "unit", 32, path)?;
+                UiNodeKind::Slider {
+                    state_key,
+                    label,
+                    description,
+                    min,
+                    max,
+                    step,
+                    default,
+                    unit,
+                }
+            }
+            "switch" => {
+                let state_key = self.register_state_key(
+                    required_key_str(obj, "state_key", "stateKey", path)?,
+                    path,
+                )?;
+                let label = required_inline_str(obj, "label", UI_SURFACE_MAX_LABEL_CHARS, path)?;
+                let description =
+                    optional_inline_str(obj, "description", UI_SURFACE_MAX_SUBTITLE_CHARS, path)?;
+                let default = obj.get("default").and_then(Value::as_bool).unwrap_or(false);
+                UiNodeKind::Switch {
+                    state_key,
+                    label,
+                    description,
+                    default,
+                }
+            }
+            "number_input" => {
+                let state_key = self.register_state_key(
+                    required_key_str(obj, "state_key", "stateKey", path)?,
+                    path,
+                )?;
+                let label = required_inline_str(obj, "label", UI_SURFACE_MAX_LABEL_CHARS, path)?;
+                let description =
+                    optional_inline_str(obj, "description", UI_SURFACE_MAX_SUBTITLE_CHARS, path)?;
+                let placeholder =
+                    optional_inline_str(obj, "placeholder", UI_SURFACE_MAX_LABEL_CHARS, path)?;
+                let min = parse_optional_number(obj.get("min"), "min", path)?;
+                let max = parse_optional_number(obj.get("max"), "max", path)?;
+                if let (Some(lo), Some(hi)) = (min, max)
+                    && lo.get() > hi.get()
+                {
+                    return Err(validation_err(format!(
+                        "{path}: number_input 'min' ({lo}) must be <= 'max' ({hi})"
+                    )));
+                }
+                let step = parse_optional_number(obj.get("step"), "step", path)?;
+                if let Some(s) = step
+                    && s.get() <= 0.0
+                {
+                    return Err(validation_err(format!(
+                        "{path}: number_input 'step' must be > 0"
+                    )));
+                }
+                let default = parse_optional_number(obj.get("default"), "default", path)?;
+                if let Some(d) = default {
+                    if let Some(lo) = min
+                        && d.get() < lo.get()
+                    {
+                        return Err(validation_err(format!(
+                            "{path}: number_input 'default' ({d}) is below 'min' ({lo})"
+                        )));
+                    }
+                    if let Some(hi) = max
+                        && d.get() > hi.get()
+                    {
+                        return Err(validation_err(format!(
+                            "{path}: number_input 'default' ({d}) exceeds 'max' ({hi})"
+                        )));
+                    }
+                }
+                let unit = optional_inline_str(obj, "unit", 32, path)?;
+                let required = obj.get("required").and_then(Value::as_bool).unwrap_or(false);
+                UiNodeKind::NumberInput {
+                    state_key,
+                    label,
+                    description,
+                    placeholder,
+                    min,
+                    max,
+                    step,
+                    default,
+                    unit,
+                    required,
+                }
+            }
             "button" => {
                 let action_id = self.register_action_id(
                     required_key_str(obj, "action_id", "actionId", path)?,
@@ -1099,6 +1617,13 @@ fn validate_node_values(
                 validate_node_values(child, raw_values, out)?;
             }
         }
+        UiNodeKind::Tabs { tabs, .. } => {
+            for tab in tabs {
+                for child in &tab.children {
+                    validate_node_values(child, raw_values, out)?;
+                }
+            }
+        }
         UiNodeKind::Select {
             state_key,
             label,
@@ -1192,6 +1717,94 @@ fn validate_node_values(
                 );
             }
         }
+        UiNodeKind::Slider {
+            state_key,
+            label,
+            min,
+            max,
+            default,
+            ..
+        } => {
+            let parsed = match raw_values.get(state_key) {
+                None | Some(Value::Null) => *default,
+                Some(raw) => {
+                    let Some(num) = json_value_to_ui_number(raw) else {
+                        return Err(validation_err(format!(
+                            "field '{label}' ({state_key}) must be a finite number"
+                        )));
+                    };
+                    if num.get() < min.get() || num.get() > max.get() {
+                        return Err(validation_err(format!(
+                            "field '{label}' ({state_key}) must be between {min} and {max}"
+                        )));
+                    }
+                    num
+                }
+            };
+            out.insert(state_key.clone(), parsed.to_json_value());
+        }
+        UiNodeKind::Switch {
+            state_key,
+            label,
+            default,
+            ..
+        } => {
+            let flag = match raw_values.get(state_key) {
+                None | Some(Value::Null) => *default,
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => true,
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
+                Some(_) => {
+                    return Err(validation_err(format!(
+                        "field '{label}' ({state_key}) must be a boolean"
+                    )));
+                }
+            };
+            out.insert(state_key.clone(), Value::Bool(flag));
+        }
+        UiNodeKind::NumberInput {
+            state_key,
+            label,
+            min,
+            max,
+            required,
+            ..
+        } => {
+            let raw = raw_values.get(state_key);
+            let is_empty = match raw {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                _ => false,
+            };
+            if is_empty {
+                if *required {
+                    return Err(validation_err(format!(
+                        "field '{label}' ({state_key}) is required"
+                    )));
+                }
+            } else if let Some(raw) = raw {
+                let Some(num) = json_value_to_ui_number(raw) else {
+                    return Err(validation_err(format!(
+                        "field '{label}' ({state_key}) must be a valid finite number"
+                    )));
+                };
+                if let Some(lo) = min
+                    && num.get() < lo.get()
+                {
+                    return Err(validation_err(format!(
+                        "field '{label}' ({state_key}) must be at least {lo}"
+                    )));
+                }
+                if let Some(hi) = max
+                    && num.get() > hi.get()
+                {
+                    return Err(validation_err(format!(
+                        "field '{label}' ({state_key}) must be at most {hi}"
+                    )));
+                }
+                out.insert(state_key.clone(), num.to_json_value());
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1233,6 +1846,15 @@ fn render_node_markdown(node: &UiNode, out: &mut Vec<String>) {
                 render_node_markdown(child, out);
             }
             out.push(String::new());
+        }
+        UiNodeKind::Tabs { tabs, .. } => {
+            for tab in tabs {
+                out.push(format!("#### {}", tab.label));
+                for child in &tab.children {
+                    render_node_markdown(child, out);
+                }
+                out.push(String::new());
+            }
         }
         UiNodeKind::Divider => out.push("---".to_string()),
         UiNodeKind::Text {
@@ -1295,6 +1917,80 @@ fn render_node_markdown(node: &UiNode, out: &mut Vec<String>) {
                 out.push(format!("> {text}"));
             }
         }
+        UiNodeKind::Chart {
+            kind,
+            title,
+            labels,
+            series,
+            unit,
+        } => {
+            let kind_label = match kind {
+                UiChartKind::Bar => "Bar Chart",
+                UiChartKind::Line => "Line Chart",
+                UiChartKind::Area => "Area Chart",
+                UiChartKind::Pie => "Pie Chart",
+            };
+            if let Some(title) = title {
+                out.push(format!("#### {title} ({kind_label})"));
+            } else {
+                out.push(format!("#### {kind_label}"));
+            }
+            if labels.is_empty() || series.is_empty() {
+                out.push("_No data_".to_string());
+            } else {
+                let suffix = unit.as_deref().unwrap_or("");
+                let mut headers = vec!["Label".to_string()];
+                headers.extend(series.iter().map(|s| escape_md_cell(&s.name)));
+                out.push(format!("| {} |", headers.join(" | ")));
+                out.push(format!(
+                    "| {} |",
+                    headers.iter().map(|_| "---").collect::<Vec<_>>().join(" | ")
+                ));
+                for (idx, label) in labels.iter().enumerate() {
+                    let mut row = vec![escape_md_cell(label)];
+                    for s in series {
+                        let val = s
+                            .values
+                            .get(idx)
+                            .map(|v| format!("{v}{suffix}"))
+                            .unwrap_or_default();
+                        row.push(escape_md_cell(&val));
+                    }
+                    out.push(format!("| {} |", row.join(" | ")));
+                }
+            }
+            out.push(String::new());
+        }
+        UiNodeKind::Progress {
+            label,
+            value,
+            max,
+            display_value,
+            ..
+        } => {
+            let pct = ((value.get() / max.get()) * 100.0).clamp(0.0, 100.0).round() as u32;
+            let val_text = display_value
+                .clone()
+                .unwrap_or_else(|| format!("{pct}% ({value}/{max})"));
+            if let Some(label) = label {
+                out.push(format!("- **{label}**: {val_text}"));
+            } else {
+                out.push(format!("- **Progress**: {val_text}"));
+            }
+        }
+        UiNodeKind::DiffSnippet {
+            path,
+            title,
+            diff,
+            ..
+        } => {
+            if let Some(header) = title.as_deref().or(path.as_deref()) {
+                out.push(format!("**{header}**"));
+            }
+            out.push("```diff".to_string());
+            out.push(diff.clone());
+            out.push("```".to_string());
+        }
         UiNodeKind::Select {
             label,
             options,
@@ -1344,6 +2040,43 @@ fn render_node_markdown(node: &UiNode, out: &mut Vec<String>) {
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push(format!("- **{label}**: {opts}"));
+        }
+        UiNodeKind::Slider {
+            label,
+            min,
+            max,
+            default,
+            unit,
+            ..
+        } => {
+            let suffix = unit.as_deref().unwrap_or("");
+            out.push(format!("- **{label}**: {default}{suffix} (range {min}..{max})"));
+        }
+        UiNodeKind::Switch {
+            label, default, ..
+        } => {
+            let state = if *default { "on" } else { "off" };
+            out.push(format!("- **{label}**: {state}"));
+        }
+        UiNodeKind::NumberInput {
+            label,
+            min,
+            max,
+            default,
+            unit,
+            ..
+        } => {
+            let suffix = unit.as_deref().unwrap_or("");
+            let val = default
+                .map(|d| format!("{d}{suffix}"))
+                .unwrap_or_else(|| "number".to_string());
+            let bounds = match (min, max) {
+                (Some(lo), Some(hi)) => format!(" ({lo}..{hi})"),
+                (Some(lo), None) => format!(" (>={lo})"),
+                (None, Some(hi)) => format!(" (<={hi})"),
+                (None, None) => String::new(),
+            };
+            out.push(format!("- **{label}**: {val}{bounds}"));
         }
         UiNodeKind::Button { label, .. } => {
             out.push(format!("[Action: {label}]"));
@@ -1679,6 +2412,192 @@ fn parse_options(raw: Option<&Value>, path: &str) -> VibexResult<Vec<UiOption>> 
     Ok(options)
 }
 
+fn parse_chart_kind(raw: Option<&Value>, path: &str) -> VibexResult<UiChartKind> {
+    let Some(raw) = raw else {
+        return Ok(UiChartKind::Bar);
+    };
+    if raw.is_null() {
+        return Ok(UiChartKind::Bar);
+    }
+    match raw.as_str() {
+        Some("bar") => Ok(UiChartKind::Bar),
+        Some("line") => Ok(UiChartKind::Line),
+        Some("area") => Ok(UiChartKind::Area),
+        Some("pie") => Ok(UiChartKind::Pie),
+        _ => Err(validation_err(format!(
+            "{path}: chart kind must be one of bar, line, area, pie"
+        ))),
+    }
+}
+
+fn parse_chart_data(
+    obj: &Map<String, Value>,
+    path: &str,
+) -> VibexResult<(Vec<String>, Vec<UiChartSeries>)> {
+    if let Some(raw_data) = obj.get("data").and_then(Value::as_array) {
+        if raw_data.len() > UI_SURFACE_MAX_CHART_POINTS {
+            return Err(validation_err(format!(
+                "{path}: chart 'data' exceeds maximum of {UI_SURFACE_MAX_CHART_POINTS} points"
+            )));
+        }
+        let mut labels = Vec::with_capacity(raw_data.len());
+        let mut values = Vec::with_capacity(raw_data.len());
+        for (idx, item) in raw_data.iter().enumerate() {
+            let point_path = format!("{path}.data[{idx}]");
+            let point_obj = item.as_object().ok_or_else(|| {
+                validation_err(format!("{point_path}: chart data point must be an object"))
+            })?;
+            let label =
+                required_inline_str(point_obj, "label", UI_SURFACE_MAX_LABEL_CHARS, &point_path)?;
+            let value = parse_required_number(point_obj.get("value"), "value", &point_path)?;
+            labels.push(label);
+            values.push(value);
+        }
+        let series_name = optional_inline_str(obj, "series_name", UI_SURFACE_MAX_LABEL_CHARS, path)?
+            .or(optional_inline_str(
+                obj,
+                "seriesName",
+                UI_SURFACE_MAX_LABEL_CHARS,
+                path,
+            )?)
+            .unwrap_or_else(|| "Value".to_string());
+        let series = if values.is_empty() {
+            Vec::new()
+        } else {
+            vec![UiChartSeries {
+                name: series_name,
+                values,
+                color_slot: 1,
+            }]
+        };
+        return Ok((labels, series));
+    }
+
+    let labels = match obj.get("labels") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.len() > UI_SURFACE_MAX_CHART_POINTS {
+                return Err(validation_err(format!(
+                    "{path}: chart 'labels' exceeds maximum of {UI_SURFACE_MAX_CHART_POINTS}"
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let text = value_to_cell_string(item);
+                if text.is_empty() {
+                    return Err(validation_err(format!(
+                        "{path}.labels[{idx}]: label must not be empty"
+                    )));
+                }
+                if text.chars().count() > UI_SURFACE_MAX_LABEL_CHARS {
+                    return Err(validation_err(format!(
+                        "{path}.labels[{idx}]: label exceeds maximum of {UI_SURFACE_MAX_LABEL_CHARS} characters"
+                    )));
+                }
+                out.push(text);
+            }
+            out
+        }
+        Some(_) => {
+            return Err(validation_err(format!(
+                "{path}: chart 'labels' must be an array"
+            )));
+        }
+    };
+
+    let series = match obj.get("series") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.len() > UI_SURFACE_MAX_CHART_SERIES {
+                return Err(validation_err(format!(
+                    "{path}: chart 'series' exceeds maximum of {UI_SURFACE_MAX_CHART_SERIES}"
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s_path = format!("{path}.series[{idx}]");
+                let s_obj = item.as_object().ok_or_else(|| {
+                    validation_err(format!("{s_path}: chart series must be an object"))
+                })?;
+                let name = optional_inline_str(s_obj, "name", UI_SURFACE_MAX_LABEL_CHARS, &s_path)?
+                    .unwrap_or_else(|| format!("Series {}", idx + 1));
+                let raw_vals = s_obj
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        validation_err(format!("{s_path}: chart series requires 'values' array"))
+                    })?;
+                if raw_vals.len() > UI_SURFACE_MAX_CHART_POINTS {
+                    return Err(validation_err(format!(
+                        "{s_path}: chart series exceeds maximum of {UI_SURFACE_MAX_CHART_POINTS} values"
+                    )));
+                }
+                let mut values = Vec::with_capacity(raw_vals.len());
+                for (v_idx, raw_val) in raw_vals.iter().enumerate() {
+                    let v_path = format!("{s_path}.values[{v_idx}]");
+                    values.push(parse_required_number(Some(raw_val), "value", &v_path)?);
+                }
+                let color_slot = s_obj
+                    .get("color_slot")
+                    .or_else(|| s_obj.get("colorSlot"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v.clamp(1, 6) as u8)
+                    .unwrap_or(((idx % 6) + 1) as u8);
+                out.push(UiChartSeries {
+                    name,
+                    values,
+                    color_slot,
+                });
+            }
+            out
+        }
+        Some(_) => {
+            return Err(validation_err(format!(
+                "{path}: chart 'series' must be an array"
+            )));
+        }
+    };
+
+    let labels = if labels.is_empty() && !series.is_empty() {
+        let max_len = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
+        (1..=max_len).map(|i| format!("#{i}")).collect()
+    } else {
+        labels
+    };
+
+    Ok((labels, series))
+}
+
+fn json_value_to_ui_number(raw: &Value) -> Option<UiNumber> {
+    match raw {
+        Value::Number(n) => n.as_f64().and_then(UiNumber::new),
+        Value::String(s) => s.trim().parse::<f64>().ok().and_then(UiNumber::new),
+        _ => None,
+    }
+}
+
+fn parse_required_number(raw: Option<&Value>, key: &str, path: &str) -> VibexResult<UiNumber> {
+    let val = raw.ok_or_else(|| validation_err(format!("{path}: missing number '{key}'")))?;
+    json_value_to_ui_number(val)
+        .ok_or_else(|| validation_err(format!("{path}: '{key}' must be a finite number")))
+}
+
+fn parse_optional_number(
+    raw: Option<&Value>,
+    key: &str,
+    path: &str,
+) -> VibexResult<Option<UiNumber>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    json_value_to_ui_number(val)
+        .map(Some)
+        .ok_or_else(|| validation_err(format!("{path}: '{key}' must be a finite number")))
+}
+
 fn value_to_cell_string(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -1813,5 +2732,108 @@ mod tests {
         ok_values.insert("env".to_string(), json!("staging"));
         let validated = validate_ui_surface_values(&spec, &ok_values).unwrap();
         assert_eq!(validated.get("env"), Some(&json!("staging")));
+    }
+
+    #[test]
+    fn canonicalizes_and_validates_phase2_nodes_and_chart_edge_cases() {
+        let raw = json!({
+            "type": "tabs",
+            "default_tab": "metrics",
+            "tabs": [
+                {
+                    "id": "metrics",
+                    "label": "Metrics",
+                    "children": [
+                        {
+                            "type": "chart",
+                            "kind": "bar",
+                            "title": "Latency Delta",
+                            "labels": ["Cold", "Warm", "Peak"],
+                            "unit": "ms",
+                            "series": [
+                                { "name": "Delta", "values": [-12.5, 0, 1000000], "color_slot": 2 }
+                            ]
+                        },
+                        {
+                            "type": "chart",
+                            "kind": "pie",
+                            "title": "Empty Breakdown",
+                            "labels": [],
+                            "series": []
+                        },
+                        {
+                            "type": "progress",
+                            "label": "Migration",
+                            "value": 75,
+                            "max": 100,
+                            "tone": "accent"
+                        },
+                        {
+                            "type": "diff_snippet",
+                            "path": "src/lib.rs",
+                            "diff": "@@ -1,2 +1,2 @@\n-old()\n+new()"
+                        }
+                    ]
+                },
+                {
+                    "id": "controls",
+                    "label": "Controls",
+                    "children": [
+                        {
+                            "type": "slider",
+                            "state_key": "workers",
+                            "label": "Workers",
+                            "min": 1,
+                            "max": 16,
+                            "step": 1,
+                            "default": 4
+                        },
+                        {
+                            "type": "switch",
+                            "state_key": "dry_run",
+                            "label": "Dry Run",
+                            "default": true
+                        },
+                        {
+                            "type": "number_input",
+                            "state_key": "timeout",
+                            "label": "Timeout",
+                            "min": 5,
+                            "max": 300,
+                            "default": 30,
+                            "unit": "s",
+                            "required": true
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let spec = canonicalize_ui_spec(&raw).expect("phase 2 spec should canonicalize");
+        assert_eq!(spec.input_field_count(), 3);
+        let defaults = spec.default_values();
+        assert_eq!(defaults.get("workers"), Some(&json!(4)));
+        assert_eq!(defaults.get("dry_run"), Some(&json!(true)));
+        assert_eq!(defaults.get("timeout"), Some(&json!(30)));
+
+        let md = render_fallback_markdown("Benchmark", None, &spec);
+        assert!(md.contains("Latency Delta (Bar Chart)"));
+        assert!(md.contains("-12.5ms"));
+        assert!(md.contains("_No data_"));
+        assert!(md.contains("75%"));
+        assert!(md.contains("```diff"));
+
+        let mut bad = defaults.clone();
+        bad.insert("workers".to_string(), json!(99));
+        assert!(validate_ui_surface_values(&spec, &bad).is_err());
+
+        let mut bad_num = defaults.clone();
+        bad_num.insert("timeout".to_string(), json!(2));
+        assert!(validate_ui_surface_values(&spec, &bad_num).is_err());
+
+        let validated = validate_ui_surface_values(&spec, &defaults).unwrap();
+        assert_eq!(validated.get("workers"), Some(&json!(4)));
+        assert_eq!(validated.get("dry_run"), Some(&json!(true)));
+        assert_eq!(validated.get("timeout"), Some(&json!(30)));
     }
 }

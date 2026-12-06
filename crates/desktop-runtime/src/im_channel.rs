@@ -118,6 +118,15 @@ impl ImAgentPort for AgentManagerImPort {
         self.manager.dismiss_ui_surface(request).await
     }
 
+    async fn read_ui_surface_snapshot_bytes(
+        &self,
+        session_id: &VibexSessionId,
+        surface_id: &vibex_core::UiSurfaceId,
+    ) -> VibexResult<Option<Vec<u8>>> {
+        self.manager
+            .read_ui_surface_snapshot_bytes(session_id, surface_id)
+    }
+
     async fn set_desired_runtime(
         &self,
         request: SetDesiredAgentSessionRuntimeRequest,

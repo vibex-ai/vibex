@@ -10,7 +10,10 @@ use crate::agent::{
     ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
     SendAgentMessageRequest,
 };
-use crate::ui_surface::{DismissUiSurfaceRequest, SubmitUiSurfaceRequest};
+use crate::ui_surface::{
+    DismissUiSurfaceRequest, ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse,
+    ReadUiSurfaceSnapshotRequest, ReadUiSurfaceSnapshotResponse, SubmitUiSurfaceRequest,
+};
 use crate::agent_auth::{
     AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
     AgentAuthContextAuthenticateResult, AgentAuthContextCancelAuthenticationRequest,
@@ -586,6 +589,8 @@ pub enum RemoteAgentOperationKind {
     ResolveElicitation,
     SubmitUiSurface,
     DismissUiSurface,
+    ReadUiSurfaceHtml,
+    ReadUiSurfaceSnapshot,
     CatchUp,
     GetRuntimeSnapshot,
     GetRuntimeProcessSnapshot,
@@ -1515,6 +1520,32 @@ pub struct RemoteAgentDismissUiSurfaceResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteAgentReadUiSurfaceHtmlRequest {
+    pub auth: RemoteAuthProof,
+    pub request: ReadUiSurfaceHtmlRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentReadUiSurfaceHtmlResponse {
+    pub response: ReadUiSurfaceHtmlResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentReadUiSurfaceSnapshotRequest {
+    pub auth: RemoteAuthProof,
+    pub request: ReadUiSurfaceSnapshotRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentReadUiSurfaceSnapshotResponse {
+    pub response: ReadUiSurfaceSnapshotResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteAgentTimelineCursor {
     pub session_id: VibexSessionId,
     pub after_sequence: i64,
@@ -1652,6 +1683,8 @@ pub enum RemoteAgentRequest {
     ResolveElicitation(RemoteAgentResolveElicitationRequest),
     SubmitUiSurface(RemoteAgentSubmitUiSurfaceRequest),
     DismissUiSurface(RemoteAgentDismissUiSurfaceRequest),
+    ReadUiSurfaceHtml(RemoteAgentReadUiSurfaceHtmlRequest),
+    ReadUiSurfaceSnapshot(RemoteAgentReadUiSurfaceSnapshotRequest),
     CatchUp(RemoteAgentCatchUpRequest),
     GetRuntimeSnapshot(RemoteAgentRuntimeSnapshotRequest),
     GetRuntimeProcessSnapshot(RemoteAgentRuntimeProcessSnapshotRequest),
@@ -1736,6 +1769,8 @@ impl RemoteAgentRequest {
             Self::ResolveElicitation(_) => RemoteAgentOperationKind::ResolveElicitation,
             Self::SubmitUiSurface(_) => RemoteAgentOperationKind::SubmitUiSurface,
             Self::DismissUiSurface(_) => RemoteAgentOperationKind::DismissUiSurface,
+            Self::ReadUiSurfaceHtml(_) => RemoteAgentOperationKind::ReadUiSurfaceHtml,
+            Self::ReadUiSurfaceSnapshot(_) => RemoteAgentOperationKind::ReadUiSurfaceSnapshot,
             Self::CatchUp(_) => RemoteAgentOperationKind::CatchUp,
             Self::GetRuntimeSnapshot(_) => RemoteAgentOperationKind::GetRuntimeSnapshot,
             Self::GetRuntimeProcessSnapshot(_) => {

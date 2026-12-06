@@ -100,6 +100,16 @@ int32_t vibex_mobile_take_keep_screen_on(void);
 /// 1 start.
 int32_t vibex_mobile_take_connection_service(void);
 
+/// The pending sandboxed HTML sheet payload JSON (`{surfaceId, revision, title, html}`),
+/// or NULL. Free any non-NULL result with `vibex_mobile_free_string`.
+char *vibex_mobile_take_html_sheet_json(void);
+
+/// Frees a C string allocated by Rust and returned from `vibex_mobile_take_*`.
+void vibex_mobile_free_string(char *ptr);
+
+/// Reports an interactive `vibex:action` payload from the sandboxed HTML sheet.
+void vibex_mobile_html_sheet_action(const char *surface_id, uint32_t revision, const char *action_id, const char *values_json);
+
 #ifdef __cplusplus
 }
 #endif

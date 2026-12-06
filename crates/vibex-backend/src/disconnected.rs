@@ -55,9 +55,11 @@ use vibex_core::{
     ProviderProfileId, ProviderProfileSummary, ProviderRunCapabilityProbesRequest,
     ProviderRunCapabilityProbesResult, ProviderRunHealthProbesRequest,
     ProviderRunHealthProbesResult, ProviderUsageListRequest, ProviderUsageSummary, RcImportOutcome,
-    RcImportPayload, RemoteAuditListRequest, RemoteAuditRecord, RemoteCancelPairingOfferRequest,
-    RemoteCreatePairingCodeRequest, RemoteCreatePairingCodeResponse,
-    RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceDetail,
+    RcImportPayload, ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse,
+    ReadUiSurfaceSnapshotRequest, ReadUiSurfaceSnapshotResponse, RemoteAuditListRequest,
+    RemoteAuditRecord, RemoteCancelPairingOfferRequest, RemoteCreatePairingCodeRequest,
+    RemoteCreatePairingCodeResponse, RemoteCreatePairingOfferRequest,
+    RemoteCreatePairingOfferResponse, RemoteDeviceDetail,
     RemotePairingOfferSummary, RemoteProviderManagementSnapshot, RemoteRenameDeviceRequest,
     RemoteRevokeDeviceRequest, RenameAgentSessionRequest, ReplaceUserMessagePayload,
     ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTaskAttentionListRequest,
@@ -190,6 +192,20 @@ impl AgentBackend for DisconnectedBackend {
         &self,
         _request: MutationRequest<DismissUiSurfaceRequest>,
     ) -> BackendFuture<'_, TimelineItem> {
+        disconnected_future!()
+    }
+
+    fn read_ui_surface_html(
+        &self,
+        _request: ReadUiSurfaceHtmlRequest,
+    ) -> BackendFuture<'_, ReadUiSurfaceHtmlResponse> {
+        disconnected_future!()
+    }
+
+    fn read_ui_surface_snapshot(
+        &self,
+        _request: ReadUiSurfaceSnapshotRequest,
+    ) -> BackendFuture<'_, ReadUiSurfaceSnapshotResponse> {
         disconnected_future!()
     }
 

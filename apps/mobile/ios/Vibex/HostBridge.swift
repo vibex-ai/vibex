@@ -17,6 +17,7 @@
 //
 
 import UIKit
+import WebKit
 
 /// The values `vibex_mobile_take_host_request` answers with.
 enum HostRequest: Int32 {
@@ -119,6 +120,12 @@ final class HostBridge {
             break
         }
 
+        if let rawPtr = vibex_mobile_take_html_sheet_json() {
+            let json = String(cString: rawPtr)
+            vibex_mobile_free_string(rawPtr)
+            openHtmlSheet(json: json)
+        }
+
         switch vibex_mobile_take_keep_screen_on() {
         case 1:
             UIApplication.shared.isIdleTimerDisabled = true
@@ -138,6 +145,34 @@ final class HostBridge {
         default:
             break
         }
+    }
+
+    // MARK: - Sandboxed HTML Sheet
+
+    private struct HtmlSheetPayload: Decodable {
+        let surfaceId: String
+        let revision: UInt32
+        let title: String
+        let html: String
+    }
+
+    private func openHtmlSheet(json: String) {
+        guard let presenter,
+              let data = json.data(using: .utf8),
+              let payload = try? JSONDecoder().decode(HtmlSheetPayload.self, from: data)
+        else { return }
+        if presenter.presentedViewController != nil {
+            return
+        }
+        let sheet = SandboxedHtmlSheetViewController(
+            surfaceId: payload.surfaceId,
+            revision: payload.revision,
+            sheetTitle: payload.title,
+            html: payload.html
+        )
+        let nav = UINavigationController(rootViewController: sheet)
+        nav.modalPresentationStyle = .pageSheet
+        presenter.present(nav, animated: true)
     }
 
     // MARK: - Scanning
@@ -223,6 +258,143 @@ final class HostBridge {
     /// the runtime is still connected.
     func willEnterForeground() {
         endBackgroundTask()
+    }
+}
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var delegate: WKScriptMessageHandler?
+
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+@MainActor
+private final class SandboxedHtmlSheetViewController: UIViewController, WKNavigationDelegate,
+    WKUIDelegate, WKScriptMessageHandler
+{
+    private let surfaceId: String
+    private let revision: UInt32
+    private let html: String
+    private var webView: WKWebView?
+
+    init(surfaceId: String, revision: UInt32, sheetTitle: String, html: String) {
+        self.surfaceId = surfaceId
+        self.revision = revision
+        self.html = html
+        super.init(nibName: nil, bundle: nil)
+        self.title = sheetTitle.isEmpty ? "Agent Canvas" : sheetTitle
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .close,
+            target: self,
+            action: #selector(closeSheet)
+        )
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.userContentController.add(
+            WeakScriptMessageHandler(delegate: self),
+            name: "vibexBridge"
+        )
+
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.translatesAutoresizingMaskIntoConstraints = false
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        web.isOpaque = false
+        web.backgroundColor = .systemBackground
+        view.addSubview(web)
+        NSLayoutConstraint.activate([
+            web.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            web.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            web.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        webView = web
+        web.loadHTMLString(html, baseURL: nil)
+    }
+
+    deinit {
+        webView?.configuration.userContentController.removeScriptMessageHandler(
+            forName: "vibexBridge"
+        )
+    }
+
+    @objc private func closeSheet() {
+        dismiss(animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        let urlString = navigationAction.request.url?.absoluteString
+        let isInitialLoad =
+            navigationAction.navigationType == .other
+            && (urlString == nil || urlString == "about:blank")
+        decisionHandler(isInitialLoad ? .allow : .cancel)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let mode = traitCollection.userInterfaceStyle == .dark ? "dark" : "light"
+        webView.evaluateJavaScript("window.vibex && window.vibex.setTheme('\(mode)');", completionHandler: nil)
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == "vibexBridge",
+              let body = message.body as? [String: Any],
+              (body["type"] as? String) == "vibex:action"
+        else { return }
+        let targetSurface = (body["surfaceId"] as? String) ?? surfaceId
+        let targetRevision = (body["revision"] as? NSNumber)?.uint32Value ?? revision
+        let actionId = (body["actionId"] as? String) ?? ""
+        var valuesJson = "{}"
+        if let payload = body["payload"],
+           JSONSerialization.isValidJSONObject(payload),
+           let data = try? JSONSerialization.data(withJSONObject: payload),
+           let serialized = String(data: data, encoding: .utf8)
+        {
+            valuesJson = serialized
+        }
+        targetSurface.withCString { sid in
+            actionId.withCString { aid in
+                valuesJson.withCString { vjson in
+                    vibex_mobile_html_sheet_action(sid, targetRevision, aid, vjson)
+                }
+            }
+        }
     }
 }
 

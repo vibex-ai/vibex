@@ -708,6 +708,14 @@ fn start_host_poller(
             if let Some(url) = vibex_mobile_ui::update::take_install() {
                 host::request_update_install(&url);
             }
+            let html_actions = host::take_html_sheet_actions();
+            if !html_actions.is_empty()
+                && let Some(service) = services.get_untracked()
+            {
+                for action in html_actions {
+                    service.handle_html_sheet_action(action);
+                }
+            }
         }
     });
 }

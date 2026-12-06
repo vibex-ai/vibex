@@ -485,6 +485,42 @@ impl ImChannelService {
         let mut text = surface.fallback_markdown.trim().to_string();
         if text.is_empty() {
             text = format!("**{}**", surface.title);
+        } else if !surface.title.trim().is_empty() && !text.contains(surface.title.trim()) {
+            text = format!("**{}**\n\n{text}", surface.title.trim());
+        }
+        if surface.mode == vibex_core::UiSurfaceMode::Html
+            && surface.status != vibex_core::UiSurfaceStatus::Waiting
+        {
+            if let Ok(Some(png_bytes)) = self
+                .inner
+                .agent
+                .read_ui_surface_snapshot_bytes(&binding.session_id, &surface.surface_id)
+                .await
+                && !png_bytes.is_empty()
+            {
+                let target = ImTarget {
+                    chat_id: binding.external_chat_id.clone(),
+                    thread_key: binding.thread_key.clone(),
+                };
+                let filename = format!("{}.png", surface.surface_id.as_str());
+                if runtime
+                    .outbox
+                    .send_image(
+                        target,
+                        png_bytes,
+                        filename,
+                        text.clone(),
+                        Vec::new(),
+                        OutboundPriority::Critical,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            self.send_to_binding(binding, &text).await?;
+            return Ok(());
         }
         if surface.status != vibex_core::UiSurfaceStatus::Waiting {
             self.send_to_binding(binding, &text).await?;

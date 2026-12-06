@@ -52,6 +52,7 @@ public final class MainActivity extends Activity {
     private Network activeNetwork;
     private int activeTransportMask = -1;
     private boolean activeValidated;
+    private android.app.Dialog htmlSheetDialog;
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -80,6 +81,10 @@ public final class MainActivity extends Activity {
             String updateUrl = NativeHost.nativeTakeUpdateUrl();
             if (updateUrl != null) {
                 downloadUpdate(updateUrl);
+            }
+            String htmlSheetJson = NativeHost.nativeTakeHtmlSheetJson();
+            if (htmlSheetJson != null) {
+                openSandboxedHtmlSheet(htmlSheetJson);
             }
             int connectionService = NativeHost.nativeTakeConnectionService();
             if (connectionService == 1) {
@@ -289,6 +294,158 @@ public final class MainActivity extends Activity {
         startActivityForResult(new Intent(this, ScannerActivity.class), SCAN_REQUEST);
     }
 
+    private void openSandboxedHtmlSheet(String rawJson) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        try {
+            org.json.JSONObject obj = new org.json.JSONObject(rawJson);
+            final String surfaceId = obj.optString("surfaceId", "");
+            final int revision = obj.optInt("revision", 1);
+            String title = obj.optString("title", "Agent Canvas");
+            if (title.trim().isEmpty()) {
+                title = "Agent Canvas";
+            }
+            final String html = obj.optString("html", "");
+            if (html.isEmpty()) {
+                return;
+            }
+            if (htmlSheetDialog != null && htmlSheetDialog.isShowing()) {
+                htmlSheetDialog.dismiss();
+            }
+
+            final boolean isDark =
+                    (getResources().getConfiguration().uiMode
+                                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                            == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            final int bgColor = isDark ? 0xFF14161A : 0xFFFFFFFF;
+            final int headerBg = isDark ? 0xFF1C1F26 : 0xFFF5F6F8;
+            final int textColor = isDark ? 0xFFF3F4F6 : 0xFF111827;
+            final int borderColor = isDark ? 0xFF2D313B : 0xFFE5E7EB;
+            final float density = getResources().getDisplayMetrics().density;
+
+            final android.app.Dialog dialog =
+                    new android.app.Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+
+            android.widget.LinearLayout root = new android.widget.LinearLayout(this);
+            root.setOrientation(android.widget.LinearLayout.VERTICAL);
+            root.setBackgroundColor(bgColor);
+
+            android.widget.LinearLayout header = new android.widget.LinearLayout(this);
+            header.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            header.setBackgroundColor(headerBg);
+            int padH = (int) (16 * density);
+            int padV = (int) (12 * density);
+            header.setPadding(padH, padV, padH, padV);
+
+            android.widget.TextView titleView = new android.widget.TextView(this);
+            titleView.setText(title);
+            titleView.setTextColor(textColor);
+            titleView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+            titleView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            titleView.setSingleLine(true);
+            titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            android.widget.LinearLayout.LayoutParams titleLp =
+                    new android.widget.LinearLayout.LayoutParams(
+                            0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            header.addView(titleView, titleLp);
+
+            android.widget.TextView closeBtn = new android.widget.TextView(this);
+            closeBtn.setText("Close");
+            closeBtn.setTextColor(textColor);
+            closeBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14);
+            closeBtn.setPadding((int) (12 * density), (int) (6 * density), 0, (int) (6 * density));
+            closeBtn.setOnClickListener(v -> dialog.dismiss());
+            header.addView(closeBtn);
+
+            android.view.View divider = new android.view.View(this);
+            divider.setBackgroundColor(borderColor);
+
+            final android.webkit.WebView webView = new android.webkit.WebView(this);
+            webView.setBackgroundColor(bgColor);
+            android.webkit.WebSettings settings = webView.getSettings();
+            settings.setJavaScriptEnabled(true);
+            settings.setAllowFileAccess(false);
+            settings.setAllowContentAccess(false);
+            settings.setDomStorageEnabled(false);
+            settings.setSupportMultipleWindows(false);
+            settings.setJavaScriptCanOpenWindowsAutomatically(false);
+            settings.setBlockNetworkLoads(true);
+
+            final String themeMode = isDark ? "dark" : "light";
+            webView.setWebViewClient(new android.webkit.WebViewClient() {
+                @Override
+                public boolean shouldOverrideUrlLoading(
+                        android.webkit.WebView view, android.webkit.WebResourceRequest request) {
+                    return true;
+                }
+
+                @Override
+                public void onPageFinished(android.webkit.WebView view, String url) {
+                    view.evaluateJavascript(
+                            "window.vibex && window.vibex.setTheme('" + themeMode + "');",
+                            null);
+                }
+            });
+
+            webView.addJavascriptInterface(
+                    new Object() {
+                        @android.webkit.JavascriptInterface
+                        public void postMessage(String messageJson) {
+                            if (messageJson == null || messageJson.isEmpty()) {
+                                return;
+                            }
+                            try {
+                                org.json.JSONObject msg = new org.json.JSONObject(messageJson);
+                                if (!"vibex:action".equals(msg.optString("type", ""))) {
+                                    return;
+                                }
+                                String targetSurface = msg.optString("surfaceId", surfaceId);
+                                int targetRevision = msg.optInt("revision", revision);
+                                String actionId = msg.optString("actionId", "");
+                                org.json.JSONObject payloadObj = msg.optJSONObject("payload");
+                                String valuesJson =
+                                        payloadObj != null ? payloadObj.toString() : "{}";
+                                NativeHost.nativeHtmlSheetAction(
+                                        targetSurface, targetRevision, actionId, valuesJson);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    },
+                    "VibexAndroidBridge");
+
+            root.addView(
+                    header,
+                    new android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+            root.addView(
+                    divider,
+                    new android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            Math.max(1, (int) density)));
+            root.addView(
+                    webView,
+                    new android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+            dialog.setContentView(root);
+            dialog.setOnDismissListener(d -> {
+                if (htmlSheetDialog == dialog) {
+                    htmlSheetDialog = null;
+                }
+                webView.stopLoading();
+                webView.removeJavascriptInterface("VibexAndroidBridge");
+                webView.destroy();
+            });
+            webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+            htmlSheetDialog = dialog;
+            dialog.show();
+        } catch (Exception ignored) {
+        }
+    }
+
     private void downloadUpdate(String url) {
         try {
             File directory = new File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "updates");
@@ -487,6 +644,10 @@ public final class MainActivity extends Activity {
         if (voiceInput != null) {
             voiceInput.destroy();
             voiceInput = null;
+        }
+        if (htmlSheetDialog != null) {
+            htmlSheetDialog.dismiss();
+            htmlSheetDialog = null;
         }
         // The activity goes, the app does not: the system is making this one
         // again for a configuration change, and `onCreate` will take the view

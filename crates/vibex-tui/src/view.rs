@@ -523,6 +523,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // drew, so the page is what says whether it belongs there: the panel places
     // it, and every frame that does not ask for it takes it down below.
     app.pairing_qr.begin_frame();
+    app.ui_surface_picture.begin_frame();
     // Same for the Agent marks in the session list and the switcher: the frame
     // starts with none wanted, the pages that draw rows ask for the ones they
     // show, and the settle at the end of this function takes down the rest.
@@ -588,6 +589,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     if let Some(overlay) = app.overlay.clone() {
         render_overlay(frame, area, app, &overlay, &theme);
     }
+    app.ui_surface_picture.settle(&app.terminal_images);
     // The page asked for its marks as it drew, and the modal has published its
     // box by now, so this is the first moment the frame can tell a mark the box
     // covers from one it does not. An overlay that published no box is read as
@@ -10657,13 +10659,97 @@ fn render_ui_surface_modal(
     theme: &TuiTheme,
 ) {
     let Some(resolved) = app
-        .waiting_ui_surfaces()
-        .into_iter()
+        .agent
+        .state
+        .ui_surfaces()
+        .into_values()
         .find(|surface| surface.payload.surface_id.as_str() == surface_id)
     else {
         return;
     };
     let strings = app.strings;
+    if resolved.payload.mode == vibex_core::UiSurfaceMode::Html {
+        let header_title = format!("Agent Canvas · {}", resolved.payload.title);
+        let hints = vec![ModalHint::new("Esc", strings.hint_back())];
+        let chrome = modal_chrome(app, &header_title, ModalSizing::picker(), hints);
+        let Some(layout) = render_modal(frame, area, &chrome, theme, app) else {
+            return;
+        };
+
+        let key = (surface_id.to_string(), resolved.payload.revision);
+        let snapshot_state = app.ui_surface_snapshots.get(&key).cloned();
+        let has_snapshot_artifact = resolved
+            .payload
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.snapshot_artifact_id.as_ref())
+            .is_some();
+
+        let mut text_area = layout.content;
+        let mut status_note: Option<&'static str> = None;
+
+        if let Some(crate::ui_surface::UiSurfaceSnapshotState::Ready(png_bytes)) = snapshot_state {
+            if app.terminal_images.supports_pixels() && layout.content.height >= 7 {
+                let img_height = layout.content.height.saturating_sub(4).clamp(4, 16);
+                let img_rect = Rect::new(
+                    layout.content.x,
+                    layout.content.y,
+                    layout.content.width,
+                    img_height,
+                );
+                let pic_key = format!("ui-surface:{}:{}", surface_id, resolved.payload.revision);
+                app.ui_surface_picture
+                    .show(&app.terminal_images, &pic_key, png_bytes, img_rect);
+                text_area = Rect::new(
+                    layout.content.x,
+                    layout.content.y.saturating_add(img_height).saturating_add(1),
+                    layout.content.width,
+                    layout
+                        .content
+                        .height
+                        .saturating_sub(img_height.saturating_add(1)),
+                );
+            } else if !app.terminal_images.supports_pixels() {
+                status_note = Some("Terminal image protocol unavailable — showing text summary.");
+            }
+        } else if matches!(
+            snapshot_state,
+            Some(crate::ui_surface::UiSurfaceSnapshotState::Loading)
+        ) {
+            status_note = Some("Loading PNG snapshot…");
+        } else if !has_snapshot_artifact {
+            status_note = Some("No PNG snapshot attached — showing text summary.");
+        }
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if let Some(note) = status_note {
+            lines.push(Line::from(Span::styled(note, theme.muted())));
+            lines.push(Line::from(""));
+        }
+        let fallback = resolved.payload.fallback_markdown.trim();
+        if !fallback.is_empty() {
+            for raw_line in fallback.lines().take(18) {
+                lines.push(Line::from(Span::styled(
+                    raw_line.to_string(),
+                    theme.prose(),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            "Open on Desktop or Mobile for the full interactive canvas.",
+            theme.accent(),
+        )));
+
+        if text_area.height > 0 && text_area.width > 0 {
+            frame.render_widget(
+                Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+                text_area,
+            );
+        }
+        return;
+    }
+
     let steps = crate::ui_surface::extract_steps(&resolved.payload);
     let active_step = steps.get(step_idx);
     let mut hints = vec![
@@ -10672,9 +10758,17 @@ fn render_ui_surface_modal(
     ];
     if matches!(
         active_step,
-        Some(crate::ui_surface::UiSurfaceStep::CheckboxGroup { .. })
+        Some(
+            crate::ui_surface::UiSurfaceStep::CheckboxGroup { .. }
+                | crate::ui_surface::UiSurfaceStep::Switch { .. }
+        )
     ) {
         hints.push(ModalHint::new("Space", strings.hint_toggle()));
+    } else if matches!(
+        active_step,
+        Some(crate::ui_surface::UiSurfaceStep::Slider { .. })
+    ) {
+        hints.push(ModalHint::new("←→ / -+", "adjust"));
     }
     hints.push(ModalHint::new("Enter", strings.confirm()));
     hints.push(ModalHint::new("Esc", strings.hint_back()));
@@ -10829,6 +10923,119 @@ fn render_ui_surface_modal(
                     lines.push(Line::from(Span::styled(
                         format!("{marker} [{}] {box_mark} {}", idx + 1, opt.label),
                         style,
+                    )));
+                }
+                if let Some(err) = form_state.and_then(|form| form.field_errors.get(state_key)) {
+                    lines.push(Line::from(Span::styled(err.clone(), theme.warning())));
+                }
+            }
+            crate::ui_surface::UiSurfaceStep::Slider {
+                state_key,
+                label,
+                description,
+                min,
+                max,
+                default,
+                unit,
+                ..
+            } => {
+                lines.push(Line::from(Span::styled(label.clone(), theme.strong())));
+                if let Some(desc) = description {
+                    lines.push(Line::from(Span::styled(desc.clone(), theme.muted())));
+                }
+                let val = form_state
+                    .map(|form| form.number_value(state_key, default.get()))
+                    .unwrap_or_else(|| default.get())
+                    .clamp(min.get(), max.get());
+                let span = (max.get() - min.get()).max(f64::EPSILON);
+                let ratio = ((val - min.get()) / span).clamp(0.0, 1.0);
+                const TRACK: usize = 24;
+                let filled = (ratio * TRACK as f64).round() as usize;
+                let bar = format!(
+                    "{}{}",
+                    "█".repeat(filled.min(TRACK)),
+                    "░".repeat(TRACK.saturating_sub(filled))
+                );
+                let u = unit.as_deref().unwrap_or("");
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "[{bar}] {}{u}  ({}{u} .. {}{u})",
+                        crate::ui_surface::format_compact_number(val),
+                        crate::ui_surface::format_compact_number(min.get()),
+                        crate::ui_surface::format_compact_number(max.get())
+                    ),
+                    theme.accent().add_modifier(Modifier::BOLD),
+                )));
+                if let Some(err) = form_state.and_then(|form| form.field_errors.get(state_key)) {
+                    lines.push(Line::from(Span::styled(err.clone(), theme.warning())));
+                }
+            }
+            crate::ui_surface::UiSurfaceStep::Switch {
+                state_key,
+                label,
+                description,
+                default,
+            } => {
+                lines.push(Line::from(Span::styled(label.clone(), theme.strong())));
+                if let Some(desc) = description {
+                    lines.push(Line::from(Span::styled(desc.clone(), theme.muted())));
+                }
+                let checked = form_state
+                    .map(|form| form.bool_value(state_key, *default))
+                    .unwrap_or(*default);
+                let state = if checked { "[x] ON" } else { "[ ] OFF" };
+                lines.push(Line::from(Span::styled(
+                    format!("▸ {state}  (Space to toggle)"),
+                    theme.accent().add_modifier(Modifier::BOLD),
+                )));
+            }
+            crate::ui_surface::UiSurfaceStep::NumberInput {
+                state_key,
+                label,
+                description,
+                placeholder,
+                min,
+                max,
+                unit,
+                required,
+                ..
+            } => {
+                let req = if *required { " *" } else { "" };
+                lines.push(Line::from(Span::styled(
+                    format!("{label}{req}"),
+                    theme.strong(),
+                )));
+                if let Some(desc) = description {
+                    lines.push(Line::from(Span::styled(desc.clone(), theme.muted())));
+                }
+                let val = form_state
+                    .map(|form| form.string_value(state_key))
+                    .unwrap_or_default();
+                let u = unit.as_deref().unwrap_or("");
+                let bounds = match (min, max) {
+                    (Some(lo), Some(hi)) => format!(
+                        "  ({}{u} .. {}{u})",
+                        crate::ui_surface::format_compact_number(lo.get()),
+                        crate::ui_surface::format_compact_number(hi.get())
+                    ),
+                    (Some(lo), None) => {
+                        format!("  (>= {}{u})", crate::ui_surface::format_compact_number(lo.get()))
+                    }
+                    (None, Some(hi)) => {
+                        format!("  (<= {}{u})", crate::ui_surface::format_compact_number(hi.get()))
+                    }
+                    (None, None) => String::new(),
+                };
+                if val.is_empty() {
+                    let hint = placeholder.as_deref().unwrap_or("Enter a number");
+                    lines.push(Line::from(Span::styled(
+                        format!("> {hint}{bounds}"),
+                        theme.muted(),
+                    )));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        format!("> {val}_{u}{bounds}"),
+                        theme.accent().add_modifier(Modifier::BOLD),
                     )));
                 }
                 if let Some(err) = form_state.and_then(|form| form.field_errors.get(state_key)) {

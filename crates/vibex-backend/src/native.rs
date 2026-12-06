@@ -69,9 +69,11 @@ use vibex_core::{
     ProviderNativeImportPreview, ProviderNativeImportPreviewRequest, ProviderProfile,
     ProviderProfileId, ProviderRunCapabilityProbesRequest, ProviderRunCapabilityProbesResult,
     ProviderRunHealthProbesRequest, ProviderRunHealthProbesResult, ProviderUsageListRequest,
-    ProviderUsageSummary, RcImportOutcome, RcImportPayload, RemoteAuditListRequest,
-    RemoteAuditRecord, RemoteCreatePairingCodeRequest, RemoteCreatePairingCodeResponse,
-    RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceDetail,
+    ProviderUsageSummary, RcImportOutcome, RcImportPayload, ReadUiSurfaceHtmlRequest,
+    ReadUiSurfaceHtmlResponse, ReadUiSurfaceSnapshotRequest, ReadUiSurfaceSnapshotResponse,
+    RemoteAuditListRequest, RemoteAuditRecord, RemoteCreatePairingCodeRequest,
+    RemoteCreatePairingCodeResponse, RemoteCreatePairingOfferRequest,
+    RemoteCreatePairingOfferResponse, RemoteDeviceDetail,
     RemoteProviderManagementSnapshot, RemoteRenameDeviceRequest, RemoteRevokeDeviceRequest,
     RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot,
     RenameAgentSessionRequest, ReplaceUserMessagePayload, ResolveElicitationRequest,
@@ -803,6 +805,34 @@ impl AgentBackend for NativeBackend {
                 .manager()
                 .dismiss_ui_surface(request.payload)
                 .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn read_ui_surface_html(
+        &self,
+        request: ReadUiSurfaceHtmlRequest,
+    ) -> BackendFuture<'_, ReadUiSurfaceHtmlResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .agent()
+                .manager()
+                .read_ui_surface_html(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn read_ui_surface_snapshot(
+        &self,
+        request: ReadUiSurfaceSnapshotRequest,
+    ) -> BackendFuture<'_, ReadUiSurfaceSnapshotResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .agent()
+                .manager()
+                .read_ui_surface_snapshot(request)
                 .map_err(Into::into)
         })
     }

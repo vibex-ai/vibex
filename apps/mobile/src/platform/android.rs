@@ -504,3 +504,38 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeCapsuleRequestVoice
 ) {
     host::request_capsule_voice();
 }
+
+/// Returns the pending sandboxed HTML sheet payload JSON, or null.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeTakeHtmlSheetJson(
+    env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) -> jni::sys::jstring {
+    let Some(json) = host::take_html_sheet_json() else {
+        return std::ptr::null_mut();
+    };
+    jstring_from_str(env, &json)
+}
+
+/// Receives a `vibex:action` payload forwarded from the Android sandboxed WebView sheet.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeHtmlSheetAction(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    surface_id: JString<'_>,
+    revision: jni::sys::jint,
+    action_id: JString<'_>,
+    values_json: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        let rev = revision.max(0) as u32;
+        host::push_html_sheet_action(
+            &surface_id.to_string(),
+            rev,
+            &action_id.to_string(),
+            &values_json.to_string(),
+        );
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}

@@ -1,0 +1,947 @@
+//! Unified server-side HTML sandbox builder, workspace image asset allowlist,
+//! SSRF private-IP guard, and headless Chromium PNG snapshot renderer for
+//! Tier-2 Intelligent UI surfaces (`UiSurfaceMode::Html`).
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use tokio::process::Command;
+use tokio::time::timeout;
+use url::Url;
+use vibex_core::{
+    UI_SURFACE_MAX_HTML_ASSET_BYTES, UI_SURFACE_MAX_HTML_ASSETS, UI_SURFACE_MAX_HTML_BYTES,
+    UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES, UiHtmlAssetInput, VibexError, VibexResult,
+};
+
+/// Strict first-line CSP applied to every sandboxed HTML surface across all
+/// platforms (Desktop embedded preview, iOS `WKWebView`, Android `WebView`,
+/// and headless Chromium snapshot capture).
+///
+/// Blocks all network egress (`default-src 'none'`, `connect-src 'none'`),
+/// dynamic code evaluation (no `unsafe-eval`), nested frames, plugins, base
+/// URL hijacking, and form submissions.
+pub const UI_SURFACE_STRICT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
+/// Snapshot capture timeout in milliseconds.
+const SNAPSHOT_TIMEOUT_MS: u64 = 8_000;
+/// Maximum accepted PNG snapshot size (6 MiB).
+const MAX_SNAPSHOT_PNG_BYTES: usize = 6 * 1024 * 1024;
+
+/// Result of headless Chromium PNG snapshot capture.
+#[derive(Debug, Clone)]
+pub struct CapturedHtmlSnapshot {
+    pub png_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Validates and inlines workspace / session-temp image assets referenced by
+/// `vibex-asset://<name>` or `{{asset:<name>}}` into `data:<mime>;base64,...`
+/// URIs.
+///
+/// Security invariants:
+/// - Asset count <= [`UI_SURFACE_MAX_HTML_ASSETS`]
+/// - Each asset <= [`UI_SURFACE_MAX_HTML_ASSET_BYTES`]
+/// - Total asset bytes <= [`UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES`]
+/// - Canonicalized asset path MUST live inside one of `allowed_roots` (blocks
+///   `..` traversal and symlinks pointing outside the workspace/temp root)
+/// - Any dotfile/hidden segment (`.env`, `.git`, `.ssh`, etc.) is rejected
+/// - Only static raster/SVG image extensions are allowed; SVG payloads with
+///   `<script` or `javascript:` URIs are rejected
+pub fn inline_workspace_html_assets(
+    html: &str,
+    assets: &[UiHtmlAssetInput],
+    allowed_roots: &[PathBuf],
+) -> VibexResult<String> {
+    if assets.is_empty() {
+        return Ok(html.to_string());
+    }
+    if assets.len() > UI_SURFACE_MAX_HTML_ASSETS {
+        return Err(VibexError::validation(
+            "ui_html_too_many_assets",
+            format!("HTML surface supports at most {UI_SURFACE_MAX_HTML_ASSETS} local image assets"),
+        ));
+    }
+
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    if canonical_roots.is_empty() {
+        return Err(VibexError::validation(
+            "ui_html_no_allowed_asset_root",
+            "no valid workspace or session temp root is available to resolve local assets",
+        ));
+    }
+
+    let mut total_bytes: usize = 0;
+    let mut output = html.to_string();
+
+    for asset in assets {
+        let name = asset.name.trim();
+        validate_asset_name(name)?;
+
+        let raw_path = asset.path.trim();
+        if raw_path.is_empty() {
+            return Err(VibexError::validation(
+                "ui_html_invalid_asset_path",
+                format!("asset `{name}` path must not be empty"),
+            ));
+        }
+
+        let candidate = resolve_asset_candidate(raw_path, &canonical_roots)?;
+        reject_hidden_segments(Path::new(raw_path))?;
+
+        let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
+            VibexError::validation(
+                "ui_html_asset_not_found",
+                format!("asset `{name}` could not be resolved on disk"),
+            )
+        })?;
+        let Some(matched_root) = canonical_roots
+            .iter()
+            .find(|root| canonical.starts_with(root))
+        else {
+            return Err(VibexError::validation(
+                "ui_html_asset_outside_root",
+                format!("asset `{name}` resolves outside allowed workspace/temp directories"),
+            ));
+        };
+
+        // Also check every relative component under the matched root so a
+        // symlink cannot land inside a hidden directory (e.g. `.git`, `.ssh`).
+        if let Ok(rel) = canonical.strip_prefix(matched_root) {
+            reject_hidden_segments(rel)?;
+        }
+
+        let metadata = std::fs::metadata(&canonical).map_err(|_| {
+            VibexError::validation(
+                "ui_html_asset_unreadable",
+                format!("asset `{name}` metadata could not be read"),
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(VibexError::validation(
+                "ui_html_asset_not_file",
+                format!("asset `{name}` must be a regular file"),
+            ));
+        }
+
+        let mime = image_mime_for_path(&canonical).ok_or_else(|| {
+            VibexError::validation(
+                "ui_html_unsupported_asset_type",
+                format!(
+                    "asset `{name}` must be a supported image file (.png, .jpg, .jpeg, .webp, .gif, .svg)"
+                ),
+            )
+        })?;
+
+        let size = metadata.len() as usize;
+        if size > UI_SURFACE_MAX_HTML_ASSET_BYTES {
+            return Err(VibexError::validation(
+                "ui_html_asset_too_large",
+                format!(
+                    "asset `{name}` exceeds the {UI_SURFACE_MAX_HTML_ASSET_BYTES}-byte per-asset limit"
+                ),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES {
+            return Err(VibexError::validation(
+                "ui_html_assets_total_too_large",
+                format!(
+                    "combined local assets exceed the {UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES}-byte total limit"
+                ),
+            ));
+        }
+
+        let bytes = std::fs::read(&canonical).map_err(|_| {
+            VibexError::validation(
+                "ui_html_asset_read_failed",
+                format!("failed to read asset `{name}`"),
+            )
+        })?;
+        if bytes.len() > UI_SURFACE_MAX_HTML_ASSET_BYTES {
+            return Err(VibexError::validation(
+                "ui_html_asset_too_large",
+                format!("asset `{name}` exceeds size limit"),
+            ));
+        }
+        if mime == "image/svg+xml" {
+            validate_safe_svg_bytes(&bytes, name)?;
+        }
+
+        let data_uri = format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&bytes));
+        output = output.replace(&format!("vibex-asset://{name}"), &data_uri);
+        output = output.replace(&format!("{{{{asset:{name}}}}}"), &data_uri);
+    }
+
+    Ok(output)
+}
+
+fn validate_asset_name(name: &str) -> VibexResult<()> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(VibexError::validation(
+            "ui_html_invalid_asset_name",
+            "asset name must be 1..=64 characters",
+        ));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        || name.starts_with('.')
+        || name.contains("..")
+    {
+        return Err(VibexError::validation(
+            "ui_html_invalid_asset_name",
+            format!("asset name `{name}` contains disallowed characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_asset_candidate(raw_path: &str, canonical_roots: &[PathBuf]) -> VibexResult<PathBuf> {
+    let path = Path::new(raw_path);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    for root in canonical_roots {
+        let joined = root.join(path);
+        if joined.exists() {
+            return Ok(joined);
+        }
+    }
+    Ok(canonical_roots[0].join(path))
+}
+
+fn reject_hidden_segments(path: &Path) -> VibexResult<()> {
+    for component in path.components() {
+        if let Component::Normal(segment) = component {
+            let text = segment.to_string_lossy();
+            if text.starts_with('.') {
+                return Err(VibexError::validation(
+                    "ui_html_asset_hidden_path",
+                    "dotfiles and hidden directories are not allowed as HTML surface assets",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+fn validate_safe_svg_bytes(bytes: &[u8], name: &str) -> VibexResult<()> {
+    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    if text.contains("<script")
+        || text.contains("javascript:")
+        || text.contains("<foreignobject")
+    {
+        return Err(VibexError::validation(
+            "ui_html_unsafe_svg_asset",
+            format!("SVG asset `{name}` contains disallowed active content"),
+        ));
+    }
+    Ok(())
+}
+
+/// Builds the complete sandboxed HTML document wrapping raw agent HTML/SVG/CSS/JS.
+///
+/// Guarantees:
+/// - `<meta http-equiv="Content-Security-Policy" ...>` is always the first
+///   directive inside `<head>`.
+/// - Conflicting `<meta http-equiv="Content-Security-Policy">`,
+///   `<meta http-equiv="refresh">`, and `<base ...>` tags from raw input are
+///   neutralized so agent content cannot weaken the sandbox.
+/// - Vibex light & dark theme CSS custom properties are injected so generated
+///   visuals match the active Vibex theme cleanly.
+/// - Lightweight `window.vibex` bridge is injected to block `window.open` /
+///   top-level navigation and forward explicit `sendAction` / `notifyResize`
+///   events.
+pub fn build_sandboxed_html_document(
+    title: &str,
+    raw_html: &str,
+    surface_id: &str,
+    revision: u32,
+    theme_mode: Option<&str>,
+) -> VibexResult<String> {
+    let trimmed = raw_html.trim();
+    if trimmed.is_empty() {
+        return Err(VibexError::validation(
+            "ui_html_empty",
+            "HTML surface content must not be empty",
+        ));
+    }
+    if trimmed.len() > UI_SURFACE_MAX_HTML_BYTES {
+        return Err(VibexError::validation(
+            "ui_html_too_large",
+            format!("HTML surface exceeds {UI_SURFACE_MAX_HTML_BYTES}-byte limit"),
+        ));
+    }
+
+    let sanitized_input = neutralize_sandbox_override_tags(trimmed);
+    let escaped_title = escape_html(title);
+    let theme_attr = match theme_mode {
+        Some("dark") => " data-vibex-theme=\"dark\"",
+        Some("light") => " data-vibex-theme=\"light\"",
+        _ => "",
+    };
+    let surface_id_json = serde_json::to_string(surface_id).unwrap_or_else(|_| "\"\"".to_string());
+
+    let head_prefix = format!(
+        concat!(
+            "<meta charset=\"utf-8\">\n",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+            "<title>{title}</title>\n",
+            "<style id=\"vibex-theme-tokens\">\n",
+            "{tokens_css}\n",
+            "</style>\n",
+            "<script id=\"vibex-bridge\">\n",
+            "{bridge_js}\n",
+            "</script>\n"
+        ),
+        csp = UI_SURFACE_STRICT_CSP,
+        title = escaped_title,
+        tokens_css = VIBEX_SANDBOX_THEME_CSS,
+        bridge_js = build_bridge_script(&surface_id_json, revision),
+    );
+
+    // If the input already contains a full HTML document, strip outer doctype/html
+    // wrappers or extract body/head content safely into our controlled envelope so
+    // our CSP meta tag is guaranteed to be first in `<head>`.
+    let (extra_head, body_html) = extract_head_and_body(&sanitized_input);
+
+    let document = format!(
+        "<!DOCTYPE html>\n<html lang=\"en\"{theme_attr}>\n<head>\n{head_prefix}{extra_head}</head>\n<body>\n{body_html}\n</body>\n</html>\n"
+    );
+
+    Ok(document)
+}
+
+/// Returns `true` if a URL must be blocked inside a Tier-2 HTML sandbox
+/// (enforcing no network egress and SSRF protection against loopback, RFC1918
+/// private networks, link-local / cloud metadata endpoints, and file URLs).
+pub fn is_blocked_sandbox_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "about:blank" || lower.starts_with("data:") || lower.starts_with("blob:") {
+        return false;
+    }
+    // Every network / file / script scheme is blocked in strict offline sandbox mode,
+    // and we also explicitly detect private/loopback/link-local hosts.
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return true;
+    };
+    if is_private_or_loopback_host(&parsed) {
+        return true;
+    }
+    true
+}
+
+/// Checks whether a parsed URL targets a loopback, RFC1918 private, link-local,
+/// ULA, CGNAT, or unspecified host (SSRF guard reused by CDP/network interceptors).
+pub fn is_private_or_loopback_host(url: &Url) -> bool {
+    let Some(host_str) = url.host_str() else {
+        return true;
+    };
+    let host_lower = host_str.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower == "metadata.google.internal"
+    {
+        return true;
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        return is_non_public_ip(ip);
+    }
+    false
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_public_ipv4(v4),
+        IpAddr::V6(v6) => is_non_public_ipv6(v6),
+    }
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        // CGNAT 100.64.0.0/10
+        || (a == 100 && (64..=127).contains(&b))
+        // Current network 0.0.0.0/8
+        || a == 0
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(mapped);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // Unique local address fc00::/7
+        || (seg0 & 0xfe00) == 0xfc00
+        // Link-local fe80::/10
+        || (seg0 & 0xffc0) == 0xfe80
+}
+
+/// Captures a PNG snapshot of a sandboxed HTML document using a local headless
+/// Chromium-family browser when one is installed.
+///
+/// Degrades gracefully (`None`) when Chromium is absent or rendering times out,
+/// so `vibex_render_html` never fails solely because a host lacks Chromium.
+/// Network isolation is enforced both by the page's strict CSP and Chromium's
+/// `--host-resolver-rules=MAP * ~NOTFOUND` + `--disable-background-networking`.
+pub async fn capture_html_snapshot_png(
+    sandboxed_html: &str,
+    width: u32,
+    height: u32,
+    scratch_root: &Path,
+) -> Option<CapturedHtmlSnapshot> {
+    let installations = vibex_browser::discovery::cached_installations();
+    let executable = installations.first()?.executable.clone();
+
+    let render_width = width.clamp(360, 1440);
+    let render_height = height.clamp(240, 1600);
+
+    let run_dir = scratch_root.join(format!("snap-{}", uuid_like_token()));
+    if tokio::fs::create_dir_all(&run_dir).await.is_err() {
+        return None;
+    }
+
+    let html_path = run_dir.join("index.html");
+    let png_path = run_dir.join("snapshot.png");
+    let write_ok = tokio::fs::write(&html_path, sandboxed_html.as_bytes())
+        .await
+        .is_ok();
+    if !write_ok {
+        let _ = tokio::fs::remove_dir_all(&run_dir).await;
+        return None;
+    }
+
+    let Ok(file_url) = Url::from_file_path(&html_path) else {
+        let _ = tokio::fs::remove_dir_all(&run_dir).await;
+        return None;
+    };
+
+    let mut cmd = Command::new(&executable);
+    cmd.arg("--headless=new")
+        .arg("--disable-gpu")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-extensions")
+        .arg("--disable-background-networking")
+        .arg("--disable-sync")
+        .arg("--disable-default-apps")
+        .arg("--mute-audio")
+        .arg("--hide-scrollbars")
+        .arg("--host-resolver-rules=MAP * ~NOTFOUND")
+        .arg(format!("--user-data-dir={}", run_dir.join("profile").display()))
+        .arg(format!("--window-size={render_width},{render_height}"))
+        .arg("--virtual-time-budget=1200")
+        .arg(format!("--screenshot={}", png_path.display()))
+        .arg(file_url.as_str())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+    let result = match timeout(Duration::from_millis(SNAPSHOT_TIMEOUT_MS), cmd.status()).await {
+        Ok(Ok(status)) if status.success() => tokio::fs::read(&png_path)
+            .await
+            .ok()
+            .filter(|bytes| bytes.len() <= MAX_SNAPSHOT_PNG_BYTES)
+            .and_then(|png_bytes| {
+                let (w, h) = parse_png_dimensions(&png_bytes)?;
+                Some(CapturedHtmlSnapshot {
+                    png_bytes,
+                    width: w,
+                    height: h,
+                })
+            }),
+        _ => None,
+    };
+
+    let _ = tokio::fs::remove_dir_all(&run_dir).await;
+    result
+}
+
+fn uuid_like_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let ts = vibex_core::unix_timestamp_ms();
+    format!("{pid}-{ts}-{seq}")
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != PNG_MAGIC {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn neutralize_sandbox_override_tags(input: &str) -> String {
+    // Strip `<meta http-equiv="Content-Security-Policy" ...>`,
+    // `<meta http-equiv="refresh" ...>`, and `<base ...>` case-insensitively.
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'<'
+            && let Some(end_rel) = input[idx..].find('>')
+        {
+            let tag = &input[idx..=idx + end_rel];
+            let lower = tag.to_ascii_lowercase();
+            let is_csp_meta = lower.starts_with("<meta")
+                && (lower.contains("content-security-policy") || lower.contains("refresh"));
+            let is_base = lower.starts_with("<base ")
+                || lower.starts_with("<base\t")
+                || lower.starts_with("<base\n")
+                || lower == "<base>";
+            if is_csp_meta || is_base {
+                idx += end_rel + 1;
+                continue;
+            }
+        }
+        let ch = input[idx..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_head_and_body(input: &str) -> (String, String) {
+    let lower = input.to_ascii_lowercase();
+    let extra_head = if let (Some(h_start), Some(h_end)) = (lower.find("<head"), lower.find("</head>")) {
+        if let Some(open_close) = input[h_start..].find('>') {
+            let content_start = h_start + open_close + 1;
+            if content_start <= h_end {
+                format!("{}\n", input[content_start..h_end].trim())
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let body = if let (Some(b_start), Some(b_end)) = (lower.find("<body"), lower.rfind("</body>")) {
+        if let Some(open_close) = input[b_start..].find('>') {
+            let content_start = b_start + open_close + 1;
+            if content_start <= b_end {
+                input[content_start..b_end].trim().to_string()
+            } else {
+                input.to_string()
+            }
+        } else {
+            input.to_string()
+        }
+    } else if !extra_head.is_empty() {
+        // Document had <head> without explicit <body>; strip <head>..</head> and outer <html>.
+        let mut remainder = input.to_string();
+        if let (Some(h_start), Some(h_end)) = (
+            remainder.to_ascii_lowercase().find("<head"),
+            remainder.to_ascii_lowercase().find("</head>"),
+        ) {
+            remainder.replace_range(h_start..h_end + "</head>".len(), "");
+        }
+        strip_outer_html_tags(&remainder)
+    } else {
+        strip_outer_html_tags(input)
+    };
+
+    (extra_head, body)
+}
+
+fn strip_outer_html_tags(input: &str) -> String {
+    let mut text = input.trim().to_string();
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("<!doctype")
+        && let Some(end) = text.find('>')
+    {
+        text = text[end + 1..].trim().to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("<html")
+        && let Some(end) = text.find('>')
+    {
+        text = text[end + 1..].trim().to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.rfind("</html>") {
+        text = text[..pos].trim().to_string();
+    }
+    text
+}
+
+fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_bridge_script(surface_id_json: &str, revision: u32) -> String {
+    format!(
+        r##"(function() {{
+  "use strict";
+  const surfaceId = {surface_id_json};
+  const revision = {revision};
+
+  function postBridge(message) {{
+    try {{
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.vibexBridge) {{
+        window.webkit.messageHandlers.vibexBridge.postMessage(message);
+        return;
+      }}
+      if (window.VibexAndroidBridge && typeof window.VibexAndroidBridge.postMessage === "function") {{
+        window.VibexAndroidBridge.postMessage(JSON.stringify(message));
+        return;
+      }}
+      if (window.parent && window.parent !== window) {{
+        window.parent.postMessage(message, "*");
+      }}
+    }} catch (_) {{}}
+  }}
+
+  function setTheme(mode) {{
+    if (mode === "dark" || mode === "light") {{
+      document.documentElement.setAttribute("data-vibex-theme", mode);
+    }}
+  }}
+
+  window.open = function() {{ return null; }};
+
+  document.addEventListener("click", function(event) {{
+    const anchor = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+    if (!anchor) return;
+    const href = (anchor.getAttribute("href") || "").trim();
+    if (href.startsWith("#")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    postBridge({{ type: "vibex:link", surfaceId: surfaceId, revision: revision, href: href }});
+  }}, true);
+
+  document.addEventListener("submit", function(event) {{
+    event.preventDefault();
+  }}, true);
+
+  window.addEventListener("message", function(event) {{
+    const data = event && event.data;
+    if (!data || typeof data !== "object") return;
+    if (data.type === "vibex:theme") {{
+      setTheme(data.mode);
+    }}
+  }});
+
+  window.vibex = Object.freeze({{
+    surfaceId: surfaceId,
+    revision: revision,
+    sendAction: function(actionId, payload) {{
+      postBridge({{
+        type: "vibex:action",
+        surfaceId: surfaceId,
+        revision: revision,
+        actionId: String(actionId || ""),
+        payload: payload && typeof payload === "object" ? payload : {{}}
+      }});
+    }},
+    notifyResize: function(height) {{
+      const h = Number(height);
+      if (Number.isFinite(h) && h > 0) {{
+        postBridge({{ type: "vibex:resize", surfaceId: surfaceId, revision: revision, height: Math.round(h) }});
+      }}
+    }},
+    setTheme: setTheme
+  }});
+
+  if (typeof ResizeObserver === "function") {{
+    window.addEventListener("DOMContentLoaded", function() {{
+      if (!document.body) return;
+      const observer = new ResizeObserver(function() {{
+        window.vibex.notifyResize(document.body.scrollHeight);
+      }});
+      observer.observe(document.body);
+      window.vibex.notifyResize(document.body.scrollHeight);
+    }});
+  }}
+}})();"##
+    )
+}
+
+const VIBEX_SANDBOX_THEME_CSS: &str = r#":root {
+  color-scheme: light dark;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.312 0.009 285.9);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.312 0.009 285.9);
+  --primary: oklch(0.258 0.009 285.7);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.958 0.003 286.3);
+  --secondary-foreground: oklch(0.312 0.009 285.9);
+  --muted: oklch(0.945 0.004 286.3);
+  --muted-foreground: oklch(0.5 0.012 285.9);
+  --accent: oklch(0.95 0.004 286.3);
+  --accent-foreground: oklch(0.258 0.009 285.7);
+  --destructive: oklch(0.577 0.245 27.325);
+  --warning: oklch(0.721 0.17 72.5);
+  --border: oklch(0 0 0 / 10%);
+  --radius: 8px;
+  --chart-1: oklch(0.62 0.205 255);
+  --chart-2: oklch(0.67 0.18 160);
+  --chart-3: oklch(0.78 0.17 88);
+  --chart-4: oklch(0.64 0.2 320);
+  --chart-5: oklch(0.68 0.17 215);
+  --chart-6: oklch(0.65 0.22 28);
+  --font-sans: "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-vibex-theme="light"]) {
+    --background: oklch(0.158 0 0);
+    --foreground: oklch(0.922 0 0);
+    --card: oklch(0.21 0 0);
+    --card-foreground: oklch(0.922 0 0);
+    --primary: oklch(0.92 0.004 286.32);
+    --primary-foreground: oklch(0.122 0 0);
+    --secondary: oklch(0.256 0 0);
+    --secondary-foreground: oklch(0.922 0 0);
+    --muted: oklch(0.256 0 0);
+    --muted-foreground: oklch(0.708 0 0);
+    --accent: oklch(0.256 0 0);
+    --accent-foreground: oklch(0.922 0 0);
+    --destructive: oklch(0.704 0.191 22.216);
+    --warning: oklch(0.792 0.184 86.047);
+    --border: oklch(1 0 0 / 10%);
+    --chart-1: oklch(0.72 0.18 255);
+    --chart-2: oklch(0.75 0.17 160);
+    --chart-3: oklch(0.82 0.16 88);
+    --chart-4: oklch(0.72 0.18 320);
+    --chart-5: oklch(0.76 0.15 215);
+    --chart-6: oklch(0.73 0.2 28);
+  }
+}
+:root[data-vibex-theme="dark"] {
+  color-scheme: dark;
+  --background: oklch(0.158 0 0);
+  --foreground: oklch(0.922 0 0);
+  --card: oklch(0.21 0 0);
+  --card-foreground: oklch(0.922 0 0);
+  --primary: oklch(0.92 0.004 286.32);
+  --primary-foreground: oklch(0.122 0 0);
+  --secondary: oklch(0.256 0 0);
+  --secondary-foreground: oklch(0.922 0 0);
+  --muted: oklch(0.256 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.256 0 0);
+  --accent-foreground: oklch(0.922 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --warning: oklch(0.792 0.184 86.047);
+  --border: oklch(1 0 0 / 10%);
+  --chart-1: oklch(0.72 0.18 255);
+  --chart-2: oklch(0.75 0.17 160);
+  --chart-3: oklch(0.82 0.16 88);
+  --chart-4: oklch(0.72 0.18 320);
+  --chart-5: oklch(0.76 0.15 215);
+  --chart-6: oklch(0.73 0.2 28);
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 16px;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+code, pre { font-family: var(--font-mono); }
+svg, img, canvas { max-width: 100%; height: auto; }
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn builds_strict_csp_first_and_strips_override_attempts() {
+        let raw = r#"<!DOCTYPE html>
+<html>
+<head>
+  <meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-eval'">
+  <meta http-equiv="refresh" content="0;url=https://evil.example">
+  <base href="https://evil.example/">
+  <style>.box { color: var(--primary); }</style>
+</head>
+<body><div class="box">Architecture</div></body>
+</html>"#;
+
+        let doc = build_sandboxed_html_document("Diagram", raw, "uis_123", 2, Some("dark"))
+            .expect("valid html");
+        let head_start = doc.find("<head>").unwrap();
+        let csp_pos = doc.find("http-equiv=\"Content-Security-Policy\"").unwrap();
+        let style_pos = doc.find(".box { color: var(--primary); }").unwrap();
+        assert!(csp_pos > head_start && csp_pos < style_pos);
+        assert!(doc.contains("default-src 'none'"));
+        assert!(doc.contains("connect-src 'none'"));
+        assert!(!doc.contains("unsafe-eval"));
+        assert!(!doc.contains("evil.example"));
+        assert!(!doc.contains("<base "));
+        assert!(doc.contains("--chart-1:"));
+        assert!(doc.contains("window.vibex = Object.freeze"));
+        assert!(doc.contains("data-vibex-theme=\"dark\""));
+    }
+
+    #[test]
+    fn blocks_ssrf_private_loopback_and_network_urls() {
+        assert!(!is_blocked_sandbox_url("data:image/png;base64,AAAA"));
+        assert!(!is_blocked_sandbox_url("about:blank"));
+        for blocked in [
+            "http://127.0.0.1:8080/secret",
+            "http://localhost:3000/api",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/admin",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.1/router",
+            "http://[::1]:9222/json",
+            "http://[fe80::1]/",
+            "http://[fc00::1]/",
+            "file:///etc/passwd",
+            "https://example.com/script.js",
+            "ws://127.0.0.1:9000",
+        ] {
+            assert!(is_blocked_sandbox_url(blocked), "expected blocked: {blocked}");
+        }
+    }
+
+    #[test]
+    fn inlines_workspace_png_and_rejects_traversal_dotfiles_and_non_images() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Minimal 1x1 PNG bytes
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+        std::fs::write(workspace.join("chart.png"), png_bytes).unwrap();
+        std::fs::write(workspace.join(".env"), b"SECRET=1").unwrap();
+        std::fs::write(workspace.join("notes.txt"), b"hello").unwrap();
+        std::fs::write(outside.join("secret.png"), png_bytes).unwrap();
+
+        let html = r#"<img src="vibex-asset://chart"><img src="{{asset:chart}}">"#;
+        let inlined = inline_workspace_html_assets(
+            html,
+            &[UiHtmlAssetInput {
+                name: "chart".to_string(),
+                path: "chart.png".to_string(),
+            }],
+            std::slice::from_ref(&workspace),
+        )
+        .expect("workspace png allowed");
+        assert!(inlined.contains("data:image/png;base64,"));
+        assert!(!inlined.contains("vibex-asset://"));
+        assert!(!inlined.contains("{{asset:chart}}"));
+
+        // Path traversal rejected
+        assert!(
+            inline_workspace_html_assets(
+                html,
+                &[UiHtmlAssetInput {
+                    name: "escape".to_string(),
+                    path: "../outside/secret.png".to_string(),
+                }],
+                std::slice::from_ref(&workspace),
+            )
+            .is_err()
+        );
+
+        // Dotfile rejected
+        assert!(
+            inline_workspace_html_assets(
+                html,
+                &[UiHtmlAssetInput {
+                    name: "env".to_string(),
+                    path: ".env".to_string(),
+                }],
+                std::slice::from_ref(&workspace),
+            )
+            .is_err()
+        );
+
+        // Non-image rejected
+        assert!(
+            inline_workspace_html_assets(
+                html,
+                &[UiHtmlAssetInput {
+                    name: "notes".to_string(),
+                    path: "notes.txt".to_string(),
+                }],
+                std::slice::from_ref(&workspace),
+            )
+            .is_err()
+        );
+
+        // Symlink escaping workspace rejected on unix
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.png"), workspace.join("link.png"))
+                .unwrap();
+            assert!(
+                inline_workspace_html_assets(
+                    html,
+                    &[UiHtmlAssetInput {
+                        name: "sym".to_string(),
+                        path: "link.png".to_string(),
+                    }],
+                    std::slice::from_ref(&workspace),
+                )
+                .is_err()
+            );
+        }
+    }
+}

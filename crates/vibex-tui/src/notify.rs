@@ -1373,6 +1373,7 @@ impl App {
         let mut control = self.take_terminal_notifications();
         control.extend_from_slice(&self.picture.take_escapes());
         control.extend_from_slice(&self.pairing_qr.take_escapes());
+        control.extend_from_slice(&self.ui_surface_picture.take_escapes());
         control.extend_from_slice(&self.row_marks.take_escapes());
         control
     }
@@ -1391,12 +1392,13 @@ impl App {
     /// the window and back in. Forgetting is cheap and sending is not: every
     /// picture goes out once, on the frame after this.
     ///
-    /// One door for the same reason the escapes have one: three surfaces own a
+    /// One door for the same reason the escapes have one: four surfaces own a
     /// picture, and a caller that forgot only the one it was thinking about
     /// would leave the others blank.
     pub fn forget_terminal_pictures(&mut self) {
         self.picture.forget();
         self.pairing_qr.forget();
+        self.ui_surface_picture.forget();
         self.row_marks.forget();
     }
 

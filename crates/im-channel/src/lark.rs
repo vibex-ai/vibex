@@ -256,6 +256,84 @@ impl LarkAdapter {
         })
     }
 
+    async fn send_image(
+        &self,
+        target: &ImTarget,
+        png_bytes: &[u8],
+        filename: &str,
+        caption_markdown: &str,
+        buttons: &[ImButton],
+    ) -> ImResult<ImSentMessage> {
+        let plain_caption = crate::markdown::to_plain_text(caption_markdown);
+        if png_bytes.is_empty() {
+            return self.send_text(target, &plain_caption, buttons).await;
+        }
+        let token = self.tenant_token().await?;
+        let (content_type, body) = crate::adapter::encode_multipart_form_data(
+            &[("image_type", "message")],
+            "image",
+            filename,
+            "image/png",
+            png_bytes,
+        );
+        let upload_resp = match self
+            .client
+            .post(format!("{}/open-apis/im/v1/images", self.api_base))
+            .bearer_auth(&token)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(_) => return self.send_text(target, &plain_caption, buttons).await,
+        };
+        let upload_value: Value = match upload_resp.json().await {
+            Ok(v) => v,
+            Err(_) => return self.send_text(target, &plain_caption, buttons).await,
+        };
+        let Some(image_key) = upload_value
+            .pointer("/data/image_key")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+        else {
+            return self.send_text(target, &plain_caption, buttons).await;
+        };
+
+        let send_resp = self
+            .client
+            .post(format!(
+                "{}/open-apis/im/v1/messages?receive_id_type=chat_id",
+                self.api_base
+            ))
+            .bearer_auth(&token)
+            .json(&json!({
+                "receive_id": target.chat_id,
+                "msg_type": "image",
+                "content": json!({ "image_key": image_key }).to_string(),
+            }))
+            .send()
+            .await
+            .map_err(|_| ImError::Transport)?;
+        let send_value: Value = send_resp.json().await.map_err(|_| ImError::Transport)?;
+        if send_value.get("code").and_then(Value::as_i64) != Some(0) {
+            return self.send_text(target, &plain_caption, buttons).await;
+        }
+        self.mark_outbound();
+        let image_msg_id = send_value
+            .pointer("/data/message_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+
+        if !plain_caption.trim().is_empty() || !buttons.is_empty() {
+            let _ = self.send_text(target, &plain_caption, buttons).await;
+        }
+        Ok(ImSentMessage {
+            message_id: image_msg_id,
+        })
+    }
+
     async fn edit_text(
         &self,
         _target: &ImTarget,
@@ -559,6 +637,17 @@ impl ImAdapter for LarkAdapter {
         buttons: &[ImButton],
     ) -> ImResult<ImSentMessage> {
         LarkAdapter::send_text(self, target, text, buttons).await
+    }
+
+    async fn send_image(
+        &self,
+        target: &ImTarget,
+        png_bytes: &[u8],
+        filename: &str,
+        caption_markdown: &str,
+        buttons: &[ImButton],
+    ) -> ImResult<ImSentMessage> {
+        LarkAdapter::send_image(self, target, png_bytes, filename, caption_markdown, buttons).await
     }
 
     async fn edit_text(

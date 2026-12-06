@@ -842,6 +842,10 @@ pub struct VibexUseCapabilitySnapshot {
     /// accepts UI surface tool calls.
     #[serde(default = "default_intelligent_ui_available")]
     pub intelligent_ui_available: bool,
+    /// Whether the shell enables Tier-2 sandboxed HTML UI canvases. When false
+    /// the runtime omits `vibex_render_html`.
+    #[serde(default = "default_intelligent_ui_html_available")]
+    pub intelligent_ui_html_available: bool,
     pub presentation: VibexUsePresentationCapability,
     /// Tools this caller may actually use. A tool that cannot succeed is not
     /// advertised as available.
@@ -910,10 +914,11 @@ pub enum VibexUseTool {
     SetSessionTitle,
     RenderUi,
     UpdateUi,
+    RenderHtml,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -940,6 +945,7 @@ impl VibexUseTool {
         Self::SetSessionTitle,
         Self::RenderUi,
         Self::UpdateUi,
+        Self::RenderHtml,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -970,6 +976,7 @@ impl VibexUseTool {
             Self::SetSessionTitle => "vibex_set_session_title",
             Self::RenderUi => "vibex_render_ui",
             Self::UpdateUi => "vibex_update_ui",
+            Self::RenderHtml => "vibex_render_html",
         }
     }
 
@@ -1055,6 +1062,11 @@ const fn default_intelligent_ui_available() -> bool {
     true
 }
 
+/// Tier-2 sandboxed HTML UI canvases are on when full mode is enabled.
+const fn default_intelligent_ui_html_available() -> bool {
+    true
+}
+
 /// Builds the whole catalogue. Tools whose capability is missing are omitted
 /// instead of being advertised and then failing.
 pub fn vibex_use_tool_definitions(
@@ -1071,6 +1083,10 @@ pub fn vibex_use_tool_definitions(
             }
             if matches!(tool, VibexUseTool::RenderUi | VibexUseTool::UpdateUi) {
                 return capability.intelligent_ui_available;
+            }
+            if matches!(tool, VibexUseTool::RenderHtml) {
+                return capability.intelligent_ui_available
+                    && capability.intelligent_ui_html_available;
             }
             if tool.is_presentation() {
                 // `list_groups` is still meaningful without a shell because it
@@ -1213,14 +1229,27 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              desktop, mobile, terminal, and IM clients. Prefer plain Markdown for normal prose, \
              code snippets, and simple lists. Use vibex_render_ui when structured layout or \
              interactive input genuinely helps: side-by-side comparisons, KPI/metric summaries, \
-             file-linked checklists, or multi-field decision forms. Set interaction='blocking' \
-             to pause and receive the user's submitted values directly as the tool result, or \
-             'passive' (default) to display a card without blocking."
+             charts, tabs, progress bars, diff snippets, file-linked checklists, or multi-field \
+             decision forms. Prefer vibex_render_ui over vibex_render_html whenever native \
+             components are sufficient. Set interaction='blocking' to pause and receive the \
+             user's submitted values directly as the tool result, or 'passive' (default) to \
+             display a card without blocking."
         }
         VibexUseTool::UpdateUi => {
-            "Update an existing UI card created earlier in this session by surfaceRef. \
-             Use this to advance a checklist, refresh metrics, or update status instead of \
-             emitting duplicate cards."
+            "Update an existing UI card or HTML canvas created earlier in this session by \
+             surfaceRef. Use this to advance a checklist, refresh metrics, or update an HTML \
+             visualization in place instead of emitting duplicate surfaces."
+        }
+        VibexUseTool::RenderHtml => {
+            "Render a self-contained sandboxed HTML/SVG/CSS/JS interactive canvas as a preview \
+             surface in the current session. Prefer plain Markdown for normal answers and prefer \
+             vibex_render_ui for forms, tables, KPI cards, and standard charts. Use \
+             vibex_render_html only when custom layout, SVG diagrams, flowcharts, or bespoke \
+             interactive visualizations genuinely require HTML. The runtime enforces strict CSP \
+             (no external network requests), injects Vibex theme CSS variables (--background, \
+             --foreground, --card, --primary, --muted-foreground, --border, --radius, \
+             --chart-1..6, --font-sans, --font-mono), and captures a PNG snapshot for timeline \
+             thumbnails, TUI, and IM fallback."
         }
     }
 }
@@ -1589,7 +1618,7 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 },
                 "spec": {
                     "type": "object",
-                    "description": "Declarative UI tree: { version: 1, root: UiNode }. Each UiNode has { id, type, ... }. Supported node types: stack (direction?: vertical|horizontal, gap?: none|xs|sm|md|lg, children), grid (columns: 1..4, gap?, children), section (title, subtitle?, children), divider, text (text, tone?: neutral|info|success|warning|danger, emphasis?, monospace?), metric (label, value, delta?, tone?), badge (label, tone?), kv (items: [{ key, value, tone? }]), table (columns: [{ label, align? }], rows: string[][]), callout (title?, text, tone?), select (state_key, label, description?, options: [{ value, label, description? }], default?, required?), text_input (state_key, label, description?, placeholder?, default?, multiline?, required?), checkbox_group (state_key, label, description?, options: [{ value, label, description? }], default?: string[], required?), button (action_id, label, kind?: primary|secondary|danger|ghost, submit?), file_link (path, line?, end_line?, label?).",
+                    "description": "Declarative UI tree: { version: 1, root: UiNode }. Supported node types: stack (direction?: vertical|horizontal, gap?: xs|sm|md|lg, children), grid (columns: 1..4, gap?, children), section (title, subtitle?, children), tabs (default_tab?, tabs: [{ id?, label, children }]), divider, text (text, tone?: neutral|accent|success|warning|danger, emphasis?, monospace?), metric (label, value, delta?, tone?), badge (label, tone?), kv (items: [{ key, value, tone? }]), table (columns: [{ label, key? }], rows: string[][]), callout (title?, text, tone?), chart (kind?: bar|line|area|pie, title?, labels?: string[], series?: [{ name?, values: number[], color_slot?: 1..6 }], data?: [{ label, value }], unit?), progress (label?, value, max?: 100, display_value?, tone?), diff_snippet (path?, title?, language?, diff), select (state_key, label, description?, options, default?, required?), text_input (state_key, label, description?, placeholder?, default?, multiline?, required?), checkbox_group (state_key, label, description?, options, default?: string[], required?), slider (state_key, label, description?, min, max, step?, default?, unit?), switch (state_key, label, description?, default?: boolean), number_input (state_key, label, description?, placeholder?, min?, max?, step?, default?, unit?, required?), button (action_id, label, kind?: primary|secondary|danger|ghost, submit?), file_link (path, line?, end_line?, label?).",
                     "properties": {
                         "version": { "type": "integer", "minimum": 1, "maximum": 1 },
                         "root": { "type": "object" }
@@ -1611,17 +1640,36 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
         VibexUseTool::UpdateUi => json!({
             "type": "object",
             "properties": {
-                "surfaceRef": string("vibex://ui/... reference returned by an earlier vibex_render_ui call."),
+                "surfaceRef": string("vibex://ui/... reference returned by an earlier vibex_render_ui or vibex_render_html call."),
                 "title": string("Optional updated title."),
                 "subtitle": string("Optional updated subtitle."),
                 "spec": {
                     "type": "object",
-                    "description": "Replacement declarative UI tree { version: 1, root: UiNode }.",
+                    "description": "Replacement declarative UI tree { version: 1, root: UiNode } for spec surfaces.",
                     "properties": {
                         "version": { "type": "integer", "minimum": 1, "maximum": 1 },
                         "root": { "type": "object" }
                     },
                     "required": ["version", "root"]
+                },
+                "html": string("Replacement self-contained HTML fragment/document for HTML canvas surfaces."),
+                "preferredHeightPx": {
+                    "type": "integer",
+                    "minimum": 160,
+                    "maximum": 2400,
+                    "description": "Optional updated preferred canvas height in CSS pixels for HTML surfaces."
+                },
+                "assets": {
+                    "type": "array",
+                    "description": "Optional workspace-relative local image assets to inline into an updated HTML surface.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": string("Asset placeholder name referenced via vibex-asset://<name> or {{asset:<name>}}."),
+                            "path": string("Relative path inside the current workspace or session temp directory.")
+                        },
+                        "required": ["name", "path"]
+                    }
                 },
                 "fallbackMarkdown": string("Optional updated Markdown fallback."),
                 "status": {
@@ -1631,6 +1679,34 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 }
             },
             "required": ["surfaceRef"]
+        }),
+        VibexUseTool::RenderHtml => json!({
+            "type": "object",
+            "properties": {
+                "title": string("Short title shown in the preview entry card and workbench tab."),
+                "subtitle": string("Optional one-line subtitle."),
+                "html": string("Self-contained HTML/SVG/CSS/JS markup (max 256 KiB). External network requests are blocked by CSP; use CSS variables like var(--background), var(--foreground), var(--card), var(--primary), var(--border), var(--chart-1..6)."),
+                "preferredHeightPx": {
+                    "type": "integer",
+                    "minimum": 160,
+                    "maximum": 2400,
+                    "description": "Optional preferred canvas height in CSS pixels (default 420)."
+                },
+                "assets": {
+                    "type": "array",
+                    "description": "Optional local images inside the current workspace or session temp directory to inline as data URIs via vibex-asset://<name> or {{asset:<name>}}.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": string("Asset placeholder identifier."),
+                            "path": string("Workspace-relative image path (png, jpg, jpeg, gif, webp, svg).")
+                        },
+                        "required": ["name", "path"]
+                    }
+                },
+                "fallbackMarkdown": string("Concise Markdown summary shown in copy/export, notifications, and clients that cannot render HTML/images.")
+            },
+            "required": ["title", "html"]
         }),
     }
 }
@@ -3172,6 +3248,7 @@ mod tests {
             reactions_available: true,
             auto_session_title_available: true,
             intelligent_ui_available: true,
+            intelligent_ui_html_available: true,
             presentation: VibexUsePresentationCapability::default(),
             available_tools: Vec::new(),
         };
@@ -3183,6 +3260,7 @@ mod tests {
         assert!(names.contains(&"vibex_set_session_title"));
         assert!(names.contains(&"vibex_render_ui"));
         assert!(names.contains(&"vibex_update_ui"));
+        assert!(names.contains(&"vibex_render_html"));
         assert!(!names.contains(&"vibex_create_group"));
         assert!(!names.contains(&"vibex_present_group"));
 
@@ -3204,6 +3282,16 @@ mod tests {
         assert!(!names.contains(&"vibex_set_session_title".to_string()));
         assert!(names.contains(&"vibex_react".to_string()));
 
+        let mut ui_native_only = capability.clone();
+        ui_native_only.intelligent_ui_html_available = false;
+        let names: Vec<String> = vibex_use_tool_definitions(&ui_native_only)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(names.contains(&"vibex_render_ui".to_string()));
+        assert!(names.contains(&"vibex_update_ui".to_string()));
+        assert!(!names.contains(&"vibex_render_html".to_string()));
+
         let mut ui_off = capability.clone();
         ui_off.intelligent_ui_available = false;
         let names: Vec<String> = vibex_use_tool_definitions(&ui_off)
@@ -3212,6 +3300,7 @@ mod tests {
             .collect();
         assert!(!names.contains(&"vibex_render_ui".to_string()));
         assert!(!names.contains(&"vibex_update_ui".to_string()));
+        assert!(!names.contains(&"vibex_render_html".to_string()));
 
         let mut budget_exhausted = capability.clone();
         budget_exhausted.can_delegate = false;

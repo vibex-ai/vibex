@@ -6421,6 +6421,10 @@ impl SessionService {
         let Ok(session_id) = VibexSessionId::parse(active) else {
             return;
         };
+        let is_open_html = matches!(
+            event,
+            vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::OpenHtml { .. }
+        );
         self.resolving.set(true);
         self.error.set(None);
         let service = self.clone();
@@ -6478,6 +6482,35 @@ impl SessionService {
                                     .await
                                     .map(|_| ())
                             }
+                            vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::OpenHtml {
+                                surface_id,
+                                revision,
+                                title,
+                            } => {
+                                let parsed_id = vibex_core::UiSurfaceId::parse(surface_id.clone())
+                                    .map_err(|err| {
+                                        BackendError::failed("invalid_surface_id", err.to_string())
+                                    })?;
+                                let response = backend
+                                    .read_ui_surface_html(vibex_core::ReadUiSurfaceHtmlRequest {
+                                        session_id: request_session,
+                                        surface_id: parsed_id,
+                                        revision: Some(revision),
+                                        dark_mode: None,
+                                    })
+                                    .await?;
+                                crate::host::request_html_sheet(crate::host::HtmlSheetRequest {
+                                    surface_id,
+                                    revision: response.revision,
+                                    title: if response.title.is_empty() {
+                                        title
+                                    } else {
+                                        response.title
+                                    },
+                                    html: response.html,
+                                });
+                                Ok(())
+                            }
                         }
                     })
                     .await;
@@ -6487,10 +6520,12 @@ impl SessionService {
             }
             match result {
                 Ok(Ok(())) => {
-                    if is_active {
-                        service.ui_surface.set(None);
+                    if !is_open_html {
+                        if is_active {
+                            service.ui_surface.set(None);
+                        }
+                        service.reload(&session_id);
                     }
-                    service.reload(&session_id);
                     crate::settings::haptic(nsh_core::Haptic::Selection);
                 }
                 Ok(Err(error)) => service.fail(&error),
@@ -6500,6 +6535,23 @@ impl SessionService {
                 )),
             }
         });
+    }
+
+    /// Forwards an interactive `window.vibex.sendAction` payload from the native HTML sheet.
+    pub fn handle_html_sheet_action(&self, action: crate::host::HtmlSheetAction) {
+        let values = serde_json::from_str::<std::collections::BTreeMap<String, serde_json::Value>>(
+            &action.values_json,
+        )
+        .unwrap_or_default();
+        self.handle_ui_surface_action(
+            vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::Submit {
+                surface_id: action.surface_id,
+                revision: action.revision,
+                action_id: (!action.action_id.trim().is_empty()).then_some(action.action_id),
+                label: None,
+                values,
+            },
+        );
     }
 
     /// Answers a permission card and re-reads the transcript.
@@ -14695,6 +14747,8 @@ fn smart_card_from_resolved(
         title: resolved.payload.title.clone(),
         status,
         blocking: resolved.payload.interaction == vibex_core::UiInteractionMode::Blocking,
+        is_html: resolved.payload.mode == vibex_core::UiSurfaceMode::Html,
+        origin_label: resolved.payload.origin_label.clone(),
         summary,
         fallback_markdown: resolved.payload.fallback_markdown.clone(),
         root: resolved
@@ -14747,6 +14801,21 @@ fn smart_card_node_from_ui_node(
             subtitle: subtitle.clone(),
             children: children.iter().map(smart_card_node_from_ui_node).collect(),
         },
+        vibex_core::UiNodeKind::Tabs { default_tab, tabs } => SmartCardNode::Tabs {
+            id: node.id.clone(),
+            default_tab: default_tab.clone(),
+            tabs: tabs
+                .iter()
+                .map(|tab| SmartCardTabItem {
+                    id: tab.id.clone(),
+                    label: tab.label.clone(),
+                    content: SmartCardNode::Stack {
+                        horizontal: false,
+                        children: tab.children.iter().map(smart_card_node_from_ui_node).collect(),
+                    },
+                })
+                .collect(),
+        },
         vibex_core::UiNodeKind::Divider => SmartCardNode::Divider,
         vibex_core::UiNodeKind::Text {
             text,
@@ -14793,6 +14862,57 @@ fn smart_card_node_from_ui_node(
                 })
                 .collect(),
             rows: rows.clone(),
+        },
+        vibex_core::UiNodeKind::Chart {
+            kind,
+            title,
+            labels,
+            series,
+            unit,
+        } => SmartCardNode::Chart {
+            kind: match kind {
+                vibex_core::UiChartKind::Bar => SmartCardChartKind::Bar,
+                vibex_core::UiChartKind::Line => SmartCardChartKind::Line,
+                vibex_core::UiChartKind::Area => SmartCardChartKind::Area,
+                vibex_core::UiChartKind::Pie => SmartCardChartKind::Pie,
+            },
+            title: title.clone(),
+            labels: labels.clone(),
+            series: series
+                .iter()
+                .map(|s| SmartCardChartSeries {
+                    name: s.name.clone(),
+                    values: s.values.iter().map(|v| SmartCardNumber::new(v.get())).collect(),
+                    color_slot: Some(s.color_slot),
+                })
+                .collect(),
+            unit: unit.clone(),
+        },
+        vibex_core::UiNodeKind::Progress {
+            label,
+            value,
+            max,
+            display_value: _,
+            tone,
+        } => SmartCardNode::Progress {
+            label: label.clone(),
+            value: SmartCardNumber::new(value.get()),
+            max: SmartCardNumber::new(max.get()),
+            tone: smart_card_tone(*tone),
+        },
+        vibex_core::UiNodeKind::DiffSnippet {
+            title,
+            path,
+            language,
+            diff,
+        } => SmartCardNode::DiffSnippet {
+            path: path
+                .clone()
+                .or_else(|| title.clone())
+                .unwrap_or_else(|| "diff".to_owned()),
+            hunk_header: language.clone(),
+            lines: diff.lines().map(str::to_owned).collect(),
+            start_line: None,
         },
         vibex_core::UiNodeKind::Callout { title, text, tone } => SmartCardNode::Callout {
             title: title.clone(),
@@ -14858,6 +14978,59 @@ fn smart_card_node_from_ui_node(
                 })
                 .collect(),
             default: default.clone(),
+            required: *required,
+        },
+        vibex_core::UiNodeKind::Slider {
+            state_key,
+            label,
+            description,
+            min,
+            max,
+            step,
+            default,
+            unit,
+        } => SmartCardNode::Slider {
+            state_key: state_key.clone(),
+            label: label.clone(),
+            description: description.clone(),
+            min: SmartCardNumber::new(min.get()),
+            max: SmartCardNumber::new(max.get()),
+            step: SmartCardNumber::new(step.get()),
+            default: SmartCardNumber::new(default.get()),
+            unit: unit.clone(),
+        },
+        vibex_core::UiNodeKind::Switch {
+            state_key,
+            label,
+            description,
+            default,
+        } => SmartCardNode::Switch {
+            state_key: state_key.clone(),
+            label: label.clone(),
+            description: description.clone(),
+            default: *default,
+        },
+        vibex_core::UiNodeKind::NumberInput {
+            state_key,
+            label,
+            description,
+            placeholder,
+            min,
+            max,
+            step,
+            default,
+            unit,
+            required,
+        } => SmartCardNode::NumberInput {
+            state_key: state_key.clone(),
+            label: label.clone(),
+            description: description.clone(),
+            placeholder: placeholder.clone(),
+            min: min.map(|v| SmartCardNumber::new(v.get())),
+            max: max.map(|v| SmartCardNumber::new(v.get())),
+            step: step.map(|v| SmartCardNumber::new(v.get())),
+            default: default.map(|v| SmartCardNumber::new(v.get())),
+            unit: unit.clone(),
             required: *required,
         },
         vibex_core::UiNodeKind::Button {

@@ -16,6 +16,7 @@ use vibex_core::{
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UiSurfaceFormState {
     pub values: BTreeMap<String, Value>,
+    pub active_tabs: BTreeMap<String, String>,
     pub field_errors: BTreeMap<String, String>,
     pub submit_error: Option<String>,
     pub submitting: bool,
@@ -42,6 +43,29 @@ impl UiSurfaceFormState {
         }
     }
 
+    pub fn active_tab<'a>(
+        &'a self,
+        node_id: &str,
+        default_tab: Option<&'a str>,
+        tabs: &'a [vibex_core::UiTabItem],
+    ) -> &'a str {
+        if let Some(selected) = self.active_tabs.get(node_id)
+            && tabs.iter().any(|tab| tab.id == *selected)
+        {
+            return selected.as_str();
+        }
+        if let Some(default_id) = default_tab
+            && tabs.iter().any(|tab| tab.id == default_id)
+        {
+            return default_id;
+        }
+        tabs.first().map(|tab| tab.id.as_str()).unwrap_or("")
+    }
+
+    pub fn set_active_tab(&mut self, node_id: impl Into<String>, tab_id: impl Into<String>) {
+        self.active_tabs.insert(node_id.into(), tab_id.into());
+    }
+
     pub fn string_value(&self, key: &str) -> String {
         match self.values.get(key) {
             Some(Value::String(text)) => text.clone(),
@@ -56,6 +80,39 @@ impl UiSurfaceFormState {
         self.field_errors.remove(&key);
         self.submit_error = None;
         self.values.insert(key, Value::String(value.into()));
+    }
+
+    pub fn bool_value(&self, key: &str, default: bool) -> bool {
+        match self.values.get(key) {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => true,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
+            _ => default,
+        }
+    }
+
+    pub fn set_bool(&mut self, key: impl Into<String>, value: bool) {
+        let key = key.into();
+        self.field_errors.remove(&key);
+        self.submit_error = None;
+        self.values.insert(key, Value::Bool(value));
+    }
+
+    pub fn number_value(&self, key: &str, default: f64) -> f64 {
+        match self.values.get(key) {
+            Some(Value::Number(num)) => num.as_f64().unwrap_or(default),
+            Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(default),
+            _ => default,
+        }
+    }
+
+    pub fn set_number(&mut self, key: impl Into<String>, value: f64) {
+        let key = key.into();
+        self.field_errors.remove(&key);
+        self.submit_error = None;
+        if let Some(num) = vibex_core::UiNumber::new(value) {
+            self.values.insert(key, num.to_json_value());
+        }
     }
 
     pub fn selected_array(&self, key: &str) -> Vec<String> {
@@ -156,6 +213,13 @@ fn collect_required_field_errors(
                 collect_required_field_errors(child, values, errors);
             }
         }
+        UiNodeKind::Tabs { tabs, .. } => {
+            for tab in tabs {
+                for child in &tab.children {
+                    collect_required_field_errors(child, values, errors);
+                }
+            }
+        }
         UiNodeKind::TextInput {
             state_key,
             label,
@@ -192,6 +256,55 @@ fn collect_required_field_errors(
                     state_key.clone(),
                     format!("Select at least one option for {label}"),
                 );
+            }
+        }
+        UiNodeKind::NumberInput {
+            state_key,
+            label,
+            min,
+            max,
+            required,
+            ..
+        } => {
+            let raw = values.get(state_key);
+            let empty = match raw {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                _ => false,
+            };
+            if empty {
+                if *required {
+                    errors.insert(state_key.clone(), format!("{label} is required"));
+                }
+            } else if let Some(val) = raw {
+                let parsed = match val {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                }
+                .filter(|v| v.is_finite());
+                match parsed {
+                    None => {
+                        errors.insert(state_key.clone(), format!("{label} must be a valid number"));
+                    }
+                    Some(v) => {
+                        if let Some(lo) = min
+                            && v < lo.get()
+                        {
+                            errors.insert(
+                                state_key.clone(),
+                                format!("{label} must be at least {lo}"),
+                            );
+                        } else if let Some(hi) = max
+                            && v > hi.get()
+                        {
+                            errors.insert(
+                                state_key.clone(),
+                                format!("{label} must be at most {hi}"),
+                            );
+                        }
+                    }
+                }
             }
         }
         _ => {}

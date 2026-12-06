@@ -68,6 +68,15 @@ pub trait ImAgentPort: Send + Sync + 'static {
         ))
     }
 
+    /// Reads the raw PNG snapshot bytes for an HTML UI surface, if available.
+    async fn read_ui_surface_snapshot_bytes(
+        &self,
+        _session_id: &VibexSessionId,
+        _surface_id: &vibex_core::UiSurfaceId,
+    ) -> VibexResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
     /// Applies a new desired runtime selection.
     ///
     /// The revisions in the request are the ones the options were read at, so a

@@ -12,10 +12,11 @@ use vibex_core::{
     CreateAgentSessionRequest, DismissUiSurfaceRequest, ElicitationAnswerValue,
     ElicitationFieldKind, ElicitationRequest, ElicitationRequestStatus, ElicitationResolution,
     ElicitationResolutionAction, FetchTimelineRequest, PermissionRequestStatus,
-    RenameAgentSessionRequest, ResolveElicitationRequest, ResolvePermissionRequest,
-    SendAgentMessageRequest, SessionRuntimeOptionCatalog, SubmitUiSurfaceRequest, TimelineItem,
-    TimelineItemId, TimelineLiveEvent, TimelinePage, TimelinePayload, TimelinePayloadDepth,
-    UiSurfaceId, VibexError, VibexResult, VibexSessionId,
+    ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse, ReadUiSurfaceSnapshotRequest,
+    ReadUiSurfaceSnapshotResponse, RenameAgentSessionRequest, ResolveElicitationRequest,
+    ResolvePermissionRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog,
+    SubmitUiSurfaceRequest, TimelineItem, TimelineItemId, TimelineLiveEvent, TimelinePage,
+    TimelinePayload, TimelinePayloadDepth, UiSurfaceId, VibexError, VibexResult, VibexSessionId,
 };
 use vibex_desktop_model::{
     AgentSidebarRow, ReasoningDisplayMode, SidebarState, TimelineConversationTurn, TimelineModel,
@@ -1787,6 +1788,28 @@ impl AgentWorkflowController {
         }
         let backend = self.backend.clone();
         Box::pin(async move { backend.dismiss_ui_surface(request).await })
+    }
+
+    pub fn read_ui_surface_html(
+        &self,
+        request: ReadUiSurfaceHtmlRequest,
+    ) -> BackendFuture<'static, ReadUiSurfaceHtmlResponse> {
+        if let Err(error) = self.require(BackendOperation::AgentFetchTimeline) {
+            return error_future(error);
+        }
+        let backend = self.backend.clone();
+        Box::pin(async move { backend.read_ui_surface_html(request).await })
+    }
+
+    pub fn read_ui_surface_snapshot(
+        &self,
+        request: ReadUiSurfaceSnapshotRequest,
+    ) -> BackendFuture<'static, ReadUiSurfaceSnapshotResponse> {
+        if let Err(error) = self.require(BackendOperation::AgentFetchTimeline) {
+            return error_future(error);
+        }
+        let backend = self.backend.clone();
+        Box::pin(async move { backend.read_ui_surface_snapshot(request).await })
     }
 
     pub fn apply_timeline_mutation(

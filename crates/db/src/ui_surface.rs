@@ -199,6 +199,7 @@ pub struct UiSurfaceRevisionUpdate {
     pub title: Option<String>,
     pub subtitle: Option<Option<String>>,
     pub spec: Option<UiSpecDocument>,
+    pub html_meta: Option<UiHtmlSurfaceMeta>,
     pub fallback_markdown: Option<String>,
     pub status: Option<UiSurfaceStatus>,
 }
@@ -415,12 +416,14 @@ impl UiSurfaceRepository {
             None => existing.subtitle,
         };
         let next_spec = update.spec.or(existing.spec);
+        let next_html_meta = update.html_meta.or(existing.html_meta);
         let next_fallback = update
             .fallback_markdown
             .unwrap_or(existing.fallback_markdown);
         let next_status = update.status.unwrap_or(existing.status);
         let status_str = enum_to_db(&next_status)?;
         let spec_json = next_spec.as_ref().map(json_to_db).transpose()?;
+        let html_meta_json = next_html_meta.as_ref().map(json_to_db).transpose()?;
         let now_ms = unix_timestamp_ms();
 
         tx.execute(
@@ -430,16 +433,18 @@ impl UiSurfaceRepository {
                    subtitle = ?2,
                    revision = ?3,
                    spec_json = ?4,
-                   fallback_markdown = ?5,
-                   status = ?6,
-                   updated_at_ms = ?7
-             WHERE id = ?8
+                   html_meta_json = ?5,
+                   fallback_markdown = ?6,
+                   status = ?7,
+                   updated_at_ms = ?8
+             WHERE id = ?9
             ",
             params![
                 next_title,
                 next_subtitle,
                 next_revision,
                 spec_json,
+                html_meta_json,
                 next_fallback,
                 status_str,
                 now_ms,
@@ -860,6 +865,7 @@ mod tests {
                 title: Some("Choose migration plan v2".to_string()),
                 subtitle: None,
                 spec: None,
+                html_meta: None,
                 fallback_markdown: Some("Updated markdown".to_string()),
                 status: None,
             },

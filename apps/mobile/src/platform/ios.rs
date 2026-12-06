@@ -269,6 +269,56 @@ pub extern "C" fn vibex_mobile_take_connection_service() -> i32 {
     host::take_connection_service()
 }
 
+/// Returns the pending sandboxed HTML sheet payload JSON (`{surfaceId, revision, title, html}`),
+/// or null if none is queued. The caller must pass any non-null pointer to
+/// [`vibex_mobile_free_string`].
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_take_html_sheet_json() -> *mut c_char {
+    let Some(json) = host::take_html_sheet_json() else {
+        return std::ptr::null_mut();
+    };
+    match std::ffi::CString::new(json) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Frees a C string previously returned by this library (e.g. [`vibex_mobile_take_html_sheet_json`]).
+///
+/// # Safety
+///
+/// `ptr` must be null or a pointer returned by a `vibex_mobile_take_*` function that transfers ownership.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_free_string(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` came from `CString::into_raw`.
+    unsafe {
+        drop(std::ffi::CString::from_raw(ptr));
+    }
+}
+
+/// Receives a `vibex:action` payload forwarded from the iOS sandboxed HTML sheet.
+///
+/// # Safety
+///
+/// `surface_id`, `action_id`, and `values_json` must be valid NUL-terminated UTF-8 strings, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_html_sheet_action(
+    surface_id: *const c_char,
+    revision: u32,
+    action_id: *const c_char,
+    values_json: *const c_char,
+) {
+    let Some(surface_id) = c_string(surface_id) else {
+        return;
+    };
+    let action_id = c_string(action_id).unwrap_or_default();
+    let values_json = c_string(values_json).unwrap_or_else(|| "{}".to_owned());
+    host::push_html_sheet_action(&surface_id, revision, &action_id, &values_json);
+}
+
 /// Reads a NUL-terminated UTF-8 string, if the pointer is valid.
 fn c_string(value: *const c_char) -> Option<String> {
     if value.is_null() {

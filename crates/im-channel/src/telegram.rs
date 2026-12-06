@@ -416,6 +416,137 @@ impl TelegramAdapter {
         Ok(ImSentMessage { message_id })
     }
 
+    /// Sends a PNG snapshot via Telegram `sendPhoto`, falling back to plain-text
+    /// caption on HTML entity rejection or to [`TelegramAdapter::send_markdown`]
+    /// if the photo upload is rejected.
+    pub async fn send_image(
+        &self,
+        target: &ImTarget,
+        png_bytes: &[u8],
+        filename: &str,
+        caption_markdown: &str,
+        buttons: &[ImButton],
+    ) -> ImResult<ImSentMessage> {
+        if png_bytes.is_empty() {
+            return self.send_markdown(target, caption_markdown, buttons).await;
+        }
+        let html_caption = truncate_telegram_caption(
+            &crate::markdown::to_telegram_html(caption_markdown),
+            1024,
+        );
+        match self
+            .send_photo_multipart(target, png_bytes, filename, &html_caption, buttons, true)
+            .await
+        {
+            Ok(sent) => Ok(sent),
+            Err(error) if is_entity_error(&error) => {
+                let plain_caption = truncate_telegram_caption(
+                    &crate::markdown::to_plain_text(caption_markdown),
+                    1024,
+                );
+                match self
+                    .send_photo_multipart(
+                        target,
+                        png_bytes,
+                        filename,
+                        &plain_caption,
+                        buttons,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(sent) => Ok(sent),
+                    Err(_) => self.send_markdown(target, caption_markdown, buttons).await,
+                }
+            }
+            Err(_) => self.send_markdown(target, caption_markdown, buttons).await,
+        }
+    }
+
+    async fn send_photo_multipart(
+        &self,
+        target: &ImTarget,
+        png_bytes: &[u8],
+        filename: &str,
+        caption: &str,
+        buttons: &[ImButton],
+        html_parse_mode: bool,
+    ) -> ImResult<ImSentMessage> {
+        let mut fields: Vec<(&str, String)> = vec![("chat_id", target.chat_id.clone())];
+        if !target.thread_key.is_empty() {
+            fields.push(("message_thread_id", target.thread_key.clone()));
+        }
+        if !caption.trim().is_empty() {
+            fields.push(("caption", caption.to_string()));
+            if html_parse_mode {
+                fields.push(("parse_mode", "HTML".to_string()));
+            }
+        }
+        if !buttons.is_empty() {
+            let width = button_row_width(buttons);
+            let rows: Vec<Vec<Value>> = buttons
+                .chunks(width)
+                .map(|row| {
+                    row.iter()
+                        .map(|button| {
+                            json!({
+                                "text": button.label,
+                                "callback_data": button.action_id.as_str(),
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            let markup = json!({ "inline_keyboard": rows }).to_string();
+            fields.push(("reply_markup", markup));
+        }
+
+        let field_refs: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(key, val)| (*key, val.as_str()))
+            .collect();
+        let (content_type, body) = crate::adapter::encode_multipart_form_data(
+            &field_refs,
+            "photo",
+            filename,
+            "image/png",
+            png_bytes,
+        );
+
+        let response = self
+            .client
+            .post(self.url("sendPhoto"))
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| ImError::Transport)?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(ImError::AuthFailed);
+        }
+        let too_many_requests = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        if too_many_requests || value.get("error_code").and_then(Value::as_i64) == Some(429) {
+            return Err(ImError::RateLimited {
+                retry_after_ms: retry_after_ms(&value),
+            });
+        }
+        if value.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(provider_error(&value));
+        }
+        self.mark_outbound();
+        let message_id = value
+            .pointer("/result/message_id")
+            .and_then(Value::as_i64)
+            .map(|id| id.to_string())
+            .ok_or(ImError::ProviderRejected {
+                code: "telegram_missing_message_id".to_string(),
+                message: "Telegram did not return a message id".to_string(),
+            })?;
+        Ok(ImSentMessage { message_id })
+    }
+
     pub async fn edit_text(
         &self,
         target: &ImTarget,
@@ -860,6 +991,18 @@ impl ImAdapter for TelegramAdapter {
         TelegramAdapter::send_markdown(self, target, markdown, buttons).await
     }
 
+    async fn send_image(
+        &self,
+        target: &ImTarget,
+        png_bytes: &[u8],
+        filename: &str,
+        caption_markdown: &str,
+        buttons: &[ImButton],
+    ) -> ImResult<ImSentMessage> {
+        TelegramAdapter::send_image(self, target, png_bytes, filename, caption_markdown, buttons)
+            .await
+    }
+
     async fn edit_markdown(
         &self,
         target: &ImTarget,
@@ -940,6 +1083,18 @@ fn button_display_width(text: &str) -> usize {
 
 fn truncate_title(title: &str) -> String {
     title.chars().take(128).collect()
+}
+
+fn truncate_telegram_caption(caption: &str, max_chars: usize) -> String {
+    let mut chars = caption.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() && max_chars > 1 {
+        let mut trimmed: String = collected.chars().take(max_chars - 1).collect();
+        trimmed.push('…');
+        trimmed
+    } else {
+        collected
+    }
 }
 
 #[cfg(test)]

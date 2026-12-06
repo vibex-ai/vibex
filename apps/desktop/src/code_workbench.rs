@@ -6005,6 +6005,32 @@ impl CodeWorkbench {
         self.open_browser_tab_for(Some(url), pane_id, false, Some(path), window, cx);
     }
 
+    /// Opens or refreshes a sandboxed Tier-2 HTML UI surface inside the Preview
+    /// panel (`RightPanelKind::Preview`), reusing `LocalPreviews` and
+    /// `BrowserSurface` (including its `Window::drop_image` texture lifecycle
+    /// and automatic server pruning on tab close).
+    pub fn open_ui_surface_html_preview(
+        &mut self,
+        html_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path_str = html_path.to_string_lossy().to_string();
+        if let Some((browser_tab_id, preview_tab_id)) =
+            self.preview.browser_tab_for_preview_path(&path_str)
+        {
+            let browser_tab_id = browser_tab_id.to_string();
+            let preview_tab_id = preview_tab_id.to_string();
+            self.focus_tab(preview_tab_id, window, cx);
+            if let Some(surface) = self.browser_surfaces.get(&browser_tab_id).cloned() {
+                surface.update(cx, |surface, cx| surface.refresh_tab(cx));
+            }
+            self.request_preview_panel(cx);
+            return;
+        }
+        self.open_local_page(path_str, None, window, cx);
+    }
+
     /// Stops every preview server no browser tab can still reach.
     ///
     /// A server outlives the tab that first needed it because a sibling page in

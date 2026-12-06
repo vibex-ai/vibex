@@ -15,13 +15,14 @@ use vibex_core::{
     ContinueAgentTurnRequest, CreateAgentSessionRequest, DismissUiSurfaceRequest,
     FetchTimelineItemRequest, FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
     GetMessageSubmissionRequest, MessageSubmissionLiveEvent, MessageSubmissionState,
-    ProviderConfiguredModel, ProviderProfile, RemoteDeepLinkResolution, RenameAgentSessionRequest,
-    ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
-    RuntimeSessionEvent, SendAgentMessageRequest, SessionCloneBundle, SessionCloneExportRequest,
-    SessionCloneImportRequest, SessionCloneImportResult, SessionRuntimeOptionCatalog,
-    SetDesiredAgentSessionRuntimeRequest, SteerAgentMessageRequest, SteerAgentMessageResult,
-    SubmitUiSurfaceRequest, TimelineItem, TimelineLiveEvent, TimelinePage, TimelineTurnIndex,
-    VibexSessionId,
+    ProviderConfiguredModel, ProviderProfile, ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse,
+    ReadUiSurfaceSnapshotRequest, ReadUiSurfaceSnapshotResponse, RemoteDeepLinkResolution,
+    RenameAgentSessionRequest, ReplaceUserMessagePayload, ResolveElicitationRequest,
+    ResolvePermissionRequest, RuntimeSessionEvent, SendAgentMessageRequest, SessionCloneBundle,
+    SessionCloneExportRequest, SessionCloneImportRequest, SessionCloneImportResult,
+    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, SteerAgentMessageRequest,
+    SteerAgentMessageResult, SubmitUiSurfaceRequest, TimelineItem, TimelineLiveEvent, TimelinePage,
+    TimelineTurnIndex, VibexSessionId,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult, MutationRequest};
@@ -480,6 +481,30 @@ pub trait AgentBackend: BackendBound {
             Err(crate::BackendError::unsupported(
                 "ui_surface_unavailable",
                 "Interactive UI surfaces are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn read_ui_surface_html(
+        &self,
+        _request: ReadUiSurfaceHtmlRequest,
+    ) -> BackendFuture<'_, ReadUiSurfaceHtmlResponse> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "ui_surface_unavailable",
+                "HTML UI surfaces are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn read_ui_surface_snapshot(
+        &self,
+        _request: ReadUiSurfaceSnapshotRequest,
+    ) -> BackendFuture<'_, ReadUiSurfaceSnapshotResponse> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "ui_surface_unavailable",
+                "HTML UI surface snapshots are unavailable on this backend",
             ))
         })
     }

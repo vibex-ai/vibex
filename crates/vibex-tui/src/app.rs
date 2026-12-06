@@ -1352,6 +1352,8 @@ pub struct App {
     /// with another.
     pub elicitation_drafts: std::collections::BTreeMap<String, crate::reduce::ElicitationDraft>,
     pub ui_surface_forms: std::collections::BTreeMap<String, vibex_ui::UiSurfaceFormState>,
+    pub ui_surface_snapshots:
+        std::collections::BTreeMap<(String, u32), crate::ui_surface::UiSurfaceSnapshotState>,
     /// The Agent's blocking questions this client has already put in front of
     /// the reader, keyed `elicitation:<id>` or `permission:<id>`.
     ///
@@ -1494,6 +1496,8 @@ pub struct App {
     /// The code the pairing page put on the terminal, and the escapes the run
     /// loop still has to write for it. See [`crate::pairing_qr`].
     pub pairing_qr: crate::pairing_qr::PairingQr,
+    /// The HTML canvas snapshot picture shown inside an Agent UI surface modal.
+    pub ui_surface_picture: crate::ui_surface::UiSurfacePicture,
     /// The pictures the session list put on the terminal — an Agent's brand
     /// mark, and the icon a row's button wears — and the escapes the run loop
     /// still has to write for them. See [`crate::row_marks`]: a terminal that
@@ -2202,6 +2206,7 @@ impl App {
             run_option_prompt: None,
             elicitation_drafts: std::collections::BTreeMap::new(),
             ui_surface_forms: std::collections::BTreeMap::new(),
+            ui_surface_snapshots: std::collections::BTreeMap::new(),
             offered_questions: std::collections::BTreeSet::new(),
             session_cards: std::collections::BTreeSet::new(),
             search: None,
@@ -2234,6 +2239,7 @@ impl App {
             terminal_images: crate::terminal_image::ImageSupport::detect(),
             picture: crate::preview::PlacedPicture::default(),
             pairing_qr: crate::pairing_qr::PairingQr::default(),
+            ui_surface_picture: crate::ui_surface::UiSurfacePicture::default(),
             row_marks: crate::row_marks::RowMarks::default(),
             banner: None,
             turn_started: None,
@@ -3816,8 +3822,10 @@ impl App {
             return None;
         };
         let resolved = self
-            .waiting_ui_surfaces()
-            .into_iter()
+            .agent
+            .state
+            .ui_surfaces()
+            .into_values()
             .find(|surface| surface.payload.surface_id.as_str() == surface_id)?;
         Some((resolved, *step, *choice))
     }
@@ -3830,6 +3838,16 @@ impl App {
         steps
             .get(step_idx)
             .is_some_and(crate::ui_surface::UiSurfaceStep::is_text_input)
+    }
+
+    pub fn ui_surface_step_is_slider(&self) -> bool {
+        let Some((resolved, step_idx, _)) = self.active_ui_surface() else {
+            return false;
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        steps
+            .get(step_idx)
+            .is_some_and(crate::ui_surface::UiSurfaceStep::is_slider)
     }
 
     pub fn ui_surface_step_choices(&self) -> usize {
@@ -9794,6 +9812,9 @@ pub enum Effect {
     DismissUiSurface {
         request: vibex_core::DismissUiSurfaceRequest,
     },
+    ReadUiSurfaceSnapshot {
+        request: vibex_core::ReadUiSurfaceSnapshotRequest,
+    },
     SwitchRuntime {
         session_id: VibexSessionId,
         selection: vibex_core::SessionRuntimeSelection,
@@ -10168,6 +10189,7 @@ impl Effect {
             Effect::ResolveElicitation { .. } => "resolve_elicitation",
             Effect::SubmitUiSurface { .. } => "submit_ui_surface",
             Effect::DismissUiSurface { .. } => "dismiss_ui_surface",
+            Effect::ReadUiSurfaceSnapshot { .. } => "read_ui_surface_snapshot",
             Effect::SwitchRuntime { .. } => "switch_runtime",
             Effect::ListWorkspaces => "workspaces",
             Effect::OpenWorkspace { .. } => "open_workspace",

@@ -28,6 +28,7 @@ mod sidebar_organization;
 mod storage;
 mod terminal_observation;
 mod timeline_display_settings;
+pub mod ui_sandbox;
 mod usage;
 mod vibex_use;
 mod workbench;

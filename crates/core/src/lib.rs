@@ -436,6 +436,8 @@ pub use remote::{
     RemoteAgentResolveElicitationRequest, RemoteAgentResolveElicitationResponse,
     RemoteAgentResolvePermissionRequest, RemoteAgentResolvePermissionResponse,
     RemoteAgentDismissUiSurfaceRequest, RemoteAgentDismissUiSurfaceResponse,
+    RemoteAgentReadUiSurfaceHtmlRequest, RemoteAgentReadUiSurfaceHtmlResponse,
+    RemoteAgentReadUiSurfaceSnapshotRequest, RemoteAgentReadUiSurfaceSnapshotResponse,
     RemoteAgentSubmitUiSurfaceRequest, RemoteAgentSubmitUiSurfaceResponse,
     RemoteAgentRestartTerminalSessionResponse, RemoteAgentRollbackManagedAgentRequest,
     RemoteAgentRollbackManagedAgentResponse, RemoteAgentRuntimeEventsRequest,

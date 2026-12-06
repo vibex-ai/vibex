@@ -26,6 +26,7 @@ use vibex_core::{
     RemoteAgentForkSessionResponse, RemoteAgentImportSessionCloneBundleResponse,
     RemoteAgentInterruptResponse, RemoteAgentMessageSubmissionResponse,
     RemoteAgentProjectionCapabilityResponse, RemoteAgentProjectionPreviewResponse,
+    RemoteAgentReadUiSurfaceHtmlResponse, RemoteAgentReadUiSurfaceSnapshotResponse,
     RemoteAgentRenameSessionResponse, RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
     RemoteAgentResolveElicitationResponse, RemoteAgentResolvePermissionResponse,
     RemoteAgentRestartTerminalSessionResponse, RemoteAgentRuntimeEventsResponse,
@@ -6947,6 +6948,30 @@ async fn dispatch_agent_request(
             )?;
             let item = item_result?;
             serde_json::to_value(RemoteAgentDismissUiSurfaceResponse { item })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::ReadUiSurfaceHtml(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let response = manager.read_ui_surface_html(request.request)?;
+            serde_json::to_value(RemoteAgentReadUiSurfaceHtmlResponse { response })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::ReadUiSurfaceSnapshot(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let response = manager.read_ui_surface_snapshot(request.request)?;
+            serde_json::to_value(RemoteAgentReadUiSurfaceSnapshotResponse { response })
                 .map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::CatchUp(request) => {

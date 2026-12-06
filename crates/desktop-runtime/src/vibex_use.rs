@@ -508,6 +508,7 @@ impl VibexUseService {
             reactions_available: self.manager.message_reactions_enabled(),
             auto_session_title_available: self.manager.auto_session_title_enabled(),
             intelligent_ui_available: self.manager.intelligent_ui_mode().is_tier1_enabled(),
+            intelligent_ui_html_available: self.manager.intelligent_ui_mode().is_tier2_enabled(),
             presentation,
             available_tools: Vec::new(),
         };
@@ -2875,7 +2876,137 @@ impl VibexUseService {
         }))
     }
 
-    fn update_ui(
+    fn resolve_session_asset_roots(&self, session_id: &VibexSessionId) -> Vec<std::path::PathBuf> {
+        let mut roots = Vec::new();
+        if let Ok(conn) = self.open()
+            && let Ok(Some(session)) = SessionRepository::get(&conn, session_id)
+            && let Ok(workspaces) = WorkspaceRepository::list(&conn)
+            && let Some((_, workspace)) = workspaces
+                .into_iter()
+                .find(|(_, ws)| ws.id == session.workspace_id)
+        {
+            roots.push(std::path::PathBuf::from(workspace.root_path));
+        }
+        let session_temp = self
+            .manager
+            .ui_surface_blob_dir()
+            .join("session-assets")
+            .join(session_id.as_str());
+        if session_temp.exists() {
+            roots.push(session_temp);
+        }
+        roots
+    }
+
+    fn parse_html_assets(
+        arguments: &serde_json::Value,
+    ) -> VibexResult<Vec<vibex_core::UiHtmlAssetInput>> {
+        let Some(raw_assets) = arguments.get("assets") else {
+            return Ok(Vec::new());
+        };
+        if raw_assets.is_null() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_value(raw_assets.clone()).map_err(|err| {
+            VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!("invalid assets array: {err}"),
+            )
+        })
+    }
+
+    async fn render_html(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        if !self.manager.intelligent_ui_mode().is_tier2_enabled() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "Sandboxed HTML UI surfaces are disabled",
+            ));
+        }
+        let title = arguments
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                VibexError::validation(use_codes::REQUEST_INVALID, "title is required")
+            })?;
+        let subtitle = arguments
+            .get("subtitle")
+            .and_then(serde_json::Value::as_str);
+        let raw_html = arguments
+            .get("html")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                VibexError::validation(use_codes::REQUEST_INVALID, "html is required")
+            })?;
+        let fallback_markdown = arguments
+            .get("fallbackMarkdown")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "fallbackMarkdown is required for vibex_render_html",
+                )
+            })?;
+        let preferred_height_px = arguments
+            .get("preferredHeightPx")
+            .and_then(serde_json::Value::as_u64)
+            .map(|h| h.min(u64::from(u32::MAX)) as u32);
+        let assets = Self::parse_html_assets(arguments)?;
+
+        let allowed_roots = self.resolve_session_asset_roots(&actor.session_id);
+        let inlined_html =
+            crate::ui_sandbox::inline_workspace_html_assets(raw_html, &assets, &allowed_roots)?;
+        let surface_id = UiSurfaceId::new();
+        let sandboxed_html = crate::ui_sandbox::build_sandboxed_html_document(
+            title,
+            &inlined_html,
+            surface_id.as_str(),
+            1,
+            None,
+        )?;
+
+        let snap_height = preferred_height_px
+            .unwrap_or(vibex_core::UI_SURFACE_DEFAULT_HTML_HEIGHT_PX)
+            .clamp(
+                vibex_core::UI_SURFACE_MIN_HTML_HEIGHT_PX,
+                vibex_core::UI_SURFACE_MAX_HTML_HEIGHT_PX,
+            );
+        let captured = crate::ui_sandbox::capture_html_snapshot_png(
+            &sandboxed_html,
+            900,
+            snap_height,
+            &self.manager.ui_surface_scratch_dir(),
+        )
+        .await;
+
+        let snapshot_ref = captured
+            .as_ref()
+            .map(|snap| (snap.png_bytes.as_slice(), snap.width, snap.height));
+        let (record, _item) = self.manager.render_html_ui_surface(
+            &actor.session_id,
+            surface_id,
+            title,
+            subtitle,
+            &sandboxed_html,
+            fallback_markdown,
+            preferred_height_px,
+            snapshot_ref,
+        )?;
+
+        Ok(serde_json::json!({
+            "status": "rendered",
+            "surfaceRef": VibexUseRef::ui_surface(&record.id).as_uri(),
+            "revision": record.revision,
+            "mode": "html",
+            "hasSnapshot": captured.is_some(),
+            "htmlBytes": sandboxed_html.len(),
+        }))
+    }
+
+    async fn update_ui(
         &self,
         actor: &VibexUseActor,
         arguments: &serde_json::Value,
@@ -2902,6 +3033,7 @@ impl VibexUseService {
             .get("subtitle")
             .map(|value| value.as_str());
         let spec_value = arguments.get("spec").filter(|value| !value.is_null());
+        let raw_html = arguments.get("html").and_then(serde_json::Value::as_str);
         let fallback_markdown = arguments
             .get("fallbackMarkdown")
             .and_then(serde_json::Value::as_str);
@@ -2918,6 +3050,68 @@ impl VibexUseService {
             }
             _ => None,
         };
+
+        if let Some(raw_html) = raw_html {
+            if !self.manager.intelligent_ui_mode().is_tier2_enabled() {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "Sandboxed HTML UI surfaces are disabled",
+                ));
+            }
+            let preferred_height_px = arguments
+                .get("preferredHeightPx")
+                .and_then(serde_json::Value::as_u64)
+                .map(|h| h.min(u64::from(u32::MAX)) as u32);
+            let assets = Self::parse_html_assets(arguments)?;
+            let allowed_roots = self.resolve_session_asset_roots(&actor.session_id);
+            let inlined_html = crate::ui_sandbox::inline_workspace_html_assets(
+                raw_html,
+                &assets,
+                &allowed_roots,
+            )?;
+            let doc_title = title.unwrap_or("Agent Canvas");
+            let sandboxed_html = crate::ui_sandbox::build_sandboxed_html_document(
+                doc_title,
+                &inlined_html,
+                surface_id.as_str(),
+                0,
+                None,
+            )?;
+            let snap_height = preferred_height_px
+                .unwrap_or(vibex_core::UI_SURFACE_DEFAULT_HTML_HEIGHT_PX)
+                .clamp(
+                    vibex_core::UI_SURFACE_MIN_HTML_HEIGHT_PX,
+                    vibex_core::UI_SURFACE_MAX_HTML_HEIGHT_PX,
+                );
+            let captured = crate::ui_sandbox::capture_html_snapshot_png(
+                &sandboxed_html,
+                900,
+                snap_height,
+                &self.manager.ui_surface_scratch_dir(),
+            )
+            .await;
+            let snapshot_ref = captured
+                .as_ref()
+                .map(|snap| (snap.png_bytes.as_slice(), snap.width, snap.height));
+            let (updated, _item) = self.manager.update_html_ui_surface(
+                &actor.session_id,
+                &surface_id,
+                title,
+                subtitle,
+                &sandboxed_html,
+                fallback_markdown,
+                preferred_height_px,
+                snapshot_ref,
+                status,
+            )?;
+            return Ok(serde_json::json!({
+                "status": "updated",
+                "surfaceRef": VibexUseRef::ui_surface(&updated.id).as_uri(),
+                "revision": updated.revision,
+                "mode": "html",
+                "hasSnapshot": captured.is_some(),
+            }));
+        }
 
         let (updated, _item) = self.manager.update_ui_surface(
             &actor.session_id,
@@ -5131,7 +5325,8 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::React => self.react(&actor, &arguments),
                 VibexUseTool::SetSessionTitle => self.set_session_title(&actor, &arguments),
                 VibexUseTool::RenderUi => self.render_ui(&actor, &arguments).await,
-                VibexUseTool::UpdateUi => self.update_ui(&actor, &arguments),
+                VibexUseTool::RenderHtml => self.render_html(&actor, &arguments).await,
+                VibexUseTool::UpdateUi => self.update_ui(&actor, &arguments).await,
             };
             self.record_operation_response(&actor, tool, &arguments, &result)?;
             if matches!(

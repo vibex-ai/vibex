@@ -1086,8 +1086,25 @@ fn handle_key(
         }
         if let Some(Overlay::UiSurface { .. }) = app.overlay {
             let typing = app.ui_surface_step_takes_text_keys();
+            let slider = app.ui_surface_step_is_slider();
             let choices = app.ui_surface_step_choices();
             match key.code {
+                KeyCode::Left if slider => {
+                    app.ui_surface_adjust_slider(-1);
+                    return Ok(false);
+                }
+                KeyCode::Right if slider => {
+                    app.ui_surface_adjust_slider(1);
+                    return Ok(false);
+                }
+                KeyCode::Char('-' | '_') if slider => {
+                    app.ui_surface_adjust_slider(-1);
+                    return Ok(false);
+                }
+                KeyCode::Char('+' | '=') if slider => {
+                    app.ui_surface_adjust_slider(1);
+                    return Ok(false);
+                }
                 KeyCode::Char(character)
                     if !key
                         .modifiers
@@ -2238,6 +2255,20 @@ fn catalogue_rows_match(
 
 fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> BackendResult<()> {
     match message {
+        AppMessage::UiSurfaceSnapshotLoaded {
+            surface_id,
+            revision,
+            png_bytes,
+        } => {
+            let state = match png_bytes {
+                Some(bytes) if !bytes.is_empty() => {
+                    crate::ui_surface::UiSurfaceSnapshotState::Ready(std::sync::Arc::new(bytes))
+                }
+                _ => crate::ui_surface::UiSurfaceSnapshotState::Unavailable,
+            };
+            app.ui_surface_snapshots
+                .insert((surface_id, revision), state);
+        }
         AppMessage::Pasted {
             ticket,
             wanted,

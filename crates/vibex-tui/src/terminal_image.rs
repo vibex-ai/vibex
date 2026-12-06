@@ -197,6 +197,13 @@ pub const PREVIEW_IMAGE_ID: u32 = 1;
 /// pairing page — and one picture's clear would otherwise delete the other's.
 pub const PAIRING_IMAGE_ID: u32 = 2;
 
+/// The image id an Agent HTML UI surface snapshot uses in the modal overlay.
+///
+/// Distinct from [`PREVIEW_IMAGE_ID`], [`PAIRING_IMAGE_ID`], and the row-mark
+/// image range (`100..`), so clearing or replacing a canvas snapshot never
+/// removes unrelated terminal pictures.
+pub const UI_SURFACE_IMAGE_ID: u32 = 3;
+
 /// Above the text, not below it.
 ///
 /// The panel paints a raster into the same cells the picture is placed over,

@@ -208,6 +208,12 @@ pub enum AppMessage {
     /// What signing out of one Agent's account would end.
     AgentAuthLogoutPreview(BackendResult<Box<vibex_core::AgentAuthContextLogoutPreview>>),
     ProviderTest(BackendResult<vibex_core::AgentModelProviderProfileTestResult>),
+    /// On-demand PNG snapshot bytes for an HTML UI surface.
+    UiSurfaceSnapshotLoaded {
+        surface_id: String,
+        revision: u32,
+        png_bytes: Option<Vec<u8>>,
+    },
     ProviderModels(BackendResult<Vec<vibex_core::ProviderConfiguredModel>>),
     Agents(BackendResult<Vec<vibex_core::AgentSnapshotEntry>>),
     /// One Agent's accounts, and whether the reader asked to see them. A read
@@ -1668,6 +1674,27 @@ impl Dispatch {
                     Ok(_) => self.ok("dismiss_ui_surface"),
                     Err(error) => self.failure("dismiss_ui_surface", error),
                 }
+            }
+            Effect::ReadUiSurfaceSnapshot { request } => {
+                let surface_id = request.surface_id.as_str().to_string();
+                let requested_revision = request.revision.unwrap_or(0);
+                let (revision, png_bytes) = match self
+                    .facade
+                    .agent()
+                    .read_ui_surface_snapshot(request)
+                    .await
+                {
+                    Ok(response) => {
+                        let bytes = crate::terminal::decode_base64(&response.png_base64);
+                        (response.revision, bytes)
+                    }
+                    Err(_) => (requested_revision, None),
+                };
+                self.send(AppMessage::UiSurfaceSnapshotLoaded {
+                    surface_id,
+                    revision,
+                    png_bytes,
+                });
             }
             Effect::SwitchRuntime {
                 session_id,
