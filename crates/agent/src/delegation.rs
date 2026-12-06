@@ -152,19 +152,79 @@ fn hex_lower(bytes: &[u8]) -> String {
     output
 }
 
+pub(crate) fn broker_call_timeout_for_request(method: &str, params: &Value) -> Duration {
+    match method {
+        "vibex_render_ui" => {
+            let is_blocking = params
+                .get("interaction")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("blocking"));
+            if !is_blocking {
+                return BROKER_CALL_TIMEOUT;
+            }
+            let requested_ms = params
+                .get("timeoutMs")
+                .or_else(|| params.get("timeout_ms"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    params
+                        .get("timeoutSeconds")
+                        .or_else(|| params.get("timeout_seconds"))
+                        .and_then(Value::as_u64)
+                        .map(|secs| secs.saturating_mul(1_000))
+                })
+                .unwrap_or(crate::manager::DEFAULT_UI_SURFACE_WAIT_TIMEOUT_MS)
+                .clamp(
+                    crate::manager::MIN_UI_SURFACE_WAIT_TIMEOUT_MS,
+                    crate::manager::MAX_UI_SURFACE_WAIT_TIMEOUT_MS,
+                );
+            Duration::from_millis(requested_ms.saturating_add(15_000)).max(BROKER_CALL_TIMEOUT)
+        }
+        "vibex_wait" => {
+            let requested_ms = params
+                .get("timeoutMs")
+                .or_else(|| params.get("timeout_ms"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    params
+                        .get("timeoutSeconds")
+                        .or_else(|| params.get("timeout_seconds"))
+                        .and_then(Value::as_u64)
+                        .map(|secs| secs.saturating_mul(1_000))
+                });
+            match requested_ms {
+                Some(ms) => Duration::from_millis(ms.min(1_800_000).saturating_add(10_000))
+                    .max(BROKER_CALL_TIMEOUT),
+                None => BROKER_CALL_TIMEOUT,
+            }
+        }
+        _ => BROKER_CALL_TIMEOUT,
+    }
+}
+
 async fn serve_broker_connection(
     stream: TcpStream,
     manager: Arc<AgentManager>,
     global_token: String,
 ) -> VibexResult<()> {
-    serve_broker_connection_with_timeout(stream, manager, global_token, BROKER_CALL_TIMEOUT).await
+    serve_broker_connection_inner(stream, manager, global_token, None).await
 }
 
+#[cfg(test)]
 async fn serve_broker_connection_with_timeout(
     stream: TcpStream,
     manager: Arc<AgentManager>,
     global_token: String,
     call_timeout: Duration,
+) -> VibexResult<()> {
+    serve_broker_connection_inner(stream, manager, global_token, Some(call_timeout)).await
+}
+
+async fn serve_broker_connection_inner(
+    stream: TcpStream,
+    manager: Arc<AgentManager>,
+    global_token: String,
+    call_timeout_override: Option<Duration>,
 ) -> VibexResult<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = AsyncBufReader::new(reader);
@@ -192,12 +252,14 @@ async fn serve_broker_connection_with_timeout(
         Ok(authorized) => authorized,
         Err(error) => return write_broker_response(&mut writer, &broker_error_value(&error)).await,
     };
+    let effective_timeout = call_timeout_override
+        .unwrap_or_else(|| broker_call_timeout_for_request(&request.method, &request.params));
     let result = {
         let call = handle_broker_request(&manager, &host, &actor, &request.method, request.params);
         // Each call has its own connection. Closing it cancels this request's
         // waiter, without interpreting an MCP cancellation as task cancellation.
         let disconnected = read_bounded_line(&mut reader, 1024);
-        let deadline = tokio::time::sleep(call_timeout);
+        let deadline = tokio::time::sleep(effective_timeout);
         tokio::pin!(call, disconnected, deadline);
         let mut activation_check = tokio::time::interval(Duration::from_millis(100));
         loop {

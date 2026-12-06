@@ -281,6 +281,9 @@ pub struct BrowserSurface {
     /// What the panel asks the encoder for. JPEG 80 by default; the toolbar's
     /// HD toggle switches to lossless PNG.
     capture_quality: BrowserCaptureQuality,
+    /// When true, hides the browser address toolbar and passes unfocused wheel
+    /// scrolls through to the enclosing timeline (used for inline Agent Canvas cards).
+    embedded_chrome_hidden: bool,
     #[cfg(test)]
     pub(crate) input_log: Vec<String>,
 }
@@ -380,8 +383,18 @@ impl BrowserSurface {
                 .resolved_search_url()
                 .to_string(),
             capture_quality: BrowserCaptureQuality::default(),
+            embedded_chrome_hidden: false,
             #[cfg(test)]
             input_log: Vec::new(),
+        }
+    }
+
+    /// Toggles chromeless inline mode (hides the browser address toolbar and
+    /// yields unfocused scroll wheel events to the enclosing timeline).
+    pub fn set_embedded_chrome_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.embedded_chrome_hidden != hidden {
+            self.embedded_chrome_hidden = hidden;
+            cx.notify();
         }
     }
 
@@ -2122,10 +2135,16 @@ impl BrowserSurface {
                 this.probe_select_hint(x, y, cx);
                 this.probe_cursor(x, y, cx);
             }))
-            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                if this.embedded_chrome_hidden && !this.focus.is_focused(window) {
+                    return;
+                }
                 let Some((x, y)) = this.to_viewport_point(event.position) else {
                     return;
                 };
+                if this.embedded_chrome_hidden {
+                    cx.stop_propagation();
+                }
                 let (delta_x, delta_y) = wheel_delta_cdp(event.delta, WHEEL_LINE_STEP);
                 this.dispatch(
                     vibex_browser::BrowserInput::Wheel {
@@ -3656,7 +3675,7 @@ impl Render for BrowserSurface {
             let _ = window.drop_image(stale);
         }
         self.sync_address_field(window, cx);
-        let toolbar = self.render_toolbar(cx);
+        let toolbar = (!self.embedded_chrome_hidden).then(|| self.render_toolbar(cx));
         let find_bar = self.render_find_bar(cx);
         let takeover = self.render_takeover(cx);
         let recording = self.render_recording(cx);
@@ -3678,7 +3697,7 @@ impl Render for BrowserSurface {
             .min_w_0()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(toolbar)
+            .when_some(toolbar, |this, toolbar| this.child(toolbar))
             .when_some(find_bar, |this, bar| this.child(bar))
             .when_some(takeover, |this, takeover| this.child(takeover))
             .when_some(recording, |this, recording| this.child(recording))

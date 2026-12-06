@@ -422,6 +422,21 @@ pub(crate) enum CodeWorkbenchEvent {
     /// The reader flipped the browser panel's HD toggle, so the settings that
     /// own the preference have to store it.
     BrowserCaptureQualityChanged(BrowserCaptureQuality),
+    /// An inline timeline HTML/MCP App browser surface became ready or updated.
+    InlineUiSurfaceReady,
+}
+
+const MAX_INLINE_UI_BROWSER_SURFACES: usize = 3;
+
+struct InlineUiBrowserEntry {
+    browser_tab_id: String,
+    tab_id: BrowserTabId,
+    surface: Entity<BrowserSurface>,
+    meta: UiSurfacePreviewMeta,
+    revision: u32,
+    is_dark: bool,
+    preview_path: String,
+    last_used_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1503,6 +1518,14 @@ pub struct CodeWorkbench {
     local_previews: crate::local_preview::LocalPreviews,
     /// Metadata for sandboxed HTML / MCP App UI surfaces opened in Preview tabs, keyed by preview path.
     ui_surface_previews: BTreeMap<String, UiSurfacePreviewMeta>,
+    /// Live chromeless browser surfaces rendered inline inside timeline HTML / MCP App cards, keyed by surface_id.
+    inline_ui_browser_surfaces: BTreeMap<String, InlineUiBrowserEntry>,
+    /// Inline UI surface IDs whose headless browser tab creation is currently in flight.
+    inline_ui_browser_pending: BTreeSet<String>,
+    /// TabOpened events deferred while an inline UI browser tab is being created.
+    deferred_adopted_tabs: Vec<(BrowserSessionId, BrowserTabId)>,
+    /// Monotonic counter used for LRU eviction of inline UI browser surfaces.
+    inline_ui_browser_seq: u64,
     workspace: Option<WorkbenchWorkspace>,
     /// Whether the currently installed backend authority runs locally on this
     /// machine. When false (paired remote runtime), `local_workspace_root` must
@@ -1802,6 +1825,10 @@ impl CodeWorkbench {
             browser_events_task: None,
             local_previews: crate::local_preview::LocalPreviews::default(),
             ui_surface_previews: BTreeMap::new(),
+            inline_ui_browser_surfaces: BTreeMap::new(),
+            inline_ui_browser_pending: BTreeSet::new(),
+            deferred_adopted_tabs: Vec::new(),
+            inline_ui_browser_seq: 0,
             workspace: None,
             is_local_authority: true,
             local_workspace_root: None,
@@ -3451,6 +3478,9 @@ impl CodeWorkbench {
             self.browser_surface_subscriptions.clear();
             self.browser_restores.clear();
             self.browser_events_task = None;
+            self.inline_ui_browser_surfaces.clear();
+            self.inline_ui_browser_pending.clear();
+            self.deferred_adopted_tabs.clear();
             self.local_previews.clear();
         }
         self.browser_transport = transport;
@@ -6047,7 +6077,212 @@ impl CodeWorkbench {
         self.open_local_page(path_str, None, window, cx);
     }
 
+    pub(crate) fn inline_ui_surface_browser(
+        &self,
+        surface_id: &str,
+    ) -> Option<Entity<BrowserSurface>> {
+        self.inline_ui_browser_surfaces
+            .get(surface_id)
+            .map(|entry| entry.surface.clone())
+    }
+
+    pub(crate) fn inline_ui_surface_browser_matches(
+        &self,
+        surface_id: &str,
+        revision: u32,
+        is_dark: bool,
+    ) -> bool {
+        self.inline_ui_browser_surfaces
+            .get(surface_id)
+            .is_some_and(|entry| entry.revision == revision && entry.is_dark == is_dark)
+    }
+
+    pub(crate) fn ensure_inline_ui_surface_browser(
+        &mut self,
+        html_path: PathBuf,
+        meta: UiSurfacePreviewMeta,
+        revision: u32,
+        is_dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path_str = html_path.to_string_lossy().to_string();
+        let surface_id = meta.surface_id.to_string();
+        self.ui_surface_previews
+            .insert(path_str.clone(), meta.clone());
+
+        if let Some(entry) = self.inline_ui_browser_surfaces.get_mut(&surface_id) {
+            self.inline_ui_browser_seq = self.inline_ui_browser_seq.saturating_add(1);
+            entry.last_used_seq = self.inline_ui_browser_seq;
+            let needs_reload = entry.revision != revision
+                || entry.is_dark != is_dark
+                || entry.preview_path != path_str;
+            entry.meta = meta;
+            entry.revision = revision;
+            entry.is_dark = is_dark;
+            entry.preview_path = path_str;
+            if needs_reload {
+                let surface = entry.surface.clone();
+                surface.update(cx, |surface, cx| {
+                    surface.set_active(true, cx);
+                    surface.refresh_tab(cx);
+                });
+                cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.inline_ui_browser_pending.contains(&surface_id) {
+            return;
+        }
+        let Some(transport) = self.browser_transport.clone() else {
+            return;
+        };
+        let Some(workspace_id) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.id.clone())
+        else {
+            return;
+        };
+        let Ok(url) = self.local_page_url(&path_str, cx) else {
+            return;
+        };
+
+        self.ensure_browser_event_stream(window, cx);
+        self.inline_ui_browser_pending.insert(surface_id.clone());
+
+        cx.spawn_in(window, async move |this, cx| {
+            let session_id = match transport.ensure_workspace_session(&workspace_id).await {
+                Ok(session_id) => session_id,
+                Err(_) => {
+                    let _ = this.update_in(cx, |workbench, window, cx| {
+                        workbench.inline_ui_browser_pending.remove(&surface_id);
+                        workbench.flush_deferred_adopted_tabs(window, cx);
+                    });
+                    return;
+                }
+            };
+            let tab = match transport.create_tab(&session_id, Some(url.as_str())).await {
+                Ok(tab) => tab,
+                Err(_) => {
+                    let _ = this.update_in(cx, |workbench, window, cx| {
+                        workbench.inline_ui_browser_pending.remove(&surface_id);
+                        workbench.flush_deferred_adopted_tabs(window, cx);
+                    });
+                    return;
+                }
+            };
+            let tab_string = tab.tab_id.as_str().to_string();
+            let tab_id = tab.tab_id;
+            let _ = this.update_in(cx, |workbench, window, cx| {
+                workbench.inline_ui_browser_pending.remove(&surface_id);
+                let entity = cx.new(|cx| BrowserSurface::new(tab_string.clone(), window, cx));
+                let search_template = workbench
+                    .browser_preferences
+                    .resolved_search_url()
+                    .to_string();
+                let orphans = workbench.browser_texture_orphans.clone();
+                let capture_quality = workbench.browser_preferences.capture_quality;
+                entity.update(cx, |surface, cx| {
+                    surface.set_embedded_chrome_hidden(true, cx);
+                    surface.set_search_template(search_template, cx);
+                    surface.set_orphan_textures(orphans);
+                    surface.set_capture_quality(capture_quality, cx);
+                    surface.attach(transport.clone(), session_id.clone(), tab_id.clone(), cx);
+                    surface.set_active(true, cx);
+                    surface.refresh_tab(cx);
+                });
+                workbench.inline_ui_browser_seq = workbench.inline_ui_browser_seq.saturating_add(1);
+                let seq = workbench.inline_ui_browser_seq;
+                workbench.inline_ui_browser_surfaces.insert(
+                    surface_id.clone(),
+                    InlineUiBrowserEntry {
+                        browser_tab_id: tab_string,
+                        tab_id,
+                        surface: entity,
+                        meta,
+                        revision,
+                        is_dark,
+                        preview_path: path_str,
+                        last_used_seq: seq,
+                    },
+                );
+                while workbench.inline_ui_browser_surfaces.len() > MAX_INLINE_UI_BROWSER_SURFACES {
+                    let evict_key = workbench
+                        .inline_ui_browser_surfaces
+                        .iter()
+                        .filter(|(key, _)| *key != &surface_id)
+                        .min_by_key(|(_, entry)| entry.last_used_seq)
+                        .map(|(key, _)| key.clone());
+                    let Some(evict_key) = evict_key else {
+                        break;
+                    };
+                    if let Some(evicted) = workbench.inline_ui_browser_surfaces.remove(&evict_key) {
+                        evicted
+                            .surface
+                            .update(cx, |surface, cx| surface.set_active(false, cx));
+                        let close_transport = transport.clone();
+                        let close_tab_id = evicted.tab_id;
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = close_transport.close_tab(&close_tab_id).await;
+                            })
+                            .detach();
+                    }
+                }
+                workbench.prune_local_previews();
+                workbench.flush_deferred_adopted_tabs(window, cx);
+                cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn flush_deferred_adopted_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.inline_ui_browser_pending.is_empty() || self.deferred_adopted_tabs.is_empty() {
+            return;
+        }
+        let deferred = std::mem::take(&mut self.deferred_adopted_tabs);
+        for (session_id, tab_id) in deferred {
+            self.adopt_browser_tab(session_id, tab_id, window, cx);
+        }
+    }
+
+    pub(crate) fn clear_inline_ui_surface_browsers(&mut self, cx: &mut Context<Self>) {
+        self.inline_ui_browser_pending.clear();
+        self.deferred_adopted_tabs.clear();
+        if self.inline_ui_browser_surfaces.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.inline_ui_browser_surfaces);
+        let transport = self.browser_transport.clone();
+        for (_, entry) in entries {
+            entry
+                .surface
+                .update(cx, |surface, cx| surface.set_active(false, cx));
+            if let Some(transport) = transport.clone() {
+                let tab_id = entry.tab_id;
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = transport.close_tab(&tab_id).await;
+                    })
+                    .detach();
+            }
+        }
+        self.prune_local_previews();
+    }
+
     fn ui_surface_meta_for_browser_tab(&self, target_tab_id: &str) -> Option<UiSurfacePreviewMeta> {
+        if let Some(entry) = self
+            .inline_ui_browser_surfaces
+            .values()
+            .find(|entry| entry.browser_tab_id == target_tab_id)
+        {
+            return Some(entry.meta.clone());
+        }
         let find_in = |preview: &PreviewState| {
             preview.tabs.values().find_map(|tab| {
                 let PreviewTarget::Browser {
@@ -6102,6 +6337,13 @@ impl CodeWorkbench {
         collect(&self.preview);
         for parked in self.parked_states.values() {
             collect(&parked.preview);
+        }
+        for entry in self.inline_ui_browser_surfaces.values() {
+            if let Some(directory) =
+                crate::local_preview::LocalPreviews::directory_of(Path::new(&entry.preview_path))
+            {
+                directories.insert(directory);
+            }
         }
         self.local_previews.retain(&directories);
     }
@@ -6728,6 +6970,14 @@ impl CodeWorkbench {
                 });
             }
             vibex_browser::BrowserServiceEvent::TabClosed(tab_id) => {
+                let before = self.inline_ui_browser_surfaces.len();
+                self.inline_ui_browser_surfaces
+                    .retain(|_, entry| entry.browser_tab_id != tab_id.as_str());
+                if self.inline_ui_browser_surfaces.len() != before {
+                    self.prune_local_previews();
+                    cx.emit(CodeWorkbenchEvent::InlineUiSurfaceReady);
+                    cx.notify();
+                }
                 let preview_tab_id = format!("browser:{}", tab_id.as_str());
                 if self.preview.tabs.contains_key(&preview_tab_id) {
                     self.close_tab(preview_tab_id, true, cx);
@@ -7025,7 +7275,17 @@ impl CodeWorkbench {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut BrowserSurface, &mut Context<BrowserSurface>),
     ) {
-        let Some(surface) = self.browser_surfaces.get(tab_id.as_str()).cloned() else {
+        let Some(surface) = self
+            .browser_surfaces
+            .get(tab_id.as_str())
+            .cloned()
+            .or_else(|| {
+                self.inline_ui_browser_surfaces
+                    .values()
+                    .find(|entry| entry.browser_tab_id == tab_id.as_str())
+                    .map(|entry| entry.surface.clone())
+            })
+        else {
             return;
         };
         surface.update(cx, |surface, cx| update(surface, cx));
@@ -7053,7 +7313,16 @@ impl CodeWorkbench {
         cx: &mut Context<Self>,
     ) {
         let browser_tab_id = tab_id.as_str().to_string();
-        if self.browser_bindings.contains_key(&browser_tab_id) {
+        if self.browser_bindings.contains_key(&browser_tab_id)
+            || self
+                .inline_ui_browser_surfaces
+                .values()
+                .any(|entry| entry.browser_tab_id == browser_tab_id)
+        {
+            return;
+        }
+        if !self.inline_ui_browser_pending.is_empty() {
+            self.deferred_adopted_tabs.push((session_id, tab_id));
             return;
         }
         self.browser_bindings.insert(

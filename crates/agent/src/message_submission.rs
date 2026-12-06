@@ -192,6 +192,10 @@ pub trait MessageDispatchExecutor: Send + Sync {
         submission_id: MessageSubmissionId,
         request: SendAgentMessageRequest,
     ) -> VibexResult<Vec<TimelineItem>>;
+
+    /// Auto-dismisses any blocking UI surfaces waiting for user input on the
+    /// session before a new human message is enqueued.
+    fn dismiss_waiting_ui_surfaces(&self, _session_id: &VibexSessionId, _reason: &str) {}
 }
 
 #[async_trait]
@@ -203,6 +207,10 @@ impl MessageDispatchExecutor for AgentManager {
     ) -> VibexResult<Vec<TimelineItem>> {
         self.dispatch_message_direct(Some(submission_id), request)
             .await
+    }
+
+    fn dismiss_waiting_ui_surfaces(&self, session_id: &VibexSessionId, reason: &str) {
+        let _ = self.dismiss_waiting_ui_surfaces_for_session(session_id, reason);
     }
 }
 
@@ -419,6 +427,10 @@ impl MessageSubmissionCoordinator {
                 "message_submission_runtime_config_mismatch",
                 "message reasoning effort must match the desired runtime selection",
             ));
+        }
+
+        if let Some(dispatcher) = self.dispatcher.upgrade() {
+            dispatcher.dismiss_waiting_ui_surfaces(&request.session_id, "user_sent_message");
         }
 
         let proposed_id = MessageSubmissionId::new();

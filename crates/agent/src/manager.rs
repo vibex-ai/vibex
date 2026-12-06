@@ -6416,6 +6416,7 @@ impl AgentManager {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
         self.bump_session_interrupt_epoch(&session.id);
+        let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "session_interrupted");
         let cancelled = MessageSubmissionRepository::cancel_before_dispatch_for_session(
             &mut conn,
             &session.id,
@@ -6550,6 +6551,7 @@ impl AgentManager {
                 items: Vec::new(),
             });
         }
+        let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "user_sent_message");
         let (selection, binding, _, route_key) = self.durable_session_execution(&conn, &session)?;
         drop(conn);
         let provider = self.runtime(&route_key)?;

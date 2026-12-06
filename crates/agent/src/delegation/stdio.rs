@@ -15,8 +15,8 @@ use tokio::task::{AbortHandle, JoinSet};
 use super::framing::{encode_json, read_bounded_line, read_stdio_payload, write_frame};
 use super::{
     AGENT_DELEGATION_ACTIVATION_ENV, AGENT_DELEGATION_AUTHORITY_ENV,
-    AGENT_DELEGATION_MCP_SERVER_ID, BROKER_CALL_TIMEOUT, BROKER_IO_TIMEOUT, MAX_BROKER_LINE_BYTES,
-    MAX_MCP_MESSAGE_BYTES,
+    AGENT_DELEGATION_MCP_SERVER_ID, BROKER_IO_TIMEOUT, MAX_BROKER_LINE_BYTES,
+    MAX_MCP_MESSAGE_BYTES, broker_call_timeout_for_request,
 };
 
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
@@ -388,6 +388,7 @@ async fn call_broker(
     method: &str,
     params: Value,
 ) -> Result<(Value, Option<BrokerDelivery>), Value> {
+    let call_timeout = broker_call_timeout_for_request(method, &params);
     let request = json!({
         "token": config.token,
         "parentSessionId": config.parent_session_id,
@@ -397,7 +398,7 @@ async fn call_broker(
         "params": params,
     });
     let bytes = encode_json(&request, MAX_BROKER_LINE_BYTES - 1).map_err(|_| transport_error())?;
-    let response = tokio::time::timeout(BROKER_CALL_TIMEOUT + BROKER_IO_TIMEOUT, async {
+    let response = tokio::time::timeout(call_timeout + BROKER_IO_TIMEOUT, async {
         let stream = TcpStream::connect(config.endpoint).await?;
         let mut connection = BufReader::new(stream);
         write_frame(connection.get_mut(), &bytes).await?;

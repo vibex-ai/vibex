@@ -97,12 +97,13 @@ impl VibexWorkbench {
             return 44.0;
         }
         if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
-            let has_snapshot = surface
+            let canvas_height = surface
                 .html_meta
                 .as_ref()
-                .and_then(|meta| meta.snapshot_artifact_id.as_ref())
-                .is_some();
-            return if has_snapshot { 310.0 } else { 180.0 };
+                .and_then(|meta| meta.preferred_height_px)
+                .unwrap_or(480)
+                .clamp(320, 680) as f32;
+            return canvas_height + 108.0;
         }
         let node_count = surface
             .spec
@@ -613,6 +614,48 @@ impl VibexWorkbench {
         self.quote_ui_surface_reference(reference, window, cx);
     }
 
+    pub(super) fn reveal_ui_surface_in_timeline(
+        &mut self,
+        surface_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_surface_forms
+            .entry(surface_id.to_string())
+            .or_default()
+            .expanded_after_settled = true;
+
+        let target_row_id = format!("ui-surface:{surface_id}");
+        let turns = self.conversation_turns_cached();
+        let target = turns
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(turn_index, turn)| {
+                let row = turn.process_rows.iter().rev().find(|row| {
+                    row.kind == vibex_desktop_model::TimelineRowKind::UiSurface
+                        && (row.id == target_row_id
+                            || self.ui_surface_for_row(row).is_some_and(|resolved| {
+                                resolved.payload.surface_id.as_str() == surface_id
+                            }))
+                })?;
+                let item_id = row.item_ids.last()?.clone();
+                Some((turn.id.clone(), turn_index, item_id))
+            });
+
+        if let Some((turn_id, turn_index, item_id)) = target {
+            self.timeline_scroll_wheel_idle_task = None;
+            self.timeline_follow.set_following_bottom(false);
+            self.timeline_scroll_to_latest_pending = false;
+            self.timeline_scroll_anchor_pending = false;
+            self.pending_session_search_reveal_item_id = None;
+            self.invalidate_timeline_turn_measurement(&turn_id);
+            self.rebuild_timeline_sizes();
+            self.pending_permission_reveal_item_id = Some(item_id);
+            self.timeline_scroll.scroll_to_reveal_item(turn_index);
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_pinned_ui_surfaces_strip(
         &mut self,
         cx: &mut Context<Self>,
@@ -653,9 +696,7 @@ impl VibexWorkbench {
                     let surface = entry.payload;
                     let surface_id = surface.surface_id.to_string();
                     let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
-                    let is_rich =
-                        matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp);
-                    let open_surface = surface.clone();
+                    let reveal_surface_id = surface_id.clone();
                     let unpin_surface = surface.clone();
                     let origin = if surface.origin_label.trim().is_empty() {
                         "UI".to_string()
@@ -685,21 +726,8 @@ impl VibexWorkbench {
                                 .items_center()
                                 .gap_1p5()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if is_rich {
-                                        this.open_ui_surface_in_preview(
-                                            open_surface.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    } else {
-                                        let entry = this
-                                            .ui_surface_forms
-                                            .entry(open_surface.surface_id.to_string())
-                                            .or_default();
-                                        entry.expanded_after_settled = true;
-                                        this.quote_ui_surface(&open_surface, window, cx);
-                                    }
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal_ui_surface_in_timeline(&reveal_surface_id, cx);
                                 }))
                                 .child(
                                     div()
@@ -887,18 +915,128 @@ impl VibexWorkbench {
         .detach();
     }
 
+    fn ensure_inline_ui_surface_loaded(
+        &mut self,
+        surface: &UiSurfacePayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_dark = cx.theme().is_dark();
+        let surface_id_str = surface.surface_id.to_string();
+        if self
+            .code_workbench
+            .read(cx)
+            .inline_ui_surface_browser_matches(&surface_id_str, surface.revision, is_dark)
+        {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let preview_meta = UiSurfacePreviewMeta {
+            session_id: session_id.clone(),
+            surface_id: surface.surface_id.clone(),
+            revision: surface.revision,
+            mode: surface.mode,
+            title: surface.title.clone(),
+            origin_label: surface.origin_label.clone(),
+            fallback_markdown: surface.fallback_markdown.clone(),
+        };
+        let cache_key = format!(
+            "{}:{}:{}",
+            surface_id_str,
+            surface.revision,
+            if is_dark { "dark" } else { "light" }
+        );
+        if let Some(html) = self.ui_surface_html_cache.get(&cache_key).cloned() {
+            if let Ok(path) = self.write_ui_surface_preview_html(&surface_id_str, &html) {
+                let revision = surface.revision;
+                self.code_workbench.update(cx, |workbench, cx| {
+                    workbench.ensure_inline_ui_surface_browser(
+                        path,
+                        preview_meta,
+                        revision,
+                        is_dark,
+                        window,
+                        cx,
+                    );
+                });
+            }
+            return;
+        }
+        if self.ui_surface_inline_loading.contains(&cache_key) {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.ui_surface_inline_loading.insert(cache_key.clone());
+        let revision = surface.revision;
+        let request = ReadUiSurfaceHtmlRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: Some(revision),
+            dark_mode: Some(is_dark),
+        };
+        let generation = self.session_generation;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().read_ui_surface_html(request).await
+        });
+        cx.spawn_in(window, async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.ui_surface_inline_loading.remove(&cache_key);
+                if this.session_generation != generation {
+                    return;
+                }
+                if let Ok(Ok(response)) = outcome {
+                    this.ui_surface_html_cache
+                        .insert(cache_key, response.html.clone());
+                    if let Ok(path) =
+                        this.write_ui_surface_preview_html(&surface_id_str, &response.html)
+                    {
+                        this.code_workbench.update(cx, |workbench, cx| {
+                            workbench.ensure_inline_ui_surface_browser(
+                                path,
+                                preview_meta,
+                                revision,
+                                is_dark,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn render_html_ui_surface_card(
         &mut self,
         row: &TimelineRow,
         surface: UiSurfacePayload,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.ensure_inline_ui_surface_loaded(&surface, window, cx);
         self.ensure_ui_surface_snapshot_loaded(&surface, cx);
 
         let surface_id = surface.surface_id.to_string();
         let cache_key = format!("{surface_id}:{}", surface.revision);
         let snapshot_state = self.ui_surface_snapshots.get(&cache_key).cloned();
         let has_ready_png = matches!(snapshot_state, Some(UiSurfaceSnapshotEntry::Ready { .. }));
+        let inline_browser = self
+            .code_workbench
+            .read(cx)
+            .inline_ui_surface_browser(&surface_id);
+        let has_inline_browser = inline_browser.is_some();
+        let canvas_height = surface
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.preferred_height_px)
+            .unwrap_or(480)
+            .clamp(320, 680) as f32;
 
         let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
         let origin_label = if surface.origin_label.trim().is_empty() {
@@ -933,6 +1071,25 @@ impl VibexWorkbench {
             .take(4)
             .collect::<Vec<_>>()
             .join("\n");
+
+        let preview_button = {
+            let button = Button::new(format!("ui-html-open-preview:{surface_id}"))
+                .xsmall()
+                .icon(IconName::ExternalLink)
+                .label(if has_inline_browser {
+                    locale::text("Side Preview", "右侧预览", "右側預覽")
+                } else {
+                    locale::text("Open in Preview", "在预览中打开", "在預覽中開啟")
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_ui_surface_in_preview(preview_surface.clone(), window, cx);
+                }));
+            if has_inline_browser {
+                button.ghost()
+            } else {
+                button.primary()
+            }
+        };
 
         let header = h_flex()
             .w_full()
@@ -1020,68 +1177,67 @@ impl VibexWorkbench {
                                 this.quote_ui_surface(&quote_surface, window, cx);
                             })),
                     )
-                    .child(
-                        Button::new(format!("ui-html-open-preview:{surface_id}"))
-                            .small()
-                            .primary()
-                            .icon(IconName::ExternalLink)
-                            .label(locale::text(
-                                "Open in Preview",
-                                "在预览中打开",
-                                "在預覽中開啟",
-                            ))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_ui_surface_in_preview(
-                                    preview_surface.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
+                    .child(preview_button),
             );
 
-        let snapshot_block: Option<AnyElement> = match snapshot_state {
-            Some(UiSurfaceSnapshotEntry::Ready { image, .. }) => Some(
+        let canvas_block: Option<AnyElement> = if let Some(browser) = inline_browser {
+            Some(
                 div()
-                    .id(format!("ui-html-thumb:{surface_id}"))
+                    .id(format!("ui-html-live-canvas:{surface_id}"))
                     .w_full()
-                    .max_h(px(220.0))
+                    .h(px(canvas_height))
                     .overflow_hidden()
                     .rounded_md()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().background)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_ui_surface_in_preview(thumb_surface.clone(), window, cx);
-                    }))
-                    .child(
-                        img(image)
-                            .w_full()
-                            .max_h(px(220.0))
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    .child(browser)
                     .into_any_element(),
-            ),
-            Some(UiSurfaceSnapshotEntry::Loading) => Some(
-                div()
-                    .w_full()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary.opacity(0.45))
-                    .px_3()
-                    .py_4()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(locale::text(
-                        "Loading canvas snapshot…",
-                        "正在加载画布快照…",
-                        "正在載入畫布快照…",
-                    ))
-                    .into_any_element(),
-            ),
-            _ => None,
+            )
+        } else {
+            match snapshot_state {
+                Some(UiSurfaceSnapshotEntry::Ready { image, .. }) => Some(
+                    div()
+                        .id(format!("ui-html-thumb:{surface_id}"))
+                        .w_full()
+                        .max_h(px(260.0))
+                        .overflow_hidden()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_ui_surface_in_preview(thumb_surface.clone(), window, cx);
+                        }))
+                        .child(
+                            img(image)
+                                .w_full()
+                                .max_h(px(260.0))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element(),
+                ),
+                Some(UiSurfaceSnapshotEntry::Loading) => Some(
+                    div()
+                        .w_full()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary.opacity(0.45))
+                        .px_3()
+                        .py_4()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(locale::text(
+                            "Loading live canvas…",
+                            "正在加载交互画布…",
+                            "正在載入互動畫布…",
+                        ))
+                        .into_any_element(),
+                ),
+                _ => None,
+            }
         };
 
         let footer = h_flex()
@@ -1160,8 +1316,8 @@ impl VibexWorkbench {
             .py_2p5()
             .gap_2p5()
             .child(header)
-            .when_some(snapshot_block, |this, block| this.child(block))
-            .when(!summary_excerpt.is_empty(), |this| {
+            .when_some(canvas_block, |this, block| this.child(block))
+            .when(!has_inline_browser && !summary_excerpt.is_empty(), |this| {
                 this.child(
                     div()
                         .w_full()
@@ -1187,7 +1343,7 @@ impl VibexWorkbench {
         };
         let surface = resolved.payload.clone();
         if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
-            return self.render_html_ui_surface_card(row, surface, cx);
+            return self.render_html_ui_surface_card(row, surface, window, cx);
         }
         let surface_id = surface.surface_id.to_string();
         let is_waiting = resolved.is_waiting();

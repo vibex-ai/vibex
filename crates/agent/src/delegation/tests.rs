@@ -920,3 +920,31 @@ async fn oversized_stdio_input_closes_its_waiters_without_recording_delivery() {
     fixture.host.wait_for_active(0).await;
     assert!(fixture.host.deliveries.lock().unwrap().is_empty());
 }
+
+#[test]
+fn broker_call_timeout_honors_blocking_render_ui_and_wait_timeouts() {
+    let default_blocking = super::broker_call_timeout_for_request(
+        "vibex_render_ui",
+        &json!({ "interaction": "blocking" }),
+    );
+    assert_eq!(
+        default_blocking,
+        Duration::from_millis(crate::manager::DEFAULT_UI_SURFACE_WAIT_TIMEOUT_MS + 15_000)
+    );
+
+    let custom_blocking = super::broker_call_timeout_for_request(
+        "vibex_render_ui",
+        &json!({ "interaction": "blocking", "timeoutMs": 120_000 }),
+    );
+    assert_eq!(custom_blocking, Duration::from_millis(135_000));
+
+    let non_blocking = super::broker_call_timeout_for_request(
+        "vibex_render_ui",
+        &json!({ "interaction": "display" }),
+    );
+    assert_eq!(non_blocking, super::BROKER_CALL_TIMEOUT);
+
+    let wait_custom =
+        super::broker_call_timeout_for_request("vibex_wait", &json!({ "timeoutMs": 90_000 }));
+    assert_eq!(wait_custom, Duration::from_millis(100_000));
+}

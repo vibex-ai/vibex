@@ -3243,6 +3243,7 @@ enum UserMessageAttachmentAction {
     /// written down before the preview pipeline can read them.
     PreviewImage(MessageAttachment),
     OpenFile(String),
+    RevealUiSurface(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -12924,6 +12925,7 @@ pub struct VibexWorkbench {
     ui_surface_forms: BTreeMap<String, vibex_ui::UiSurfaceFormState>,
     ui_surface_snapshots: BTreeMap<String, ui_surface_card::UiSurfaceSnapshotEntry>,
     ui_surface_html_cache: BTreeMap<String, String>,
+    ui_surface_inline_loading: BTreeSet<String>,
     composer_submission_locators: Vec<ComposerSubmissionLocator>,
     composer_submission_states: Vec<MessageSubmissionState>,
     submission_poll_task: Option<Task<()>>,
@@ -15035,6 +15037,9 @@ impl VibexWorkbench {
                 CodeWorkbenchEvent::BrowserCaptureQualityChanged(quality) => {
                     this.set_browser_capture_quality(*quality, cx);
                 }
+                CodeWorkbenchEvent::InlineUiSurfaceReady => {
+                    cx.notify();
+                }
             },
         ));
         agent_subscriptions.push(cx.subscribe_in(
@@ -15213,6 +15218,7 @@ impl VibexWorkbench {
             ui_surface_forms: BTreeMap::new(),
             ui_surface_snapshots: BTreeMap::new(),
             ui_surface_html_cache: BTreeMap::new(),
+            ui_surface_inline_loading: BTreeSet::new(),
             composer_submission_locators: Vec::new(),
             composer_submission_states: Vec::new(),
             submission_poll_task: None,
@@ -35581,6 +35587,10 @@ impl VibexWorkbench {
             // session currently shown in the center timeline. Do not leave a
             // previous parent's child session visible after navigation.
             self.clear_child_agent_context();
+            self.ui_surface_inline_loading.clear();
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.clear_inline_ui_surface_browsers(cx);
+            });
         }
         self.session_generation = self.session_generation.saturating_add(1);
         // The rail's index, its card texts and a pending jump all describe the
@@ -43988,6 +43998,9 @@ impl VibexWorkbench {
                 self.open_message_attachment_preview(attachment, window, cx)
             }
             UserMessageAttachmentAction::OpenFile(path) => self.open_code_file(path, window, cx),
+            UserMessageAttachmentAction::RevealUiSurface(surface_id) => {
+                self.reveal_ui_surface_in_timeline(&surface_id, cx)
+            }
         }
     }
 
@@ -72244,10 +72257,6 @@ impl VibexWorkbench {
                                 );
                             }
                         }))
-                        .when_some(
-                            self.render_pinned_ui_surfaces_strip(cx),
-                            |this, strip| this.child(strip),
-                        )
                         .child(
                             // The transcript renders through `gpui::list`, not
                             // `v_virtual_list`: only `gpui::list` carries
@@ -72630,6 +72639,7 @@ impl VibexWorkbench {
         } else {
             None
         };
+        let pinned_ui_strip = self.render_pinned_ui_surfaces_strip(cx);
         v_flex()
             .id("agent-workbench")
             .size_full()
@@ -72646,6 +72656,7 @@ impl VibexWorkbench {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
+                    .when_some(pinned_ui_strip, |this, strip| this.child(strip))
                     .child(runtime_controls)
                     .when(pending_permission, |this| {
                         // Tauri parity: "Permission waiting for review" alert above the timeline.
@@ -75976,8 +75987,17 @@ impl VibexWorkbench {
             window,
             cx,
         );
-        let process_collapsible = timeline_turn_finished(turn)
-            || (timeline_turn_conclusion_row(turn).is_some() && !turn.process_rows.is_empty());
+        let has_collapsible_process_rows = turn
+            .process_rows
+            .iter()
+            .any(|row| row.kind != TimelineRowKind::UiSurface);
+        let ui_surface_rows: Vec<&TimelineRow> = turn
+            .process_rows
+            .iter()
+            .filter(|row| row.kind == TimelineRowKind::UiSurface)
+            .collect();
+        let process_collapsible = has_collapsible_process_rows
+            && (timeline_turn_finished(turn) || timeline_turn_conclusion_row(turn).is_some());
         let process_toggle_id = turn.id.clone();
         // The fallback reads the attribution's own Agent label while the turn
         // has no row left to resolve an item from — the default display mode
@@ -76141,7 +76161,7 @@ impl VibexWorkbench {
                     ),
                 );
             }
-            if process_reveal > 0.0 && !turn.process_rows.is_empty() {
+            if process_reveal > 0.0 && has_collapsible_process_rows {
                 let rows = self.render_timeline_process_rows(turn, turn_index, window, cx);
                 response = response.child(timeline_disclosure_body(
                     format!("process-body:{}", turn.id),
@@ -76153,6 +76173,14 @@ impl VibexWorkbench {
                         .gap_2()
                         .children(rows)
                         .into_any_element(),
+                ));
+            }
+            for ui_row in &ui_surface_rows {
+                let card = self.render_timeline_row(ui_row, turn, None, None, window, cx);
+                response = response.child(self.highlight_session_search_rows(
+                    std::slice::from_ref(*ui_row),
+                    card,
+                    cx,
                 ));
             }
             if let Some(conclusion_row) = timeline_turn_conclusion_row(turn) {
@@ -80807,6 +80835,14 @@ impl VibexWorkbench {
         let mut row_index = 0;
         let mut group_index = 0;
         while row_index < turn.process_rows.len() {
+            if turn
+                .process_rows
+                .get(row_index)
+                .is_some_and(|row| row.kind == TimelineRowKind::UiSurface)
+            {
+                row_index += 1;
+                continue;
+            }
             while process_activity_groups
                 .get(group_index)
                 .is_some_and(|group| group.end_row <= row_index)
@@ -81050,6 +81086,13 @@ impl VibexWorkbench {
             let process_expanded = timeline_turn_process_expanded(turn, explicit_process_expansion);
             if process_expanded {
                 height += self.estimated_timeline_process_rows_height(turn);
+            }
+            for ui_row in turn
+                .process_rows
+                .iter()
+                .filter(|row| row.kind == TimelineRowKind::UiSurface)
+            {
+                height += self.estimated_timeline_row_height_projected(ui_row, false) + 12.0;
             }
             if let Some(conclusion_row) = timeline_turn_conclusion_row(turn) {
                 height += self.estimated_timeline_row_height_projected(conclusion_row, true) + 12.0;
@@ -81576,7 +81619,17 @@ impl VibexWorkbench {
             else {
                 continue;
             };
-            if message_attachment_is_image(&attachment) {
+            if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(&attachment) {
+                file_cards.push(render_user_message_ui_quote_card(
+                    row_id,
+                    index,
+                    &quote,
+                    action,
+                    entity.clone(),
+                    locale,
+                    cx,
+                ));
+            } else if message_attachment_is_image(&attachment) {
                 let Some(source) = self.user_message_attachment_thumbnail(&attachment) else {
                     continue;
                 };
@@ -85386,6 +85439,9 @@ impl VibexWorkbench {
                     }
                     UserMessageAttachmentAction::OpenFile(path) => {
                         this.open_code_file(path, window, cx)
+                    }
+                    UserMessageAttachmentAction::RevealUiSurface(surface_id) => {
+                        this.reveal_ui_surface_in_timeline(&surface_id, cx)
                     }
                 });
             },
@@ -119645,6 +119701,10 @@ fn user_message_inline_document(
                 source.push_str(&escape_markdown_literal(value));
             }
             UserMessageInlineSegment::Attachment(attachment) => {
+                let parsed_ui_quote = vibex_core::parse_ui_surface_quote_attachment(attachment);
+                if parsed_ui_quote.is_some() && !text.trim().is_empty() {
+                    continue;
+                }
                 if source
                     .chars()
                     .next_back()
@@ -119652,7 +119712,13 @@ fn user_message_inline_document(
                 {
                     source.push(' ');
                 }
-                let label = if attachment.label.trim().is_empty() {
+                let label = if let Some(quote) = parsed_ui_quote {
+                    if quote.title.trim().is_empty() {
+                        locale::text_for(locale, "UI Card", "智能卡片", "智能卡片").to_string()
+                    } else {
+                        quote.title
+                    }
+                } else if attachment.label.trim().is_empty() {
                     locale::text_for(locale, "Image", "图片", "圖片").to_string()
                 } else {
                     attachment.label.clone()
@@ -119709,6 +119775,11 @@ fn user_message_attachment_action(
     attachment: &MessageAttachment,
     workspace_root: Option<&str>,
 ) -> Option<UserMessageAttachmentAction> {
+    if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(attachment) {
+        return Some(UserMessageAttachmentAction::RevealUiSurface(
+            quote.surface_id.to_string(),
+        ));
+    }
     let composer_attachment = composer_attachment_from_message(attachment, String::new());
     if composer_attachment.is_image() {
         // The message's attachment itself travels with the action: a picture
@@ -119932,6 +120003,91 @@ fn render_user_message_file_card(
                     .ghost()
                     .compact()
                     .label(open_label)
+                    .tooltip(action_label.clone())
+                    .accessibility_label(action_label)
+                    .on_click(move |_, window, cx| {
+                        let action = action.clone();
+                        let _ = entity.update(cx, |this, cx| {
+                            this.open_user_message_attachment(action, window, cx);
+                        });
+                    }),
+            ),
+        )
+        .on_click(move |_, window, cx| {
+            let action = click_action.clone();
+            let _ = click_entity.update(cx, |this, cx| {
+                this.open_user_message_attachment(action, window, cx);
+            });
+        })
+}
+
+/// One quoted UI surface reference rendered as a structured placeholder block
+/// above the user message bubble.
+fn render_user_message_ui_quote_card(
+    row_id: &str,
+    index: usize,
+    quote: &vibex_core::UiSurfaceQuoteReference,
+    action: UserMessageAttachmentAction,
+    entity: WeakEntity<VibexWorkbench>,
+    locale: locale::ResolvedLocale,
+    cx: &App,
+) -> Attachment {
+    let title_text = if quote.title.trim().is_empty() {
+        locale::text_for(locale, "UI Card", "智能卡片", "智能卡片").to_string()
+    } else {
+        quote.title.trim().to_string()
+    };
+    let description_text = quote
+        .selected_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let origin = quote.origin_label.trim();
+            if origin.is_empty() {
+                locale::text_for(locale, "Quoted UI Card", "引用卡片", "引用卡片").to_string()
+            } else {
+                format!(
+                    "{origin} · {}",
+                    locale::text_for(locale, "Quoted Card", "引用卡片", "引用卡片")
+                )
+            }
+        });
+    let tooltip_text: SharedString = format!("{title_text} — {description_text}").into();
+    let title: SharedString = title_text.into();
+    let description: SharedString = description_text.into();
+    let view_label: SharedString = locale::text_for(locale, "View", "查看", "查看").into();
+    let action_label: SharedString = format!(
+        "{}: {title}",
+        locale::text_for(locale, "Jump to UI card", "定位到卡片", "定位到卡片")
+    )
+    .into();
+    let card_id = SharedString::from(format!("user-message-ui-quote:{row_id}:{index}"));
+    let click_entity = entity.clone();
+    let click_action = action.clone();
+    Attachment::new()
+        .id(card_id.clone())
+        .tooltip(tooltip_text)
+        .media(
+            AttachmentMedia::new().child(
+                Icon::new(IconName::LayoutDashboard)
+                    .size(px(18.0))
+                    .text_color(cx.theme().info),
+            ),
+        )
+        .content(
+            AttachmentContent::new()
+                .title(AttachmentTitle::new(title))
+                .description(AttachmentDescription::new(description)),
+        )
+        .actions(
+            AttachmentActions::new().child(
+                Button::new(SharedString::from(format!("{card_id}:view")))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .label(view_label)
                     .tooltip(action_label.clone())
                     .accessibility_label(action_label)
                     .on_click(move |_, window, cx| {
@@ -143576,6 +143732,49 @@ mod tests {
             user_message_attachment_action(&outside, Some("/work/vibex")),
             Some(UserMessageAttachmentAction::OpenFile(
                 "/work/vibex-plugin/packages/dev.vibex.todo-1.1.0.vplug".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn user_message_ui_surface_quote_renders_as_placeholder_card_action() {
+        let surface_id = vibex_core::UiSurfaceId::parse("uisurf_quote_test".to_string()).unwrap();
+        let quote = vibex_core::UiSurfaceQuoteReference {
+            surface_id: surface_id.clone(),
+            revision: 1,
+            title: "性能分析卡片".to_string(),
+            origin_label: "Agent UI".to_string(),
+            selected_summary: Some("Row #2: 模块=crates/desktop-runtime".to_string()),
+            selected_values: BTreeMap::new(),
+        };
+        let attachment = vibex_core::format_ui_surface_quote_attachment(&quote);
+        assert_eq!(
+            user_message_attachment_action(&attachment, Some("/work/vibex")),
+            Some(UserMessageAttachmentAction::RevealUiSurface(
+                surface_id.to_string()
+            ))
+        );
+
+        let (doc_with_text, actions_with_text) = user_message_inline_document(
+            "我点选的这行是什么？",
+            std::slice::from_ref(&attachment),
+            locale::ResolvedLocale::ZhCn,
+            Some("/work/vibex"),
+        );
+        assert_eq!(doc_with_text, "我点选的这行是什么？");
+        assert!(actions_with_text.is_empty());
+
+        let (doc_only_quote, actions_only_quote) = user_message_inline_document(
+            "",
+            std::slice::from_ref(&attachment),
+            locale::ResolvedLocale::ZhCn,
+            Some("/work/vibex"),
+        );
+        assert!(doc_only_quote.contains("[性能分析卡片](vibex-attachment:0)"));
+        assert_eq!(
+            actions_only_quote.get("vibex-attachment:0"),
+            Some(&UserMessageAttachmentAction::RevealUiSurface(
+                surface_id.to_string()
             ))
         );
     }
