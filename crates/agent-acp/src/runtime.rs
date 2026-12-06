@@ -2536,6 +2536,47 @@ fn antigravity_terminal_error(text: &str) -> Option<VibexError> {
     )
 }
 
+/// Returns true when a `session/prompt` failure means the adapter has already
+/// evicted or lost its live session handle for this attachment.
+///
+/// Detaching the stale attachment forces the next turn through the normal
+/// restore path (`session/resume` / `session/load` / `session/new`) instead of
+/// looping on `Internal error: Session not found` against the dead handle.
+fn acp_prompt_error_evicted_session(error: &VibexError) -> bool {
+    if error.code == ANTIGRAVITY_EXECUTION_ERROR_CODE
+        && error
+            .message
+            .trim()
+            .starts_with("Agent connection was lost and could not be re-established:")
+    {
+        return true;
+    }
+    if error.code.eq_ignore_ascii_case("session_not_found") {
+        return true;
+    }
+    if error.code != "acp_rpc_error" {
+        return false;
+    }
+    error.diagnostics.iter().any(|entry| {
+        if !entry.key.eq_ignore_ascii_case("rpcmessage")
+            && !entry.key.eq_ignore_ascii_case("rpccode")
+        {
+            return false;
+        }
+        let lower = entry.value.to_ascii_lowercase();
+        [
+            "session not found",
+            "session_not_found",
+            "session_missing",
+            "unknown session",
+            "unknown_session",
+            "no such session",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    })
+}
+
 /// Matches the trailing `Sources:` citation block `agy_acp_server` drains
 /// after a turn ends (including after a caught prompt exception) so it does
 /// not clear a staged terminal error chunk.
@@ -21573,7 +21614,8 @@ impl AcpClient for AcpRuntimeClient {
                 let emit_final = err.code != OPENCODE_MODEL_API_ERROR_CODE
                     && err.code != ANTIGRAVITY_ORPHANED_TASK_WAIT_ERROR_CODE;
                 turn_guard.abort(emit_final, status);
-                if antigravity_orphan_settlement.is_some() {
+                if antigravity_orphan_settlement.is_some() || acp_prompt_error_evicted_session(&err)
+                {
                     self.detach_wedged_attachment(attachment.fence()).await;
                 }
                 return Err(err);
@@ -21615,6 +21657,9 @@ impl AcpClient for AcpRuntimeClient {
             && let Some(error) = payload.terminal_turn_error()
         {
             turn_guard.abort(false, AgentUsageExecutionStatus::Failed);
+            if acp_prompt_error_evicted_session(&error) {
+                self.detach_wedged_attachment(attachment.fence()).await;
+            }
             return Err(error);
         }
         // Adapters that swallow an internal provider failure (invalid API key,
@@ -24813,6 +24858,50 @@ mod tests {
         ] {
             assert!(!antigravity_terminal_error_text(prose), "{prose}");
         }
+    }
+
+    #[test]
+    fn acp_prompt_error_evicted_session_matches_evicted_session_errors_only() {
+        assert!(acp_prompt_error_evicted_session(&VibexError::provider(
+            ANTIGRAVITY_EXECUTION_ERROR_CODE,
+            "Agent connection was lost and could not be re-established: Failed to rebuild agent: received 1000 (OK); then sent 1000 (OK)",
+        )));
+        assert!(!acp_prompt_error_evicted_session(&VibexError::provider(
+            ANTIGRAVITY_EXECUTION_ERROR_CODE,
+            "Resource has been exhausted (e.g. check quota).",
+        )));
+        assert!(!acp_prompt_error_evicted_session(&VibexError::provider(
+            ANTIGRAVITY_EXECUTION_ERROR_CODE,
+            "Agent execution error: iterateResponseStream: HTTP/1.0 502 Bad Gateway",
+        )));
+
+        assert!(acp_prompt_error_evicted_session(&VibexError::provider(
+            "session_not_found",
+            "session missing",
+        )));
+        assert!(acp_prompt_error_evicted_session(
+            &VibexError::provider("acp_rpc_error", "ACP request failed").with_diagnostic(
+                "rpcMessage",
+                "Internal error: Session not found: a51b0907-304d-4f76-a92d-9fbba12c2753",
+            ),
+        ));
+        assert!(acp_prompt_error_evicted_session(
+            &VibexError::provider("acp_rpc_error", "ACP request failed")
+                .with_diagnostic("rpcCode", "UNKNOWN_SESSION"),
+        ));
+        assert!(!acp_prompt_error_evicted_session(
+            &VibexError::provider("acp_rpc_error", "ACP request failed")
+                .with_diagnostic("rpcMessage", "model not found"),
+        ));
+        assert!(!acp_prompt_error_evicted_session(
+            &VibexError::provider("acp_rpc_error", "ACP request failed")
+                .with_diagnostic("rpcMessage", "file not found"),
+        ));
+        assert!(!acp_prompt_error_evicted_session(
+            &VibexError::provider("acp_rpc_error", "ACP request failed")
+                .with_diagnostic("rpcMessage", "Internal error")
+                .with_diagnostic("stderrSummary", "Session not found"),
+        ));
     }
 
     #[test]
@@ -30383,6 +30472,33 @@ for line in sys.stdin:
                 },
             })
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode == "antigravity_connection_lost":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "Agent connection was lost and could not be re-established: Failed to rebuild agent: received 1000 (OK); then sent 1000 (OK)",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode == "prompt_session_not_found":
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {
+                    "code": -32603,
+                    "message": f"Internal error: Session not found: {session_id}",
+                },
+            })
             continue
         if prompt_mode == "antigravity_error_like_prose":
             send({
@@ -39821,6 +39937,172 @@ for line in sys.stdin:
         )
         .await
         .unwrap();
+        assert!(followup.completed);
+        assert_eq!(followup.stop_reason.as_deref(), Some("end_turn"));
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_connection_lost_detaches_evicted_attachment_for_continuation() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-connection-lost",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_connection_lost");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger an Antigravity evicted connection".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert!(
+            error
+                .message
+                .starts_with("Agent connection was lost and could not be re-established:"),
+            "unexpected error message: {}",
+            error.message
+        );
+        assert!(
+            client.current_attachment(&session_id).is_none(),
+            "evicted Antigravity connection must detach the stale attachment"
+        );
+
+        fixture.set_prompt_mode("default");
+        let followup = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "continue after eviction".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .expect("follow-up turn should re-attach cleanly after evicted connection");
+        assert!(followup.completed);
+        assert_eq!(followup.stop_reason.as_deref(), Some("end_turn"));
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_session_not_found_detaches_stale_attachment_for_recovery() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "prompt-session-not-found",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("prompt_session_not_found");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger Session not found during prompt".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.code, "acp_rpc_error");
+        assert!(
+            client.current_attachment(&session_id).is_none(),
+            "Session not found during session/prompt must detach the stale attachment"
+        );
+
+        fixture.set_prompt_mode("default");
+        let followup = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "continue after session not found".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .expect("follow-up turn should re-attach cleanly after Session not found");
         assert!(followup.completed);
         assert_eq!(followup.stop_reason.as_deref(), Some("end_turn"));
 
