@@ -1365,6 +1365,27 @@ mod tests {
         catalog_fixture_for_agent("opencode", fail_probe)
     }
 
+    fn write_test_noop_command(dir: &std::path::Path) -> String {
+        #[cfg(windows)]
+        let (path, contents) = (
+            dir.join("vibex-test-noop.cmd"),
+            "@echo off\r\nexit /b 0\r\n",
+        );
+        #[cfg(not(windows))]
+        let (path, contents) = (dir.join("vibex-test-noop"), "#!/bin/sh\nexit 0\n");
+        if !path.exists() {
+            std::fs::write(&path, contents).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&path).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&path, perms).unwrap();
+            }
+        }
+        path.to_string_lossy().into_owned()
+    }
+
     fn catalog_fixture_for_agent(
         agent_name: &str,
         fail_probe: bool,
@@ -1377,6 +1398,7 @@ mod tests {
     ) {
         let directory = tempfile::tempdir().unwrap();
         let database_path = directory.path().join("vibex.db");
+        let noop_command = write_test_noop_command(directory.path());
         let provider_config = ProviderConfigService::new(&database_path);
         let agent_id = AgentId::parse(agent_name).unwrap();
         provider_config
@@ -1388,7 +1410,7 @@ mod tests {
                 description_override: None,
                 order_index: None,
                 command: Some(AgentCommandConfig {
-                    command: "/bin/true".to_string(),
+                    command: noop_command,
                     args: Vec::new(),
                 }),
                 env: None,
@@ -1693,6 +1715,7 @@ mod tests {
         // catalogue has to say what the Desktop says.
         let (directory, catalog, provider_config, gemini, _provider) =
             catalog_fixture_for_agent("gemini", false);
+        let noop_command = write_test_noop_command(directory.path());
         let opencode = AgentId::parse("opencode").unwrap();
         provider_config
             .update_agent_config(AgentUpdateConfigRequest {
@@ -1703,7 +1726,7 @@ mod tests {
                 description_override: None,
                 order_index: None,
                 command: Some(AgentCommandConfig {
-                    command: "/bin/true".to_string(),
+                    command: noop_command.clone(),
                     args: Vec::new(),
                 }),
                 env: None,
@@ -1724,7 +1747,7 @@ mod tests {
                     account_alias: None,
                     preset_id: None,
                     config: Some(AcpProviderConfig {
-                        command: "/bin/true".to_string(),
+                        command: noop_command.clone(),
                         args: Vec::new(),
                         env: Vec::new(),
                         cwd_template: Some("{workspaceRoot}".to_string()),
@@ -1794,7 +1817,7 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_catalog_keeps_agent_owned_profiles_visible() {
-        let (_directory, catalog, provider_config, agent_id, _provider) =
+        let (directory, catalog, provider_config, agent_id, _provider) =
             catalog_fixture_for_agent("gemini", false);
         let profile = provider_config
             .create_acp_profile(AcpProviderProfileCreateRequest {
@@ -1803,7 +1826,7 @@ mod tests {
                 account_alias: None,
                 preset_id: None,
                 config: Some(AcpProviderConfig {
-                    command: "/bin/true".to_string(),
+                    command: write_test_noop_command(directory.path()),
                     args: Vec::new(),
                     env: Vec::new(),
                     cwd_template: Some("{workspaceRoot}".to_string()),

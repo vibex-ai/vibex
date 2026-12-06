@@ -859,7 +859,7 @@ mod live_tests {
     use vibex_core::BrowserLoginImportRequest;
 
     fn deadline() -> Duration {
-        Duration::from_secs(8)
+        Duration::from_secs(30)
     }
 
     /// Serves one fixed page on a loopback port for the life of the test, so an

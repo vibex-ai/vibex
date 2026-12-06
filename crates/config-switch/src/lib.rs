@@ -5476,8 +5476,9 @@ fn windows_executable_extensions() -> Vec<String> {
             if extension.is_empty() {
                 continue;
             }
+            let extension = extension.to_ascii_lowercase();
             let extension = if extension.starts_with('.') {
-                extension.to_string()
+                extension
             } else {
                 format!(".{extension}")
             };

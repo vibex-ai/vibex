@@ -8071,7 +8071,13 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
         assert_eq!(launch.program, node.to_string_lossy());
         assert_eq!(
             launch.arguments,
-            vec![native.to_string_lossy().into_owned()],
+            vec![
+                native
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            ],
             "the companion CLI is the native interface, not the ACP adapter"
         );
     }

@@ -227,6 +227,24 @@ mod tests {
     async fn ordinary_reads_use_cache_and_manual_refresh_replaces_it() {
         let directory = tempfile::tempdir().unwrap();
         let database_path = directory.path().join("vibex.db");
+        #[cfg(windows)]
+        let (noop_path, noop_contents) = (
+            directory.path().join("vibex-test-noop.cmd"),
+            "@echo off\r\nexit /b 0\r\n",
+        );
+        #[cfg(not(windows))]
+        let (noop_path, noop_contents) = (
+            directory.path().join("vibex-test-noop"),
+            "#!/bin/sh\nexit 0\n",
+        );
+        std::fs::write(&noop_path, noop_contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&noop_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&noop_path, perms).unwrap();
+        }
         let provider_config = ProviderConfigService::new(&database_path);
         let agent_id = AgentId::parse("opencode").unwrap();
         provider_config
@@ -238,7 +256,7 @@ mod tests {
                 description_override: None,
                 order_index: None,
                 command: Some(AgentCommandConfig {
-                    command: "/bin/true".to_string(),
+                    command: noop_path.to_string_lossy().into_owned(),
                     args: Vec::new(),
                 }),
                 env: None,

@@ -498,6 +498,7 @@ fn write_executable_script(path: &Path, content: &str) -> VibexResult<()> {
 fn install_browser_shims(bin_dir: &Path) -> VibexResult<PathBuf> {
     const SHIM_SCRIPT: &str = r#"#!/bin/sh
 set -eu
+unset DYLD_INSERT_LIBRARIES
 capture_dir="${VIBEX_AUTH_BROWSER_CAPTURE_DIR:-}"
 url=""
 for arg in "$@"; do
@@ -530,6 +531,7 @@ exit 0
 
     const OSASCRIPT_SHIM_SCRIPT: &str = r#"#!/bin/sh
 set -eu
+unset DYLD_INSERT_LIBRARIES
 capture_dir="${VIBEX_AUTH_BROWSER_CAPTURE_DIR:-}"
 saw_open_location=0
 url=""
@@ -1417,7 +1419,13 @@ mod tests {
 
         // Layer 3 exec wrapper: restores both PATH precedence and DYLD_INSERT_LIBRARIES.
         let wrapper = install_macos_auth_exec_wrapper(&bin_dir).unwrap();
-        let fake_dylib = "/tmp/fake_vibex_shim.dylib";
+        #[cfg(vibex_has_macos_browser_shim_dylib)]
+        let test_dylib = install_macos_browser_shim_dylib(&temp_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        #[cfg(not(vibex_has_macos_browser_shim_dylib))]
+        let test_dylib = "/tmp/fake_vibex_shim.dylib".to_string();
         let out = tokio::process::Command::new(&wrapper)
             .arg("/bin/sh")
             .arg("-c")
@@ -1425,15 +1433,25 @@ mod tests {
             .env("PATH", "/usr/bin:/bin")
             .env_remove("DYLD_INSERT_LIBRARIES")
             .env(VIBEX_AUTH_BROWSER_BIN_DIR_ENV, &bin_dir)
-            .env(VIBEX_AUTH_MACOS_DYLD_INSERT_ENV, fake_dylib)
+            .env(VIBEX_AUTH_MACOS_DYLD_INSERT_ENV, &test_dylib)
             .output()
             .await
             .unwrap();
-        assert!(out.status.success());
+        assert!(
+            out.status.success(),
+            "exec wrapper failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let combined = String::from_utf8_lossy(&out.stdout);
         let (path_out, dyld_out) = combined.split_once('|').unwrap();
         assert!(path_out.starts_with(&format!("{}:", bin_dir.display())));
-        assert_eq!(dyld_out, fake_dylib);
+        #[cfg(target_os = "macos")]
+        assert!(
+            dyld_out == test_dylib || dyld_out.is_empty(),
+            "expected DYLD_INSERT_LIBRARIES to be restored or stripped by SIP, got: {dyld_out}"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(dyld_out, test_dylib);
 
         // Layer 3B Seatbelt profiles: verify both primary and fallback profiles are written.
         let (primary, fallback) = install_macos_sandbox_profiles(&temp_dir).unwrap();
