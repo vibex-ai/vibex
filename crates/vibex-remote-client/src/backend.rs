@@ -80,12 +80,12 @@ use vibex_core::{
     RemoteAgentCreateTerminalSessionResponse, RemoteAgentDeepLinkResolveRequest,
     RemoteAgentDeepLinkResolveResponse, RemoteAgentDismissUiSurfaceRequest,
     RemoteAgentDismissUiSurfaceResponse, RemoteAgentDownloadSessionCloneArtifactChunkRequest,
-    RemoteAgentDownloadSessionCloneArtifactChunkResponse, RemoteAgentExportSessionCloneBundleRequest,
-    RemoteAgentExportSessionCloneBundleResponse, RemoteAgentForkSessionRequest,
-    RemoteAgentForkSessionResponse, RemoteAgentForwardAuthCallbackRequest,
-    RemoteAgentForwardAuthCallbackResponse, RemoteAgentImportSessionCloneBundleRequest,
-    RemoteAgentImportSessionCloneBundleResponse, RemoteAgentInterruptRequest,
-    RemoteAgentInterruptResponse, RemoteAgentLogoutAuthContextRequest,
+    RemoteAgentDownloadSessionCloneArtifactChunkResponse,
+    RemoteAgentExportSessionCloneBundleRequest, RemoteAgentExportSessionCloneBundleResponse,
+    RemoteAgentForkSessionRequest, RemoteAgentForkSessionResponse,
+    RemoteAgentForwardAuthCallbackRequest, RemoteAgentForwardAuthCallbackResponse,
+    RemoteAgentImportSessionCloneBundleRequest, RemoteAgentImportSessionCloneBundleResponse,
+    RemoteAgentInterruptRequest, RemoteAgentInterruptResponse, RemoteAgentLogoutAuthContextRequest,
     RemoteAgentMessageSubmissionRequest, RemoteAgentMessageSubmissionResponse,
     RemoteAgentReadUiSurfaceHtmlRequest, RemoteAgentReadUiSurfaceHtmlResponse,
     RemoteAgentReadUiSurfaceSnapshotRequest, RemoteAgentReadUiSurfaceSnapshotResponse,
@@ -1933,10 +1933,11 @@ impl AgentBackend for WebRemoteBackend {
         Box::pin(async move {
             request.validate()?;
             let key = Self::mutation_key(&request);
-            let payload = RemoteAgentRequest::DismissUiSurface(RemoteAgentDismissUiSurfaceRequest {
-                auth: this.auth(),
-                request: request.payload,
-            });
+            let payload =
+                RemoteAgentRequest::DismissUiSurface(RemoteAgentDismissUiSurfaceRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                });
             let value = this
                 .rpc(
                     RemoteOperationKind::AgentSession,

@@ -26,9 +26,7 @@ pub struct UiSurfaceFormState {
 
 impl UiSurfaceFormState {
     pub fn from_spec(spec: Option<&UiSpecDocument>) -> Self {
-        let values = spec
-            .map(UiSpecDocument::default_values)
-            .unwrap_or_default();
+        let values = spec.map(UiSpecDocument::default_values).unwrap_or_default();
         Self {
             values,
             ..Self::default()
@@ -298,10 +296,8 @@ fn collect_required_field_errors(
                         } else if let Some(hi) = max
                             && v > hi.get()
                         {
-                            errors.insert(
-                                state_key.clone(),
-                                format!("{label} must be at most {hi}"),
-                            );
+                            errors
+                                .insert(state_key.clone(), format!("{label} must be at most {hi}"));
                         }
                     }
                 }
@@ -386,32 +382,30 @@ pub fn resolve_session_ui_surfaces(
     let mut resolved: BTreeMap<UiSurfaceId, ResolvedUiSurface> = BTreeMap::new();
     for item in items {
         match &item.payload {
-            TimelinePayload::UiSurface(surface) => {
-                match resolved.get_mut(&surface.surface_id) {
-                    Some(entry) => {
-                        if surface.revision >= entry.payload.revision {
-                            let preserve_settled = entry.action.is_some()
-                                && surface.status == UiSurfaceStatus::Waiting;
-                            entry.payload = surface.clone();
-                            if !preserve_settled {
-                                entry.effective_status = surface.status;
-                            }
-                            entry.latest_sequence = entry.latest_sequence.max(item.sequence);
+            TimelinePayload::UiSurface(surface) => match resolved.get_mut(&surface.surface_id) {
+                Some(entry) => {
+                    if surface.revision >= entry.payload.revision {
+                        let preserve_settled =
+                            entry.action.is_some() && surface.status == UiSurfaceStatus::Waiting;
+                        entry.payload = surface.clone();
+                        if !preserve_settled {
+                            entry.effective_status = surface.status;
                         }
-                    }
-                    None => {
-                        resolved.insert(
-                            surface.surface_id.clone(),
-                            ResolvedUiSurface {
-                                effective_status: surface.status,
-                                payload: surface.clone(),
-                                action: None,
-                                latest_sequence: item.sequence,
-                            },
-                        );
+                        entry.latest_sequence = entry.latest_sequence.max(item.sequence);
                     }
                 }
-            }
+                None => {
+                    resolved.insert(
+                        surface.surface_id.clone(),
+                        ResolvedUiSurface {
+                            effective_status: surface.status,
+                            payload: surface.clone(),
+                            action: None,
+                            latest_sequence: item.sequence,
+                        },
+                    );
+                }
+            },
             TimelinePayload::UiSurfaceAction(action) => {
                 if let Some(entry) = resolved.get_mut(&action.surface_id) {
                     entry.effective_status = match action.action {

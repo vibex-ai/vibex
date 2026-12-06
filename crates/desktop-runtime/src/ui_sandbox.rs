@@ -62,7 +62,9 @@ pub fn inline_workspace_html_assets(
     if assets.len() > UI_SURFACE_MAX_HTML_ASSETS {
         return Err(VibexError::validation(
             "ui_html_too_many_assets",
-            format!("HTML surface supports at most {UI_SURFACE_MAX_HTML_ASSETS} local image assets"),
+            format!(
+                "HTML surface supports at most {UI_SURFACE_MAX_HTML_ASSETS} local image assets"
+            ),
         ));
     }
 
@@ -246,10 +248,7 @@ fn image_mime_for_path(path: &Path) -> Option<&'static str> {
 
 fn validate_safe_svg_bytes(bytes: &[u8], name: &str) -> VibexResult<()> {
     let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    if text.contains("<script")
-        || text.contains("javascript:")
-        || text.contains("<foreignobject")
-    {
+    if text.contains("<script") || text.contains("javascript:") || text.contains("<foreignobject") {
         return Err(VibexError::validation(
             "ui_html_unsafe_svg_asset",
             format!("SVG asset `{name}` contains disallowed active content"),
@@ -461,7 +460,10 @@ pub async fn capture_html_snapshot_png(
         .arg("--mute-audio")
         .arg("--hide-scrollbars")
         .arg("--host-resolver-rules=MAP * ~NOTFOUND")
-        .arg(format!("--user-data-dir={}", run_dir.join("profile").display()))
+        .arg(format!(
+            "--user-data-dir={}",
+            run_dir.join("profile").display()
+        ))
         .arg(format!("--window-size={render_width},{render_height}"))
         .arg("--virtual-time-budget=1200")
         .arg(format!("--screenshot={}", png_path.display()))
@@ -544,20 +546,21 @@ fn neutralize_sandbox_override_tags(input: &str) -> String {
 
 fn extract_head_and_body(input: &str) -> (String, String) {
     let lower = input.to_ascii_lowercase();
-    let extra_head = if let (Some(h_start), Some(h_end)) = (lower.find("<head"), lower.find("</head>")) {
-        if let Some(open_close) = input[h_start..].find('>') {
-            let content_start = h_start + open_close + 1;
-            if content_start <= h_end {
-                format!("{}\n", input[content_start..h_end].trim())
+    let extra_head =
+        if let (Some(h_start), Some(h_end)) = (lower.find("<head"), lower.find("</head>")) {
+            if let Some(open_close) = input[h_start..].find('>') {
+                let content_start = h_start + open_close + 1;
+                if content_start <= h_end {
+                    format!("{}\n", input[content_start..h_end].trim())
+                } else {
+                    String::new()
+                }
             } else {
                 String::new()
             }
         } else {
             String::new()
-        }
-    } else {
-        String::new()
-    };
+        };
 
     let body = if let (Some(b_start), Some(b_end)) = (lower.find("<body"), lower.rfind("</body>")) {
         if let Some(open_close) = input[b_start..].find('>') {
@@ -854,7 +857,10 @@ mod tests {
             "https://example.com/script.js",
             "ws://127.0.0.1:9000",
         ] {
-            assert!(is_blocked_sandbox_url(blocked), "expected blocked: {blocked}");
+            assert!(
+                is_blocked_sandbox_url(blocked),
+                "expected blocked: {blocked}"
+            );
         }
     }
 

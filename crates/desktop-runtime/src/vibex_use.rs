@@ -2836,7 +2836,11 @@ impl VibexUseService {
         let surface_ref = VibexUseRef::ui_surface(&record.id).as_uri();
 
         if let Some(rx) = waiter {
-            if let Some(action) = self.manager.wait_ui_surface(&record.id, timeout_ms, rx).await {
+            if let Some(action) = self
+                .manager
+                .wait_ui_surface(&record.id, timeout_ms, rx)
+                .await
+            {
                 let status = match action.action {
                     UiResolutionKind::Submit => "submitted",
                     UiResolutionKind::Dismiss => "dismissed",
@@ -3017,11 +3021,8 @@ impl VibexUseService {
                 "Intelligent UI is disabled",
             ));
         }
-        let surface_ref = vibex_core::parse_ref(
-            arguments,
-            "surfaceRef",
-            VibexUseResourceKind::UiSurface,
-        )?;
+        let surface_ref =
+            vibex_core::parse_ref(arguments, "surfaceRef", VibexUseResourceKind::UiSurface)?;
         let surface_id = UiSurfaceId::parse(&surface_ref.id).map_err(|err| {
             VibexError::validation(
                 use_codes::REQUEST_INVALID,
@@ -3029,9 +3030,7 @@ impl VibexUseService {
             )
         })?;
         let title = arguments.get("title").and_then(serde_json::Value::as_str);
-        let subtitle = arguments
-            .get("subtitle")
-            .map(|value| value.as_str());
+        let subtitle = arguments.get("subtitle").map(|value| value.as_str());
         let spec_value = arguments.get("spec").filter(|value| !value.is_null());
         let raw_html = arguments.get("html").and_then(serde_json::Value::as_str);
         let fallback_markdown = arguments
@@ -3064,11 +3063,8 @@ impl VibexUseService {
                 .map(|h| h.min(u64::from(u32::MAX)) as u32);
             let assets = Self::parse_html_assets(arguments)?;
             let allowed_roots = self.resolve_session_asset_roots(&actor.session_id);
-            let inlined_html = crate::ui_sandbox::inline_workspace_html_assets(
-                raw_html,
-                &assets,
-                &allowed_roots,
-            )?;
+            let inlined_html =
+                crate::ui_sandbox::inline_workspace_html_assets(raw_html, &assets, &allowed_roots)?;
             let doc_title = title.unwrap_or("Agent Canvas");
             let sandboxed_html = crate::ui_sandbox::build_sandboxed_html_document(
                 doc_title,

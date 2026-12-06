@@ -1066,8 +1066,12 @@ impl CanonicalizeContext {
                     let item_obj = item.as_object().ok_or_else(|| {
                         validation_err(format!("{item_path}: item must be an object"))
                     })?;
-                    let key =
-                        required_inline_str(item_obj, "key", UI_SURFACE_MAX_LABEL_CHARS, &item_path)?;
+                    let key = required_inline_str(
+                        item_obj,
+                        "key",
+                        UI_SURFACE_MAX_LABEL_CHARS,
+                        &item_path,
+                    )?;
                     let val = required_inline_str(
                         item_obj,
                         "value",
@@ -1137,10 +1141,9 @@ impl CanonicalizeContext {
                         }
                     }
                 }
-                let raw_rows = obj
-                    .get("rows")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| validation_err(format!("{path}: table requires 'rows' array")))?;
+                let raw_rows = obj.get("rows").and_then(Value::as_array).ok_or_else(|| {
+                    validation_err(format!("{path}: table requires 'rows' array"))
+                })?;
                 if raw_rows.len() > UI_SURFACE_MAX_TABLE_ROWS {
                     return Err(validation_err(format!(
                         "{path}: table 'rows' exceeds maximum of {UI_SURFACE_MAX_TABLE_ROWS}"
@@ -1194,9 +1197,13 @@ impl CanonicalizeContext {
                 let description =
                     optional_inline_str(obj, "description", UI_SURFACE_MAX_SUBTITLE_CHARS, path)?;
                 let options = parse_options(obj.get("options"), path)?;
-                let default = optional_inline_str(obj, "default", UI_SURFACE_MAX_LABEL_CHARS, path)?
-                    .filter(|val| options.iter().any(|opt| opt.value == *val));
-                let required = obj.get("required").and_then(Value::as_bool).unwrap_or(false);
+                let default =
+                    optional_inline_str(obj, "default", UI_SURFACE_MAX_LABEL_CHARS, path)?
+                        .filter(|val| options.iter().any(|opt| opt.value == *val));
+                let required = obj
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 UiNodeKind::Select {
                     state_key,
                     label,
@@ -1233,7 +1240,10 @@ impl CanonicalizeContext {
                     .get("multiline")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let required = obj.get("required").and_then(Value::as_bool).unwrap_or(false);
+                let required = obj
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 UiNodeKind::TextInput {
                     state_key,
                     label,
@@ -1264,7 +1274,10 @@ impl CanonicalizeContext {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let required = obj.get("required").and_then(Value::as_bool).unwrap_or(false);
+                let required = obj
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 UiNodeKind::CheckboxGroup {
                     state_key,
                     label,
@@ -1291,8 +1304,12 @@ impl CanonicalizeContext {
                     let tab_obj = raw_tab.as_object().ok_or_else(|| {
                         validation_err(format!("{tab_path}: tab entry must be an object"))
                     })?;
-                    let label =
-                        required_inline_str(tab_obj, "label", UI_SURFACE_MAX_LABEL_CHARS, &tab_path)?;
+                    let label = required_inline_str(
+                        tab_obj,
+                        "label",
+                        UI_SURFACE_MAX_LABEL_CHARS,
+                        &tab_path,
+                    )?;
                     let tab_id = match tab_obj.get("id").and_then(Value::as_str) {
                         Some(raw_id) => validate_identifier(raw_id, "id", &tab_path)?,
                         None => format!("tab_{index}"),
@@ -1310,23 +1327,20 @@ impl CanonicalizeContext {
                         children,
                     });
                 }
-                let default_tab = optional_inline_str(
-                    obj,
-                    "default_tab",
-                    UI_SURFACE_MAX_LABEL_CHARS,
-                    path,
-                )?
-                .or(optional_inline_str(
-                    obj,
-                    "defaultTab",
-                    UI_SURFACE_MAX_LABEL_CHARS,
-                    path,
-                )?)
-                .filter(|val| tabs.iter().any(|tab| tab.id == *val));
+                let default_tab =
+                    optional_inline_str(obj, "default_tab", UI_SURFACE_MAX_LABEL_CHARS, path)?
+                        .or(optional_inline_str(
+                            obj,
+                            "defaultTab",
+                            UI_SURFACE_MAX_LABEL_CHARS,
+                            path,
+                        )?)
+                        .filter(|val| tabs.iter().any(|tab| tab.id == *val));
                 UiNodeKind::Tabs { default_tab, tabs }
             }
             "chart" => {
-                let kind = parse_chart_kind(obj.get("kind").or_else(|| obj.get("chart_kind")), path)?;
+                let kind =
+                    parse_chart_kind(obj.get("kind").or_else(|| obj.get("chart_kind")), path)?;
                 let title = optional_inline_str(obj, "title", UI_SURFACE_MAX_LABEL_CHARS, path)?;
                 let unit = optional_inline_str(obj, "unit", 32, path)?;
                 let (labels, series) = parse_chart_data(obj, path)?;
@@ -1346,20 +1360,18 @@ impl CanonicalizeContext {
                     _ => UiNumber::new(100.0).unwrap(),
                 };
                 if max.get() <= 0.0 {
-                    return Err(validation_err(format!("{path}: progress 'max' must be > 0")));
+                    return Err(validation_err(format!(
+                        "{path}: progress 'max' must be > 0"
+                    )));
                 }
-                let display_value = optional_inline_str(
-                    obj,
-                    "display_value",
-                    UI_SURFACE_MAX_LABEL_CHARS,
-                    path,
-                )?
-                .or(optional_inline_str(
-                    obj,
-                    "displayValue",
-                    UI_SURFACE_MAX_LABEL_CHARS,
-                    path,
-                )?);
+                let display_value =
+                    optional_inline_str(obj, "display_value", UI_SURFACE_MAX_LABEL_CHARS, path)?
+                        .or(optional_inline_str(
+                            obj,
+                            "displayValue",
+                            UI_SURFACE_MAX_LABEL_CHARS,
+                            path,
+                        )?);
                 let tone = parse_tone(obj.get("tone"), path)?;
                 UiNodeKind::Progress {
                     label,
@@ -1370,8 +1382,7 @@ impl CanonicalizeContext {
                 }
             }
             "diff_snippet" => {
-                let file_path =
-                    optional_inline_str(obj, "path", UI_SURFACE_MAX_PATH_CHARS, path)?;
+                let file_path = optional_inline_str(obj, "path", UI_SURFACE_MAX_PATH_CHARS, path)?;
                 if let Some(ref p) = file_path
                     && p.contains('\0')
                 {
@@ -1497,7 +1508,10 @@ impl CanonicalizeContext {
                     }
                 }
                 let unit = optional_inline_str(obj, "unit", 32, path)?;
-                let required = obj.get("required").and_then(Value::as_bool).unwrap_or(false);
+                let required = obj
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 UiNodeKind::NumberInput {
                     state_key,
                     label,
@@ -1897,7 +1911,11 @@ fn render_node_markdown(node: &UiNode, out: &mut Vec<String>) {
                 .map(|c| escape_md_cell(&c.label))
                 .collect::<Vec<_>>()
                 .join(" | ");
-            let sep = columns.iter().map(|_| "---").collect::<Vec<_>>().join(" | ");
+            let sep = columns
+                .iter()
+                .map(|_| "---")
+                .collect::<Vec<_>>()
+                .join(" | ");
             out.push(format!("| {header} |"));
             out.push(format!("| {sep} |"));
             for row in rows {
@@ -1944,7 +1962,11 @@ fn render_node_markdown(node: &UiNode, out: &mut Vec<String>) {
                 out.push(format!("| {} |", headers.join(" | ")));
                 out.push(format!(
                     "| {} |",
-                    headers.iter().map(|_| "---").collect::<Vec<_>>().join(" | ")
+                    headers
+                        .iter()
+                        .map(|_| "---")
+                        .collect::<Vec<_>>()
+                        .join(" | ")
                 ));
                 for (idx, label) in labels.iter().enumerate() {
                     let mut row = vec![escape_md_cell(label)];
@@ -1968,7 +1990,9 @@ fn render_node_markdown(node: &UiNode, out: &mut Vec<String>) {
             display_value,
             ..
         } => {
-            let pct = ((value.get() / max.get()) * 100.0).clamp(0.0, 100.0).round() as u32;
+            let pct = ((value.get() / max.get()) * 100.0)
+                .clamp(0.0, 100.0)
+                .round() as u32;
             let val_text = display_value
                 .clone()
                 .unwrap_or_else(|| format!("{pct}% ({value}/{max})"));
@@ -1979,10 +2003,7 @@ fn render_node_markdown(node: &UiNode, out: &mut Vec<String>) {
             }
         }
         UiNodeKind::DiffSnippet {
-            path,
-            title,
-            diff,
-            ..
+            path, title, diff, ..
         } => {
             if let Some(header) = title.as_deref().or(path.as_deref()) {
                 out.push(format!("**{header}**"));
@@ -2050,11 +2071,11 @@ fn render_node_markdown(node: &UiNode, out: &mut Vec<String>) {
             ..
         } => {
             let suffix = unit.as_deref().unwrap_or("");
-            out.push(format!("- **{label}**: {default}{suffix} (range {min}..{max})"));
+            out.push(format!(
+                "- **{label}**: {default}{suffix} (range {min}..{max})"
+            ));
         }
-        UiNodeKind::Switch {
-            label, default, ..
-        } => {
+        UiNodeKind::Switch { label, default, .. } => {
             let state = if *default { "on" } else { "off" };
             out.push(format!("- **{label}**: {state}"));
         }
@@ -2159,8 +2180,7 @@ fn validate_identifier(raw: &str, field: &str, path: &str) -> VibexResult<String
         .next()
         .map(|ch| ch.is_ascii_alphabetic() || ch == '_')
         .unwrap_or(false);
-    let rest_ok =
-        chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+    let rest_ok = chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
     if !first_ok || !rest_ok {
         return Err(validation_err(format!(
             "{path}: {field} '{trimmed}' must start with a letter or '_' and use [a-zA-Z0-9_.-]"
@@ -2453,14 +2473,15 @@ fn parse_chart_data(
             labels.push(label);
             values.push(value);
         }
-        let series_name = optional_inline_str(obj, "series_name", UI_SURFACE_MAX_LABEL_CHARS, path)?
-            .or(optional_inline_str(
-                obj,
-                "seriesName",
-                UI_SURFACE_MAX_LABEL_CHARS,
-                path,
-            )?)
-            .unwrap_or_else(|| "Value".to_string());
+        let series_name =
+            optional_inline_str(obj, "series_name", UI_SURFACE_MAX_LABEL_CHARS, path)?
+                .or(optional_inline_str(
+                    obj,
+                    "seriesName",
+                    UI_SURFACE_MAX_LABEL_CHARS,
+                    path,
+                )?)
+                .unwrap_or_else(|| "Value".to_string());
         let series = if values.is_empty() {
             Vec::new()
         } else {

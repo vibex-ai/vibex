@@ -430,10 +430,8 @@ impl TelegramAdapter {
         if png_bytes.is_empty() {
             return self.send_markdown(target, caption_markdown, buttons).await;
         }
-        let html_caption = truncate_telegram_caption(
-            &crate::markdown::to_telegram_html(caption_markdown),
-            1024,
-        );
+        let html_caption =
+            truncate_telegram_caption(&crate::markdown::to_telegram_html(caption_markdown), 1024);
         match self
             .send_photo_multipart(target, png_bytes, filename, &html_caption, buttons, true)
             .await

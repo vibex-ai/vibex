@@ -431,12 +431,13 @@ impl AgentManager {
 
         self.settle_after_user_input_resolution(&conn, &request.session_id)?;
         let passive_runtime_selection = if existing.interaction == UiInteractionMode::Passive {
-            AgentSessionRuntimeRepository::get_runtime_state(&conn, &request.session_id)?
-                .and_then(|state| {
+            AgentSessionRuntimeRepository::get_runtime_state(&conn, &request.session_id)?.and_then(
+                |state| {
                     state
                         .desired_runtime_selection
                         .or(state.effective_runtime_selection)
-                })
+                },
+            )
         } else {
             None
         };
@@ -854,7 +855,12 @@ impl AgentManager {
         };
         let next_height = preferred_height_px
             .map(|h| h.clamp(UI_SURFACE_MIN_HTML_HEIGHT_PX, UI_SURFACE_MAX_HTML_HEIGHT_PX))
-            .or_else(|| existing.html_meta.as_ref().and_then(|m| m.preferred_height_px))
+            .or_else(|| {
+                existing
+                    .html_meta
+                    .as_ref()
+                    .and_then(|m| m.preferred_height_px)
+            })
             .unwrap_or(UI_SURFACE_DEFAULT_HTML_HEIGHT_PX);
 
         let html_meta = UiHtmlSurfaceMeta {
@@ -1325,4 +1331,3 @@ mod tests {
         assert_eq!(html_v2.preferred_height_px, 520);
     }
 }
-

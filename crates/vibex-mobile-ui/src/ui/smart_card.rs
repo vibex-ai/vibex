@@ -360,7 +360,9 @@ pub fn timeline_smart_card(
                 } else {
                     theme::border_default
                 })
-                .child(card_header(&model, move || open_sheet(card_for_sheet.clone())))
+                .child(card_header(&model, move || {
+                    open_sheet(card_for_sheet.clone())
+                }))
                 .child(smart_card_body(
                     model,
                     interactive,
@@ -463,15 +465,13 @@ pub fn pending_smart_card(
                 .child(card_header(&model, move || {
                     on_open_sheet(model_for_sheet.clone());
                 }))
-                .child(
-                    scroll().max_h(px(280.0)).child(smart_card_body(
-                        model,
-                        true,
-                        resolving,
-                        on_action,
-                        on_open_file,
-                    )),
-                ),
+                .child(scroll().max_h(px(280.0)).child(smart_card_body(
+                    model,
+                    true,
+                    resolving,
+                    on_action,
+                    on_open_file,
+                ))),
         )
         .into_element()
 }
@@ -506,17 +506,15 @@ pub fn smart_card_sheet(
                     .w_full()
                     .flex_col()
                     .child(sheet::sheet_header(title, close))
-                    .child(
-                        scroll().max_h(px(460.0)).child(
-                            sheet::sheet_body().child(smart_card_body(
-                                model,
-                                interactive,
-                                resolving,
-                                on_action_wrapped,
-                                on_open_file.clone(),
-                            )),
+                    .child(scroll().max_h(px(460.0)).child(sheet::sheet_body().child(
+                        smart_card_body(
+                            model,
+                            interactive,
+                            resolving,
+                            on_action_wrapped,
+                            on_open_file.clone(),
                         ),
-                    )
+                    )))
                     .into_element()
             },
         ),
@@ -545,70 +543,63 @@ fn html_entry_card(
     let revision = model.revision;
     let open_title = model.title.clone();
 
-    view()
-        .w_full()
-        .pt(px(theme::SPACING_SM))
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(theme::SPACING_SM))
-                .p(px(theme::SPACING_MD))
-                .rounded(px(theme::RADIUS_CARD))
-                .bg(theme::background_card)
-                .border(px(1.0))
-                .border_color(theme::border_default)
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(theme::SPACING_XS))
-                        .child(
-                            text(origin)
-                                .text_size(px(theme::font_micro()))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::primary),
-                        )
-                        .child(
-                            text(copy::text(
-                                "Sandboxed HTML",
-                                "沙箱 HTML",
-                                "沙箱 HTML",
-                            ))
+    view().w_full().pt(px(theme::SPACING_SM)).child(
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(theme::SPACING_SM))
+            .p(px(theme::SPACING_MD))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(theme::background_card)
+            .border(px(1.0))
+            .border_color(theme::border_default)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(theme::SPACING_XS))
+                    .child(
+                        text(origin)
+                            .text_size(px(theme::font_micro()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::primary),
+                    )
+                    .child(
+                        text(copy::text("Sandboxed HTML", "沙箱 HTML", "沙箱 HTML"))
                             .text_size(px(theme::font_micro()))
                             .text_color(theme::text_muted),
-                        ),
+                    ),
+            )
+            .child(
+                text(model.title.clone())
+                    .text_size(px(theme::font_body()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::foreground),
+            )
+            .when(!excerpt.is_empty(), |card| {
+                card.child(
+                    text(excerpt.clone())
+                        .text_size(px(theme::font_caption()))
+                        .text_color(theme::text_secondary),
                 )
-                .child(
-                    text(model.title.clone())
-                        .text_size(px(theme::font_body()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::foreground),
+            })
+            .child(
+                action::solid(
+                    copy::text("Open Preview", "打开预览", "開啟預覽"),
+                    move || {
+                        on_action(SmartCardActionEvent::OpenHtml {
+                            surface_id: surface_id.clone(),
+                            revision,
+                            title: open_title.clone(),
+                        });
+                    },
                 )
-                .when(!excerpt.is_empty(), |card| {
-                    card.child(
-                        text(excerpt.clone())
-                            .text_size(px(theme::font_caption()))
-                            .text_color(theme::text_secondary),
-                    )
-                })
-                .child(
-                    action::solid(
-                        copy::text("Open Preview", "打开预览", "開啟預覽"),
-                        move || {
-                            on_action(SmartCardActionEvent::OpenHtml {
-                                surface_id: surface_id.clone(),
-                                revision,
-                                title: open_title.clone(),
-                            });
-                        },
-                    )
-                    .w_full()
-                    .disabled(move || resolving.get()),
-                ),
-        )
+                .w_full()
+                .disabled(move || resolving.get()),
+            ),
+    )
 }
 
 fn compact_summary_card(
@@ -769,7 +760,11 @@ impl FormCollector {
         }
     }
 
-    fn seed_from_node(&mut self, node: &SmartCardNode, submitted: &BTreeMap<String, serde_json::Value>) {
+    fn seed_from_node(
+        &mut self,
+        node: &SmartCardNode,
+        submitted: &BTreeMap<String, serde_json::Value>,
+    ) {
         match node {
             SmartCardNode::Stack { children, .. }
             | SmartCardNode::Grid { children, .. }
@@ -848,9 +843,7 @@ impl FormCollector {
                 });
             }
             SmartCardNode::Switch {
-                state_key,
-                default,
-                ..
+                state_key, default, ..
             } => {
                 self.switches.entry(state_key.clone()).or_insert_with(|| {
                     let initial = submitted
@@ -917,9 +910,7 @@ impl FormCollector {
             }
             out.insert(
                 key.clone(),
-                serde_json::Value::Array(
-                    vals.into_iter().map(serde_json::Value::String).collect(),
-                ),
+                serde_json::Value::Array(vals.into_iter().map(serde_json::Value::String).collect()),
             );
         }
         for (key, sig) in &self.sliders {
@@ -1076,7 +1067,11 @@ fn render_node(
             children,
         } => {
             let mut box_view = if *horizontal {
-                view().w_full().flex_row().flex_wrap().gap(px(theme::SPACING_SM))
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(theme::SPACING_SM))
             } else {
                 view().w_full().flex_col().gap(px(theme::SPACING_SM))
             };
@@ -1156,7 +1151,11 @@ fn render_node(
                 .unwrap_or_else(|| tabs[0].id.clone());
             let active_tab = signal(initial_id);
 
-            let mut tab_bar = view().w_full().flex_row().flex_wrap().gap(px(theme::SPACING_XS));
+            let mut tab_bar = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(theme::SPACING_XS));
             for tab in tabs {
                 let id_check = tab.id.clone();
                 let id_press = tab.id.clone();
@@ -1459,33 +1458,31 @@ fn render_node(
                 );
             }
             for line in lines {
-                let (row_bg, txt_color): (fn() -> Hsla, fn() -> Hsla) = if line.starts_with('+')
-                    && !line.starts_with("+++")
-                {
-                    (theme::diff_added_bg, success_color)
-                } else if line.starts_with('-') && !line.starts_with("---") {
-                    (theme::diff_removed_bg, theme::accent_red)
-                } else if line.starts_with("@@") {
-                    (theme::diff_hunk_bg, theme::primary)
-                } else {
-                    (theme::fill, theme::foreground)
-                };
+                let (row_bg, txt_color): (fn() -> Hsla, fn() -> Hsla) =
+                    if line.starts_with('+') && !line.starts_with("+++") {
+                        (theme::diff_added_bg, success_color)
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        (theme::diff_removed_bg, theme::accent_red)
+                    } else if line.starts_with("@@") {
+                        (theme::diff_hunk_bg, theme::primary)
+                    } else {
+                        (theme::fill, theme::foreground)
+                    };
                 card = card.child(
-                    view()
-                        .w_full()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .bg(row_bg)
-                        .child(
-                            text(line.clone())
-                                .text_size(px(theme::font_hint()))
-                                .text_color(txt_color),
-                        ),
+                    view().w_full().px(px(6.0)).py(px(1.0)).bg(row_bg).child(
+                        text(line.clone())
+                            .text_size(px(theme::font_hint()))
+                            .text_color(txt_color),
+                    ),
                 );
             }
             card.into_element()
         }
-        SmartCardNode::Callout { title, text: body, tone } => {
+        SmartCardNode::Callout {
+            title,
+            text: body,
+            tone,
+        } => {
             let mut card = view()
                 .w_full()
                 .flex_col()
@@ -1743,7 +1740,12 @@ fn render_node(
                             .justify_center()
                             .disabled(move || !interactive || resolving.get())
                             .on_press(move || {
-                                let next = snap_step(val_sig.get_untracked() - step_v, min_v, max_v, step_v);
+                                let next = snap_step(
+                                    val_sig.get_untracked() - step_v,
+                                    min_v,
+                                    max_v,
+                                    step_v,
+                                );
                                 val_sig.set(next);
                             })
                             .child(
@@ -1771,7 +1773,12 @@ fn render_node(
                             .justify_center()
                             .disabled(move || !interactive || resolving.get())
                             .on_press(move || {
-                                let next = snap_step(val_sig.get_untracked() + step_v, min_v, max_v, step_v);
+                                let next = snap_step(
+                                    val_sig.get_untracked() + step_v,
+                                    min_v,
+                                    max_v,
+                                    step_v,
+                                );
                                 val_sig.set(next);
                             })
                             .child(
@@ -1818,21 +1825,29 @@ fn render_node(
         } => {
             let checked = {
                 let mut col_mut = collector.borrow_mut();
-                *col_mut.switches.entry(state_key.clone()).or_insert_with(|| {
-                    let initial = model
-                        .submitted_values
-                        .get(state_key)
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(*default);
-                    signal(initial)
-                })
+                *col_mut
+                    .switches
+                    .entry(state_key.clone())
+                    .or_insert_with(|| {
+                        let initial = model
+                            .submitted_values
+                            .get(state_key)
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(*default);
+                        signal(initial)
+                    })
             };
-            let mut left = view().flex_1().min_w(px(0.0)).flex_col().gap(px(2.0)).child(
-                text(label.clone())
-                    .text_size(px(theme::font_detail()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::foreground),
-            );
+            let mut left = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    text(label.clone())
+                        .text_size(px(theme::font_detail()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground),
+                );
             if let Some(desc) = description {
                 left = left.child(
                     text(desc.clone())
@@ -1905,7 +1920,10 @@ fn render_node(
         } => {
             let min_v = min.map(SmartCardNumber::get);
             let max_v = max.map(SmartCardNumber::get);
-            let step_v = step.map(SmartCardNumber::get).filter(|v| *v > 0.0).unwrap_or(1.0);
+            let step_v = step
+                .map(SmartCardNumber::get)
+                .filter(|v| *v > 0.0)
+                .unwrap_or(1.0);
             let value_sig = {
                 let mut col_mut = collector.borrow_mut();
                 col_mut
@@ -1946,7 +1964,11 @@ fn render_node(
                             .justify_center()
                             .disabled(move || resolving.get())
                             .on_press(move || {
-                                let cur = value_sig.get_untracked().trim().parse::<f64>().unwrap_or(0.0);
+                                let cur = value_sig
+                                    .get_untracked()
+                                    .trim()
+                                    .parse::<f64>()
+                                    .unwrap_or(0.0);
                                 let mut next = cur - step_v;
                                 if let Some(lo) = min_v {
                                     next = next.max(lo);
@@ -1964,10 +1986,12 @@ fn render_node(
                             ),
                     )
                     .child(
-                        view().flex_1().min_w(px(0.0)).child(field::text_field_well(
-                            value_sig,
-                            move || placeholder_text.clone(),
-                        )),
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(field::text_field_well(value_sig, move || {
+                                placeholder_text.clone()
+                            })),
                     )
                     .child(
                         button()
@@ -1979,7 +2003,11 @@ fn render_node(
                             .justify_center()
                             .disabled(move || resolving.get())
                             .on_press(move || {
-                                let cur = value_sig.get_untracked().trim().parse::<f64>().unwrap_or(0.0);
+                                let cur = value_sig
+                                    .get_untracked()
+                                    .trim()
+                                    .parse::<f64>()
+                                    .unwrap_or(0.0);
                                 let mut next = cur + step_v;
                                 if let Some(lo) = min_v {
                                     next = next.max(lo);
@@ -2040,20 +2068,18 @@ fn render_node(
             let revision = model.revision;
             let action_id_owned = action_id.clone();
             let label_owned = label.clone();
-            let press = move || {
-                match collector.borrow().collect_values() {
-                    Ok(values) => {
-                        error.set(None);
-                        on_action(SmartCardActionEvent::Submit {
-                            surface_id: surface_id.clone(),
-                            revision,
-                            action_id: Some(action_id_owned.clone()),
-                            label: Some(label_owned.clone()),
-                            values,
-                        });
-                    }
-                    Err(msg) => error.set(Some(msg)),
+            let press = move || match collector.borrow().collect_values() {
+                Ok(values) => {
+                    error.set(None);
+                    on_action(SmartCardActionEvent::Submit {
+                        surface_id: surface_id.clone(),
+                        revision,
+                        action_id: Some(action_id_owned.clone()),
+                        label: Some(label_owned.clone()),
+                        values,
+                    });
                 }
+                Err(msg) => error.set(Some(msg)),
             };
             let btn = match kind {
                 SmartCardButtonKind::Primary => action::solid(label.clone(), press),
@@ -2136,7 +2162,11 @@ fn render_mobile_chart(
         let total: f64 = first.values.iter().map(|v| v.get().abs()).sum();
         for (idx, val) in first.values.iter().enumerate() {
             let v = val.get();
-            let ratio = if total > 0.0 { (v.abs() / total).clamp(0.0, 1.0) } else { 0.0 };
+            let ratio = if total > 0.0 {
+                (v.abs() / total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let pct = (ratio * 100.0).round() as i64;
             let bar_px = (ratio as f32 * 200.0).clamp(2.0, 200.0);
             let lbl = labels
@@ -2160,9 +2190,12 @@ fn render_mobile_chart(
                                     .text_color(theme::foreground),
                             )
                             .child(
-                                text(format!("{}{unit_suffix} ({pct}%)", format_compact_number(v)))
-                                    .text_size(px(theme::font_hint()))
-                                    .text_color(theme::text_muted),
+                                text(format!(
+                                    "{}{unit_suffix} ({pct}%)",
+                                    format_compact_number(v)
+                                ))
+                                .text_size(px(theme::font_hint()))
+                                .text_color(theme::text_muted),
                             ),
                     )
                     .child(

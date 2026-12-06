@@ -1678,18 +1678,14 @@ impl Dispatch {
             Effect::ReadUiSurfaceSnapshot { request } => {
                 let surface_id = request.surface_id.as_str().to_string();
                 let requested_revision = request.revision.unwrap_or(0);
-                let (revision, png_bytes) = match self
-                    .facade
-                    .agent()
-                    .read_ui_surface_snapshot(request)
-                    .await
-                {
-                    Ok(response) => {
-                        let bytes = crate::terminal::decode_base64(&response.png_base64);
-                        (response.revision, bytes)
-                    }
-                    Err(_) => (requested_revision, None),
-                };
+                let (revision, png_bytes) =
+                    match self.facade.agent().read_ui_surface_snapshot(request).await {
+                        Ok(response) => {
+                            let bytes = crate::terminal::decode_base64(&response.png_base64);
+                            (response.revision, bytes)
+                        }
+                        Err(_) => (requested_revision, None),
+                    };
                 self.send(AppMessage::UiSurfaceSnapshotLoaded {
                     surface_id,
                     revision,

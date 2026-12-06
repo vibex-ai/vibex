@@ -10,10 +10,6 @@ use crate::agent::{
     ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
     SendAgentMessageRequest,
 };
-use crate::ui_surface::{
-    DismissUiSurfaceRequest, ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse,
-    ReadUiSurfaceSnapshotRequest, ReadUiSurfaceSnapshotResponse, SubmitUiSurfaceRequest,
-};
 use crate::agent_auth::{
     AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
     AgentAuthContextAuthenticateResult, AgentAuthContextCancelAuthenticationRequest,
@@ -109,6 +105,10 @@ use crate::terminal::{
 };
 use crate::time::unix_timestamp_ms;
 use crate::timeline::{TimelineItem, TimelinePage};
+use crate::ui_surface::{
+    DismissUiSurfaceRequest, ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse,
+    ReadUiSurfaceSnapshotRequest, ReadUiSurfaceSnapshotResponse, SubmitUiSurfaceRequest,
+};
 use crate::workspace::{OpenWorkspaceRequest, ProjectWorkspaceSummary};
 use crate::{FetchTimelineItemRequest, FetchTurnIndexRequest, MessageAttachment, VibexUseMention};
 

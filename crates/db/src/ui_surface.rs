@@ -10,9 +10,9 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vibex_core::{
-    CorrelationId, DeviceId, TimelineItemId, UiHtmlSurfaceMeta, UiInteractionMode, UiResolutionKind,
-    UiSpecDocument, UiSurfaceId, UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus, VibexError,
-    VibexResult, VibexSessionId, unix_timestamp_ms,
+    CorrelationId, DeviceId, TimelineItemId, UiHtmlSurfaceMeta, UiInteractionMode,
+    UiResolutionKind, UiSpecDocument, UiSurfaceId, UiSurfaceMode, UiSurfacePayload,
+    UiSurfaceStatus, VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
 };
 
 use crate::{
@@ -235,7 +235,8 @@ impl UiSurfaceRepository {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<UiSurfaceRecord> {
         let id = parse_id_sql(row.get::<_, String>(0)?, UiSurfaceId::parse)?;
         let session_id = parse_id_sql(row.get::<_, String>(1)?, VibexSessionId::parse)?;
-        let turn_id = parse_optional_id_sql(row.get::<_, Option<String>>(2)?, CorrelationId::parse)?;
+        let turn_id =
+            parse_optional_id_sql(row.get::<_, Option<String>>(2)?, CorrelationId::parse)?;
         let mode: UiSurfaceMode = enum_from_db_sql(row.get::<_, String>(3)?)?;
         let interaction: UiInteractionMode = enum_from_db_sql(row.get::<_, String>(4)?)?;
         let status: UiSurfaceStatus = enum_from_db_sql(row.get::<_, String>(5)?)?;

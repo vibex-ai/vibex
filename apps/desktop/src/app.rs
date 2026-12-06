@@ -9037,11 +9037,8 @@ fn update_pending_user_requests(
                 }
             }
             TimelinePayload::UiSurfaceAction(action) => {
-                changed |= resolve_pending_user_request(
-                    pending,
-                    session_id,
-                    action.surface_id.as_str(),
-                );
+                changed |=
+                    resolve_pending_user_request(pending, session_id, action.surface_id.as_str());
             }
             TimelinePayload::UserMessage(message)
                 if message.delivery != vibex_core::UserMessageDelivery::Steer =>
@@ -77236,9 +77233,7 @@ impl VibexWorkbench {
             TimelineRowKind::PermissionRequest | TimelineRowKind::ElicitationRequest => {
                 (Icon::new(IconName::Info), cx.theme().warning)
             }
-            TimelineRowKind::UiSurface => {
-                (Icon::new(IconName::LayoutDashboard), cx.theme().info)
-            }
+            TimelineRowKind::UiSurface => (Icon::new(IconName::LayoutDashboard), cx.theme().info),
             TimelineRowKind::Collaboration => {
                 (Icon::new(IconName::Bot), cx.theme().muted_foreground)
             }

@@ -61,17 +61,14 @@ impl VibexWorkbench {
         let TimelinePayload::UiSurface(surface) = &item.payload else {
             return None;
         };
-        resolved
-            .get(&surface.surface_id)
-            .cloned()
-            .or_else(|| {
-                Some(ResolvedUiSurface {
-                    effective_status: surface.status,
-                    payload: surface.clone(),
-                    action: None,
-                    latest_sequence: item.sequence,
-                })
+        resolved.get(&surface.surface_id).cloned().or_else(|| {
+            Some(ResolvedUiSurface {
+                effective_status: surface.status,
+                payload: surface.clone(),
+                action: None,
+                latest_sequence: item.sequence,
             })
+        })
     }
 
     pub(super) fn estimated_ui_surface_height(
@@ -344,7 +341,10 @@ impl VibexWorkbench {
         let dir = self.ui_surface_preview_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|err| format!("failed to prepare preview directory: {err}"))?;
-        let path = dir.join(format!("{}.html", Self::ui_surface_safe_filename(surface_id)));
+        let path = dir.join(format!(
+            "{}.html",
+            Self::ui_surface_safe_filename(surface_id)
+        ));
         std::fs::write(&path, html.as_bytes())
             .map_err(|err| format!("failed to write preview HTML: {err}"))?;
         Ok(path)
@@ -402,10 +402,7 @@ impl VibexWorkbench {
                                     ImageFormat::Png,
                                     png_bytes.clone(),
                                 ));
-                                UiSurfaceSnapshotEntry::Ready {
-                                    image,
-                                    png_bytes,
-                                }
+                                UiSurfaceSnapshotEntry::Ready { image, png_bytes }
                             })
                             .unwrap_or(UiSurfaceSnapshotEntry::Failed),
                         _ => UiSurfaceSnapshotEntry::Failed,
@@ -623,7 +620,8 @@ impl VibexWorkbench {
                         Ok(Ok(response)) => {
                             this.ui_surface_html_cache
                                 .insert(cache_key, response.html.clone());
-                            match this.write_ui_surface_preview_html(&surface_id_str, &response.html)
+                            match this
+                                .write_ui_surface_preview_html(&surface_id_str, &response.html)
                             {
                                 Ok(path) => {
                                     if let Err(error) =
@@ -740,7 +738,11 @@ impl VibexWorkbench {
                     .small()
                     .primary()
                     .icon(IconName::ExternalLink)
-                    .label(locale::text("Open in Preview", "在预览中打开", "在預覽中開啟"))
+                    .label(locale::text(
+                        "Open in Preview",
+                        "在预览中打开",
+                        "在預覽中開啟",
+                    ))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_ui_surface_in_preview(preview_surface.clone(), window, cx);
                     })),
@@ -975,7 +977,9 @@ impl VibexWorkbench {
                             .child(surface.title.clone()),
                     )
                     .when(
-                        is_waiting || is_settled || resolved.effective_status == UiSurfaceStatus::Streaming,
+                        is_waiting
+                            || is_settled
+                            || resolved.effective_status == UiSurfaceStatus::Streaming,
                         |this| {
                             this.child(
                                 div()
@@ -1123,11 +1127,7 @@ impl VibexWorkbench {
                                 "Agent 正在等待你的輸入",
                             )
                         } else {
-                            locale::text(
-                                "Interactive card",
-                                "交互卡片",
-                                "互動卡片",
-                            )
+                            locale::text("Interactive card", "交互卡片", "互動卡片")
                         }),
                 )
                 .child(
@@ -1246,10 +1246,7 @@ impl VibexWorkbench {
             .py_1p5()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                let entry = this
-                    .ui_surface_forms
-                    .entry(expand_id.clone())
-                    .or_default();
+                let entry = this.ui_surface_forms.entry(expand_id.clone()).or_default();
                 entry.expanded_after_settled = true;
                 cx.notify();
             }))
@@ -1803,10 +1800,7 @@ impl VibexWorkbench {
                                 btn.secondary()
                             };
                             btn.on_click(cx.listener(move |this, _, _, cx| {
-                                let form = this
-                                    .ui_surface_forms
-                                    .entry(sid.clone())
-                                    .or_default();
+                                let form = this.ui_surface_forms.entry(sid.clone()).or_default();
                                 form.set_string(sk.clone(), val.clone());
                                 cx.notify();
                             }))
@@ -1879,10 +1873,7 @@ impl VibexWorkbench {
                                 btn.secondary()
                             };
                             btn.on_click(cx.listener(move |this, _, _, cx| {
-                                let form = this
-                                    .ui_surface_forms
-                                    .entry(sid.clone())
-                                    .or_default();
+                                let form = this.ui_surface_forms.entry(sid.clone()).or_default();
                                 form.toggle_checkbox(&sk, &val);
                                 cx.notify();
                             }))
@@ -2037,7 +2028,11 @@ impl VibexWorkbench {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
-                                .child(title.clone().unwrap_or_else(|| format!("{kind_badge} Chart"))),
+                                .child(
+                                    title
+                                        .clone()
+                                        .unwrap_or_else(|| format!("{kind_badge} Chart")),
+                                ),
                         )
                         .child(
                             div()
@@ -2095,59 +2090,68 @@ impl VibexWorkbench {
                                 max_abs = max_abs.max(x.abs());
                             }
                         }
-                        let scale = if max_abs <= f64::EPSILON { 1.0 } else { max_abs };
-                        container = container.children(labels.iter().enumerate().map(|(idx, lbl)| {
-                            let bars = series.iter().map(|s| {
-                                let val = s.values.get(idx).copied().unwrap_or_else(|| UiNumber::new(0.0).unwrap());
-                                let frac = (val.get().abs() / scale).clamp(0.0, 1.0) as f32;
-                                let color = ui_chart_color(s.color_slot, cx);
-                                let track = if has_negative {
-                                    let neg_frac = if val.get() < 0.0 { frac } else { 0.0 };
-                                    let pos_frac = if val.get() > 0.0 { frac } else { 0.0 };
-                                    h_flex()
-                                        .flex_1()
-                                        .h(px(10.0))
-                                        .rounded_sm()
-                                        .bg(cx.theme().secondary.opacity(0.65))
-                                        .overflow_hidden()
-                                        .child(
-                                            h_flex()
-                                                .w(relative(0.5))
-                                                .h_full()
-                                                .justify_end()
-                                                .border_r_1()
-                                                .border_color(cx.theme().border)
-                                                .child(
-                                                    div()
-                                                        .w(relative(neg_frac))
-                                                        .h_full()
-                                                        .bg(color.opacity(0.85)),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .w(relative(0.5))
-                                                .h_full()
-                                                .justify_start()
-                                                .child(div().w(relative(pos_frac)).h_full().bg(color)),
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .flex_1()
-                                        .h(px(10.0))
-                                        .rounded_sm()
-                                        .bg(cx.theme().secondary.opacity(0.65))
-                                        .overflow_hidden()
-                                        .child(div().w(relative(frac)).h_full().bg(color))
-                                        .into_any_element()
-                                };
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(track)
-                                    .child(
+                        let scale = if max_abs <= f64::EPSILON {
+                            1.0
+                        } else {
+                            max_abs
+                        };
+                        container =
+                            container.children(labels.iter().enumerate().map(|(idx, lbl)| {
+                                let bars = series.iter().map(|s| {
+                                    let val = s
+                                        .values
+                                        .get(idx)
+                                        .copied()
+                                        .unwrap_or_else(|| UiNumber::new(0.0).unwrap());
+                                    let frac = (val.get().abs() / scale).clamp(0.0, 1.0) as f32;
+                                    let color = ui_chart_color(s.color_slot, cx);
+                                    let track = if has_negative {
+                                        let neg_frac = if val.get() < 0.0 { frac } else { 0.0 };
+                                        let pos_frac = if val.get() > 0.0 { frac } else { 0.0 };
+                                        h_flex()
+                                            .flex_1()
+                                            .h(px(10.0))
+                                            .rounded_sm()
+                                            .bg(cx.theme().secondary.opacity(0.65))
+                                            .overflow_hidden()
+                                            .child(
+                                                h_flex()
+                                                    .w(relative(0.5))
+                                                    .h_full()
+                                                    .justify_end()
+                                                    .border_r_1()
+                                                    .border_color(cx.theme().border)
+                                                    .child(
+                                                        div()
+                                                            .w(relative(neg_frac))
+                                                            .h_full()
+                                                            .bg(color.opacity(0.85)),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .w(relative(0.5))
+                                                    .h_full()
+                                                    .justify_start()
+                                                    .child(
+                                                        div()
+                                                            .w(relative(pos_frac))
+                                                            .h_full()
+                                                            .bg(color),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_1()
+                                            .h(px(10.0))
+                                            .rounded_sm()
+                                            .bg(cx.theme().secondary.opacity(0.65))
+                                            .overflow_hidden()
+                                            .child(div().w(relative(frac)).h_full().bg(color))
+                                            .into_any_element()
+                                    };
+                                    h_flex().w_full().items_center().gap_2().child(track).child(
                                         div()
                                             .flex_none()
                                             .w(px(72.0))
@@ -2157,18 +2161,18 @@ impl VibexWorkbench {
                                             .text_color(cx.theme().foreground)
                                             .child(format!("{val}{unit_suffix}")),
                                     )
-                            });
-                            v_flex()
-                                .w_full()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(lbl.clone()),
-                                )
-                                .children(bars)
-                        }));
+                                });
+                                v_flex()
+                                    .w_full()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(lbl.clone()),
+                                    )
+                                    .children(bars)
+                            }));
                     }
                     UiChartKind::Line | UiChartKind::Area => {
                         let mut min_v = f64::INFINITY;
@@ -2215,15 +2219,14 @@ impl VibexWorkbench {
                                         .items_center()
                                         .border_b_1()
                                         .border_color(cx.theme().border.opacity(0.6))
+                                        .child(div().size(px(6.0)).rounded_full().bg(primary_color))
                                         .child(
                                             div()
-                                                .size(px(6.0))
-                                                .rounded_full()
-                                                .bg(primary_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(if is_area { relative(0.75) } else { relative(0.16) })
+                                                .w(if is_area {
+                                                    relative(0.75)
+                                                } else {
+                                                    relative(0.16)
+                                                })
                                                 .h(px(bar_h))
                                                 .bg(if is_area {
                                                     primary_color.opacity(0.28)
@@ -2292,43 +2295,44 @@ impl VibexWorkbench {
                                     div().w(relative(frac)).h_full().bg(color)
                                 })),
                         );
-                        container = container.children(labels.iter().enumerate().map(|(idx, lbl)| {
-                            let val = primary
-                                .values
-                                .get(idx)
-                                .copied()
-                                .unwrap_or_else(|| UiNumber::new(0.0).unwrap());
-                            let pct = if total <= f64::EPSILON {
-                                0.0
-                            } else {
-                                (val.get().max(0.0) / total) * 100.0
-                            };
-                            let color = ui_chart_color(((idx % 6) + 1) as u8, cx);
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(div().size(px(8.0)).rounded_full().bg(color))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().foreground)
-                                                .child(lbl.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("{val}{unit_suffix} ({pct:.1}%)")),
-                                )
-                        }));
+                        container =
+                            container.children(labels.iter().enumerate().map(|(idx, lbl)| {
+                                let val = primary
+                                    .values
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or_else(|| UiNumber::new(0.0).unwrap());
+                                let pct = if total <= f64::EPSILON {
+                                    0.0
+                                } else {
+                                    (val.get().max(0.0) / total) * 100.0
+                                };
+                                let color = ui_chart_color(((idx % 6) + 1) as u8, cx);
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(div().size(px(8.0)).rounded_full().bg(color))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(lbl.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("{val}{unit_suffix} ({pct:.1}%)")),
+                                    )
+                            }));
                     }
                 }
                 container.into_any_element()
@@ -2342,9 +2346,7 @@ impl VibexWorkbench {
             } => {
                 let frac = (value.get() / max.get()).clamp(0.0, 1.0) as f32;
                 let pct = (frac * 100.0).round() as u32;
-                let readout = display_value
-                    .clone()
-                    .unwrap_or_else(|| format!("{pct}%"));
+                let readout = display_value.clone().unwrap_or_else(|| format!("{pct}%"));
                 let fill_color = ui_tone_color(*tone, cx);
                 v_flex()
                     .w_full()
@@ -2383,10 +2385,7 @@ impl VibexWorkbench {
                     .into_any_element()
             }
             UiNodeKind::DiffSnippet {
-                path,
-                title,
-                diff,
-                ..
+                path, title, diff, ..
             } => {
                 let header_text = title.clone().or_else(|| path.clone());
                 let open_path = path.clone();
@@ -2525,17 +2524,25 @@ impl VibexWorkbench {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new(format!("ui-surface-slider-dec:{surface_id}:{state_key}"))
-                                    .xsmall()
-                                    .secondary()
-                                    .label("-")
-                                    .disabled(!interactive || self.agent_action_pending || current <= min_v)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let form =
-                                            this.ui_surface_forms.entry(sid_dec.clone()).or_default();
+                                Button::new(format!(
+                                    "ui-surface-slider-dec:{surface_id}:{state_key}"
+                                ))
+                                .xsmall()
+                                .secondary()
+                                .label("-")
+                                .disabled(
+                                    !interactive || self.agent_action_pending || current <= min_v,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let form = this
+                                            .ui_surface_forms
+                                            .entry(sid_dec.clone())
+                                            .or_default();
                                         form.set_number(sk_dec.clone(), dec_val);
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 div()
@@ -2547,17 +2554,25 @@ impl VibexWorkbench {
                                     .child(div().w(relative(frac)).h_full().bg(cx.theme().info)),
                             )
                             .child(
-                                Button::new(format!("ui-surface-slider-inc:{surface_id}:{state_key}"))
-                                    .xsmall()
-                                    .secondary()
-                                    .label("+")
-                                    .disabled(!interactive || self.agent_action_pending || current >= max_v)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let form =
-                                            this.ui_surface_forms.entry(sid_inc.clone()).or_default();
+                                Button::new(format!(
+                                    "ui-surface-slider-inc:{surface_id}:{state_key}"
+                                ))
+                                .xsmall()
+                                .secondary()
+                                .label("+")
+                                .disabled(
+                                    !interactive || self.agent_action_pending || current >= max_v,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let form = this
+                                            .ui_surface_forms
+                                            .entry(sid_inc.clone())
+                                            .or_default();
                                         form.set_number(sk_inc.clone(), inc_val);
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                     .when(interactive, |this| {
@@ -2578,12 +2593,14 @@ impl VibexWorkbench {
                                 .ghost()
                                 .disabled(self.agent_action_pending)
                                 .label(lbl)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let form =
-                                        this.ui_surface_forms.entry(sid.clone()).or_default();
-                                    form.set_number(sk.clone(), snapped);
-                                    cx.notify();
-                                }))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let form =
+                                            this.ui_surface_forms.entry(sid.clone()).or_default();
+                                        form.set_number(sk.clone(), snapped);
+                                        cx.notify();
+                                    },
+                                ))
                             }),
                         ))
                     })
@@ -2729,8 +2746,10 @@ impl VibexWorkbench {
                                         let formatted = UiNumber::new(next)
                                             .map(|n| n.to_string())
                                             .unwrap_or_default();
-                                        let form =
-                                            this.ui_surface_forms.entry(sid_dec.clone()).or_default();
+                                        let form = this
+                                            .ui_surface_forms
+                                            .entry(sid_dec.clone())
+                                            .or_default();
                                         form.set_number(sk_dec.clone(), next);
                                         if let Some(UiSurfaceInputEntity::Single(entity)) =
                                             this.ui_surface_inputs.get(&key_dec)
@@ -2742,18 +2761,23 @@ impl VibexWorkbench {
                                         cx.notify();
                                     })),
                             )
-                            .child(if let Some(UiSurfaceInputEntity::Single(entity)) =
-                                self.ui_surface_inputs.get(&key)
-                            {
-                                div().flex_1().child(Input::new(entity).small()).into_any_element()
-                            } else {
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(recorded_value.clone())
-                                    .into_any_element()
-                            })
+                            .child(
+                                if let Some(UiSurfaceInputEntity::Single(entity)) =
+                                    self.ui_surface_inputs.get(&key)
+                                {
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(entity).small())
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(recorded_value.clone())
+                                        .into_any_element()
+                                },
+                            )
                             .child(
                                 Button::new(format!("ui-surface-num-inc:{surface_id}:{state_key}"))
                                     .small()
@@ -2771,8 +2795,10 @@ impl VibexWorkbench {
                                         let formatted = UiNumber::new(next)
                                             .map(|n| n.to_string())
                                             .unwrap_or_default();
-                                        let form =
-                                            this.ui_surface_forms.entry(sid_inc.clone()).or_default();
+                                        let form = this
+                                            .ui_surface_forms
+                                            .entry(sid_inc.clone())
+                                            .or_default();
                                         form.set_number(sk_inc.clone(), next);
                                         if let Some(UiSurfaceInputEntity::Single(entity)) =
                                             this.ui_surface_inputs.get(&key_inc)

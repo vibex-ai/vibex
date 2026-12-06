@@ -524,7 +524,10 @@ pub struct HtmlSheetRequest {
 
 /// Action message posted back from a sandboxed mobile WebView Sheet via `window.vibex.sendAction`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "consumed when native WebView posts bridge actions")]
+#[allow(
+    dead_code,
+    reason = "consumed when native WebView posts bridge actions"
+)]
 pub struct HtmlSheetAction {
     pub surface_id: String,
     pub revision: u32,
@@ -562,12 +565,7 @@ pub fn take_html_sheet_json() -> Option<String> {
     not(any(target_os = "android", target_os = "ios")),
     allow(dead_code, reason = "invoked by iOS/Android WebView bridge callbacks")
 )]
-pub fn push_html_sheet_action(
-    surface_id: &str,
-    revision: u32,
-    action_id: &str,
-    values_json: &str,
-) {
+pub fn push_html_sheet_action(surface_id: &str, revision: u32, action_id: &str, values_json: &str) {
     if surface_id.trim().is_empty() {
         return;
     }

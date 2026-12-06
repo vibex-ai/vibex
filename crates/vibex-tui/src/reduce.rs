@@ -6656,11 +6656,7 @@ impl App {
         let fresh_ui_surface = ui_surfaces
             .iter()
             .map(|surface| surface.payload.surface_id.to_string())
-            .find(|id| {
-                !self
-                    .offered_questions
-                    .contains(&format!("ui_surface:{id}"))
-            });
+            .find(|id| !self.offered_questions.contains(&format!("ui_surface:{id}")));
         let before = self.overlay.clone();
         if let Some(request) = fresh_elicitation {
             self.show_elicitation(&request);
@@ -6696,12 +6692,11 @@ impl App {
                 );
                 if has_snapshot
                     && !self.ui_surface_snapshots.contains_key(&key)
-                    && let Some(session_id) = self.active_session().map(|session| session.id.clone())
+                    && let Some(session_id) =
+                        self.active_session().map(|session| session.id.clone())
                 {
-                    self.ui_surface_snapshots.insert(
-                        key,
-                        crate::ui_surface::UiSurfaceSnapshotState::Loading,
-                    );
+                    self.ui_surface_snapshots
+                        .insert(key, crate::ui_surface::UiSurfaceSnapshotState::Loading);
                     effects.push(Effect::ReadUiSurfaceSnapshot {
                         request: vibex_core::ReadUiSurfaceSnapshotRequest {
                             session_id,
@@ -6795,10 +6790,9 @@ impl App {
             return Outcome::quiet();
         };
         let surface_id = resolved.payload.surface_id.to_string();
-        let form = self
-            .ui_surface_forms
-            .entry(surface_id)
-            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        let form = self.ui_surface_forms.entry(surface_id).or_insert_with(|| {
+            vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref())
+        });
         match step {
             crate::ui_surface::UiSurfaceStep::CheckboxGroup {
                 state_key, options, ..
@@ -6842,10 +6836,9 @@ impl App {
             return;
         };
         let surface_id = resolved.payload.surface_id.to_string();
-        let form = self
-            .ui_surface_forms
-            .entry(surface_id)
-            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        let form = self.ui_surface_forms.entry(surface_id).or_insert_with(|| {
+            vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref())
+        });
         let current = form.number_value(state_key, default.get());
         let step_v = if step.get() > 0.0 { step.get() } else { 1.0 };
         let next = (current + step_v * f64::from(delta_steps)).clamp(min.get(), max.get());
@@ -6893,9 +6886,12 @@ impl App {
                 state_key, options, ..
             } => {
                 if let Some(opt) = options.get(choice) {
-                    let form = self.ui_surface_forms.entry(surface_id.clone()).or_insert_with(
-                        || vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()),
-                    );
+                    let form = self
+                        .ui_surface_forms
+                        .entry(surface_id.clone())
+                        .or_insert_with(|| {
+                            vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref())
+                        });
                     form.set_string(state_key, opt.value.clone());
                 }
                 if step_idx + 1 < steps.len() {
@@ -6972,19 +6968,16 @@ impl App {
         let form = self
             .ui_surface_forms
             .entry(surface_id.clone())
-            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+            .or_insert_with(|| {
+                vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref())
+            });
         if let Some(spec) = &resolved.payload.spec
             && form.validate(spec).is_err()
         {
             return Outcome::effects(vec![]);
         }
-        let request = form.build_submit_request(
-            session_id,
-            &resolved.payload,
-            action_id,
-            label,
-            None,
-        );
+        let request =
+            form.build_submit_request(session_id, &resolved.payload, action_id, label, None);
         self.overlay = None;
         self.ui_surface_forms.remove(&surface_id);
         Outcome::effects(vec![Effect::SubmitUiSurface { request }])
@@ -7023,16 +7016,13 @@ impl App {
             }
             _ => return,
         };
-        if numeric_only
-            && !(character.is_ascii_digit() || matches!(character, '.' | '-' | '+'))
-        {
+        if numeric_only && !(character.is_ascii_digit() || matches!(character, '.' | '-' | '+')) {
             return;
         }
         let surface_id = resolved.payload.surface_id.to_string();
-        let form = self
-            .ui_surface_forms
-            .entry(surface_id)
-            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        let form = self.ui_surface_forms.entry(surface_id).or_insert_with(|| {
+            vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref())
+        });
         let mut current = form.string_value(state_key);
         current.push(character);
         form.set_string(state_key, current);
@@ -7051,10 +7041,9 @@ impl App {
             _ => return,
         };
         let surface_id = resolved.payload.surface_id.to_string();
-        let form = self
-            .ui_surface_forms
-            .entry(surface_id)
-            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        let form = self.ui_surface_forms.entry(surface_id).or_insert_with(|| {
+            vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref())
+        });
         let mut current = form.string_value(state_key);
         current.pop();
         form.set_string(state_key, current);
@@ -7073,10 +7062,9 @@ impl App {
             _ => return,
         };
         let surface_id = resolved.payload.surface_id.to_string();
-        let form = self
-            .ui_surface_forms
-            .entry(surface_id)
-            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        let form = self.ui_surface_forms.entry(surface_id).or_insert_with(|| {
+            vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref())
+        });
         form.set_string(state_key, String::new());
     }
 

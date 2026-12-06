@@ -3697,7 +3697,9 @@ fn entry_element(
                 let open_file = open_file.clone();
                 let open_smart_card_sheet = open_smart_card_sheet.clone();
                 move || {
-                    if let Some(model) = entry.with_untracked(|e| e.as_ref().and_then(|e| e.smart_card.clone())) {
+                    if let Some(model) =
+                        entry.with_untracked(|e| e.as_ref().and_then(|e| e.smart_card.clone()))
+                    {
                         crate::ui::smart_card::timeline_smart_card(
                             model,
                             resolving,

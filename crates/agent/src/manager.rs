@@ -256,7 +256,8 @@ pub struct AgentManager {
     execution_progress: Arc<tokio::sync::Notify>,
     elicitation_resolution_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     ui_surface_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
-    ui_surface_waiters: StdMutex<HashMap<UiSurfaceId, tokio::sync::oneshot::Sender<UiSurfaceActionPayload>>>,
+    ui_surface_waiters:
+        StdMutex<HashMap<UiSurfaceId, tokio::sync::oneshot::Sender<UiSurfaceActionPayload>>>,
     /// One read connection shared by the paged timeline reads.
     ///
     /// Every page used to open its own connection, and a full-history read —
@@ -3606,10 +3607,8 @@ impl AgentManager {
         // message or an old client from reaching the ACP materialization path,
         // which would fail much later with a misleading error.
         self.reject_terminal_session(&request.session_id)?;
-        let _ = self.dismiss_waiting_ui_surfaces_for_session(
-            &request.session_id,
-            "user_sent_message",
-        );
+        let _ =
+            self.dismiss_waiting_ui_surfaces_for_session(&request.session_id, "user_sent_message");
         let coordinator = self
             .message_submission
             .get()
@@ -3633,10 +3632,8 @@ impl AgentManager {
         request: SendAgentMessageRequest,
     ) -> VibexResult<()> {
         self.reject_terminal_session(&request.session_id)?;
-        let _ = self.dismiss_waiting_ui_surfaces_for_session(
-            &request.session_id,
-            "user_sent_message",
-        );
+        let _ =
+            self.dismiss_waiting_ui_surfaces_for_session(&request.session_id, "user_sent_message");
         let coordinator = self
             .message_submission
             .get()

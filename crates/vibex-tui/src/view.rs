@@ -10702,7 +10702,11 @@ fn render_ui_surface_modal(
                     .show(&app.terminal_images, &pic_key, png_bytes, img_rect);
                 text_area = Rect::new(
                     layout.content.x,
-                    layout.content.y.saturating_add(img_height).saturating_add(1),
+                    layout
+                        .content
+                        .y
+                        .saturating_add(img_height)
+                        .saturating_add(1),
                     layout.content.width,
                     layout
                         .content
@@ -10836,7 +10840,11 @@ fn render_ui_surface_modal(
                     .unwrap_or_default();
                 for (idx, opt) in options.iter().enumerate() {
                     let marker = if idx == choice { "▸" } else { " " };
-                    let dot = if selected_val == opt.value { "●" } else { "○" };
+                    let dot = if selected_val == opt.value {
+                        "●"
+                    } else {
+                        "○"
+                    };
                     let style = if idx == choice {
                         theme.accent().add_modifier(Modifier::BOLD)
                     } else {
@@ -11019,10 +11027,16 @@ fn render_ui_surface_modal(
                         crate::ui_surface::format_compact_number(hi.get())
                     ),
                     (Some(lo), None) => {
-                        format!("  (>= {}{u})", crate::ui_surface::format_compact_number(lo.get()))
+                        format!(
+                            "  (>= {}{u})",
+                            crate::ui_surface::format_compact_number(lo.get())
+                        )
                     }
                     (None, Some(hi)) => {
-                        format!("  (<= {}{u})", crate::ui_surface::format_compact_number(hi.get()))
+                        format!(
+                            "  (<= {}{u})",
+                            crate::ui_surface::format_compact_number(hi.get())
+                        )
                     }
                     (None, None) => String::new(),
                 };

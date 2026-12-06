@@ -14397,18 +14397,14 @@ fn row_meta(payload: Option<&TimelinePayload>) -> String {
             vibex_core::UiSurfaceStatus::Waiting => {
                 copy::text("Waiting", "待输入", "待輸入").to_owned()
             }
-            vibex_core::UiSurfaceStatus::Active => {
-                copy::text("Active", "活跃", "活躍").to_owned()
-            }
+            vibex_core::UiSurfaceStatus::Active => copy::text("Active", "活跃", "活躍").to_owned(),
             vibex_core::UiSurfaceStatus::Settled => {
                 copy::text("Submitted", "已提交", "已提交").to_owned()
             }
             vibex_core::UiSurfaceStatus::Dismissed => {
                 copy::text("Dismissed", "已关闭", "已關閉").to_owned()
             }
-            vibex_core::UiSurfaceStatus::Error => {
-                copy::text("Error", "错误", "錯誤").to_owned()
-            }
+            vibex_core::UiSurfaceStatus::Error => copy::text("Error", "错误", "錯誤").to_owned(),
         },
         TimelinePayload::UiSurfaceAction(action) => match action.action {
             vibex_core::UiResolutionKind::Submit | vibex_core::UiResolutionKind::Action => {
@@ -14762,7 +14758,9 @@ fn smart_card_from_resolved(
     }
 }
 
-fn smart_card_tone(tone: vibex_core::UiSemanticTone) -> vibex_mobile_ui::ui::smart_card::SmartCardTone {
+fn smart_card_tone(
+    tone: vibex_core::UiSemanticTone,
+) -> vibex_mobile_ui::ui::smart_card::SmartCardTone {
     use vibex_mobile_ui::ui::smart_card::SmartCardTone;
     match tone {
         vibex_core::UiSemanticTone::Neutral => SmartCardTone::Neutral,
@@ -14811,7 +14809,11 @@ fn smart_card_node_from_ui_node(
                     label: tab.label.clone(),
                     content: SmartCardNode::Stack {
                         horizontal: false,
-                        children: tab.children.iter().map(smart_card_node_from_ui_node).collect(),
+                        children: tab
+                            .children
+                            .iter()
+                            .map(smart_card_node_from_ui_node)
+                            .collect(),
                     },
                 })
                 .collect(),
@@ -14882,7 +14884,11 @@ fn smart_card_node_from_ui_node(
                 .iter()
                 .map(|s| SmartCardChartSeries {
                     name: s.name.clone(),
-                    values: s.values.iter().map(|v| SmartCardNumber::new(v.get())).collect(),
+                    values: s
+                        .values
+                        .iter()
+                        .map(|v| SmartCardNumber::new(v.get()))
+                        .collect(),
                     color_slot: Some(s.color_slot),
                 })
                 .collect(),

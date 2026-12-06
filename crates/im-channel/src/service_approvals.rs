@@ -621,7 +621,9 @@ impl ImChannelService {
                     .await?;
                 (
                     "ui_surface_submitted",
-                    locale.text("Submitted.", "已提交。", "已提交。").to_string(),
+                    locale
+                        .text("Submitted.", "已提交。", "已提交。")
+                        .to_string(),
                 )
             }
             UiSurfaceImButtonKind::Dismiss => {
@@ -637,7 +639,9 @@ impl ImChannelService {
                     .await?;
                 (
                     "ui_surface_dismissed",
-                    locale.text("Dismissed.", "已关闭。", "已關閉。").to_string(),
+                    locale
+                        .text("Dismissed.", "已关闭。", "已關閉。")
+                        .to_string(),
                 )
             }
         };
@@ -744,4 +748,3 @@ fn find_single_select(node: &vibex_core::UiNode) -> Option<(&str, &[vibex_core::
         _ => None,
     }
 }
-

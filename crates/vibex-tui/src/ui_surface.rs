@@ -975,7 +975,11 @@ mod tests {
         assert!(rendered.iter().any(|l| l.contains("-42.5ms")));
         assert!(rendered.iter().any(|l| l.contains("100000ms")));
         assert!(rendered.iter().any(|l| l.contains("75%")));
-        assert!(rendered.iter().any(|l| l.contains("Build:") && l.contains("75%")));
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("Build:") && l.contains("75%"))
+        );
         assert!(rendered.iter().any(|l| l.contains("diff src/lib.rs")));
 
         let payload = UiSurfacePayload {
