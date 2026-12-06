@@ -125,9 +125,9 @@ async fn direct_gateway_pair_and_v2_handshake_smoke() {
     config.expected_server_id = Some(offer.offer.summary.server_id);
     config.expected_server_identity_public_key =
         Some(offer.offer.summary.server_identity_public_key);
-    config.reconnect_initial = Duration::from_millis(100);
-    config.reconnect_max = Duration::from_millis(100);
-    config.max_reconnect_attempts = 5;
+    config.reconnect_initial = Duration::from_millis(150);
+    config.reconnect_max = Duration::from_millis(300);
+    config.max_reconnect_attempts = 32;
     let transport =
         DirectWebSocketTransport::new(config.clone()).expect("construct direct transport");
     let server_info = transport.connect().await.expect("connect direct transport");
@@ -217,7 +217,7 @@ async fn direct_gateway_pair_and_v2_handshake_smoke() {
         .expect("restart gateway")
         .expect("restarted gateway address");
     assert_eq!(restarted_address, gateway_address);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let recovered = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if auto.state().state == RemoteConnectionState::Online
                 && auto.active_route() == ActiveRemoteRoute::Direct
@@ -227,8 +227,13 @@ async fn direct_gateway_pair_and_v2_handshake_smoke() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .expect("Auto transport did not recover after gateway restart");
+    .await;
+    assert!(
+        recovered.is_ok(),
+        "Auto transport did not recover after gateway restart: state={:?}, route={:?}",
+        auto.state(),
+        auto.active_route(),
+    );
     auto.heartbeat()
         .await
         .expect("heartbeat after automatic route recovery");

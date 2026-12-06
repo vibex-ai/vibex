@@ -1074,27 +1074,23 @@ mod tests {
         // This is the check `--home` used to fail: `preview_default()` returns
         // the environment home, and overwriting `home_dir` afterwards trips the
         // isolation rule.
-        for home in [
-            "/tmp/vibex-probe/desktop-preview",
-            "/tmp/vibex-probe/desktop-rc",
-            "/tmp/vibex-probe/desktop-stable",
-        ] {
-            let config = home_config(Path::new(home)).expect("the config resolves");
-            assert_eq!(config.home_dir, Path::new(home));
+        let base = std::env::temp_dir().join("vibex-probe");
+        for leaf in ["desktop-preview", "desktop-rc", "desktop-stable"] {
+            let home = base.join(leaf);
+            let config = home_config(&home).expect("the config resolves");
+            assert_eq!(config.home_dir, home);
             config
                 .validate()
-                .unwrap_or_else(|error| panic!("{home} was rejected: {error}"));
+                .unwrap_or_else(|error| panic!("{} was rejected: {error}", home.display()));
         }
     }
 
     #[test]
     fn a_non_channel_home_gets_a_server_config() {
-        let config = home_config(Path::new("/tmp/vibex-scratch")).expect("the config resolves");
-        assert_eq!(config.home_dir, Path::new("/tmp/vibex-scratch"));
-        assert_eq!(
-            config.database_path,
-            Path::new("/tmp/vibex-scratch/vibex.db")
-        );
+        let home = std::env::temp_dir().join("vibex-scratch");
+        let config = home_config(&home).expect("the config resolves");
+        assert_eq!(config.home_dir, home);
+        assert_eq!(config.database_path, home.join("vibex.db"));
         config.validate().expect("a server home validates");
     }
 

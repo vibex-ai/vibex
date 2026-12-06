@@ -362,10 +362,13 @@ mod tests {
     fn status_reports_without_attaching() {
         // `status` must succeed where the real run would fail, because
         // explaining that failure is its whole purpose.
+        let home = std::env::temp_dir()
+            .join("vibex-status-probe")
+            .join("desktop-preview");
         let code = run(vec![
             "status".to_string(),
             "--home".to_string(),
-            "/tmp/vibex-status-probe/desktop-preview".to_string(),
+            home.to_string_lossy().into_owned(),
         ])
         .expect("status does not need a seat");
         assert_eq!(code, ExitCode::SUCCESS);
