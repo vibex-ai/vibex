@@ -453,7 +453,7 @@ mod windows_tests {
             &distro,
             &home,
             &root,
-            &[home.clone()],
+            std::slice::from_ref(&home),
             8770,
             std::env::temp_dir(),
         )
@@ -488,7 +488,7 @@ mod windows_tests {
             &distro,
             &home,
             &format!("{home}/.local/share/vibex/wsl-e2e-restart"),
-            &[home.clone()],
+            std::slice::from_ref(&home),
             8772,
             std::env::temp_dir(),
         )
@@ -528,7 +528,7 @@ mod windows_tests {
             &distro,
             &home,
             &format!("{home}/.local/share/vibex/wsl-e2e-full"),
-            &[home.clone()],
+            std::slice::from_ref(&home),
             8771,
             desktop.path(),
         )

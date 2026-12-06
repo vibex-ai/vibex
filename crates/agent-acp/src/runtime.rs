@@ -35368,9 +35368,12 @@ for line in sys.stdin:
         assert_eq!(logged_request_count(&log, "session/fork"), 1);
         let fork_request = find_logged_request(&log, "session/fork");
         assert_eq!(fork_request["params"]["sessionId"], "mock-session-1");
+        let expected_cwd = vibex_core::workspace::simplify_windows_verbatim_path(
+            fixture.fixture.workspace.canonicalize().unwrap(),
+        );
         assert_eq!(
             fork_request["params"]["cwd"],
-            fixture.fixture.workspace.display().to_string()
+            expected_cwd.display().to_string()
         );
         // A successful fork must not fall back to `session/new`.
         let fork_index = log

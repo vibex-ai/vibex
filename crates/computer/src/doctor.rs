@@ -105,12 +105,26 @@ impl DoctorReport {
 /// Read-only: the doctor never installs an engine, never prompts for a
 /// permission and never starts an application.
 pub async fn doctor(service: &ComputerService) -> ComputerResult<DoctorReport> {
-    let platform = crate::driver::detect_platform();
-    let environment = environment_facts();
+    doctor_with_host(
+        service,
+        crate::driver::detect_platform(),
+        environment_facts(),
+        is_effective_root(),
+        accessibility_bus_visible(),
+    )
+    .await
+}
+
+async fn doctor_with_host(
+    service: &ComputerService,
+    platform: ComputerPlatform,
+    environment: Vec<(String, String)>,
+    running_as_root: bool,
+    accessibility_bus_visible: bool,
+) -> ComputerResult<DoctorReport> {
     let has_desktop_session = environment
         .iter()
         .any(|(key, value)| key == "desktop_session" && !value.is_empty());
-    let running_as_root = is_effective_root();
     let mut availability = service.availability().await;
 
     // The root check applies everywhere, and it applies *before* any engine
@@ -133,7 +147,6 @@ pub async fn doctor(service: &ComputerService) -> ComputerResult<DoctorReport> {
             Some("No display server or desktop session was found on this host.".to_string());
     }
 
-    let accessibility_bus_visible = accessibility_bus_visible();
     if !accessibility_bus_visible
         && platform == ComputerPlatform::LinuxX11
         && availability.unavailable_reason.is_none()
@@ -330,7 +343,15 @@ mod tests {
         let service =
             ComputerService::new(ComputerServiceConfig::new("/tmp/vibex-computer-doctor"));
         service.install_engine(Arc::new(FixtureEngine::default()));
-        let report = doctor(&service).await.unwrap();
+        let report = doctor_with_host(
+            &service,
+            ComputerPlatform::LinuxX11,
+            vec![("desktop_session".to_string(), "x11".to_string())],
+            false,
+            true,
+        )
+        .await
+        .unwrap();
         assert!(report.availability.is_usable());
         assert!(!report.matrix.is_empty());
         assert!(report.summary().contains("ready"));
@@ -340,6 +361,21 @@ mod tests {
                 .iter()
                 .any(|cell| cell.axis == MatrixAxis::User)
         );
+
+        let headless = doctor_with_host(
+            &service,
+            ComputerPlatform::Unknown,
+            Vec::new(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            headless.availability.unavailable_reason,
+            Some(ComputerUnavailableReason::NoDesktopSession)
+        );
+        assert!(headless.summary().contains("no_desktop_session"));
     }
 
     #[tokio::test]
