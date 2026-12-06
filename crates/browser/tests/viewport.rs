@@ -119,6 +119,7 @@ async fn check_viewports(extra_flags: Vec<String>, scroll: bool) {
                 &[(0.0, 0.0)]
             };
             let mut previous_offset = (0.0, 0.0);
+            let mut last_timestamp: Option<f64> = None;
             for &offset in offsets {
                 if offset != previous_offset {
                     service
@@ -133,16 +134,28 @@ async fn check_viewports(extra_flags: Vec<String>, scroll: bool) {
                         )
                         .await
                         .expect("the wheel reaches the page");
+                    wait_for_scroll(&service, &context, &tab, offset).await;
                     previous_offset = offset;
                 }
                 let frame = complete_frame(
                     &service,
+                    &context,
+                    &tab,
                     &mut frames,
-                    quality,
-                    (width, height, scale),
-                    offset,
+                    FrameTarget {
+                        quality,
+                        width,
+                        height,
+                        scale,
+                        offset,
+                        min_timestamp: last_timestamp,
+                    },
                 )
                 .await;
+                if let Some(timestamp) = frame.metadata.timestamp {
+                    last_timestamp =
+                        Some(last_timestamp.map_or(timestamp, |prev| prev.max(timestamp)));
+                }
                 // Convert a point three quarters across the painted frame as
                 // the surface does, using metadata rather than encoded pixels.
                 let x = frame.metadata.device_width * 0.75 / frame.metadata.page_scale_factor;
@@ -237,13 +250,85 @@ async fn check_viewports(extra_flags: Vec<String>, scroll: bool) {
     }
 }
 
+struct FrameTarget {
+    quality: BrowserCaptureQuality,
+    width: u32,
+    height: u32,
+    scale: f64,
+    offset: (f64, f64),
+    min_timestamp: Option<f64>,
+}
+
+async fn wait_for_scroll(
+    service: &BrowserService,
+    context: &BrowserToolContext,
+    tab: &vibex_core::BrowserTabId,
+    offset: (f64, f64),
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let outcome = service
+            .call_tool(
+                context,
+                "browser_evaluate",
+                &serde_json::json!({
+                    "tab_id": tab.as_str(),
+                    "script": "[scrollX, scrollY, getComputedStyle(document.querySelector('i')).backgroundColor === (scrollX || scrollY ? 'rgb(255, 255, 0)' : 'rgb(255, 0, 0)') ? 1 : 0]",
+                }),
+            )
+            .await;
+        let current = numeric_result(&outcome);
+        if current.len() == 3
+            && (current[0] - offset.0).abs() < 0.5
+            && (current[1] - offset.1).abs() < 0.5
+            && current[2] == 1.0
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "page scroll never settled at {offset:?}, stayed at {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn nudge_repaint(
+    service: &BrowserService,
+    context: &BrowserToolContext,
+    tab: &vibex_core::BrowserTabId,
+) {
+    // Chrome drops intermediate screencast frames while an acknowledgement is
+    // still in flight and does not emit another frame once the page goes idle.
+    // Toggling a 1px marker outside every tested corner/target forces the
+    // compositor to emit a fresh frame of the settled page.
+    let _ = service
+        .call_tool(
+            context,
+            "browser_evaluate",
+            &serde_json::json!({
+                "tab_id": tab.as_str(),
+                "script": "(() => { let d = document.getElementById('vibex-tick'); if (!d) { d = document.createElement('div'); d.id = 'vibex-tick'; d.style.cssText = 'position:fixed;left:50px;top:0;width:1px;height:1px'; document.body.appendChild(d); } d.style.background = d.style.background === 'rgb(254, 254, 254)' ? 'rgb(255, 255, 255)' : 'rgb(254, 254, 254)'; return 1; })()",
+            }),
+        )
+        .await;
+}
+
 async fn complete_frame(
     service: &BrowserService,
+    context: &BrowserToolContext,
+    tab: &vibex_core::BrowserTabId,
     frames: &mut BrowserFrameSubscription,
-    quality: BrowserCaptureQuality,
-    (width, height, scale): (u32, u32, f64),
-    offset: (f64, f64),
+    target: FrameTarget,
 ) -> BrowserFrame {
+    let FrameTarget {
+        quality,
+        width,
+        height,
+        scale,
+        offset,
+        min_timestamp,
+    } = target;
     let expected_size = (
         (width as f64 * scale).round() as u32,
         (height as f64 * scale).round() as u32,
@@ -251,7 +336,20 @@ async fn complete_frame(
     let mut last_frame = None;
     let captured = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let frame = frames.next().await.expect("a live frame stream");
+            let frame = match tokio::time::timeout(Duration::from_millis(500), frames.next()).await
+            {
+                Ok(Some(frame)) => frame,
+                Ok(None) => panic!("a live frame stream"),
+                Err(_) => {
+                    nudge_repaint(service, context, tab).await;
+                    continue;
+                }
+            };
+            if let (Some(min_ts), Some(ts)) = (min_timestamp, frame.metadata.timestamp)
+                && ts < min_ts
+            {
+                continue;
+            }
             let decoded = image::load_from_memory(&frame.bytes).expect("a decodable frame");
             if frame.format != quality.frame_format()
                 || decoded.width().abs_diff(expected_size.0) > 1
