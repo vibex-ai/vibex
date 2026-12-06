@@ -37,15 +37,16 @@ use vibex_core::{
     GitWorktreeOperationRequest, GitWorktreeReadinessRecord, GitWorktreeReadinessRequest,
     GitWorktreeRestoreRequest, Hook, HookCreateRequest, HookDeleteRequest, HookInstallPreview,
     HookInstallPreviewRequest, HookUpdateRequest, ManagementSnapshotPayload, MarketIcon,
-    McpMarketIcon, McpMarketInstallRequest, McpMarketInstallResult, McpMarketSearchRequest,
-    McpMarketSearchResponse, McpServer, McpServerAgentMatrix, McpServerAgentMatrixListRequest,
-    McpServerCreateRequest, McpServerDeleteRequest, McpServerDiscoverRequest,
-    McpServerDiscoveryResponse, McpServerImportRequest, McpServerImportResult,
-    McpServerSetAgentMatrixRequest, McpServerUpdateRequest, McpServerValidateRequest,
-    McpServerValidationResult, OpenWorkspaceRequest, ProjectId, Prompt, PromptCreateRequest,
-    PromptDeleteRequest, PromptUpdateRequest, PromptUsage, PromptUsageRecordRequest,
-    PromptValidateRequest, PromptValidationResult, ProviderCapabilitySummary,
-    ProviderHealthSummary, ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
+    McpAppBridgeRequest, McpAppBridgeResponse, McpMarketIcon, McpMarketInstallRequest,
+    McpMarketInstallResult, McpMarketSearchRequest, McpMarketSearchResponse, McpServer,
+    McpServerAgentMatrix, McpServerAgentMatrixListRequest, McpServerCreateRequest,
+    McpServerDeleteRequest, McpServerDiscoverRequest, McpServerDiscoveryResponse,
+    McpServerImportRequest, McpServerImportResult, McpServerSetAgentMatrixRequest,
+    McpServerUpdateRequest, McpServerValidateRequest, McpServerValidationResult,
+    OpenWorkspaceRequest, ProjectId, Prompt, PromptCreateRequest, PromptDeleteRequest,
+    PromptUpdateRequest, PromptUsage, PromptUsageRecordRequest, PromptValidateRequest,
+    PromptValidationResult, ProviderCapabilitySummary, ProviderHealthSummary,
+    ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
     ProviderNativeExportListRequest, ProviderNativeExportPreview,
     ProviderNativeExportPreviewRequest, ProviderNativeExportRecordSummary,
     ProviderNativeExportRollbackRequest, ProviderNativeExportRollbackResult,
@@ -65,15 +66,15 @@ use vibex_core::{
     ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord, ScheduledTaskCreateRequest,
     ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
     ScheduledTaskUpdateRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog,
-    SetDesiredAgentSessionRuntimeRequest, Skill, SkillAgentMatrix, SkillAgentMatrixListRequest,
-    SkillCreateRequest, SkillDeleteRequest, SkillDiscoverRequest, SkillDiscoveryResponse,
-    SkillImportRequest, SkillImportResult, SkillMarketDocument, SkillMarketDocumentRequest,
-    SkillMarketInstallRequest, SkillMarketInstallResult, SkillMarketSearchRequest,
-    SkillMarketSearchResponse, SkillMarketSummaryRequest, SkillMarketSummaryResponse,
-    SkillSetAgentMatrixRequest, SkillUpdateRequest, SkillValidateRequest, SkillValidationResult,
-    SubmitUiSurfaceRequest, TerminalCreateRequest, TerminalId, TerminalResizeRequest,
-    TerminalSession, TerminalSnapshot, TerminalWriteRequest, TimelineItem, TimelinePage,
-    VibexSessionId, WorkspaceId,
+    SetDesiredAgentSessionRuntimeRequest, SetUiSurfacePinnedRequest, Skill, SkillAgentMatrix,
+    SkillAgentMatrixListRequest, SkillCreateRequest, SkillDeleteRequest, SkillDiscoverRequest,
+    SkillDiscoveryResponse, SkillImportRequest, SkillImportResult, SkillMarketDocument,
+    SkillMarketDocumentRequest, SkillMarketInstallRequest, SkillMarketInstallResult,
+    SkillMarketSearchRequest, SkillMarketSearchResponse, SkillMarketSummaryRequest,
+    SkillMarketSummaryResponse, SkillSetAgentMatrixRequest, SkillUpdateRequest,
+    SkillValidateRequest, SkillValidationResult, SubmitUiSurfaceRequest, TerminalCreateRequest,
+    TerminalId, TerminalResizeRequest, TerminalSession, TerminalSnapshot, TerminalWriteRequest,
+    TimelineItem, TimelinePage, VibexSessionId, WorkspaceId,
 };
 
 use crate::{
@@ -205,6 +206,20 @@ impl AgentBackend for DisconnectedBackend {
         &self,
         _request: ReadUiSurfaceSnapshotRequest,
     ) -> BackendFuture<'_, ReadUiSurfaceSnapshotResponse> {
+        disconnected_future!()
+    }
+
+    fn set_ui_surface_pinned(
+        &self,
+        _request: MutationRequest<SetUiSurfacePinnedRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        disconnected_future!()
+    }
+
+    fn proxy_mcp_app_bridge(
+        &self,
+        _request: McpAppBridgeRequest,
+    ) -> BackendFuture<'_, McpAppBridgeResponse> {
         disconnected_future!()
     }
 

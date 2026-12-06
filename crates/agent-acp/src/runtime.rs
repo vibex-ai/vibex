@@ -24063,6 +24063,21 @@ fn runtime_prompt_content(text: &str, attachments: &[ProviderTurnAttachment]) ->
     }
 
     for attachment in attachments {
+        if attachment.mime_type.as_deref() == Some(vibex_core::UI_SURFACE_QUOTE_MIME_TYPE)
+            && let Some(reference) =
+                vibex_core::parse_ui_surface_quote_attachment(&vibex_core::MessageAttachment {
+                    label: attachment.label.clone(),
+                    mime_type: attachment.mime_type.clone(),
+                    uri: attachment.uri.clone(),
+                    inline_text_offset: None,
+                })
+        {
+            content.push(json!({
+                "type": "text",
+                "text": vibex_core::format_ui_surface_quote_context(&reference),
+            }));
+            continue;
+        }
         if attachment.is_image()
             && let Some(block) = image_content_block(attachment)
         {

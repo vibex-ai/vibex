@@ -106,8 +106,9 @@ use crate::terminal::{
 use crate::time::unix_timestamp_ms;
 use crate::timeline::{TimelineItem, TimelinePage};
 use crate::ui_surface::{
-    DismissUiSurfaceRequest, ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse,
-    ReadUiSurfaceSnapshotRequest, ReadUiSurfaceSnapshotResponse, SubmitUiSurfaceRequest,
+    DismissUiSurfaceRequest, McpAppBridgeRequest, McpAppBridgeResponse, ReadUiSurfaceHtmlRequest,
+    ReadUiSurfaceHtmlResponse, ReadUiSurfaceSnapshotRequest, ReadUiSurfaceSnapshotResponse,
+    SetUiSurfacePinnedRequest, SubmitUiSurfaceRequest,
 };
 use crate::workspace::{OpenWorkspaceRequest, ProjectWorkspaceSummary};
 use crate::{FetchTimelineItemRequest, FetchTurnIndexRequest, MessageAttachment, VibexUseMention};
@@ -591,6 +592,8 @@ pub enum RemoteAgentOperationKind {
     DismissUiSurface,
     ReadUiSurfaceHtml,
     ReadUiSurfaceSnapshot,
+    SetUiSurfacePinned,
+    ProxyMcpAppBridge,
     CatchUp,
     GetRuntimeSnapshot,
     GetRuntimeProcessSnapshot,
@@ -1546,6 +1549,32 @@ pub struct RemoteAgentReadUiSurfaceSnapshotResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSetUiSurfacePinnedRequest {
+    pub auth: RemoteAuthProof,
+    pub request: SetUiSurfacePinnedRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSetUiSurfacePinnedResponse {
+    pub item: TimelineItem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentProxyMcpAppBridgeRequest {
+    pub auth: RemoteAuthProof,
+    pub request: McpAppBridgeRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentProxyMcpAppBridgeResponse {
+    pub response: McpAppBridgeResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteAgentTimelineCursor {
     pub session_id: VibexSessionId,
     pub after_sequence: i64,
@@ -1685,6 +1714,8 @@ pub enum RemoteAgentRequest {
     DismissUiSurface(RemoteAgentDismissUiSurfaceRequest),
     ReadUiSurfaceHtml(RemoteAgentReadUiSurfaceHtmlRequest),
     ReadUiSurfaceSnapshot(RemoteAgentReadUiSurfaceSnapshotRequest),
+    SetUiSurfacePinned(RemoteAgentSetUiSurfacePinnedRequest),
+    ProxyMcpAppBridge(RemoteAgentProxyMcpAppBridgeRequest),
     CatchUp(RemoteAgentCatchUpRequest),
     GetRuntimeSnapshot(RemoteAgentRuntimeSnapshotRequest),
     GetRuntimeProcessSnapshot(RemoteAgentRuntimeProcessSnapshotRequest),
@@ -1771,6 +1802,8 @@ impl RemoteAgentRequest {
             Self::DismissUiSurface(_) => RemoteAgentOperationKind::DismissUiSurface,
             Self::ReadUiSurfaceHtml(_) => RemoteAgentOperationKind::ReadUiSurfaceHtml,
             Self::ReadUiSurfaceSnapshot(_) => RemoteAgentOperationKind::ReadUiSurfaceSnapshot,
+            Self::SetUiSurfacePinned(_) => RemoteAgentOperationKind::SetUiSurfacePinned,
+            Self::ProxyMcpAppBridge(_) => RemoteAgentOperationKind::ProxyMcpAppBridge,
             Self::CatchUp(_) => RemoteAgentOperationKind::CatchUp,
             Self::GetRuntimeSnapshot(_) => RemoteAgentOperationKind::GetRuntimeSnapshot,
             Self::GetRuntimeProcessSnapshot(_) => {

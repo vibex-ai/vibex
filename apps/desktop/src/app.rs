@@ -72244,6 +72244,10 @@ impl VibexWorkbench {
                                 );
                             }
                         }))
+                        .when_some(
+                            self.render_pinned_ui_surfaces_strip(cx),
+                            |this, strip| this.child(strip),
+                        )
                         .child(
                             // The transcript renders through `gpui::list`, not
                             // `v_virtual_list`: only `gpui::list` carries
@@ -96057,11 +96061,13 @@ fn composer_submission_payload(
         attachments.push(MessageAttachment {
             label: item.attachment.label.clone(),
             mime_type: item.attachment.mime_type.clone(),
-            uri: item
-                .attachment
-                .path
-                .as_ref()
-                .map(|path| format!("file://{path}")),
+            uri: item.attachment.path.as_ref().map(|path| {
+                if path.starts_with(vibex_core::UI_SURFACE_QUOTE_URI_PREFIX) {
+                    path.clone()
+                } else {
+                    format!("file://{path}")
+                }
+            }),
             inline_text_offset: Some(inline_text_offset),
         });
         let previous = text.chars().next_back();

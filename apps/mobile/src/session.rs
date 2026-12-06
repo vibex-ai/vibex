@@ -6407,11 +6407,48 @@ impl SessionService {
         *self.question_request.borrow_mut() = question_request;
     }
 
-    /// Submits or dismisses a declarative Agent UI surface and re-reads the transcript.
+    /// Submits, dismisses, pins, quotes, or opens a UI surface and refreshes the transcript.
     fn handle_ui_surface_action(
         &self,
         event: vibex_mobile_ui::ui::smart_card::SmartCardActionEvent,
     ) {
+        if let vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::Quote {
+            surface_id,
+            revision,
+            title,
+            origin_label,
+            summary,
+            selected_values,
+        } = event
+        {
+            if let Ok(parsed_id) = vibex_core::UiSurfaceId::parse(surface_id.clone()) {
+                let reference = vibex_core::UiSurfaceQuoteReference {
+                    surface_id: parsed_id,
+                    revision,
+                    title,
+                    origin_label,
+                    selected_summary: summary,
+                    selected_values,
+                };
+                let attachment = vibex_core::format_ui_surface_quote_attachment(&reference);
+                let item = AttachmentItem {
+                    id: format!("ui-surface-quote:{surface_id}:{revision}"),
+                    label: attachment.label,
+                    mime_type: attachment
+                        .mime_type
+                        .unwrap_or_else(|| vibex_core::UI_SURFACE_QUOTE_MIME_TYPE.to_owned()),
+                    uri: attachment.uri.unwrap_or_default(),
+                };
+                self.attachments.update(|items| {
+                    items.retain(|existing| existing.id != item.id);
+                    items.push(item);
+                });
+                self.stash_draft();
+                self.persist_drafts();
+                crate::settings::haptic(nsh_core::Haptic::Selection);
+            }
+            return;
+        }
         if self.resolving.get_untracked() {
             return;
         }
@@ -6486,6 +6523,7 @@ impl SessionService {
                                 surface_id,
                                 revision,
                                 title,
+                                origin_label,
                             } => {
                                 let parsed_id = vibex_core::UiSurfaceId::parse(surface_id.clone())
                                     .map_err(|err| {
@@ -6507,10 +6545,34 @@ impl SessionService {
                                     } else {
                                         response.title
                                     },
+                                    origin_label,
                                     html: response.html,
                                 });
                                 Ok(())
                             }
+                            vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::TogglePin {
+                                surface_id,
+                                pinned,
+                            } => {
+                                let surface_id = vibex_core::UiSurfaceId::parse(surface_id)
+                                    .map_err(|err| {
+                                        BackendError::failed("invalid_surface_id", err.to_string())
+                                    })?;
+                                backend
+                                    .set_ui_surface_pinned(MutationRequest::new(
+                                        vibex_core::SetUiSurfacePinnedRequest {
+                                            session_id: request_session,
+                                            surface_id,
+                                            pinned,
+                                            actor_device_id: None,
+                                        },
+                                    ))
+                                    .await
+                                    .map(|_| ())
+                            }
+                            vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::Quote {
+                                ..
+                            } => Ok(()),
                         }
                     })
                     .await;
@@ -6537,8 +6599,12 @@ impl SessionService {
         });
     }
 
-    /// Forwards an interactive `window.vibex.sendAction` payload from the native HTML sheet.
+    /// Forwards an interactive `window.vibex.sendAction` or `window.vibex.mcp.request` payload from the native HTML sheet.
     pub fn handle_html_sheet_action(&self, action: crate::host::HtmlSheetAction) {
+        if action.action_id == crate::host::HTML_SHEET_MCP_REQUEST_ACTION {
+            self.handle_html_sheet_mcp_request(action);
+            return;
+        }
         let values = serde_json::from_str::<std::collections::BTreeMap<String, serde_json::Value>>(
             &action.values_json,
         )
@@ -6552,6 +6618,95 @@ impl SessionService {
                 values,
             },
         );
+    }
+
+    fn handle_html_sheet_mcp_request(&self, action: crate::host::HtmlSheetAction) {
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&action.values_json) else {
+            return;
+        };
+        let request_id = payload
+            .get("requestId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if request_id.is_empty() {
+            return;
+        }
+        let Some(active) = self.active.get_untracked() else {
+            return;
+        };
+        let Ok(session_id) = VibexSessionId::parse(active) else {
+            return;
+        };
+        let Ok(surface_id) = vibex_core::UiSurfaceId::parse(action.surface_id.clone()) else {
+            return;
+        };
+        let method_str = payload
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let params = payload
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let user_gesture = payload
+            .get("userGesture")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let Some(method) = vibex_core::McpAppBridgeMethod::parse(&method_str) else {
+            let response = vibex_core::McpAppBridgeResponse::err(
+                "mcp_app_unsupported_method",
+                format!("unsupported MCP App bridge method `{method_str}`"),
+                false,
+                None,
+            );
+            crate::host::push_html_sheet_bridge_reply(crate::host::HtmlSheetBridgeReply {
+                surface_id: action.surface_id,
+                request_id,
+                response_json: serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_owned()),
+                open_url: None,
+            });
+            return;
+        };
+        let backend = self.backend.clone();
+        let surface_id_str = action.surface_id;
+        let revision = action.revision;
+        crate::runtime::handle().spawn(async move {
+            let response = match backend
+                .proxy_mcp_app_bridge(vibex_core::McpAppBridgeRequest {
+                    session_id,
+                    surface_id,
+                    revision,
+                    method,
+                    params,
+                    user_gesture,
+                    actor_device_id: None,
+                })
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    vibex_core::McpAppBridgeResponse::err(err.code, err.message, false, None)
+                }
+            };
+            let open_url = if method == vibex_core::McpAppBridgeMethod::UiOpenLink && response.ok {
+                response
+                    .result
+                    .as_ref()
+                    .and_then(|res| res.get("url"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            crate::host::push_html_sheet_bridge_reply(crate::host::HtmlSheetBridgeReply {
+                surface_id: surface_id_str,
+                request_id,
+                response_json: serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_owned()),
+                open_url,
+            });
+        });
     }
 
     /// Answers a permission card and re-reads the transcript.
@@ -14744,6 +14899,8 @@ fn smart_card_from_resolved(
         status,
         blocking: resolved.payload.interaction == vibex_core::UiInteractionMode::Blocking,
         is_html: resolved.payload.mode == vibex_core::UiSurfaceMode::Html,
+        is_mcp_app: resolved.payload.mode == vibex_core::UiSurfaceMode::McpApp,
+        pinned: resolved.payload.pinned,
         origin_label: resolved.payload.origin_label.clone(),
         summary,
         fallback_markdown: resolved.payload.fallback_markdown.clone(),

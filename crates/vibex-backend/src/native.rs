@@ -50,18 +50,18 @@ use vibex_core::{
     GitWorktreeRestoreRequest, Hook, HookCreateRequest, HookDeleteRequest, HookInstallPreview,
     HookInstallPreviewRequest, HookUpdateRequest, ImBindingId, ImBindingSummary, ImChannelDraft,
     ImChannelId, ImChannelSummary, ImChannelTestReport, ImPairingCodeInfo, ImPairingRequest,
-    ImPrincipalId, ImPrincipalSummary, ManagementSnapshotPayload, MarketIcon, McpMarketIcon,
-    McpMarketInstallRequest, McpMarketInstallResult, McpMarketSearchRequest,
-    McpMarketSearchResponse, McpServer, McpServerAgentMatrix, McpServerAgentMatrixListRequest,
-    McpServerCreateRequest, McpServerDeleteRequest, McpServerDiscoverRequest,
-    McpServerDiscoveryResponse, McpServerImportRequest, McpServerImportResult,
-    McpServerSetAgentMatrixRequest, McpServerUpdateRequest, McpServerValidateRequest,
-    McpServerValidationResult, MessageSubmissionState, ModelCapabilitySuggestionRequest,
-    OpenWorkspaceRequest, ProjectId, Prompt, PromptCreateRequest, PromptDeleteRequest,
-    PromptUpdateRequest, PromptUsage, PromptUsageRecordRequest, PromptValidateRequest,
-    PromptValidationResult, ProviderCapabilitySummary, ProviderConfiguredModel,
-    ProviderHealthSummary, ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
-    ProviderNativeExportListRequest, ProviderNativeExportPreview,
+    ImPrincipalId, ImPrincipalSummary, ManagementSnapshotPayload, MarketIcon, McpAppBridgeRequest,
+    McpAppBridgeResponse, McpMarketIcon, McpMarketInstallRequest, McpMarketInstallResult,
+    McpMarketSearchRequest, McpMarketSearchResponse, McpServer, McpServerAgentMatrix,
+    McpServerAgentMatrixListRequest, McpServerCreateRequest, McpServerDeleteRequest,
+    McpServerDiscoverRequest, McpServerDiscoveryResponse, McpServerImportRequest,
+    McpServerImportResult, McpServerSetAgentMatrixRequest, McpServerUpdateRequest,
+    McpServerValidateRequest, McpServerValidationResult, MessageSubmissionState,
+    ModelCapabilitySuggestionRequest, OpenWorkspaceRequest, ProjectId, Prompt, PromptCreateRequest,
+    PromptDeleteRequest, PromptUpdateRequest, PromptUsage, PromptUsageRecordRequest,
+    PromptValidateRequest, PromptValidationResult, ProviderCapabilitySummary,
+    ProviderConfiguredModel, ProviderHealthSummary, ProviderNativeExportApplyRequest,
+    ProviderNativeExportApplyResult, ProviderNativeExportListRequest, ProviderNativeExportPreview,
     ProviderNativeExportPreviewRequest, ProviderNativeExportRecordSummary,
     ProviderNativeExportRollbackRequest, ProviderNativeExportRollbackResult,
     ProviderNativeImportCreateRequest, ProviderNativeImportCreateResult,
@@ -79,16 +79,16 @@ use vibex_core::{
     ScheduledTaskAttentionSummary, ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord,
     ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun,
     ScheduledTaskRunListRequest, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
-    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, Skill, SkillAgentMatrix,
-    SkillAgentMatrixListRequest, SkillCreateRequest, SkillDeleteRequest, SkillDiscoverRequest,
-    SkillDiscoveryResponse, SkillImportRequest, SkillImportResult, SkillMarketDocument,
-    SkillMarketDocumentRequest, SkillMarketInstallRequest, SkillMarketInstallResult,
-    SkillMarketSearchRequest, SkillMarketSearchResponse, SkillMarketSummaryRequest,
-    SkillMarketSummaryResponse, SkillSetAgentMatrixRequest, SkillUpdateRequest,
-    SkillValidateRequest, SkillValidationResult, SteerAgentMessageRequest, SteerAgentMessageResult,
-    SubmitUiSurfaceRequest, TerminalCreateRequest, TerminalId, TerminalResizeRequest,
-    TerminalSession, TerminalSnapshot, TerminalStatus, TerminalWriteRequest, TimelineItem,
-    TimelinePage, VibexSessionId, WorkspaceId,
+    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, SetUiSurfacePinnedRequest,
+    Skill, SkillAgentMatrix, SkillAgentMatrixListRequest, SkillCreateRequest, SkillDeleteRequest,
+    SkillDiscoverRequest, SkillDiscoveryResponse, SkillImportRequest, SkillImportResult,
+    SkillMarketDocument, SkillMarketDocumentRequest, SkillMarketInstallRequest,
+    SkillMarketInstallResult, SkillMarketSearchRequest, SkillMarketSearchResponse,
+    SkillMarketSummaryRequest, SkillMarketSummaryResponse, SkillSetAgentMatrixRequest,
+    SkillUpdateRequest, SkillValidateRequest, SkillValidationResult, SteerAgentMessageRequest,
+    SteerAgentMessageResult, SubmitUiSurfaceRequest, TerminalCreateRequest, TerminalId,
+    TerminalResizeRequest, TerminalSession, TerminalSnapshot, TerminalStatus, TerminalWriteRequest,
+    TimelineItem, TimelinePage, VibexSessionId, WorkspaceId,
 };
 use vibex_desktop_runtime::{
     AuthoritativeRefetch, DesktopEvent, DesktopEventReceiver, DesktopEventStream, DesktopRuntime,
@@ -832,6 +832,37 @@ impl AgentBackend for NativeBackend {
                 .agent()
                 .manager()
                 .read_ui_surface_snapshot(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_ui_surface_pinned(
+        &self,
+        request: MutationRequest<SetUiSurfacePinnedRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent()
+                .manager()
+                .set_ui_surface_pinned(request.payload)
+                .map_err(Into::into)
+        })
+    }
+
+    fn proxy_mcp_app_bridge(
+        &self,
+        request: McpAppBridgeRequest,
+    ) -> BackendFuture<'_, McpAppBridgeResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .mcp_app_bridge()
+                .proxy_bridge(request)
+                .await
                 .map_err(Into::into)
         })
     }

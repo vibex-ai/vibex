@@ -580,6 +580,10 @@ impl AgentWorkflowState {
     pub fn waiting_ui_surfaces(&self) -> Vec<ResolvedUiSurface> {
         waiting_ui_surfaces(&self.timeline.items)
     }
+
+    pub fn pinned_ui_surfaces(&self) -> Vec<ResolvedUiSurface> {
+        crate::ui_surface::pinned_ui_surfaces(&self.timeline.items)
+    }
 }
 
 /// What a timeline load is for.

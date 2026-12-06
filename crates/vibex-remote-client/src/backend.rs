@@ -57,9 +57,10 @@ use vibex_core::{
     GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
     GitWorktreeMergePlan, GitWorktreeMergeRequest, GitWorktreeOperationRecord,
     GitWorktreeOperationRequest, GitWorktreeReadinessRecord, GitWorktreeReadinessRequest,
-    GitWorktreeRestoreRequest, ManagementSnapshotPayload, MessageSubmissionState,
-    OpenWorkspaceRequest, ProjectId, ProjectWorkspaceSummary, ProviderConfiguredModel,
-    ProviderHealthSummary, ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
+    GitWorktreeRestoreRequest, ManagementSnapshotPayload, McpAppBridgeRequest,
+    McpAppBridgeResponse, MessageSubmissionState, OpenWorkspaceRequest, ProjectId,
+    ProjectWorkspaceSummary, ProviderConfiguredModel, ProviderHealthSummary,
+    ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
     ProviderNativeExportListRequest, ProviderNativeExportPreview,
     ProviderNativeExportPreviewRequest, ProviderNativeExportRecordSummary,
     ProviderNativeExportRollbackRequest, ProviderNativeExportRollbackResult,
@@ -87,6 +88,7 @@ use vibex_core::{
     RemoteAgentImportSessionCloneBundleRequest, RemoteAgentImportSessionCloneBundleResponse,
     RemoteAgentInterruptRequest, RemoteAgentInterruptResponse, RemoteAgentLogoutAuthContextRequest,
     RemoteAgentMessageSubmissionRequest, RemoteAgentMessageSubmissionResponse,
+    RemoteAgentProxyMcpAppBridgeRequest, RemoteAgentProxyMcpAppBridgeResponse,
     RemoteAgentReadUiSurfaceHtmlRequest, RemoteAgentReadUiSurfaceHtmlResponse,
     RemoteAgentReadUiSurfaceSnapshotRequest, RemoteAgentReadUiSurfaceSnapshotResponse,
     RemoteAgentRefreshAuthModelsRequest, RemoteAgentRenameSessionRequest,
@@ -101,7 +103,8 @@ use vibex_core::{
     RemoteAgentSessionActionResponse, RemoteAgentSessionDetailRequest,
     RemoteAgentSessionDetailResponse, RemoteAgentSessionListRequest,
     RemoteAgentSessionListResponse, RemoteAgentSetDesiredRuntimeRequest,
-    RemoteAgentSetDesiredRuntimeResponse, RemoteAgentSubmitUiSurfaceRequest,
+    RemoteAgentSetDesiredRuntimeResponse, RemoteAgentSetUiSurfacePinnedRequest,
+    RemoteAgentSetUiSurfacePinnedResponse, RemoteAgentSubmitUiSurfaceRequest,
     RemoteAgentSubmitUiSurfaceResponse, RemoteAgentTimelineDisplaySettingsRequest,
     RemoteAgentTimelineDisplaySettingsResponse, RemoteAgentTimelineFetchRequest,
     RemoteAgentTimelineFetchResponse, RemoteAgentTimelineItemFetchRequest,
@@ -145,10 +148,10 @@ use vibex_core::{
     ScheduledTaskAttentionSummary, ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord,
     ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun,
     ScheduledTaskRunListRequest, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
-    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, SubmitUiSurfaceRequest,
-    TerminalCreateRequest, TerminalId, TerminalResizeRequest, TerminalSession, TerminalSnapshot,
-    TerminalWriteRequest, TimelineItem, TimelineLiveEvent, TimelinePage, VibexSessionId,
-    WorkspaceId,
+    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, SetUiSurfacePinnedRequest,
+    SubmitUiSurfaceRequest, TerminalCreateRequest, TerminalId, TerminalResizeRequest,
+    TerminalSession, TerminalSnapshot, TerminalWriteRequest, TimelineItem, TimelineLiveEvent,
+    TimelinePage, VibexSessionId, WorkspaceId,
 };
 
 use crate::binary::{
@@ -1997,6 +2000,56 @@ impl AgentBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<RemoteAgentReadUiSurfaceSnapshotResponse>(value)?.response)
+        })
+    }
+
+    fn set_ui_surface_pinned(
+        &self,
+        request: MutationRequest<SetUiSurfacePinnedRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteAgentRequest::SetUiSurfacePinned(RemoteAgentSetUiSurfacePinnedRequest {
+                    auth: this.auth(),
+                    request: request.payload,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Interactive,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentSetUiSurfacePinnedResponse>(value)?.item)
+        })
+    }
+
+    fn proxy_mcp_app_bridge(
+        &self,
+        request: McpAppBridgeRequest,
+    ) -> BackendFuture<'_, McpAppBridgeResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteAgentRequest::ProxyMcpAppBridge(RemoteAgentProxyMcpAppBridgeRequest {
+                    auth: this.auth(),
+                    request,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentProxyMcpAppBridgeResponse>(value)?.response)
         })
     }
 

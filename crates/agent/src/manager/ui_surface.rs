@@ -11,13 +11,13 @@ use tokio::time::{Duration, timeout};
 use vibex_core::{
     CorrelationId, DismissUiSurfaceRequest, IntelligentUiMode, MessageProvenance,
     ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse, ReadUiSurfaceSnapshotRequest,
-    ReadUiSurfaceSnapshotResponse, SendAgentMessageRequest, SubmitUiSurfaceRequest, TimelineItem,
-    TimelinePayload, TimelineRedactionState, TimelineSource, UI_SURFACE_MAX_HTML_HEIGHT_PX,
-    UI_SURFACE_MIN_HTML_HEIGHT_PX, UiHtmlSurfaceMeta, UiInteractionMode, UiResolutionKind,
-    UiSurfaceActionPayload, UiSurfaceId, UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus,
-    UserMessageDelivery, VibexError, VibexResult, VibexSessionId, canonicalize_ui_spec,
-    canonicalize_ui_subtitle, canonicalize_ui_title, render_fallback_markdown,
-    summarize_ui_surface_action, validate_ui_surface_values,
+    ReadUiSurfaceSnapshotResponse, SendAgentMessageRequest, SetUiSurfacePinnedRequest,
+    SubmitUiSurfaceRequest, TimelineItem, TimelinePayload, TimelineRedactionState, TimelineSource,
+    UI_SURFACE_MAX_HTML_HEIGHT_PX, UI_SURFACE_MIN_HTML_HEIGHT_PX, UiHtmlSurfaceMeta,
+    UiInteractionMode, UiMcpAppCsp, UiResolutionKind, UiSurfaceActionPayload, UiSurfaceId,
+    UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus, UserMessageDelivery, VibexError, VibexResult,
+    VibexSessionId, canonicalize_ui_spec, canonicalize_ui_subtitle, canonicalize_ui_title,
+    render_fallback_markdown, summarize_ui_surface_action, validate_ui_surface_values,
 };
 use vibex_db::{
     AgentSessionRuntimeRepository, SessionRepository, UiSurfaceRecord, UiSurfaceRepository,
@@ -139,6 +139,7 @@ impl AgentManager {
             spec: Some(canonical_spec),
             html_meta: None,
             fallback_markdown: fallback_md,
+            pinned: false,
         };
 
         let item = match self.append_timeline_item(
@@ -752,6 +753,7 @@ impl AgentManager {
             resource_uri: None,
             snapshot_width,
             snapshot_height,
+            ..Default::default()
         };
 
         let mut conn = self.open_migrated()?;
@@ -771,6 +773,7 @@ impl AgentManager {
             spec: None,
             html_meta: Some(html_meta),
             fallback_markdown: fallback_md.to_string(),
+            pinned: false,
         };
 
         let item = self.append_timeline_item(
@@ -791,6 +794,171 @@ impl AgentManager {
         )?;
 
         Ok((record, item))
+    }
+
+    /// Persists an MCP App (`UiSurfaceMode::McpApp`) surface fetched from a
+    /// `ui://` resource and inserts its timeline entry card with clear
+    /// `MCP · <server_name>` origin attribution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_mcp_app_surface(
+        &self,
+        session_id: &VibexSessionId,
+        surface_id: UiSurfaceId,
+        server_id: &str,
+        server_name: &str,
+        tool_name: &str,
+        resource_uri: &str,
+        title: &str,
+        subtitle: Option<&str>,
+        sandboxed_html: &str,
+        mcp_csp: Option<UiMcpAppCsp>,
+        fallback_markdown: &str,
+        preferred_height_px: Option<u32>,
+        snapshot_png: Option<(&[u8], u32, u32)>,
+    ) -> VibexResult<(UiSurfaceRecord, TimelineItem)> {
+        if !self.intelligent_ui_mode().is_tier2_enabled() {
+            return Err(VibexError::capability(
+                "intelligent_ui_mcp_apps_disabled",
+                "MCP Apps UI surfaces require Intelligent UI mode to be set to Full",
+            ));
+        }
+
+        let canonical_title = canonicalize_ui_title(title)?;
+        let canonical_subtitle = canonicalize_ui_subtitle(subtitle)?;
+        let fallback_md = fallback_markdown.trim();
+        let fallback_text = if fallback_md.is_empty() {
+            format!("**{canonical_title}**\n\nMCP App from `{server_name}` (`{resource_uri}`).")
+        } else {
+            fallback_md.to_string()
+        };
+
+        let html_artifact_id = self.store_ui_surface_blob("html", sandboxed_html.as_bytes())?;
+        let (snapshot_artifact_id, snapshot_width, snapshot_height) = match snapshot_png {
+            Some((png_bytes, w, h)) => {
+                let id = self.store_ui_surface_blob("png", png_bytes)?;
+                (Some(id), Some(w), Some(h))
+            }
+            None => (None, None, None),
+        };
+
+        let clamped_height = preferred_height_px
+            .map(|h| h.clamp(UI_SURFACE_MIN_HTML_HEIGHT_PX, UI_SURFACE_MAX_HTML_HEIGHT_PX))
+            .unwrap_or(UI_SURFACE_DEFAULT_HTML_HEIGHT_PX);
+        let server_display = server_name.trim();
+        let origin_label = if server_display.is_empty() {
+            "MCP App".to_string()
+        } else {
+            format!("MCP · {server_display}")
+        };
+        let html_meta = UiHtmlSurfaceMeta {
+            artifact_id: Some(html_artifact_id),
+            snapshot_artifact_id,
+            preferred_height_px: Some(clamped_height),
+            resource_uri: Some(resource_uri.to_string()),
+            snapshot_width,
+            snapshot_height,
+            mcp_server_id: Some(server_id.to_string()),
+            mcp_server_name: Some(server_display.to_string()),
+            mcp_tool_name: Some(tool_name.to_string()),
+            mcp_csp,
+        };
+
+        let mut conn = self.open_migrated()?;
+        let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
+            VibexError::validation("session_not_found", "Agent session was not found")
+        })?;
+
+        let payload = UiSurfacePayload {
+            surface_id,
+            revision: 1,
+            mode: UiSurfaceMode::McpApp,
+            interaction: UiInteractionMode::Passive,
+            status: UiSurfaceStatus::Active,
+            title: canonical_title,
+            subtitle: canonical_subtitle,
+            origin_label,
+            spec: None,
+            html_meta: Some(html_meta),
+            fallback_markdown: fallback_text,
+            pinned: false,
+        };
+
+        let item = self.append_timeline_item(
+            &mut conn,
+            &session.id,
+            TimelineSource::Agent,
+            TimelinePayload::UiSurface(payload.clone()),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )?;
+        let record = UiSurfaceRepository::insert_surface(
+            &mut conn,
+            &session.id,
+            None,
+            Some(&item.id),
+            &payload,
+        )?;
+
+        Ok((record, item))
+    }
+
+    /// Toggles the persisted `pinned` state (Saved View) of a UI surface and
+    /// publishes an updated `TimelinePayload::UiSurface` item so every desktop,
+    /// mobile, and terminal client stays in sync across reconnects and restarts.
+    pub fn set_ui_surface_pinned(
+        &self,
+        request: SetUiSurfacePinnedRequest,
+    ) -> VibexResult<TimelineItem> {
+        let mut conn = self.open_migrated()?;
+        let existing =
+            UiSurfaceRepository::get_surface(&conn, &request.surface_id)?.ok_or_else(|| {
+                VibexError::validation(
+                    "ui_surface_not_found",
+                    format!("UI surface `{}` was not found", request.surface_id),
+                )
+            })?;
+        if existing.session_id != request.session_id {
+            return Err(VibexError::validation(
+                "ui_surface_session_mismatch",
+                "UI surface does not belong to this session",
+            ));
+        }
+
+        let updated =
+            UiSurfaceRepository::set_pinned(&mut conn, &request.surface_id, request.pinned)?
+                .ok_or_else(|| {
+                    VibexError::validation("ui_surface_not_found", "UI surface was not found")
+                })?;
+
+        let item = self.append_timeline_item(
+            &mut conn,
+            &request.session_id,
+            TimelineSource::User,
+            TimelinePayload::UiSurface(updated.to_payload()),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )?;
+        Ok(item)
+    }
+
+    /// Lists all pinned UI surfaces for a session in most-recently-pinned order.
+    pub fn list_pinned_ui_surfaces(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<UiSurfaceRecord>> {
+        let conn = self.open_migrated()?;
+        UiSurfaceRepository::list_pinned_surfaces(&conn, session_id)
+    }
+
+    /// Reads the authoritative persisted record for a single UI surface.
+    pub fn get_ui_surface_record(
+        &self,
+        surface_id: &UiSurfaceId,
+    ) -> VibexResult<Option<UiSurfaceRecord>> {
+        let conn = self.open_migrated()?;
+        UiSurfaceRepository::get_surface(&conn, surface_id)
     }
 
     /// Updates an existing Tier-2 HTML UI surface in place with a fresh revision,
@@ -828,7 +996,7 @@ impl AgentManager {
                 "UI surface does not belong to this session",
             ));
         }
-        if existing.mode != UiSurfaceMode::Html {
+        if !matches!(existing.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
             return Err(VibexError::validation(
                 "ui_surface_mode_mismatch",
                 "cannot update a declarative spec UI surface with HTML content",
@@ -863,13 +1031,14 @@ impl AgentManager {
             })
             .unwrap_or(UI_SURFACE_DEFAULT_HTML_HEIGHT_PX);
 
+        let existing_meta = existing.html_meta.clone().unwrap_or_default();
         let html_meta = UiHtmlSurfaceMeta {
             artifact_id: Some(html_artifact_id),
             snapshot_artifact_id,
             preferred_height_px: Some(next_height),
-            resource_uri: None,
             snapshot_width,
             snapshot_height,
+            ..existing_meta
         };
 
         let updated = UiSurfaceRepository::update_surface_revision(
@@ -946,6 +1115,8 @@ impl AgentManager {
                 .replacen(r#"data-vibex-theme="light""#, target, 1)
                 .replacen(r#"data-vibex-theme="dark""#, target, 1);
         }
+        let csp = extract_meta_csp_content(&html)
+            .unwrap_or_else(|| UI_SURFACE_STRICT_CSP_HEADER.to_string());
         Ok(ReadUiSurfaceHtmlResponse {
             surface_id: record.id,
             revision: record.revision,
@@ -955,7 +1126,7 @@ impl AgentManager {
                 .preferred_height_px
                 .unwrap_or(UI_SURFACE_DEFAULT_HTML_HEIGHT_PX),
             html,
-            csp: UI_SURFACE_STRICT_CSP_HEADER.to_string(),
+            csp,
             fallback_markdown: record.fallback_markdown,
         })
     }
@@ -1043,6 +1214,24 @@ impl AgentManager {
         let lock = Arc::new(AsyncMutex::new(()));
         locks.insert(surface_id.to_string(), Arc::downgrade(&lock));
         Ok(lock)
+    }
+}
+
+fn extract_meta_csp_content(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let needle = "http-equiv=\"content-security-policy\"";
+    let start = lower.find(needle)?;
+    let rest = &html[start + needle.len()..];
+    let tag_end = rest.find('>')?;
+    let tag_rest = &rest[..tag_end];
+    let content_pos = tag_rest.to_ascii_lowercase().find("content=\"")?;
+    let after_quote = &tag_rest[content_pos + "content=\"".len()..];
+    let end_quote = after_quote.find('"')?;
+    let value = after_quote[..end_quote].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
     }
 }
 

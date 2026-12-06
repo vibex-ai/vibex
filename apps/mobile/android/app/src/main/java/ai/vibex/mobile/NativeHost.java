@@ -164,10 +164,13 @@ public final class NativeHost {
     // Sandboxed Tier-2 HTML canvas WebView sheet
     // -------------------------------------------------------------------------
 
-    /** Returns pending HTML sheet JSON ({surfaceId, revision, title, html}), or null. */
+    /** Returns pending HTML sheet JSON ({surfaceId, revision, title, originLabel, html}), or null. */
     public static native String nativeTakeHtmlSheetJson();
 
-    /** Forwards a `vibex:action` bridge event from the sandboxed WebView sheet to Rust. */
+    /** Returns pending asynchronous MCP App bridge replies JSON array, or null. */
+    public static native String nativeTakeHtmlSheetBridgeRepliesJson();
+
+    /** Forwards a `vibex:action` or `vibex:mcp_request` bridge event from the sandboxed WebView sheet to Rust. */
     public static native void nativeHtmlSheetAction(
             String surfaceId, int revision, String actionId, String valuesJson);
 }

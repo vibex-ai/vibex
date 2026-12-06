@@ -425,6 +425,17 @@ pub(crate) enum CodeWorkbenchEvent {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct UiSurfacePreviewMeta {
+    pub session_id: vibex_core::VibexSessionId,
+    pub surface_id: vibex_core::UiSurfaceId,
+    pub revision: u32,
+    pub mode: vibex_core::UiSurfaceMode,
+    pub title: String,
+    pub origin_label: String,
+    pub fallback_markdown: String,
+}
+
+#[derive(Debug, Clone)]
 struct WorkbenchWorkspace {
     id: WorkspaceId,
     root: PathBuf,
@@ -1490,6 +1501,8 @@ pub struct CodeWorkbench {
     /// servers live in this process, so a page on a paired remote host never
     /// takes this path.
     local_previews: crate::local_preview::LocalPreviews,
+    /// Metadata for sandboxed HTML / MCP App UI surfaces opened in Preview tabs, keyed by preview path.
+    ui_surface_previews: BTreeMap<String, UiSurfacePreviewMeta>,
     workspace: Option<WorkbenchWorkspace>,
     /// Whether the currently installed backend authority runs locally on this
     /// machine. When false (paired remote runtime), `local_workspace_root` must
@@ -1788,6 +1801,7 @@ impl CodeWorkbench {
             browser_preferences: BrowserUiState::default(),
             browser_events_task: None,
             local_previews: crate::local_preview::LocalPreviews::default(),
+            ui_surface_previews: BTreeMap::new(),
             workspace: None,
             is_local_authority: true,
             local_workspace_root: None,
@@ -6009,13 +6023,15 @@ impl CodeWorkbench {
     /// panel (`RightPanelKind::Preview`), reusing `LocalPreviews` and
     /// `BrowserSurface` (including its `Window::drop_image` texture lifecycle
     /// and automatic server pruning on tab close).
-    pub fn open_ui_surface_html_preview(
+    pub(crate) fn open_ui_surface_html_preview(
         &mut self,
         html_path: PathBuf,
+        meta: UiSurfacePreviewMeta,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let path_str = html_path.to_string_lossy().to_string();
+        self.ui_surface_previews.insert(path_str.clone(), meta);
         if let Some((browser_tab_id, preview_tab_id)) =
             self.preview.browser_tab_for_preview_path(&path_str)
         {
@@ -6029,6 +6045,31 @@ impl CodeWorkbench {
             return;
         }
         self.open_local_page(path_str, None, window, cx);
+    }
+
+    fn ui_surface_meta_for_browser_tab(&self, target_tab_id: &str) -> Option<UiSurfacePreviewMeta> {
+        let find_in = |preview: &PreviewState| {
+            preview.tabs.values().find_map(|tab| {
+                let PreviewTarget::Browser {
+                    browser_tab_id,
+                    preview_path: Some(path),
+                    ..
+                } = &tab.target
+                else {
+                    return None;
+                };
+                if browser_tab_id == target_tab_id {
+                    self.ui_surface_previews.get(path).cloned()
+                } else {
+                    None
+                }
+            })
+        };
+        find_in(&self.preview).or_else(|| {
+            self.parked_states
+                .values()
+                .find_map(|parked| find_in(&parked.preview))
+        })
     }
 
     /// Stops every preview server no browser tab can still reach.
@@ -6765,8 +6806,167 @@ impl CodeWorkbench {
                 self.offer_dev_server(workspace_id, origin, window, cx);
             }
             // Sidebar active-control indicators are tracked on DesktopWorkbench.
-            vibex_browser::BrowserServiceEvent::AgentControlChanged { .. } => {} // No catch-all: every variant has a consumer, and the next one that
-                                                                                 // does not should be a compile error rather than a silent drop.
+            vibex_browser::BrowserServiceEvent::AgentControlChanged { .. } => {}
+            vibex_browser::BrowserServiceEvent::UiBridgeMessage { tab_id, payload } => {
+                self.handle_ui_surface_bridge_message(tab_id, payload, cx);
+            } // No catch-all: every variant has a consumer, and the next one that
+              // does not should be a compile error rather than a silent drop.
+        }
+    }
+
+    fn handle_ui_surface_bridge_message(
+        &mut self,
+        tab_id: vibex_core::BrowserTabId,
+        payload: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(meta) = self.ui_surface_meta_for_browser_tab(tab_id.as_str()) else {
+            return;
+        };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            return;
+        };
+        let msg_type = value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        match msg_type {
+            "vibex:mcp_request" => {
+                let request_id = value
+                    .get("requestId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if request_id.is_empty() {
+                    return;
+                }
+                let method_str = value
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let params = value
+                    .get("params")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let user_gesture = value
+                    .get("userGesture")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let browser_service = self
+                    .browser_transport
+                    .as_ref()
+                    .and_then(|transport| {
+                        transport
+                            .as_any()
+                            .downcast_ref::<crate::browser_transport::LocalBrowserTransport>()
+                    })
+                    .map(|local| local.service().clone());
+                let Some(method) = vibex_core::McpAppBridgeMethod::parse(method_str) else {
+                    if let Some(service) = browser_service {
+                        let resp = vibex_core::McpAppBridgeResponse::err(
+                            "mcp_app_unsupported_method",
+                            format!("unsupported MCP App bridge method `{method_str}`"),
+                            false,
+                            None,
+                        );
+                        let req_id_json = serde_json::to_string(&request_id).unwrap_or_default();
+                        let resp_json = serde_json::to_string(&resp).unwrap_or_default();
+                        let script = format!(
+                            "window.__vibexResolveBridge && window.__vibexResolveBridge({req_id_json}, {resp_json});"
+                        );
+                        gpui_tokio::Tokio::spawn(cx, async move {
+                            let _ = service.evaluate_ui_bridge_script(&tab_id, &script).await;
+                        })
+                        .detach();
+                    }
+                    return;
+                };
+                let request = vibex_core::McpAppBridgeRequest {
+                    session_id: meta.session_id.clone(),
+                    surface_id: meta.surface_id.clone(),
+                    revision: meta.revision,
+                    method,
+                    params,
+                    user_gesture,
+                    actor_device_id: None,
+                };
+                let task = gpui_tokio::Tokio::spawn(cx, async move {
+                    let response = match backend.agent().proxy_mcp_app_bridge(request).await {
+                        Ok(resp) => resp,
+                        Err(err) => vibex_core::McpAppBridgeResponse::err(
+                            err.code,
+                            err.message,
+                            false,
+                            None,
+                        ),
+                    };
+                    if let Some(service) = browser_service {
+                        let req_id_json = serde_json::to_string(&request_id).unwrap_or_default();
+                        let resp_json = serde_json::to_string(&response).unwrap_or_default();
+                        let script = format!(
+                            "window.__vibexResolveBridge && window.__vibexResolveBridge({req_id_json}, {resp_json});"
+                        );
+                        let _ = service.evaluate_ui_bridge_script(&tab_id, &script).await;
+                    }
+                    (method, response)
+                });
+                cx.spawn(
+                    async move |_entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        if let Ok((vibex_core::McpAppBridgeMethod::UiOpenLink, response)) =
+                            task.await
+                            && response.ok
+                            && let Some(url) = response
+                                .result
+                                .as_ref()
+                                .and_then(|res| res.get("url"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string)
+                        {
+                            let _ = cx.update(|cx| cx.open_url(&url));
+                        }
+                    },
+                )
+                .detach();
+            }
+            "vibex:action" => {
+                let action_id = value
+                    .get("actionId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let label = value
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let values = value
+                    .get("values")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|obj| {
+                        obj.iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect::<BTreeMap<String, serde_json::Value>>()
+                    })
+                    .unwrap_or_default();
+                let request = vibex_core::SubmitUiSurfaceRequest {
+                    session_id: meta.session_id,
+                    surface_id: meta.surface_id,
+                    revision: meta.revision,
+                    action_id,
+                    label,
+                    values,
+                    actor_device_id: None,
+                };
+                gpui_tokio::Tokio::spawn(cx, async move {
+                    let _ = backend
+                        .agent()
+                        .submit_ui_surface(vibex_backend::MutationRequest::new(request))
+                        .await;
+                })
+                .detach();
+            }
+            _ => {}
         }
     }
 
@@ -10522,12 +10722,23 @@ impl CodeWorkbench {
                 browser_tab_id,
                 preview_path,
                 ..
-            } => self
-                .browser_tab_labels
-                .get(browser_tab_id)
-                .map(|label| label.title.trim())
-                .filter(|title| !title.is_empty())
-                .map(str::to_string)
+            } => preview_path
+                .as_deref()
+                .and_then(|path| self.ui_surface_previews.get(path))
+                .map(|meta| {
+                    if meta.origin_label.trim().is_empty() {
+                        meta.title.clone()
+                    } else {
+                        format!("{} · {}", meta.origin_label, meta.title)
+                    }
+                })
+                .or_else(|| {
+                    self.browser_tab_labels
+                        .get(browser_tab_id)
+                        .map(|label| label.title.trim())
+                        .filter(|title| !title.is_empty())
+                        .map(str::to_string)
+                })
                 .or_else(|| preview_path.as_deref().map(file_name_of))
                 .unwrap_or_else(|| tab_label(&tab.target)),
             target => tab_label(target),
@@ -11382,27 +11593,153 @@ impl CodeWorkbench {
                         cx,
                     )
                 }),
-            PreviewTarget::Browser { browser_tab_id, .. } => self
-                .browser_surfaces
-                .get(&browser_tab_id)
-                .cloned()
-                .map(|surface| {
-                    surface
-                        .cached(StyleRefinement::default().size_full())
-                        .into_any_element()
-                })
-                .unwrap_or_else(|| {
-                    self.render_native_boundary(
-                        IconName::Globe,
-                        locale::text("Embedded browser", "内嵌浏览器", "內嵌瀏覽器"),
-                        locale::text(
-                            "This browser tab is no longer open. Reopen it from the browser panel.",
-                            "该浏览器标签已关闭。请从浏览器面板重新打开。",
-                            "該瀏覽器分頁已關閉。請從瀏覽器面板重新開啟。",
-                        ),
-                        cx,
-                    )
-                }),
+            PreviewTarget::Browser {
+                browser_tab_id,
+                preview_path,
+                ..
+            } => {
+                let ui_surface_meta = preview_path
+                    .as_deref()
+                    .and_then(|path| self.ui_surface_previews.get(path))
+                    .cloned();
+                self.browser_surfaces
+                    .get(&browser_tab_id)
+                    .cloned()
+                    .map(|surface| {
+                        let canvas_el = surface
+                            .cached(StyleRefinement::default().size_full())
+                            .into_any_element();
+                        if let Some(meta) = ui_surface_meta {
+                            let is_mcp_app = meta.mode == vibex_core::UiSurfaceMode::McpApp;
+                            let parent = self.parent.clone();
+                            let quote_meta = meta.clone();
+                            let quote_btn_id =
+                                format!("ui-surface-preview-quote-{}", meta.surface_id);
+                            let origin_bg = if is_mcp_app {
+                                cx.theme().primary.opacity(0.14)
+                            } else {
+                                cx.theme().muted.opacity(0.6)
+                            };
+                            let origin_fg = if is_mcp_app {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            };
+                            v_flex()
+                                .size_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(30.0))
+                                        .px_2p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(cx.theme().secondary)
+                                        .border_b_1()
+                                        .border_color(cx.theme().border)
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(4.0))
+                                                        .bg(origin_bg)
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(origin_fg)
+                                                        .child(meta.origin_label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child(meta.title.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(quote_btn_id))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(locale::text(
+                                                    "Quote",
+                                                    "引用并追问",
+                                                    "引用並追問",
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(parent) = parent.as_ref() {
+                                                        let summary = if quote_meta
+                                                            .fallback_markdown
+                                                            .trim()
+                                                            .is_empty()
+                                                        {
+                                                            quote_meta.title.clone()
+                                                        } else {
+                                                            quote_meta
+                                                                .fallback_markdown
+                                                                .lines()
+                                                                .next()
+                                                                .unwrap_or(&quote_meta.title)
+                                                                .trim()
+                                                                .to_string()
+                                                        };
+                                                        let reference =
+                                                            vibex_core::UiSurfaceQuoteReference {
+                                                                surface_id: quote_meta
+                                                                    .surface_id
+                                                                    .clone(),
+                                                                revision: quote_meta.revision,
+                                                                title: quote_meta.title.clone(),
+                                                                origin_label: quote_meta
+                                                                    .origin_label
+                                                                    .clone(),
+                                                                selected_summary: Some(summary),
+                                                                selected_values: BTreeMap::new(),
+                                                            };
+                                                        let _ = parent.update(cx, |workbench, cx| {
+                                                            workbench.quote_ui_surface_reference(
+                                                                reference, window, cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .w_full()
+                                        .min_h_0()
+                                        .child(canvas_el),
+                                )
+                                .into_any_element()
+                        } else {
+                            canvas_el
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        self.render_native_boundary(
+                            IconName::Globe,
+                            locale::text("Embedded browser", "内嵌浏览器", "內嵌瀏覽器"),
+                            locale::text(
+                                "This browser tab is no longer open. Reopen it from the browser panel.",
+                                "该浏览器标签已关闭。请从浏览器面板重新打开。",
+                                "該瀏覽器分頁已關閉。請從瀏覽器面板重新開啟。",
+                            ),
+                            cx,
+                        )
+                    })
+            }
         };
         let entity = cx.entity().clone();
         let lifecycle_tab_id = tab_id.to_string();

@@ -4,8 +4,8 @@ use serde_json::Value;
 use vibex_core::{
     DeviceId, DismissUiSurfaceRequest, SubmitUiSurfaceRequest, TimelineItem, TimelinePayload,
     UiInteractionMode, UiNode, UiNodeKind, UiResolutionKind, UiSpecDocument,
-    UiSurfaceActionPayload, UiSurfaceId, UiSurfacePayload, UiSurfaceStatus, VibexSessionId,
-    validate_ui_surface_values,
+    UiSurfaceActionPayload, UiSurfaceId, UiSurfacePayload, UiSurfaceQuoteReference,
+    UiSurfaceStatus, VibexSessionId, validate_ui_surface_values,
 };
 
 /// Platform-neutral form state for an interactive UI surface card.
@@ -17,6 +17,7 @@ use vibex_core::{
 pub struct UiSurfaceFormState {
     pub values: BTreeMap<String, Value>,
     pub active_tabs: BTreeMap<String, String>,
+    pub selected_table_rows: BTreeMap<String, usize>,
     pub field_errors: BTreeMap<String, String>,
     pub submit_error: Option<String>,
     pub submitting: bool,
@@ -62,6 +63,19 @@ impl UiSurfaceFormState {
 
     pub fn set_active_tab(&mut self, node_id: impl Into<String>, tab_id: impl Into<String>) {
         self.active_tabs.insert(node_id.into(), tab_id.into());
+    }
+
+    pub fn selected_table_row(&self, node_id: &str) -> Option<usize> {
+        self.selected_table_rows.get(node_id).copied()
+    }
+
+    pub fn toggle_table_row(&mut self, node_id: impl Into<String>, row_index: usize) {
+        let node_id = node_id.into();
+        if self.selected_table_rows.get(&node_id) == Some(&row_index) {
+            self.selected_table_rows.remove(&node_id);
+        } else {
+            self.selected_table_rows.insert(node_id, row_index);
+        }
     }
 
     pub fn string_value(&self, key: &str) -> String {
@@ -434,6 +448,98 @@ pub fn waiting_ui_surfaces(items: &[TimelineItem]) -> Vec<ResolvedUiSurface> {
     waiting
 }
 
+/// Returns all UI surfaces currently pinned to the top of the session, ordered
+/// by timeline sequence.
+pub fn pinned_ui_surfaces(items: &[TimelineItem]) -> Vec<ResolvedUiSurface> {
+    let mut pinned: Vec<_> = resolve_session_ui_surfaces(items)
+        .into_values()
+        .filter(|surface| surface.payload.pinned)
+        .collect();
+    pinned.sort_by_key(|surface| surface.latest_sequence);
+    pinned
+}
+
+/// Builds a structured [`UiSurfaceQuoteReference`] from a UI surface and its
+/// optional local interactive form / table-row selection state.
+pub fn build_ui_surface_quote_reference(
+    surface: &UiSurfacePayload,
+    form: Option<&UiSurfaceFormState>,
+) -> UiSurfaceQuoteReference {
+    let mut selected_summary = None;
+    let mut selected_values = BTreeMap::new();
+
+    if let Some(form) = form {
+        if let Some(spec) = surface.spec.as_ref()
+            && !form.selected_table_rows.is_empty()
+            && let Some((summary, row_values)) =
+                find_selected_table_row(&spec.root, &form.selected_table_rows)
+        {
+            selected_summary = Some(summary);
+            selected_values = row_values;
+        }
+        if selected_values.is_empty() && !form.values.is_empty() {
+            selected_values = form.values.clone();
+        }
+    }
+
+    UiSurfaceQuoteReference {
+        surface_id: surface.surface_id.clone(),
+        revision: surface.revision,
+        title: surface.title.clone(),
+        origin_label: surface.origin_label.clone(),
+        selected_summary,
+        selected_values,
+    }
+}
+
+fn find_selected_table_row(
+    node: &UiNode,
+    selected_rows: &BTreeMap<String, usize>,
+) -> Option<(String, BTreeMap<String, Value>)> {
+    match &node.kind {
+        UiNodeKind::Table { columns, rows, .. } => {
+            let row_idx = *selected_rows.get(&node.id)?;
+            let row = rows.get(row_idx)?;
+            let mut parts = Vec::new();
+            let mut values = BTreeMap::new();
+            for (col_idx, col) in columns.iter().enumerate() {
+                let cell = row.get(col_idx).map(String::as_str).unwrap_or("");
+                if !cell.is_empty() {
+                    parts.push(format!("{}={cell}", col.label));
+                }
+                values.insert(col.key.clone(), Value::String(cell.to_string()));
+            }
+            let summary = if parts.is_empty() {
+                format!("Row #{}", row_idx + 1)
+            } else {
+                format!("Row #{}: {}", row_idx + 1, parts.join(", "))
+            };
+            Some((summary, values))
+        }
+        UiNodeKind::Stack { children, .. }
+        | UiNodeKind::Grid { children, .. }
+        | UiNodeKind::Section { children, .. } => {
+            for child in children {
+                if let Some(found) = find_selected_table_row(child, selected_rows) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        UiNodeKind::Tabs { tabs, .. } => {
+            for tab in tabs {
+                for child in &tab.children {
+                    if let Some(found) = find_selected_table_row(child, selected_rows) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +671,7 @@ mod tests {
             fallback_markdown: "Deploy v1".to_string(),
             spec: Some(spec.clone()),
             html_meta: None,
+            pinned: false,
         };
         let mut rev2 = rev1.clone();
         rev2.revision = 2;
@@ -604,5 +711,81 @@ mod tests {
         assert_eq!(entry.effective_status, UiSurfaceStatus::Settled);
         assert!(entry.collapsed_by_default());
         assert_eq!(entry.summary_line(), "Deploy (branch=main)");
+    }
+
+    #[test]
+    fn pinned_surfaces_and_table_row_quote_reference_round_trip() {
+        let session_id = VibexSessionId::new();
+        let surface_id = UiSurfaceId::new();
+        let spec = UiSpecDocument {
+            version: 1,
+            root: UiNode {
+                id: "tbl".to_string(),
+                kind: UiNodeKind::Table {
+                    columns: vec![
+                        vibex_core::UiTableColumn {
+                            key: "service".to_string(),
+                            label: "Service".to_string(),
+                        },
+                        vibex_core::UiTableColumn {
+                            key: "p99".to_string(),
+                            label: "P99".to_string(),
+                        },
+                    ],
+                    rows: vec![
+                        vec!["api".to_string(), "42ms".to_string()],
+                        vec!["worker".to_string(), "188ms".to_string()],
+                    ],
+                },
+            },
+        };
+        let mut payload = UiSurfacePayload {
+            surface_id: surface_id.clone(),
+            revision: 1,
+            mode: UiSurfaceMode::Spec,
+            interaction: UiInteractionMode::Passive,
+            status: UiSurfaceStatus::Active,
+            title: "Latency Report".to_string(),
+            subtitle: None,
+            origin_label: "Agent UI".to_string(),
+            fallback_markdown: "Latency Report".to_string(),
+            spec: Some(spec),
+            html_meta: None,
+            pinned: false,
+        };
+        let mut pinned_payload = payload.clone();
+        pinned_payload.pinned = true;
+
+        let items = vec![
+            timeline_item(1, &session_id, TimelinePayload::UiSurface(payload.clone())),
+            timeline_item(
+                2,
+                &session_id,
+                TimelinePayload::UiSurface(pinned_payload.clone()),
+            ),
+        ];
+        let pinned = pinned_ui_surfaces(&items);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].payload.surface_id, surface_id);
+
+        payload.pinned = false;
+        let mut unpinned_items = items;
+        unpinned_items.push(timeline_item(
+            3,
+            &session_id,
+            TimelinePayload::UiSurface(payload),
+        ));
+        assert!(pinned_ui_surfaces(&unpinned_items).is_empty());
+
+        let mut form = UiSurfaceFormState::default();
+        form.toggle_table_row("tbl", 1);
+        let quote = build_ui_surface_quote_reference(&pinned_payload, Some(&form));
+        assert_eq!(quote.title, "Latency Report");
+        assert_eq!(
+            quote.selected_summary.as_deref(),
+            Some("Row #2: Service=worker, P99=188ms")
+        );
+        assert_eq!(quote.selected_values.get("service"), Some(&json!("worker")));
+        assert_eq!(quote.selected_values.get("p99"), Some(&json!("188ms")));
     }
 }

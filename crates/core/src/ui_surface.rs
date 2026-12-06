@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{VibexError, VibexResult};
-use crate::ids::{DeviceId, UiSurfaceId, VibexSessionId};
+use crate::ids::{DeviceId, RequestId, UiSurfaceId, VibexSessionId};
+use crate::timeline::MessageAttachment;
 
 pub const UI_SPEC_VERSION: u32 = 1;
 pub const UI_SURFACE_MAX_TITLE_CHARS: usize = 120;
@@ -674,8 +675,18 @@ impl UiSpecDocument {
     }
 }
 
-/// Forward-compatible metadata for rich HTML / external UI surfaces.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// CSP domain allowlist declared by an MCP App resource (`_meta.ui.csp`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiMcpAppCsp {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_domains: Vec<String>,
+}
+
+/// Forward-compatible metadata for rich HTML and MCP App UI surfaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiHtmlSurfaceMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -690,6 +701,14 @@ pub struct UiHtmlSurfaceMeta {
     pub snapshot_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_csp: Option<UiMcpAppCsp>,
 }
 
 /// Local image asset reference that the runtime may safely inline into a sandboxed HTML surface.
@@ -762,6 +781,12 @@ pub struct UiSurfacePayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html_meta: Option<UiHtmlSurfaceMeta>,
     pub fallback_markdown: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -809,6 +834,252 @@ pub struct DismissUiSurfaceRequest {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_device_id: Option<DeviceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetUiSurfacePinnedRequest {
+    pub session_id: VibexSessionId,
+    pub surface_id: UiSurfaceId,
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_device_id: Option<DeviceId>,
+}
+
+/// Supported MCP Apps (SEP-1865) host bridge RPC methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpAppBridgeMethod {
+    #[serde(rename = "tools/call")]
+    ToolsCall,
+    #[serde(rename = "ui/message")]
+    UiMessage,
+    #[serde(rename = "ui/open-link")]
+    UiOpenLink,
+    #[serde(rename = "ui/update-model-context")]
+    UiUpdateModelContext,
+}
+
+impl McpAppBridgeMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolsCall => "tools/call",
+            Self::UiMessage => "ui/message",
+            Self::UiOpenLink => "ui/open-link",
+            Self::UiUpdateModelContext => "ui/update-model-context",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "tools/call" => Some(Self::ToolsCall),
+            "ui/message" => Some(Self::UiMessage),
+            "ui/open-link" => Some(Self::UiOpenLink),
+            "ui/update-model-context" => Some(Self::UiUpdateModelContext),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAppBridgeRequest {
+    pub session_id: VibexSessionId,
+    pub surface_id: UiSurfaceId,
+    pub revision: u32,
+    pub method: McpAppBridgeMethod,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default)]
+    pub user_gesture: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_device_id: Option<DeviceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAppBridgeResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub approval_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_request_id: Option<RequestId>,
+}
+
+impl McpAppBridgeResponse {
+    pub fn ok(result: Value) -> Self {
+        Self {
+            ok: true,
+            result: Some(result),
+            error_code: None,
+            error_message: None,
+            approval_required: false,
+            permission_request_id: None,
+        }
+    }
+
+    pub fn ok_with_approval(result: Value, permission_request_id: RequestId) -> Self {
+        Self {
+            ok: true,
+            result: Some(result),
+            error_code: None,
+            error_message: None,
+            approval_required: true,
+            permission_request_id: Some(permission_request_id),
+        }
+    }
+
+    pub fn err(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        approval_required: bool,
+        permission_request_id: Option<RequestId>,
+    ) -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error_code: Some(code.into()),
+            error_message: Some(message.into()),
+            approval_required,
+            permission_request_id,
+        }
+    }
+}
+
+/// MIME type used for structured `UiSurface` follow-up references attached to Composer messages.
+pub const UI_SURFACE_QUOTE_MIME_TYPE: &str = "application/vnd.vibex.ui-surface-ref+json";
+/// URI prefix identifying a quoted `UiSurface` attachment.
+pub const UI_SURFACE_QUOTE_URI_PREFIX: &str = "vibex-ui-surface://";
+
+/// Structured reference created when a user clicks "Quote & Ask" on a UI surface
+/// card or Preview tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiSurfaceQuoteReference {
+    pub surface_id: UiSurfaceId,
+    pub revision: u32,
+    pub title: String,
+    pub origin_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub selected_values: BTreeMap<String, Value>,
+}
+
+/// Builds a `MessageAttachment` carrying structured metadata for a quoted UI surface.
+pub fn format_ui_surface_quote_attachment(
+    reference: &UiSurfaceQuoteReference,
+) -> MessageAttachment {
+    let mut label = format!("Card: {}", reference.title.trim());
+    if let Some(selected) = reference
+        .selected_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        label.push_str(" — ");
+        let mut chars = selected.chars();
+        let preview: String = chars.by_ref().take(80).collect();
+        label.push_str(&preview);
+        if chars.next().is_some() {
+            label.push('…');
+        }
+    }
+    let payload_json = serde_json::to_string(reference).unwrap_or_default();
+    let uri = format!(
+        "{UI_SURFACE_QUOTE_URI_PREFIX}{}?rev={}&ref={}",
+        reference.surface_id,
+        reference.revision,
+        percent_encode_query_component(&payload_json),
+    );
+    MessageAttachment {
+        label,
+        mime_type: Some(UI_SURFACE_QUOTE_MIME_TYPE.to_string()),
+        uri: Some(uri),
+        inline_text_offset: None,
+    }
+}
+
+/// Parses a `UiSurfaceQuoteReference` back out of a `MessageAttachment`, if present.
+pub fn parse_ui_surface_quote_attachment(
+    attachment: &MessageAttachment,
+) -> Option<UiSurfaceQuoteReference> {
+    if attachment.mime_type.as_deref() != Some(UI_SURFACE_QUOTE_MIME_TYPE) {
+        return None;
+    }
+    let uri = attachment.uri.as_deref()?;
+    let rest = uri.strip_prefix(UI_SURFACE_QUOTE_URI_PREFIX)?;
+    let (_, query) = rest.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some(encoded) = pair.strip_prefix("ref=") {
+            let decoded = percent_decode_query_component(encoded)?;
+            if let Ok(parsed) = serde_json::from_str::<UiSurfaceQuoteReference>(&decoded) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+/// Formats a structured Agent-readable context block for one or more quoted UI surfaces.
+pub fn format_ui_surface_quote_context(reference: &UiSurfaceQuoteReference) -> String {
+    let mut lines = vec![format!(
+        "[Referenced UI Surface: id={}, rev={}, origin={}, title={}]",
+        reference.surface_id, reference.revision, reference.origin_label, reference.title
+    )];
+    if let Some(selected) = reference
+        .selected_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Selected item: {selected}"));
+    }
+    if !reference.selected_values.is_empty()
+        && let Ok(json) = serde_json::to_string(&reference.selected_values)
+    {
+        lines.push(format!("Structured values: {json}"));
+    }
+    lines.join("\n")
+}
+
+fn percent_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn percent_decode_query_component(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
+            let hi = (bytes[idx + 1] as char).to_digit(16)?;
+            let lo = (bytes[idx + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Allowed node type names advertised in validation errors.
@@ -2856,5 +3127,45 @@ mod tests {
         assert_eq!(validated.get("workers"), Some(&json!(4)));
         assert_eq!(validated.get("dry_run"), Some(&json!(true)));
         assert_eq!(validated.get("timeout"), Some(&json!(30)));
+    }
+
+    #[test]
+    fn quote_attachment_round_trips_structured_ui_surface_reference() {
+        let mut selected_values = BTreeMap::new();
+        selected_values.insert("service".to_string(), json!("api-gateway"));
+        selected_values.insert("p99_ms".to_string(), json!(412));
+        let reference = UiSurfaceQuoteReference {
+            surface_id: UiSurfaceId::new(),
+            revision: 3,
+            title: "Latency Breakdown".to_string(),
+            origin_label: "MCP · grafana".to_string(),
+            selected_summary: Some("api-gateway (412ms)".to_string()),
+            selected_values,
+        };
+
+        let attachment = format_ui_surface_quote_attachment(&reference);
+        assert_eq!(
+            attachment.mime_type.as_deref(),
+            Some(UI_SURFACE_QUOTE_MIME_TYPE)
+        );
+        assert!(attachment.label.contains("Latency Breakdown"));
+        assert!(attachment.label.contains("api-gateway"));
+
+        let parsed = parse_ui_surface_quote_attachment(&attachment)
+            .expect("quote attachment must round-trip cleanly");
+        assert_eq!(parsed, reference);
+
+        let context = format_ui_surface_quote_context(&parsed);
+        assert!(context.contains(reference.surface_id.as_str()));
+        assert!(context.contains("MCP · grafana"));
+        assert!(context.contains("api-gateway"));
+        assert_eq!(
+            McpAppBridgeMethod::parse("tools/call"),
+            Some(McpAppBridgeMethod::ToolsCall)
+        );
+        assert_eq!(
+            McpAppBridgeMethod::parse("ui/open-link"),
+            Some(McpAppBridgeMethod::UiOpenLink)
+        );
     }
 }

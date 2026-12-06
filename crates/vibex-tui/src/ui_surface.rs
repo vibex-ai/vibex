@@ -820,6 +820,7 @@ mod tests {
             fallback_markdown: "Deploy".to_string(),
             spec: Some(spec),
             html_meta: None,
+            pinned: false,
         };
         let steps = extract_steps(&payload);
         assert_eq!(steps.len(), 2);
@@ -994,6 +995,7 @@ mod tests {
             fallback_markdown: "Configure".to_string(),
             spec: Some(spec),
             html_meta: None,
+            pinned: false,
         };
         let steps = extract_steps(&payload);
         assert_eq!(steps.len(), 4);

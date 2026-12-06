@@ -14,13 +14,14 @@ use vibex_core::{
     AgentUsageStatistics, AgentUsageStatisticsRequest, CancelAgentSessionRuntimeSwitchRequest,
     ContinueAgentTurnRequest, CreateAgentSessionRequest, DismissUiSurfaceRequest,
     FetchTimelineItemRequest, FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
-    GetMessageSubmissionRequest, MessageSubmissionLiveEvent, MessageSubmissionState,
-    ProviderConfiguredModel, ProviderProfile, ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse,
-    ReadUiSurfaceSnapshotRequest, ReadUiSurfaceSnapshotResponse, RemoteDeepLinkResolution,
-    RenameAgentSessionRequest, ReplaceUserMessagePayload, ResolveElicitationRequest,
-    ResolvePermissionRequest, RuntimeSessionEvent, SendAgentMessageRequest, SessionCloneBundle,
-    SessionCloneExportRequest, SessionCloneImportRequest, SessionCloneImportResult,
-    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, SteerAgentMessageRequest,
+    GetMessageSubmissionRequest, McpAppBridgeRequest, McpAppBridgeResponse,
+    MessageSubmissionLiveEvent, MessageSubmissionState, ProviderConfiguredModel, ProviderProfile,
+    ReadUiSurfaceHtmlRequest, ReadUiSurfaceHtmlResponse, ReadUiSurfaceSnapshotRequest,
+    ReadUiSurfaceSnapshotResponse, RemoteDeepLinkResolution, RenameAgentSessionRequest,
+    ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
+    RuntimeSessionEvent, SendAgentMessageRequest, SessionCloneBundle, SessionCloneExportRequest,
+    SessionCloneImportRequest, SessionCloneImportResult, SessionRuntimeOptionCatalog,
+    SetDesiredAgentSessionRuntimeRequest, SetUiSurfacePinnedRequest, SteerAgentMessageRequest,
     SteerAgentMessageResult, SubmitUiSurfaceRequest, TimelineItem, TimelineLiveEvent, TimelinePage,
     TimelineTurnIndex, VibexSessionId,
 };
@@ -505,6 +506,30 @@ pub trait AgentBackend: BackendBound {
             Err(crate::BackendError::unsupported(
                 "ui_surface_unavailable",
                 "HTML UI surface snapshots are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn set_ui_surface_pinned(
+        &self,
+        _request: MutationRequest<SetUiSurfacePinnedRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "ui_surface_unavailable",
+                "Pinning UI surfaces is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn proxy_mcp_app_bridge(
+        &self,
+        _request: McpAppBridgeRequest,
+    ) -> BackendFuture<'_, McpAppBridgeResponse> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "mcp_app_bridge_unavailable",
+                "MCP App bridge is unavailable on this backend",
             ))
         })
     }

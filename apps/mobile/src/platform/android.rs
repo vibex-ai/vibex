@@ -517,6 +517,18 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeTakeHtmlSheetJson(
     jstring_from_str(env, &json)
 }
 
+/// Returns pending asynchronous MCP App bridge replies JSON array for the active HTML sheet, or null.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeTakeHtmlSheetBridgeRepliesJson(
+    env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) -> jni::sys::jstring {
+    let Some(json) = host::take_html_sheet_bridge_replies_json() else {
+        return std::ptr::null_mut();
+    };
+    jstring_from_str(env, &json)
+}
+
 /// Receives a `vibex:action` payload forwarded from the Android sandboxed WebView sheet.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeHtmlSheetAction(

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use nsh_base::{ButtonElement, button};
+use nsh_base::button;
 use nsh_core::prelude::*;
 
 use crate::{
@@ -40,6 +40,19 @@ pub enum SmartCardActionEvent {
         surface_id: String,
         revision: u32,
         title: String,
+        origin_label: String,
+    },
+    TogglePin {
+        surface_id: String,
+        pinned: bool,
+    },
+    Quote {
+        surface_id: String,
+        revision: u32,
+        title: String,
+        origin_label: String,
+        summary: Option<String>,
+        selected_values: BTreeMap<String, serde_json::Value>,
     },
 }
 
@@ -295,6 +308,8 @@ pub struct SmartCardModel {
     pub status: SmartCardStatus,
     pub blocking: bool,
     pub is_html: bool,
+    pub is_mcp_app: bool,
+    pub pinned: bool,
     pub origin_label: String,
     pub summary: String,
     pub fallback_markdown: String,
@@ -314,18 +329,46 @@ impl SmartCardModel {
     pub fn is_waiting_interactive(&self) -> bool {
         self.status == SmartCardStatus::Waiting && self.blocking
     }
+
+    pub fn is_rich_surface(&self) -> bool {
+        self.is_html || self.is_mcp_app
+    }
+
+    pub fn effective_origin_label(&self) -> String {
+        if !self.origin_label.trim().is_empty() {
+            return self.origin_label.clone();
+        }
+        if self.is_mcp_app {
+            "MCP App".to_owned()
+        } else if self.is_html {
+            "Agent Canvas".to_owned()
+        } else {
+            copy::text("Agent UI", "智能界面", "智慧介面").to_owned()
+        }
+    }
+
+    pub fn quote_event(&self) -> SmartCardActionEvent {
+        let summary = if !self.summary.trim().is_empty() {
+            Some(self.summary.clone())
+        } else {
+            self.fallback_markdown
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        };
+        SmartCardActionEvent::Quote {
+            surface_id: self.surface_id.clone(),
+            revision: self.revision,
+            title: self.title.clone(),
+            origin_label: self.effective_origin_label(),
+            summary,
+            selected_values: self.submitted_values.clone(),
+        }
+    }
 }
 
-/// Inline timeline representation of a declarative or sandboxed HTML UI surface.
-///
-/// - Sandboxed HTML surfaces (`is_html == true`) render a compact timeline entry
-///   card with origin badge, summary excerpt, and an "Open Preview" button that
-///   launches the native sandboxed WebView Sheet.
-/// - Settled/dismissed/error surfaces collapse to a single summary row that
-///   opens the read-only review sheet on tap.
-/// - Dense forms / wide tables show a summary card with an "Open" action that
-///   launches the interactive bottom sheet.
-/// - Compact passive or interactive cards render natively inline.
+/// Inline timeline representation of a declarative or sandboxed HTML / MCP App UI surface.
 pub fn timeline_smart_card(
     model: SmartCardModel,
     resolving: Signal<bool>,
@@ -333,11 +376,11 @@ pub fn timeline_smart_card(
     on_open_file: SmartCardOpenFile,
     on_open_sheet: Rc<dyn Fn(SmartCardModel)>,
 ) -> impl IntoElement {
-    if model.is_html {
+    if model.is_rich_surface() {
         return html_entry_card(model, resolving, on_action).into_element();
     }
     if model.status.is_terminal() || model.prefers_sheet() {
-        return compact_summary_card(model, on_open_sheet).into_element();
+        return compact_summary_card(model, on_action, on_open_sheet).into_element();
     }
 
     let interactive = model.is_waiting_interactive();
@@ -360,7 +403,7 @@ pub fn timeline_smart_card(
                 } else {
                     theme::border_default
                 })
-                .child(card_header(&model, move || {
+                .child(card_header(&model, on_action.clone(), move || {
                     open_sheet(card_for_sheet.clone())
                 }))
                 .child(smart_card_body(
@@ -372,6 +415,119 @@ pub fn timeline_smart_card(
                 )),
         )
         .into_element()
+}
+
+/// Compact horizontal strip of pinned UI surfaces shown at the top of the session timeline.
+pub fn pinned_smart_cards_strip(
+    pinned: Vec<SmartCardModel>,
+    on_action: SmartCardAction,
+    on_open_sheet: Rc<dyn Fn(SmartCardModel)>,
+) -> impl IntoElement {
+    let mut row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(theme::SPACING_XS))
+        .px(px(theme::SPACING_MD))
+        .py(px(6.0))
+        .child(
+            text(copy::text("Pinned", "已置顶", "已釘選"))
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted),
+        );
+
+    for card in pinned {
+        let open_card = card.clone();
+        let open_action = on_action.clone();
+        let open_sheet = on_open_sheet.clone();
+        let unpin_action = on_action.clone();
+        let unpin_id = card.surface_id.clone();
+        let origin = card.effective_origin_label();
+        let title = card.title.clone();
+        let is_mcp_app = card.is_mcp_app;
+        row = row.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .pl(px(8.0))
+                .pr(px(4.0))
+                .py(px(4.0))
+                .rounded(px(999.0))
+                .bg(theme::background_card)
+                .border(px(1.0))
+                .border_color(theme::border_default)
+                .child(
+                    button()
+                        .items_center()
+                        .justify_center()
+                        .active(|style| style.opacity(0.65))
+                        .on_press(move || {
+                            if open_card.is_rich_surface() {
+                                open_action(SmartCardActionEvent::OpenHtml {
+                                    surface_id: open_card.surface_id.clone(),
+                                    revision: open_card.revision,
+                                    title: open_card.title.clone(),
+                                    origin_label: open_card.effective_origin_label(),
+                                });
+                            } else {
+                                open_sheet(open_card.clone());
+                            }
+                        })
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    text(origin)
+                                        .text_size(px(theme::font_micro()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_mcp_app {
+                                            theme::primary
+                                        } else {
+                                            theme::text_secondary
+                                        }),
+                                )
+                                .child(
+                                    text(title)
+                                        .max_w(px(140.0))
+                                        .truncate()
+                                        .text_size(px(theme::font_micro()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::foreground),
+                                ),
+                        ),
+                )
+                .child(
+                    button()
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .items_center()
+                        .justify_center()
+                        .active(|style| style.opacity(0.6))
+                        .on_press(move || {
+                            unpin_action(SmartCardActionEvent::TogglePin {
+                                surface_id: unpin_id.clone(),
+                                pinned: false,
+                            });
+                        })
+                        .child(
+                            text("×")
+                                .text_size(px(theme::font_caption()))
+                                .text_color(theme::text_muted),
+                        ),
+                ),
+        );
+    }
+
+    view()
+        .w_full()
+        .bg(theme::background_card)
+        .border_b(px(1.0))
+        .border_color(theme::border_default)
+        .child(scroll().horizontal().child(row))
 }
 
 /// Pending blocking declarative card shown above the composer.
@@ -462,7 +618,7 @@ pub fn pending_smart_card(
                 .bg(theme::background_card)
                 .border(px(1.0))
                 .border_color(theme::primary)
-                .child(card_header(&model, move || {
+                .child(card_header(&model, on_action.clone(), move || {
                     on_open_sheet(model_for_sheet.clone());
                 }))
                 .child(scroll().max_h(px(280.0)).child(smart_card_body(
@@ -526,11 +682,7 @@ fn html_entry_card(
     resolving: Signal<bool>,
     on_action: SmartCardAction,
 ) -> impl IntoElement {
-    let origin = if model.origin_label.trim().is_empty() {
-        "Agent Canvas".to_owned()
-    } else {
-        model.origin_label.clone()
-    };
+    let origin = model.effective_origin_label();
     let excerpt: String = model
         .fallback_markdown
         .lines()
@@ -542,6 +694,13 @@ fn html_entry_card(
     let surface_id = model.surface_id.clone();
     let revision = model.revision;
     let open_title = model.title.clone();
+    let open_origin = origin.clone();
+    let is_mcp_app = model.is_mcp_app;
+    let is_pinned = model.pinned;
+    let pin_id = model.surface_id.clone();
+    let pin_action = on_action.clone();
+    let quote_event = model.quote_event();
+    let quote_action = on_action.clone();
 
     view().w_full().pt(px(theme::SPACING_SM)).child(
         view()
@@ -552,7 +711,11 @@ fn html_entry_card(
             .rounded(px(theme::RADIUS_CARD))
             .bg(theme::background_card)
             .border(px(1.0))
-            .border_color(theme::border_default)
+            .border_color(if is_mcp_app {
+                theme::primary
+            } else {
+                theme::border_default
+            })
             .child(
                 view()
                     .w_full()
@@ -567,9 +730,13 @@ fn html_entry_card(
                             .text_color(theme::primary),
                     )
                     .child(
-                        text(copy::text("Sandboxed HTML", "沙箱 HTML", "沙箱 HTML"))
-                            .text_size(px(theme::font_micro()))
-                            .text_color(theme::text_muted),
+                        text(if is_mcp_app {
+                            copy::text("MCP App · Sandboxed", "MCP App · 沙箱", "MCP App · 沙箱")
+                        } else {
+                            copy::text("Sandboxed HTML", "沙箱 HTML", "沙箱 HTML")
+                        })
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted),
                     ),
             )
             .child(
@@ -586,26 +753,58 @@ fn html_entry_card(
                 )
             })
             .child(
-                action::solid(
-                    copy::text("Open Preview", "打开预览", "開啟預覽"),
-                    move || {
-                        on_action(SmartCardActionEvent::OpenHtml {
-                            surface_id: surface_id.clone(),
-                            revision,
-                            title: open_title.clone(),
-                        });
-                    },
-                )
-                .w_full()
-                .disabled(move || resolving.get()),
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme::SPACING_XS))
+                    .child(
+                        action::solid(
+                            copy::text("Open Preview", "打开预览", "開啟預覽"),
+                            move || {
+                                on_action(SmartCardActionEvent::OpenHtml {
+                                    surface_id: surface_id.clone(),
+                                    revision,
+                                    title: open_title.clone(),
+                                    origin_label: open_origin.clone(),
+                                });
+                            },
+                        )
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .disabled(move || resolving.get()),
+                    )
+                    .child(
+                        action::tonal(copy::text("Quote", "引用", "引用"), move || {
+                            quote_action(quote_event.clone())
+                        })
+                        .disabled(move || resolving.get()),
+                    )
+                    .child(
+                        action::tonal(
+                            if is_pinned {
+                                copy::text("Unpin", "取消置顶", "取消釘選")
+                            } else {
+                                copy::text("Pin", "置顶", "釘選")
+                            },
+                            move || {
+                                pin_action(SmartCardActionEvent::TogglePin {
+                                    surface_id: pin_id.clone(),
+                                    pinned: !is_pinned,
+                                });
+                            },
+                        )
+                        .disabled(move || resolving.get()),
+                    ),
             ),
     )
 }
 
 fn compact_summary_card(
     model: SmartCardModel,
+    on_action: SmartCardAction,
     on_open_sheet: Rc<dyn Fn(SmartCardModel)>,
-) -> ButtonElement {
+) -> View {
     let status_text = status_label(model.status);
     let summary_text = if model.summary.is_empty() {
         status_text.to_owned()
@@ -614,10 +813,18 @@ fn compact_summary_card(
     };
     let title = model.title.clone();
     let is_waiting = model.is_waiting_interactive();
-    button()
+    let is_pinned = model.pinned;
+    let pin_id = model.surface_id.clone();
+    let pin_action = on_action.clone();
+    let quote_event = model.quote_event();
+    let quote_action = on_action;
+    let open_model = model.clone();
+
+    view()
         .w_full()
         .mt(px(theme::SPACING_SM))
-        .min_h(px(theme::TOUCH_TARGET))
+        .flex_col()
+        .gap(px(theme::SPACING_XS))
         .px(px(theme::SPACING_MD))
         .py(px(theme::SPACING_SM))
         .rounded(px(theme::RADIUS_CARD))
@@ -628,68 +835,126 @@ fn compact_summary_card(
         } else {
             theme::border_default
         })
-        .active(|style| style.opacity(0.8))
-        .on_press(move || on_open_sheet(model.clone()))
+        .child(
+            button()
+                .w_full()
+                .min_h(px(36.0))
+                .active(|style| style.opacity(0.8))
+                .on_press(move || on_open_sheet(open_model.clone()))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(theme::SPACING_XS))
+                                        .child(origin_badge(&model))
+                                        .child(
+                                            text(title)
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(theme::font_detail()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::foreground),
+                                        ),
+                                )
+                                .child(
+                                    text(summary_text)
+                                        .truncate()
+                                        .text_size(px(theme::font_caption()))
+                                        .text_color(theme::text_muted),
+                                ),
+                        )
+                        .child(
+                            text(if is_waiting {
+                                copy::text("Open", "打开", "開啟")
+                            } else {
+                                copy::text("View", "查看", "檢視")
+                            })
+                            .text_size(px(theme::font_caption()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::primary),
+                        ),
+                ),
+        )
         .child(
             view()
                 .w_full()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(theme::SPACING_SM))
+                .justify_end()
+                .gap(px(theme::SPACING_XS))
                 .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(2.0))
+                    button()
+                        .min_h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme::fill)
+                        .items_center()
+                        .justify_center()
+                        .active(|style| style.opacity(0.65))
+                        .on_press(move || quote_action(quote_event.clone()))
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(theme::SPACING_XS))
-                                .child(origin_badge())
-                                .child(
-                                    text(title)
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(theme::font_detail()))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::foreground),
-                                ),
-                        )
-                        .child(
-                            text(summary_text)
-                                .truncate()
-                                .text_size(px(theme::font_caption()))
-                                .text_color(theme::text_muted),
+                            text(copy::text("Quote", "引用", "引用"))
+                                .text_size(px(theme::font_hint()))
+                                .text_color(theme::text_secondary),
                         ),
                 )
                 .child(
-                    text(if is_waiting {
-                        copy::text("Open", "打开", "開啟")
-                    } else {
-                        copy::text("View", "查看", "檢視")
-                    })
-                    .text_size(px(theme::font_caption()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::primary),
+                    button()
+                        .min_h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme::fill)
+                        .items_center()
+                        .justify_center()
+                        .active(|style| style.opacity(0.65))
+                        .on_press(move || {
+                            pin_action(SmartCardActionEvent::TogglePin {
+                                surface_id: pin_id.clone(),
+                                pinned: !is_pinned,
+                            });
+                        })
+                        .child(
+                            text(if is_pinned {
+                                copy::text("Unpin", "取消置顶", "取消釘選")
+                            } else {
+                                copy::text("Pin", "置顶", "釘選")
+                            })
+                            .text_size(px(theme::font_hint()))
+                            .text_color(theme::text_secondary),
+                        ),
                 ),
         )
 }
 
-fn origin_badge() -> View {
+fn origin_badge(model: &SmartCardModel) -> View {
     view()
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(4.0))
         .bg(theme::fill)
         .child(
-            text(copy::text("Agent UI", "智能界面", "智慧介面"))
+            text(model.effective_origin_label())
                 .text_size(px(theme::font_hint()))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_secondary),
+                .text_color(if model.is_mcp_app {
+                    theme::primary
+                } else {
+                    theme::text_secondary
+                }),
         )
 }
 
@@ -699,7 +964,7 @@ fn header_title_row(model: &SmartCardModel) -> View {
         .flex_row()
         .items_center()
         .gap(px(theme::SPACING_XS))
-        .child(origin_badge())
+        .child(origin_badge(model))
         .child(
             text(model.title.clone())
                 .flex_1()
@@ -711,28 +976,85 @@ fn header_title_row(model: &SmartCardModel) -> View {
         )
 }
 
-fn card_header(model: &SmartCardModel, on_expand: impl Fn() + 'static) -> View {
+fn card_header(
+    model: &SmartCardModel,
+    on_action: SmartCardAction,
+    on_expand: impl Fn() + 'static,
+) -> View {
+    let is_pinned = model.pinned;
+    let pin_id = model.surface_id.clone();
+    let pin_action = on_action.clone();
+    let quote_event = model.quote_event();
+    let quote_action = on_action;
+
     view()
         .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(theme::SPACING_SM))
+        .flex_col()
+        .gap(px(theme::SPACING_XS))
         .child(header_title_row(model))
         .child(
-            button()
-                .min_h(px(32.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(theme::fill)
+            view()
+                .w_full()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .active(|style| style.opacity(0.65))
-                .on_press(on_expand)
+                .justify_end()
+                .gap(px(theme::SPACING_XS))
                 .child(
-                    text(copy::text("Expand", "展开", "展開"))
-                        .text_size(px(theme::font_hint()))
-                        .text_color(theme::text_secondary),
+                    button()
+                        .min_h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme::fill)
+                        .items_center()
+                        .justify_center()
+                        .active(|style| style.opacity(0.65))
+                        .on_press(move || {
+                            pin_action(SmartCardActionEvent::TogglePin {
+                                surface_id: pin_id.clone(),
+                                pinned: !is_pinned,
+                            });
+                        })
+                        .child(
+                            text(if is_pinned {
+                                copy::text("Unpin", "取消置顶", "取消釘選")
+                            } else {
+                                copy::text("Pin", "置顶", "釘選")
+                            })
+                            .text_size(px(theme::font_hint()))
+                            .text_color(theme::text_secondary),
+                        ),
+                )
+                .child(
+                    button()
+                        .min_h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme::fill)
+                        .items_center()
+                        .justify_center()
+                        .active(|style| style.opacity(0.65))
+                        .on_press(move || quote_action(quote_event.clone()))
+                        .child(
+                            text(copy::text("Quote", "引用", "引用"))
+                                .text_size(px(theme::font_hint()))
+                                .text_color(theme::text_secondary),
+                        ),
+                )
+                .child(
+                    button()
+                        .min_h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme::fill)
+                        .items_center()
+                        .justify_center()
+                        .active(|style| style.opacity(0.65))
+                        .on_press(on_expand)
+                        .child(
+                            text(copy::text("Expand", "展开", "展開"))
+                                .text_size(px(theme::font_hint()))
+                                .text_color(theme::text_secondary),
+                        ),
                 ),
         )
 }

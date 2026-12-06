@@ -10668,8 +10668,16 @@ fn render_ui_surface_modal(
         return;
     };
     let strings = app.strings;
-    if resolved.payload.mode == vibex_core::UiSurfaceMode::Html {
-        let header_title = format!("Agent Canvas · {}", resolved.payload.title);
+    if matches!(
+        resolved.payload.mode,
+        vibex_core::UiSurfaceMode::Html | vibex_core::UiSurfaceMode::McpApp
+    ) {
+        let origin = if resolved.payload.origin_label.trim().is_empty() {
+            "Agent Canvas"
+        } else {
+            resolved.payload.origin_label.trim()
+        };
+        let header_title = format!("{origin} · {}", resolved.payload.title);
         let hints = vec![ModalHint::new("Esc", strings.hint_back())];
         let chrome = modal_chrome(app, &header_title, ModalSizing::picker(), hints);
         let Some(layout) = render_modal(frame, area, &chrome, theme, app) else {

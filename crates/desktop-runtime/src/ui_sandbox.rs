@@ -13,7 +13,7 @@ use tokio::time::timeout;
 use url::Url;
 use vibex_core::{
     UI_SURFACE_MAX_HTML_ASSET_BYTES, UI_SURFACE_MAX_HTML_ASSETS, UI_SURFACE_MAX_HTML_BYTES,
-    UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES, UiHtmlAssetInput, VibexError, VibexResult,
+    UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES, UiHtmlAssetInput, UiMcpAppCsp, VibexError, VibexResult,
 };
 
 /// Strict first-line CSP applied to every sandboxed HTML surface across all
@@ -270,12 +270,182 @@ fn validate_safe_svg_bytes(bytes: &[u8], name: &str) -> VibexResult<()> {
 /// - Lightweight `window.vibex` bridge is injected to block `window.open` /
 ///   top-level navigation and forward explicit `sendAction` / `notifyResize`
 ///   events.
+/// Builds the effective Content-Security-Policy header for an HTML or MCP App
+/// surface.
+///
+/// - For regular Tier-2 HTML surfaces (`mcp_csp == None`), returns
+///   [`UI_SURFACE_STRICT_CSP`] with zero network egress.
+/// - For MCP Apps (`UiSurfaceMode::McpApp`), allows ONLY validated public
+///   `https://` origins declared in `connect_domains` / `resource_domains`,
+///   while continuing to block wildcards, non-HTTPS schemes, CSP injection
+///   characters, and loopback / RFC1918 / link-local SSRF targets.
+pub fn build_csp_header(mcp_csp: Option<&UiMcpAppCsp>) -> String {
+    let Some(csp) = mcp_csp else {
+        return UI_SURFACE_STRICT_CSP.to_string();
+    };
+    let connect = sanitize_mcp_csp_origins(&csp.connect_domains);
+    let resources = sanitize_mcp_csp_origins(&csp.resource_domains);
+    if connect.is_empty() && resources.is_empty() {
+        return UI_SURFACE_STRICT_CSP.to_string();
+    }
+
+    let resource_suffix = if resources.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", resources.join(" "))
+    };
+    let connect_src = if connect.is_empty() {
+        "'none'".to_string()
+    } else {
+        connect.join(" ")
+    };
+
+    format!(
+        "default-src 'none'; style-src 'unsafe-inline'{resource_suffix}; script-src 'unsafe-inline'{resource_suffix}; img-src data: blob:{resource_suffix}; font-src data:{resource_suffix}; media-src data: blob:{resource_suffix}; connect-src {connect_src}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    )
+}
+
+fn sanitize_mcp_csp_origins(raw_entries: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in raw_entries {
+        if let Some(origin) = sanitize_mcp_csp_origin(entry)
+            && !out.contains(&origin)
+        {
+            out.push(origin);
+        }
+    }
+    out
+}
+
+/// Validates and normalizes a single MCP Apps CSP domain/origin entry into a
+/// canonical `https://<host>[:<port>]` origin, rejecting wildcards, non-HTTPS
+/// schemes, control/CSP separator characters, and private/loopback hosts.
+pub fn sanitize_mcp_csp_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.contains('*')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ';' | '\'' | '"' | '<' | '>' | '\\'))
+    {
+        return None;
+    }
+
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    if is_private_or_loopback_host(&parsed) {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() || host.contains('*') {
+        return None;
+    }
+    let origin = match parsed.port() {
+        Some(port) => format!("https://{host}:{port}"),
+        None => format!("https://{host}"),
+    };
+    Some(origin)
+}
+
+/// Returns `true` when `raw_url` is permitted inside an MCP App sandbox with
+/// the given validated CSP allowlist (always permitting `about:blank`, `data:`,
+/// `blob:`, and blocking private/loopback/link-local SSRF targets).
+pub fn is_allowed_mcp_app_url(raw_url: &str, mcp_csp: Option<&UiMcpAppCsp>) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "about:blank" || lower.starts_with("data:") || lower.starts_with("blob:") {
+        return true;
+    }
+    let Some(csp) = mcp_csp else {
+        return false;
+    };
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || is_private_or_loopback_host(&parsed) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let origin = match parsed.port() {
+        Some(port) => format!("https://{host}:{port}"),
+        None => format!("https://{host}"),
+    };
+    let allowed_connect = sanitize_mcp_csp_origins(&csp.connect_domains);
+    let allowed_resources = sanitize_mcp_csp_origins(&csp.resource_domains);
+    allowed_connect.iter().any(|item| item == &origin)
+        || allowed_resources.iter().any(|item| item == &origin)
+}
+
 pub fn build_sandboxed_html_document(
     title: &str,
     raw_html: &str,
     surface_id: &str,
     revision: u32,
     theme_mode: Option<&str>,
+) -> VibexResult<String> {
+    build_sandboxed_document_inner(
+        title, raw_html, surface_id, revision, theme_mode, None, None, None, None,
+    )
+}
+
+/// Builds a sandboxed HTML document for an MCP App (`UiSurfaceMode::McpApp`),
+/// applying the server-validated CSP allowlist and injecting the bidirectional
+/// SEP-1865 / Vibex host bridge along with initial tool input/result payloads.
+#[allow(clippy::too_many_arguments)]
+pub fn build_sandboxed_mcp_app_document(
+    title: &str,
+    raw_html: &str,
+    surface_id: &str,
+    revision: u32,
+    theme_mode: Option<&str>,
+    mcp_csp: Option<&UiMcpAppCsp>,
+    origin_label: Option<&str>,
+    initial_tool_input: Option<&serde_json::Value>,
+    initial_tool_result: Option<&serde_json::Value>,
+) -> VibexResult<String> {
+    build_sandboxed_document_inner(
+        title,
+        raw_html,
+        surface_id,
+        revision,
+        theme_mode,
+        mcp_csp,
+        origin_label,
+        initial_tool_input,
+        initial_tool_result,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sandboxed_document_inner(
+    title: &str,
+    raw_html: &str,
+    surface_id: &str,
+    revision: u32,
+    theme_mode: Option<&str>,
+    mcp_csp: Option<&UiMcpAppCsp>,
+    origin_label: Option<&str>,
+    initial_tool_input: Option<&serde_json::Value>,
+    initial_tool_result: Option<&serde_json::Value>,
 ) -> VibexResult<String> {
     let trimmed = raw_html.trim();
     if trimmed.is_empty() {
@@ -299,6 +469,15 @@ pub fn build_sandboxed_html_document(
         _ => "",
     };
     let surface_id_json = serde_json::to_string(surface_id).unwrap_or_else(|_| "\"\"".to_string());
+    let origin_label_json = serde_json::to_string(&origin_label.unwrap_or("Agent Canvas"))
+        .unwrap_or_else(|_| "\"Agent Canvas\"".to_string());
+    let tool_input_json = initial_tool_input
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_else(|| "null".to_string());
+    let tool_result_json = initial_tool_result
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_else(|| "null".to_string());
+    let csp_header = build_csp_header(mcp_csp);
 
     let head_prefix = format!(
         concat!(
@@ -313,10 +492,16 @@ pub fn build_sandboxed_html_document(
             "{bridge_js}\n",
             "</script>\n"
         ),
-        csp = UI_SURFACE_STRICT_CSP,
+        csp = csp_header,
         title = escaped_title,
         tokens_css = VIBEX_SANDBOX_THEME_CSS,
-        bridge_js = build_bridge_script(&surface_id_json, revision),
+        bridge_js = build_bridge_script(
+            &surface_id_json,
+            revision,
+            &origin_label_json,
+            &tool_input_json,
+            &tool_result_json,
+        ),
     );
 
     // If the input already contains a full HTML document, strip outer doctype/html
@@ -626,27 +811,109 @@ fn escape_html(value: &str) -> String {
     out
 }
 
-fn build_bridge_script(surface_id_json: &str, revision: u32) -> String {
+fn build_bridge_script(
+    surface_id_json: &str,
+    revision: u32,
+    origin_label_json: &str,
+    tool_input_json: &str,
+    tool_result_json: &str,
+) -> String {
     format!(
         r##"(function() {{
   "use strict";
   const surfaceId = {surface_id_json};
   const revision = {revision};
+  const originLabel = {origin_label_json};
+  const initialToolInput = {tool_input_json};
+  const initialToolResult = {tool_result_json};
+  let nextReqSeq = 1;
+  let lastTrustedGestureAt = 0;
+  const pendingRequests = new Map();
+
+  function markGesture(event) {{
+    if (event && event.isTrusted) {{
+      lastTrustedGestureAt = Date.now();
+    }}
+  }}
+  ["pointerdown", "mousedown", "touchstart", "click", "keydown"].forEach(function(evt) {{
+    document.addEventListener(evt, markGesture, true);
+  }});
+
+  function hasRecentUserGesture() {{
+    try {{
+      if (navigator && navigator.userActivation && navigator.userActivation.isActive) {{
+        return true;
+      }}
+    }} catch (_) {{}}
+    return Date.now() - lastTrustedGestureAt <= 5000;
+  }}
 
   function postBridge(message) {{
     try {{
+      if (typeof window.__vibexBridge === "function") {{
+        window.__vibexBridge(JSON.stringify(message));
+        return true;
+      }}
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.vibexBridge) {{
         window.webkit.messageHandlers.vibexBridge.postMessage(message);
-        return;
+        return true;
       }}
       if (window.VibexAndroidBridge && typeof window.VibexAndroidBridge.postMessage === "function") {{
         window.VibexAndroidBridge.postMessage(JSON.stringify(message));
-        return;
+        return true;
       }}
       if (window.parent && window.parent !== window) {{
         window.parent.postMessage(message, "*");
+        return true;
       }}
     }} catch (_) {{}}
+    return false;
+  }}
+
+  function resolveBridgeReply(requestId, response) {{
+    const entry = pendingRequests.get(String(requestId));
+    if (!entry) return;
+    pendingRequests.delete(String(requestId));
+    if (entry.timer) clearTimeout(entry.timer);
+    if (response && response.ok === false) {{
+      const err = new Error(response.errorMessage || response.errorCode || "MCP App bridge request rejected");
+      err.code = response.errorCode || "bridge_rejected";
+      entry.reject(err);
+    }} else {{
+      entry.resolve(response ? response.result : null);
+    }}
+  }}
+
+  Object.defineProperty(window, "__vibexResolveBridge", {{
+    value: resolveBridgeReply,
+    configurable: false,
+    writable: false
+  }});
+
+  function sendMcpRequest(method, params) {{
+    const requestId = "mcp_" + Date.now() + "_" + (nextReqSeq++);
+    const userGesture = hasRecentUserGesture();
+    return new Promise(function(resolve, reject) {{
+      const timer = setTimeout(function() {{
+        pendingRequests.delete(requestId);
+        reject(new Error("MCP App bridge request timed out"));
+      }}, 120000);
+      pendingRequests.set(requestId, {{ resolve: resolve, reject: reject, timer: timer }});
+      const sent = postBridge({{
+        type: "vibex:mcp_request",
+        requestId: requestId,
+        surfaceId: surfaceId,
+        revision: revision,
+        method: String(method || ""),
+        params: params && typeof params === "object" ? params : {{}},
+        userGesture: userGesture
+      }});
+      if (!sent) {{
+        clearTimeout(timer);
+        pendingRequests.delete(requestId);
+        reject(new Error("Vibex host bridge is unavailable"));
+      }}
+    }});
   }}
 
   function setTheme(mode) {{
@@ -655,7 +922,12 @@ fn build_bridge_script(surface_id_json: &str, revision: u32) -> String {
     }}
   }}
 
-  window.open = function() {{ return null; }};
+  window.open = function(url) {{
+    if (typeof url === "string" && url.trim()) {{
+      sendMcpRequest("ui/open-link", {{ url: url.trim() }}).catch(function() {{}});
+    }}
+    return null;
+  }};
 
   document.addEventListener("click", function(event) {{
     const anchor = event.target && event.target.closest ? event.target.closest("a[href]") : null;
@@ -664,7 +936,11 @@ fn build_bridge_script(surface_id_json: &str, revision: u32) -> String {
     if (href.startsWith("#")) return;
     event.preventDefault();
     event.stopPropagation();
-    postBridge({{ type: "vibex:link", surfaceId: surfaceId, revision: revision, href: href }});
+    if (/^https?:\/\//i.test(href)) {{
+      sendMcpRequest("ui/open-link", {{ url: href }}).catch(function() {{}});
+    }} else {{
+      postBridge({{ type: "vibex:link", surfaceId: surfaceId, revision: revision, href: href }});
+    }}
   }}, true);
 
   document.addEventListener("submit", function(event) {{
@@ -676,12 +952,40 @@ fn build_bridge_script(surface_id_json: &str, revision: u32) -> String {
     if (!data || typeof data !== "object") return;
     if (data.type === "vibex:theme") {{
       setTheme(data.mode);
+    }} else if (data.type === "vibex:mcp_response" && data.requestId) {{
+      resolveBridgeReply(data.requestId, data);
+    }}
+  }});
+
+  const mcpApi = Object.freeze({{
+    request: sendMcpRequest,
+    callTool: function(name, args) {{
+      return sendMcpRequest("tools/call", {{ name: String(name || ""), arguments: args && typeof args === "object" ? args : {{}} }});
+    }},
+    sendMessage: function(content) {{
+      const params = typeof content === "string"
+        ? {{ role: "user", content: [{{ type: "text", text: content }}] }}
+        : (content && typeof content === "object" ? content : {{}});
+      return sendMcpRequest("ui/message", params);
+    }},
+    openLink: function(url) {{
+      return sendMcpRequest("ui/open-link", {{ url: String(url || "") }});
+    }},
+    updateModelContext: function(content) {{
+      const params = typeof content === "string"
+        ? {{ content: [{{ type: "text", text: content }}] }}
+        : (content && typeof content === "object" ? content : {{}});
+      return sendMcpRequest("ui/update-model-context", params);
     }}
   }});
 
   window.vibex = Object.freeze({{
     surfaceId: surfaceId,
     revision: revision,
+    originLabel: originLabel,
+    initialToolInput: initialToolInput,
+    initialToolResult: initialToolResult,
+    mcp: mcpApi,
     sendAction: function(actionId, payload) {{
       postBridge({{
         type: "vibex:action",
@@ -700,16 +1004,30 @@ fn build_bridge_script(surface_id_json: &str, revision: u32) -> String {
     setTheme: setTheme
   }});
 
-  if (typeof ResizeObserver === "function") {{
-    window.addEventListener("DOMContentLoaded", function() {{
-      if (!document.body) return;
+  window.addEventListener("DOMContentLoaded", function() {{
+    try {{
+      if (initialToolInput !== null) {{
+        window.dispatchEvent(new MessageEvent("message", {{
+          data: {{ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: {{ arguments: initialToolInput }} }}
+        }}));
+      }}
+      if (initialToolResult !== null) {{
+        window.dispatchEvent(new MessageEvent("message", {{
+          data: {{ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: initialToolResult }}
+        }}));
+      }}
+      window.dispatchEvent(new CustomEvent("vibex:mcp-init", {{
+        detail: {{ surfaceId: surfaceId, revision: revision, originLabel: originLabel, toolInput: initialToolInput, toolResult: initialToolResult }}
+      }}));
+    }} catch (_) {{}}
+    if (typeof ResizeObserver === "function" && document.body) {{
       const observer = new ResizeObserver(function() {{
         window.vibex.notifyResize(document.body.scrollHeight);
       }});
       observer.observe(document.body);
       window.vibex.notifyResize(document.body.scrollHeight);
-    }});
-  }}
+    }}
+  }});
 }})();"##
     )
 }
@@ -949,5 +1267,87 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn mcp_app_csp_allows_only_validated_public_https_origins() {
+        assert_eq!(build_csp_header(None), UI_SURFACE_STRICT_CSP);
+        assert_eq!(
+            build_csp_header(Some(&UiMcpAppCsp::default())),
+            UI_SURFACE_STRICT_CSP
+        );
+
+        let csp = UiMcpAppCsp {
+            connect_domains: vec![
+                "https://api.example.com".to_string(),
+                "http://insecure.example.com".to_string(),
+                "https://127.0.0.1:8443".to_string(),
+                "https://169.254.169.254".to_string(),
+                "https://10.0.0.5".to_string(),
+                "https://*.wildcard.example.com".to_string(),
+                "https://evil.example; script-src 'unsafe-eval'".to_string(),
+            ],
+            resource_domains: vec![
+                "cdn.example.com".to_string(),
+                "https://localhost:3000".to_string(),
+            ],
+        };
+        let header = build_csp_header(Some(&csp));
+        assert!(header.contains("connect-src https://api.example.com;"));
+        assert!(header.contains("img-src data: blob: https://cdn.example.com;"));
+        assert!(!header.contains("insecure.example.com"));
+        assert!(!header.contains("127.0.0.1"));
+        assert!(!header.contains("169.254.169.254"));
+        assert!(!header.contains("10.0.0.5"));
+        assert!(!header.contains("wildcard.example.com"));
+        assert!(!header.contains("unsafe-eval"));
+        assert!(!header.contains("localhost"));
+
+        assert!(is_allowed_mcp_app_url(
+            "https://api.example.com/v1/query",
+            Some(&csp)
+        ));
+        assert!(is_allowed_mcp_app_url(
+            "https://cdn.example.com/logo.png",
+            Some(&csp)
+        ));
+        assert!(!is_allowed_mcp_app_url(
+            "https://other.example.com/x",
+            Some(&csp)
+        ));
+        assert!(!is_allowed_mcp_app_url(
+            "https://127.0.0.1:8443/internal",
+            Some(&csp)
+        ));
+    }
+
+    #[test]
+    fn sandboxed_mcp_app_document_injects_bridge_and_initial_payloads() {
+        let csp = UiMcpAppCsp {
+            connect_domains: vec!["https://api.example.com".to_string()],
+            resource_domains: vec![],
+        };
+        let input = serde_json::json!({ "query": "SELECT 1" });
+        let result = serde_json::json!({ "rows": [[1]] });
+        let doc = build_sandboxed_mcp_app_document(
+            "DB Explorer",
+            "<div id=\"app\">ready</div>",
+            "uis_mcp_1",
+            1,
+            Some("dark"),
+            Some(&csp),
+            Some("MCP · postgres"),
+            Some(&input),
+            Some(&result),
+        )
+        .expect("mcp app doc");
+
+        assert!(doc.contains("connect-src https://api.example.com;"));
+        assert!(doc.contains("window.__vibexBridge"));
+        assert!(doc.contains("__vibexResolveBridge"));
+        assert!(doc.contains("ui/notifications/tool-input"));
+        assert!(doc.contains("ui/notifications/tool-result"));
+        assert!(doc.contains("MCP · postgres"));
+        assert!(doc.contains("SELECT 1"));
     }
 }

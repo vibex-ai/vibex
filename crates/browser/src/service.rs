@@ -111,6 +111,11 @@ pub enum BrowserServiceEvent {
         agent_session_id: VibexSessionId,
         active: bool,
     },
+    /// A sandboxed UI surface sent a serialized bridge payload via `window.__vibexBridge`.
+    UiBridgeMessage {
+        tab_id: BrowserTabId,
+        payload: String,
+    },
 }
 
 /// A page's icon, for the panel's preview tab.
@@ -1489,6 +1494,29 @@ impl BrowserService {
         if let Some(process) = process {
             process.shutdown().await;
         }
+    }
+
+    /// Evaluates a host-generated JavaScript snippet inside a tab to deliver
+    /// an asynchronous UI surface bridge response (for example,
+    /// `window.__vibexResolveBridge(...)`).
+    pub async fn evaluate_ui_bridge_script(
+        &self,
+        tab_id: &BrowserTabId,
+        expression: &str,
+    ) -> BrowserResult<()> {
+        let (_connection, session) = self.inner.tab_session(tab_id).await?;
+        let _ = cdp(
+            &session,
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": false,
+                "awaitPromise": false,
+            }),
+            BROWSER_CDP_COMMAND_TIMEOUT_MS,
+        )
+        .await?;
+        Ok(())
     }
 
     /// What a click at this viewport point would open, when it lands on a
@@ -3410,6 +3438,7 @@ async fn prepare_tab_session(
     for (method, params) in [
         ("Page.enable", json!({})),
         ("Runtime.enable", json!({})),
+        ("Runtime.addBinding", json!({ "name": "__vibexBridge" })),
         ("Log.enable", json!({})),
         ("Network.enable", json!({})),
         ("DOM.enable", json!({})),
@@ -3731,6 +3760,29 @@ async fn handle_cdp_event(
                 let _ = inner.events.send(BrowserServiceEvent::TabChanged(tab_id));
             }
         }
+        "Runtime.bindingCalled" => {
+            if event.params.get("name").and_then(Value::as_str) == Some("__vibexBridge")
+                && let Some(payload) = event.params.get("payload").and_then(Value::as_str)
+            {
+                let tab_id = {
+                    let state = inner.state.lock().await;
+                    state
+                        .tabs
+                        .values()
+                        .find(|tab| {
+                            tab.session_id == session_id
+                                || tab.child_sessions.iter().any(|child| child == &session_id)
+                        })
+                        .map(|tab| tab.tab_id.clone())
+                };
+                if let Some(tab_id) = tab_id {
+                    let _ = inner.events.send(BrowserServiceEvent::UiBridgeMessage {
+                        tab_id,
+                        payload: payload.to_string(),
+                    });
+                }
+            }
+        }
         "Runtime.consoleAPICalled" => {
             let level = event
                 .params
@@ -3923,6 +3975,13 @@ async fn handle_cdp_event(
             for method in ["Page.enable", "Accessibility.enable", "Runtime.enable"] {
                 let _ = cdp(&child, method, json!({}), BROWSER_CDP_COMMAND_TIMEOUT_MS).await;
             }
+            let _ = cdp(
+                &child,
+                "Runtime.addBinding",
+                json!({ "name": "__vibexBridge" }),
+                BROWSER_CDP_COMMAND_TIMEOUT_MS,
+            )
+            .await;
             let mut state = inner.state.lock().await;
             if let Some(tab) = state.tab_by_cdp_session(&session_id) {
                 tab.child_sessions.push(child_session);

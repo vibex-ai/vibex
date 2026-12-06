@@ -44,6 +44,7 @@ final class HostBridge {
     private var scanning = false
     private var takingPhoto = false
     private var pollTask: Task<Void, Never>?
+    private weak var activeHtmlSheet: SandboxedHtmlSheetViewController?
 
     /// The background task that keeps the process runnable while the app is
     /// away, and whether the app asked for one.
@@ -126,6 +127,12 @@ final class HostBridge {
             openHtmlSheet(json: json)
         }
 
+        if let repliesPtr = vibex_mobile_take_html_sheet_bridge_replies_json() {
+            let repliesJson = String(cString: repliesPtr)
+            vibex_mobile_free_string(repliesPtr)
+            deliverHtmlSheetBridgeReplies(json: repliesJson)
+        }
+
         switch vibex_mobile_take_keep_screen_on() {
         case 1:
             UIApplication.shared.isIdleTimerDisabled = true
@@ -153,7 +160,15 @@ final class HostBridge {
         let surfaceId: String
         let revision: UInt32
         let title: String
+        let originLabel: String?
         let html: String
+    }
+
+    private struct HtmlSheetBridgeReply: Decodable {
+        let surfaceId: String
+        let requestId: String
+        let responseJson: String
+        let openUrl: String?
     }
 
     private func openHtmlSheet(json: String) {
@@ -168,11 +183,29 @@ final class HostBridge {
             surfaceId: payload.surfaceId,
             revision: payload.revision,
             sheetTitle: payload.title,
+            originLabel: payload.originLabel ?? "",
             html: payload.html
         )
+        activeHtmlSheet = sheet
         let nav = UINavigationController(rootViewController: sheet)
         nav.modalPresentationStyle = .pageSheet
         presenter.present(nav, animated: true)
+    }
+
+    private func deliverHtmlSheetBridgeReplies(json: String) {
+        guard let data = json.data(using: .utf8),
+              let replies = try? JSONDecoder().decode([HtmlSheetBridgeReply].self, from: data)
+        else { return }
+        for reply in replies {
+            activeHtmlSheet?.deliverBridgeReply(
+                surfaceId: reply.surfaceId,
+                requestId: reply.requestId,
+                responseJson: reply.responseJson
+            )
+            if let rawUrl = reply.openUrl?.nilIfEmpty, let url = URL(string: rawUrl) {
+                UIApplication.shared.open(url)
+            }
+        }
     }
 
     // MARK: - Scanning
@@ -285,12 +318,21 @@ private final class SandboxedHtmlSheetViewController: UIViewController, WKNaviga
     private let html: String
     private var webView: WKWebView?
 
-    init(surfaceId: String, revision: UInt32, sheetTitle: String, html: String) {
+    init(
+        surfaceId: String,
+        revision: UInt32,
+        sheetTitle: String,
+        originLabel: String,
+        html: String
+    ) {
         self.surfaceId = surfaceId
         self.revision = revision
         self.html = html
         super.init(nibName: nil, bundle: nil)
-        self.title = sheetTitle.isEmpty ? "Agent Canvas" : sheetTitle
+        let trimmedTitle = sheetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseTitle = trimmedTitle.isEmpty ? "Agent Canvas" : trimmedTitle
+        let trimmedOrigin = originLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = trimmedOrigin.isEmpty ? baseTitle : "\(trimmedOrigin) · \(baseTitle)"
     }
 
     @available(*, unavailable)
@@ -343,6 +385,19 @@ private final class SandboxedHtmlSheetViewController: UIViewController, WKNaviga
         dismiss(animated: true)
     }
 
+    func deliverBridgeReply(surfaceId targetSurfaceId: String, requestId: String, responseJson: String) {
+        guard let webView else { return }
+        if !targetSurfaceId.isEmpty && targetSurfaceId != self.surfaceId {
+            return
+        }
+        guard let reqData = try? JSONSerialization.data(withJSONObject: [requestId]),
+              let reqArrayJson = String(data: reqData, encoding: .utf8)
+        else { return }
+        let js =
+            "window.__vibexResolveBridge && window.__vibexResolveBridge((\(reqArrayJson))[0], \(responseJson));"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -375,23 +430,39 @@ private final class SandboxedHtmlSheetViewController: UIViewController, WKNaviga
     ) {
         guard message.name == "vibexBridge",
               let body = message.body as? [String: Any],
-              (body["type"] as? String) == "vibex:action"
+              let messageType = body["type"] as? String
         else { return }
         let targetSurface = (body["surfaceId"] as? String) ?? surfaceId
         let targetRevision = (body["revision"] as? NSNumber)?.uint32Value ?? revision
-        let actionId = (body["actionId"] as? String) ?? ""
-        var valuesJson = "{}"
-        if let payload = body["payload"],
-           JSONSerialization.isValidJSONObject(payload),
-           let data = try? JSONSerialization.data(withJSONObject: payload),
-           let serialized = String(data: data, encoding: .utf8)
-        {
-            valuesJson = serialized
-        }
-        targetSurface.withCString { sid in
-            actionId.withCString { aid in
-                valuesJson.withCString { vjson in
-                    vibex_mobile_html_sheet_action(sid, targetRevision, aid, vjson)
+
+        if messageType == "vibex:action" {
+            let actionId = (body["actionId"] as? String) ?? ""
+            var valuesJson = "{}"
+            if let payload = body["payload"],
+               JSONSerialization.isValidJSONObject(payload),
+               let data = try? JSONSerialization.data(withJSONObject: payload),
+               let serialized = String(data: data, encoding: .utf8)
+            {
+                valuesJson = serialized
+            }
+            targetSurface.withCString { sid in
+                actionId.withCString { aid in
+                    valuesJson.withCString { vjson in
+                        vibex_mobile_html_sheet_action(sid, targetRevision, aid, vjson)
+                    }
+                }
+            }
+        } else if messageType == "vibex:mcp_request" {
+            guard JSONSerialization.isValidJSONObject(body),
+                  let data = try? JSONSerialization.data(withJSONObject: body),
+                  let bodyJson = String(data: data, encoding: .utf8)
+            else { return }
+            let sentinel = "__vibex_mcp_request__"
+            targetSurface.withCString { sid in
+                sentinel.withCString { aid in
+                    bodyJson.withCString { vjson in
+                        vibex_mobile_html_sheet_action(sid, targetRevision, aid, vjson)
+                    }
                 }
             }
         }

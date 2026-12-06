@@ -512,17 +512,21 @@ pub fn take_update_url() -> Option<String> {
         .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
 }
 
-/// Payload handed to the native iOS/Android host to open a Tier-2 sandboxed HTML WebView Sheet.
+/// Sentinel `action_id` used by native WebView bridges to forward `vibex:mcp_request` messages.
+pub const HTML_SHEET_MCP_REQUEST_ACTION: &str = "__vibex_mcp_request__";
+
+/// Payload handed to the native iOS/Android host to open a Tier-2/3 sandboxed HTML or MCP App WebView Sheet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HtmlSheetRequest {
     pub surface_id: String,
     pub revision: u32,
     pub title: String,
+    pub origin_label: String,
     pub html: String,
 }
 
-/// Action message posted back from a sandboxed mobile WebView Sheet via `window.vibex.sendAction`.
+/// Action or MCP bridge message posted back from a sandboxed mobile WebView Sheet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(
     dead_code,
@@ -535,8 +539,20 @@ pub struct HtmlSheetAction {
     pub values_json: String,
 }
 
+/// Asynchronous reply pushed from Rust back into an open mobile WebView Sheet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlSheetBridgeReply {
+    pub surface_id: String,
+    pub request_id: String,
+    pub response_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_url: Option<String>,
+}
+
 static HTML_SHEET_JSON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static HTML_SHEET_ACTIONS: OnceLock<Mutex<VecDeque<HtmlSheetAction>>> = OnceLock::new();
+static HTML_SHEET_REPLIES: OnceLock<Mutex<VecDeque<HtmlSheetBridgeReply>>> = OnceLock::new();
 
 /// Queues a sandboxed HTML WebView Sheet to be presented by the native iOS/Android shell.
 pub fn request_html_sheet(request: HtmlSheetRequest) {
@@ -560,7 +576,7 @@ pub fn take_html_sheet_json() -> Option<String> {
         .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))
 }
 
-/// Records an interactive action sent from the native sandboxed WebView Sheet.
+/// Records an interactive action or MCP bridge request sent from the native sandboxed WebView Sheet.
 #[cfg_attr(
     not(any(target_os = "android", target_os = "ios")),
     allow(dead_code, reason = "invoked by iOS/Android WebView bridge callbacks")
@@ -593,6 +609,39 @@ pub fn take_html_sheet_actions() -> Vec<HtmlSheetAction> {
                 .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
         })
         .unwrap_or_default()
+}
+
+/// Queues a bridge response to be delivered back into the open native WebView Sheet.
+pub fn push_html_sheet_bridge_reply(reply: HtmlSheetBridgeReply) {
+    if reply.request_id.trim().is_empty() {
+        return;
+    }
+    let queue = HTML_SHEET_REPLIES.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.len() >= 64 {
+        guard.pop_front();
+    }
+    guard.push_back(reply);
+}
+
+/// Drains pending bridge replies as a JSON array, or returns `None` when empty.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios")),
+    allow(dead_code, reason = "polled by the iOS and Android shells")
+)]
+pub fn take_html_sheet_bridge_replies_json() -> Option<String> {
+    let replies = HTML_SHEET_REPLIES
+        .get()
+        .and_then(|slot| {
+            slot.lock()
+                .ok()
+                .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
+        })
+        .unwrap_or_default();
+    if replies.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&replies).ok()
 }
 
 /// Records a launcher shortcut asking for a new session.

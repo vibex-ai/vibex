@@ -2286,10 +2286,26 @@ fn timeline_view(
     // The tabs and the connection strip are siblings of the list, so when
     // either is up it has already cleared the bar and the list starts under it.
     let sibling_strip_above = computed(move || tabs_above.get() || banner_above.get());
-    // The find bar sits inside the list's own column, under those siblings:
-    // it clears the bar itself only when neither of them did.
-    let strip_above = computed(move || sibling_strip_above.get() || find_open.get());
     let source = host.timeline;
+    let pinned_cards = computed(move || {
+        source.with(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .smart_card
+                        .as_ref()
+                        .filter(|card| card.pinned)
+                        .cloned()
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let has_pinned_cards = computed(move || !pinned_cards.with(Vec::is_empty));
+    // The find bar and pinned views strip sit inside the list's own column, under
+    // those siblings: they clear the bar themselves only when neither sibling did.
+    let strip_above =
+        computed(move || sibling_strip_above.get() || find_open.get() || has_pinned_cards.get());
     let visible = computed(move || source.with(|entries| visible_timeline(entries)));
     let position_for = move |predicate: &dyn Fn(&TimelineEntry) -> bool| {
         visible.with(|indices| {
@@ -2714,6 +2730,27 @@ fn timeline_view(
                                     find_reveal.clone(),
                                     close,
                                 ))
+                        }
+                    }))
+                    .child(when(move || has_pinned_cards.get(), {
+                        let on_ui_surface = host.on_ui_surface.clone();
+                        let on_open_sheet: Rc<dyn Fn(crate::ui::smart_card::SmartCardModel)> =
+                            Rc::new(move |card| smart_card_sheet_model.set(Some(card)));
+                        move || {
+                            let clear_bar = move || !sibling_strip_above.get() && !find_open.get();
+                            let on_ui_surface = on_ui_surface.clone();
+                            let on_open_sheet = on_open_sheet.clone();
+                            view()
+                                .z_index(1)
+                                .style_when(clear_bar, |style| style.pt(px(top_bar_inset())))
+                                .child(dynamic(move || {
+                                    crate::ui::smart_card::pinned_smart_cards_strip(
+                                        pinned_cards.get(),
+                                        on_ui_surface.clone(),
+                                        on_open_sheet.clone(),
+                                    )
+                                    .into_element()
+                                }))
                         }
                     }))
                     // The older messages come by themselves: scrolling near the

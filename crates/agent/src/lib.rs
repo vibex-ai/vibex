@@ -6,6 +6,7 @@ pub mod context_bridge;
 pub mod delegation;
 pub mod local_history;
 pub mod manager;
+pub mod mcp_apps;
 pub mod message_submission;
 pub mod observability;
 pub mod runtime_lifecycle;
@@ -47,6 +48,14 @@ pub use manager::{
     ComputerMcpToolConfig, DEFAULT_USER_INPUT_EXPIRY_INTERVAL,
     PROVIDER_SELECTED_MODEL_METADATA_KEY, PROVIDER_SELECTED_REASONING_EFFORT_METADATA_KEY,
     PhoneMcpToolConfig,
+};
+pub use mcp_apps::{
+    MCP_APP_HTML_MIME_TYPE, MCP_APPS_EXTENSION_ID, McpAppClient, McpAppInitializeOutcome,
+    McpAppTransport, McpToolCallOutcome, McpToolCatalog, McpToolDescriptor, McpToolVisibility,
+    McpUiResourceDocument, StreamMcpTransport, build_mcp_client_initialize_params,
+    extract_mcp_app_csp, extract_ui_resource_uri, filter_mcp_tools_for_model,
+    parse_mcp_tool_descriptor, parse_mcp_ui_resource_read_result, server_supports_mcp_apps,
+    validate_ui_resource_uri,
 };
 pub use message_submission::{
     DEFAULT_MESSAGE_SUBMISSION_POLL_INTERVAL, MessageDispatchExecutor, MessageRuntimeSelection,

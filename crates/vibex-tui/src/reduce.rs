@@ -6679,7 +6679,10 @@ impl App {
             .into_values()
             .find(|surface| surface.payload.surface_id.as_str() == surface_id)
         {
-            if resolved.payload.mode == vibex_core::UiSurfaceMode::Html {
+            if matches!(
+                resolved.payload.mode,
+                vibex_core::UiSurfaceMode::Html | vibex_core::UiSurfaceMode::McpApp
+            ) {
                 let has_snapshot = resolved
                     .payload
                     .html_meta
@@ -6740,7 +6743,10 @@ impl App {
             .find(|surface| {
                 surface.payload.surface_id.as_str() == surface_id
                     && (surface.payload.status == vibex_core::UiSurfaceStatus::Waiting
-                        || surface.payload.mode == vibex_core::UiSurfaceMode::Html)
+                        || matches!(
+                            surface.payload.mode,
+                            vibex_core::UiSurfaceMode::Html | vibex_core::UiSurfaceMode::McpApp
+                        ))
             })
             .map(|surface| surface.payload.surface_id.to_string())
     }

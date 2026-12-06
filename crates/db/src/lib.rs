@@ -106,7 +106,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 93;
+pub const CURRENT_SCHEMA_VERSION: i64 = 94;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -13101,6 +13101,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_cloned_session_runtime_hints(conn, &mut applied)?;
     apply_operator_access(conn, &mut applied)?;
     apply_ui_surfaces(conn, &mut applied)?;
+    apply_ui_surfaces_pin(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -20026,6 +20027,7 @@ mod tests {
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
                 "93:ui_surfaces",
+                "94:ui_surfaces_pin",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -20203,6 +20205,7 @@ mod tests {
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
                 "93:ui_surfaces",
+                "94:ui_surfaces_pin",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -20365,6 +20368,7 @@ mod tests {
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
                 "93:ui_surfaces",
+                "94:ui_surfaces_pin",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -20561,6 +20565,7 @@ mod tests {
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
                 "93:ui_surfaces",
+                "94:ui_surfaces_pin",
             ]
         );
         assert_eq!(
@@ -22026,6 +22031,7 @@ mod tests {
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
                 "93:ui_surfaces",
+                "94:ui_surfaces_pin",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

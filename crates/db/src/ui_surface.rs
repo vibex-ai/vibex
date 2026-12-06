@@ -124,6 +124,99 @@ pub(crate) fn apply_ui_surfaces(
     Ok(())
 }
 
+fn ui_surfaces_has_column(conn: &Connection, column: &str) -> VibexResult<bool> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(ui_surfaces)")
+        .map_err(storage_err(
+            "migration_check_failed",
+            "failed to inspect ui_surfaces columns",
+        ))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(storage_err(
+            "migration_check_failed",
+            "failed to iterate ui_surfaces columns",
+        ))?;
+    for name in rows {
+        if name.map_err(storage_err(
+            "migration_check_failed",
+            "failed to read ui_surfaces column name",
+        ))? == column
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Schema migration `94:ui_surfaces_pin` adding `pinned` and `pinned_at_ms`
+/// columns for Saved / Pinned UI views.
+pub(crate) fn apply_ui_surfaces_pin(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 94;
+    const NAME: &str = "ui_surfaces_pin";
+    let has_pinned = ui_surfaces_has_column(conn, "pinned")?;
+    let has_pinned_at = ui_surfaces_has_column(conn, "pinned_at_ms")?;
+    if migration_applied(conn, VERSION)? && has_pinned && has_pinned_at {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start ui_surfaces_pin migration",
+    ))?;
+    if !has_pinned {
+        tx.execute(
+            "ALTER TABLE ui_surfaces ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add ui_surfaces.pinned column",
+        ))?;
+    }
+    if !has_pinned_at {
+        tx.execute(
+            "ALTER TABLE ui_surfaces ADD COLUMN pinned_at_ms INTEGER",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add ui_surfaces.pinned_at_ms column",
+        ))?;
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ui_surfaces_session_pinned \
+         ON ui_surfaces(session_id, pinned, pinned_at_ms DESC)",
+        [],
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to create idx_ui_surfaces_session_pinned index",
+    ))?;
+    let now_ms = unix_timestamp_ms();
+    let already_recorded = migration_applied(&tx, VERSION)?;
+    if !already_recorded {
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            params![VERSION, NAME, now_ms],
+        )
+        .map_err(storage_err(
+            "migration_record_failed",
+            "failed to record ui_surfaces_pin migration",
+        ))?;
+    }
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit ui_surfaces_pin migration",
+    ))?;
+    if !already_recorded {
+        applied.push(format!("{VERSION}:{NAME}"));
+    }
+    Ok(())
+}
+
 /// Authoritative persisted row for one UI surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -148,6 +241,8 @@ pub struct UiSurfaceRecord {
     pub resolution_summary: Option<String>,
     pub resolved_by_device_id: Option<DeviceId>,
     pub resolved_at_ms: Option<i64>,
+    pub pinned: bool,
+    pub pinned_at_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -166,6 +261,7 @@ impl UiSurfaceRecord {
             spec: self.spec.clone(),
             html_meta: self.html_meta.clone(),
             fallback_markdown: self.fallback_markdown.clone(),
+            pinned: self.pinned,
         }
     }
 }
@@ -227,6 +323,8 @@ const SELECT_SURFACE_COLUMNS: &str = "
     resolution_summary,
     resolved_by_device_id,
     resolved_at_ms,
+    pinned,
+    pinned_at_ms,
     created_at_ms,
     updated_at_ms
 ";
@@ -262,8 +360,10 @@ impl UiSurfaceRepository {
         let resolved_by_device_id =
             parse_optional_id_sql(row.get::<_, Option<String>>(18)?, DeviceId::parse)?;
         let resolved_at_ms: Option<i64> = row.get(19)?;
-        let created_at_ms: i64 = row.get(20)?;
-        let updated_at_ms: i64 = row.get(21)?;
+        let pinned: bool = row.get::<_, i64>(20)? != 0;
+        let pinned_at_ms: Option<i64> = row.get(21)?;
+        let created_at_ms: i64 = row.get(22)?;
+        let updated_at_ms: i64 = row.get(23)?;
 
         Ok(UiSurfaceRecord {
             id,
@@ -286,6 +386,8 @@ impl UiSurfaceRepository {
             resolution_summary,
             resolved_by_device_id,
             resolved_at_ms,
+            pinned,
+            pinned_at_ms,
             created_at_ms,
             updated_at_ms,
         })
@@ -761,6 +863,57 @@ impl UiSurfaceRepository {
 
         Ok(dismissed)
     }
+
+    pub fn set_pinned(
+        conn: &mut Connection,
+        surface_id: &UiSurfaceId,
+        pinned: bool,
+    ) -> VibexResult<Option<UiSurfaceRecord>> {
+        let now_ms = unix_timestamp_ms();
+        let pinned_int: i64 = if pinned { 1 } else { 0 };
+        let pinned_at_ms: Option<i64> = if pinned { Some(now_ms) } else { None };
+        let changed = conn
+            .execute(
+                "UPDATE ui_surfaces \
+                 SET pinned = ?1, pinned_at_ms = ?2, updated_at_ms = ?3 \
+                 WHERE id = ?4",
+                params![pinned_int, pinned_at_ms, now_ms, surface_id.as_str()],
+            )
+            .map_err(storage_err(
+                "ui_surface_pin_failed",
+                "failed to update ui_surface pinned state",
+            ))?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Self::get_surface(conn, surface_id)
+    }
+
+    pub fn list_pinned_surfaces(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<UiSurfaceRecord>> {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces \
+                 WHERE session_id = ?1 AND pinned = 1 \
+                 ORDER BY pinned_at_ms DESC, updated_at_ms DESC, id ASC"
+            ))
+            .map_err(storage_err(
+                "ui_surface_list_pinned_failed",
+                "failed to prepare list_pinned_surfaces",
+            ))?;
+        let rows = stmt
+            .query_map(params![session_id.as_str()], Self::from_row)
+            .map_err(storage_err(
+                "ui_surface_list_pinned_failed",
+                "failed to query pinned ui_surfaces",
+            ))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err(
+            "ui_surface_list_pinned_failed",
+            "failed to decode pinned ui_surfaces",
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -835,6 +988,7 @@ mod tests {
             }),
             html_meta: None,
             fallback_markdown: "**Choose migration plan**\n\nReady to run".to_string(),
+            pinned: false,
         }
     }
 
@@ -858,6 +1012,28 @@ mod tests {
                 .expect("insert surface");
         assert_eq!(inserted.revision, 1);
         assert_eq!(inserted.status, UiSurfaceStatus::Waiting);
+        assert!(!inserted.pinned);
+
+        let pinned = UiSurfaceRepository::set_pinned(&mut conn, &inserted.id, true)
+            .expect("pin surface")
+            .expect("surface exists");
+        assert!(pinned.pinned);
+        assert!(pinned.pinned_at_ms.is_some());
+        let listed =
+            UiSurfaceRepository::list_pinned_surfaces(&conn, &session_id).expect("list pinned");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, inserted.id);
+
+        let unpinned = UiSurfaceRepository::set_pinned(&mut conn, &inserted.id, false)
+            .expect("unpin surface")
+            .expect("surface exists");
+        assert!(!unpinned.pinned);
+        assert!(unpinned.pinned_at_ms.is_none());
+        assert!(
+            UiSurfaceRepository::list_pinned_surfaces(&conn, &session_id)
+                .expect("list pinned after unpin")
+                .is_empty()
+        );
 
         let updated = UiSurfaceRepository::update_surface_revision(
             &mut conn,

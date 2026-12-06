@@ -283,6 +283,19 @@ pub extern "C" fn vibex_mobile_take_html_sheet_json() -> *mut c_char {
     }
 }
 
+/// Returns pending asynchronous MCP App bridge replies JSON array for the active HTML sheet,
+/// or null if none are queued. Free any non-null pointer with [`vibex_mobile_free_string`].
+#[unsafe(no_mangle)]
+pub extern "C" fn vibex_mobile_take_html_sheet_bridge_replies_json() -> *mut c_char {
+    let Some(json) = host::take_html_sheet_bridge_replies_json() else {
+        return std::ptr::null_mut();
+    };
+    match std::ffi::CString::new(json) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 /// Frees a C string previously returned by this library (e.g. [`vibex_mobile_take_html_sheet_json`]).
 ///
 /// # Safety

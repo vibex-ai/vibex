@@ -18,14 +18,22 @@ use gpui_component::{
 use vibex_backend::MutationRequest;
 use vibex_core::{
     DismissUiSurfaceRequest, ReadUiSurfaceHtmlRequest, ReadUiSurfaceSnapshotRequest,
-    TimelinePayload, UiButtonKind, UiChartKind, UiGap, UiInteractionMode, UiNode, UiNodeKind,
-    UiNumber, UiSemanticTone, UiSpecDocument, UiStackDirection, UiSurfaceActionPayload,
-    UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus,
+    SetUiSurfacePinnedRequest, TimelinePayload, UiButtonKind, UiChartKind, UiGap,
+    UiInteractionMode, UiNode, UiNodeKind, UiNumber, UiSemanticTone, UiSpecDocument,
+    UiStackDirection, UiSurfaceActionPayload, UiSurfaceMode, UiSurfacePayload,
+    UiSurfaceQuoteReference, UiSurfaceStatus, format_ui_surface_quote_attachment,
 };
-use vibex_desktop_model::TimelineRow;
-use vibex_ui::{ResolvedUiSurface, UiSurfaceFormState, resolve_session_ui_surfaces};
+use vibex_desktop_model::{ComposerAttachment, TimelineRow};
+use vibex_ui::{
+    ResolvedUiSurface, UiSurfaceFormState, build_ui_surface_quote_reference, pinned_ui_surfaces,
+    resolve_session_ui_surfaces,
+};
 
-use super::VibexWorkbench;
+use super::{
+    InlineComposerAttachment, VibexWorkbench, inline_composer_attachment_insertion,
+    inline_composer_attachment_marker,
+};
+use crate::code_workbench::UiSurfacePreviewMeta;
 use crate::locale;
 
 pub(super) enum UiSurfaceInputEntity {
@@ -88,7 +96,7 @@ impl VibexWorkbench {
         if settled && !expanded {
             return 44.0;
         }
-        if surface.mode == UiSurfaceMode::Html {
+        if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
             let has_snapshot = surface
                 .html_meta
                 .as_ref()
@@ -427,6 +435,23 @@ impl VibexWorkbench {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
+        let preview_meta = UiSurfacePreviewMeta {
+            session_id: session_id.clone(),
+            surface_id: surface.surface_id.clone(),
+            revision: surface.revision,
+            mode: surface.mode,
+            title: surface.title.clone(),
+            origin_label: if surface.origin_label.trim().is_empty() {
+                match surface.mode {
+                    UiSurfaceMode::McpApp => "MCP App".to_string(),
+                    UiSurfaceMode::Html => "Agent Canvas".to_string(),
+                    UiSurfaceMode::Spec => "Agent UI".to_string(),
+                }
+            } else {
+                surface.origin_label.clone()
+            },
+            fallback_markdown: surface.fallback_markdown.clone(),
+        };
         let is_dark = cx.theme().is_dark();
         let cache_key = format!(
             "{}:{}:{}",
@@ -438,7 +463,7 @@ impl VibexWorkbench {
             match self.write_ui_surface_preview_html(surface.surface_id.as_str(), &html) {
                 Ok(path) => {
                     self.code_workbench.update(cx, |workbench, cx| {
-                        workbench.open_ui_surface_html_preview(path, window, cx);
+                        workbench.open_ui_surface_html_preview(path, preview_meta, window, cx);
                     });
                     self.reveal_code_preview(cx);
                 }
@@ -474,7 +499,12 @@ impl VibexWorkbench {
                         match this.write_ui_surface_preview_html(&surface_id_str, &response.html) {
                             Ok(path) => {
                                 this.code_workbench.update(cx, |workbench, cx| {
-                                    workbench.open_ui_surface_html_preview(path, window, cx);
+                                    workbench.open_ui_surface_html_preview(
+                                        path,
+                                        preview_meta.clone(),
+                                        window,
+                                        cx,
+                                    );
                                 });
                                 this.reveal_code_preview(cx);
                             }
@@ -494,6 +524,213 @@ impl VibexWorkbench {
             });
         })
         .detach();
+    }
+
+    pub(super) fn toggle_ui_surface_pin(
+        &mut self,
+        surface: UiSurfacePayload,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let request = SetUiSurfacePinnedRequest {
+            session_id,
+            surface_id: surface.surface_id,
+            pinned,
+            actor_device_id: None,
+        };
+        let generation = self.session_generation;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .set_ui_surface_pinned(MutationRequest::new(request))
+                .await
+        });
+        cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.session_generation != generation {
+                        return;
+                    }
+                    match outcome {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => {
+                            this.agent_error = Some(format!("{}: {}", error.code, error.message));
+                        }
+                        Err(error) => {
+                            this.agent_error = Some(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    pub(crate) fn quote_ui_surface_reference(
+        &mut self,
+        reference: UiSurfaceQuoteReference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let attachment = format_ui_surface_quote_attachment(&reference);
+        self.composer_attachment_serial = self.composer_attachment_serial.saturating_add(1);
+        let serial = self.composer_attachment_serial;
+        let marker = inline_composer_attachment_marker(serial);
+        let inline_attachment = InlineComposerAttachment {
+            attachment: ComposerAttachment {
+                id: format!("ui-surface-quote:{serial}"),
+                label: attachment.label,
+                path: attachment.uri,
+                mime_type: attachment.mime_type,
+            },
+            marker: marker.clone(),
+        };
+        self.composer_attachments.push(inline_attachment);
+        let input = self.ensure_composer_input(window, cx);
+        input.update(cx, |input, cx| {
+            input.replace(inline_composer_attachment_insertion(&marker), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn quote_ui_surface(
+        &mut self,
+        surface: &UiSurfacePayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let form = self.ui_surface_forms.get(surface.surface_id.as_str());
+        let reference = build_ui_surface_quote_reference(surface, form);
+        self.quote_ui_surface_reference(reference, window, cx);
+    }
+
+    pub(super) fn render_pinned_ui_surfaces_strip(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pinned = pinned_ui_surfaces(&self.active_timeline().items);
+        if pinned.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .id("pinned-ui-surfaces-strip")
+                .w_full()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_1p5()
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.75))
+                .bg(cx.theme().secondary.opacity(0.42))
+                .overflow_x_hidden()
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            Icon::new(IconName::StarFill)
+                                .size(px(11.0))
+                                .text_color(cx.theme().warning),
+                        )
+                        .child(locale::text("Pinned", "已置顶", "已釘選")),
+                )
+                .children(pinned.into_iter().map(|entry| {
+                    let surface = entry.payload;
+                    let surface_id = surface.surface_id.to_string();
+                    let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
+                    let is_rich =
+                        matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp);
+                    let open_surface = surface.clone();
+                    let unpin_surface = surface.clone();
+                    let origin = if surface.origin_label.trim().is_empty() {
+                        "UI".to_string()
+                    } else {
+                        surface.origin_label.clone()
+                    };
+                    let origin_color = if is_mcp_app {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().info
+                    };
+                    h_flex()
+                        .id(format!("pinned-ui-chip:{surface_id}"))
+                        .flex_none()
+                        .items_center()
+                        .gap_1p5()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .pl_2()
+                        .pr_1()
+                        .py(px(2.0))
+                        .child(
+                            h_flex()
+                                .id(format!("pinned-ui-open:{surface_id}"))
+                                .items_center()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if is_rich {
+                                        this.open_ui_surface_in_preview(
+                                            open_surface.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        let entry = this
+                                            .ui_surface_forms
+                                            .entry(open_surface.surface_id.to_string())
+                                            .or_default();
+                                        entry.expanded_after_settled = true;
+                                        this.quote_ui_surface(&open_surface, window, cx);
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(origin_color)
+                                        .child(origin),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(180.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(surface.title.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(format!("pinned-ui-unpin:{surface_id}"))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip(locale::text("Unpin", "取消置顶", "取消釘選"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_ui_surface_pin(unpin_surface.clone(), false, cx);
+                                })),
+                        )
+                }))
+                .into_any_element(),
+        )
     }
 
     fn copy_ui_surface_html_source(&mut self, surface: UiSurfacePayload, cx: &mut Context<Self>) {
@@ -663,17 +900,30 @@ impl VibexWorkbench {
         let snapshot_state = self.ui_surface_snapshots.get(&cache_key).cloned();
         let has_ready_png = matches!(snapshot_state, Some(UiSurfaceSnapshotEntry::Ready { .. }));
 
+        let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
         let origin_label = if surface.origin_label.trim().is_empty() {
-            "Agent Canvas".to_string()
+            if is_mcp_app {
+                "MCP App".to_string()
+            } else {
+                "Agent Canvas".to_string()
+            }
         } else {
             surface.origin_label.clone()
+        };
+        let origin_color = if is_mcp_app {
+            cx.theme().primary
+        } else {
+            cx.theme().info
         };
 
         let preview_surface = surface.clone();
         let thumb_surface = surface.clone();
+        let pin_surface = surface.clone();
+        let quote_surface = surface.clone();
         let copy_html_surface = surface.clone();
         let export_png_surface = surface.clone();
         let external_surface = surface.clone();
+        let is_pinned = surface.pinned;
 
         let summary_excerpt: String = surface
             .fallback_markdown
@@ -702,10 +952,10 @@ impl VibexWorkbench {
                                     .px(px(6.0))
                                     .py(px(1.0))
                                     .rounded(px(4.0))
-                                    .bg(cx.theme().info.opacity(0.14))
+                                    .bg(origin_color.opacity(0.14))
                                     .text_xs()
                                     .font_semibold()
-                                    .text_color(cx.theme().info)
+                                    .text_color(origin_color)
                                     .child(origin_label),
                             )
                             .child(
@@ -734,18 +984,60 @@ impl VibexWorkbench {
                     }),
             )
             .child(
-                Button::new(format!("ui-html-open-preview:{surface_id}"))
-                    .small()
-                    .primary()
-                    .icon(IconName::ExternalLink)
-                    .label(locale::text(
-                        "Open in Preview",
-                        "在预览中打开",
-                        "在預覽中開啟",
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_ui_surface_in_preview(preview_surface.clone(), window, cx);
-                    })),
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(format!("ui-html-pin:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .icon(if is_pinned {
+                                IconName::StarFill
+                            } else {
+                                IconName::Star
+                            })
+                            .tooltip(if is_pinned {
+                                locale::text("Unpin view", "取消置顶视图", "取消釘選檢視")
+                            } else {
+                                locale::text("Pin to top", "置顶到会话顶部", "釘選到會話頂部")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_ui_surface_pin(pin_surface.clone(), !is_pinned, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("ui-html-quote:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .label(locale::text("Quote", "引用", "引用"))
+                            .tooltip(locale::text(
+                                "Quote in follow-up message",
+                                "引用并追问",
+                                "引用並追問",
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.quote_ui_surface(&quote_surface, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("ui-html-open-preview:{surface_id}"))
+                            .small()
+                            .primary()
+                            .icon(IconName::ExternalLink)
+                            .label(locale::text(
+                                "Open in Preview",
+                                "在预览中打开",
+                                "在預覽中開啟",
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_ui_surface_in_preview(
+                                    preview_surface.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
             );
 
         let snapshot_block: Option<AnyElement> = match snapshot_state {
@@ -804,11 +1096,19 @@ impl VibexWorkbench {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(locale::text(
-                        "Sandboxed HTML · Offline CSP",
-                        "沙箱 HTML · 离线安全策略",
-                        "沙箱 HTML · 離線安全策略",
-                    )),
+                    .child(if is_mcp_app {
+                        locale::text(
+                            "MCP App · Sandboxed Bridge",
+                            "MCP App · 沙箱桥接",
+                            "MCP App · 沙箱橋接",
+                        )
+                    } else {
+                        locale::text(
+                            "Sandboxed HTML · Offline CSP",
+                            "沙箱 HTML · 离线安全策略",
+                            "沙箱 HTML · 離線安全策略",
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -886,7 +1186,7 @@ impl VibexWorkbench {
             return self.render_fallback_process_row(row, cx);
         };
         let surface = resolved.payload.clone();
-        if surface.mode == UiSurfaceMode::Html {
+        if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
             return self.render_html_ui_surface_card(row, surface, cx);
         }
         let surface_id = surface.surface_id.to_string();
@@ -942,6 +1242,9 @@ impl VibexWorkbench {
         let copy_markdown = surface.fallback_markdown.clone();
         let toggle_json_id = surface_id.clone();
         let collapse_id = surface_id.clone();
+        let pin_surface = surface.clone();
+        let quote_surface = surface.clone();
+        let is_pinned = surface.pinned;
 
         let header = h_flex()
             .w_full()
@@ -1001,6 +1304,38 @@ impl VibexWorkbench {
                     .flex_none()
                     .items_center()
                     .gap_1()
+                    .child(
+                        Button::new(format!("ui-surface-pin:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .icon(if is_pinned {
+                                IconName::StarFill
+                            } else {
+                                IconName::Star
+                            })
+                            .tooltip(if is_pinned {
+                                locale::text("Unpin view", "取消置顶视图", "取消釘選檢視")
+                            } else {
+                                locale::text("Pin to top", "置顶到会话顶部", "釘選到會話頂部")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_ui_surface_pin(pin_surface.clone(), !is_pinned, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("ui-surface-quote:{surface_id}"))
+                            .xsmall()
+                            .ghost()
+                            .label(locale::text("Quote", "引用", "引用"))
+                            .tooltip(locale::text(
+                                "Quote in follow-up message",
+                                "引用并追问",
+                                "引用並追問",
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.quote_ui_surface(&quote_surface, window, cx);
+                            })),
+                    )
                     .child(
                         Button::new(format!("ui-surface-copy-md:{surface_id}"))
                             .xsmall()
@@ -1564,53 +1899,76 @@ impl VibexWorkbench {
                         )
                 }))
                 .into_any_element(),
-            UiNodeKind::Table { columns, rows } => v_flex()
-                .w_full()
-                .min_w_0()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.75))
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .bg(cx.theme().secondary.opacity(0.75))
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_2()
-                        .children(columns.iter().map(|col| {
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(col.label.clone())
-                        })),
-                )
-                .children(rows.iter().map(|row_cells| {
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .border_t_1()
-                        .border_color(cx.theme().border.opacity(0.55))
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_2()
-                        .children(columns.iter().enumerate().map(|(col_idx, _)| {
-                            let cell = row_cells.get(col_idx).cloned().unwrap_or_default();
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(cell)
-                        }))
-                }))
-                .into_any_element(),
+            UiNodeKind::Table { columns, rows } => {
+                let surface_id_str = surface.surface_id.to_string();
+                let table_node_id = node.id.clone();
+                let selected_row_idx = self
+                    .ui_surface_forms
+                    .get(&surface_id_str)
+                    .and_then(|form| form.selected_table_row(&table_node_id));
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.75))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .bg(cx.theme().secondary.opacity(0.75))
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .children(columns.iter().map(|col| {
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(col.label.clone())
+                            })),
+                    )
+                    .children(rows.iter().enumerate().map(|(row_idx, row_cells)| {
+                        let is_selected = selected_row_idx == Some(row_idx);
+                        let sid = surface_id_str.clone();
+                        let tid = table_node_id.clone();
+                        h_flex()
+                            .id(format!(
+                                "ui-table-row:{surface_id_str}:{table_node_id}:{row_idx}"
+                            ))
+                            .w_full()
+                            .min_w_0()
+                            .border_t_1()
+                            .border_color(cx.theme().border.opacity(0.55))
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .cursor_pointer()
+                            .when(is_selected, |this| {
+                                this.bg(cx.theme().primary.opacity(0.12))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let form = this.ui_surface_forms.entry(sid.clone()).or_default();
+                                form.toggle_table_row(tid.clone(), row_idx);
+                                cx.notify();
+                            }))
+                            .children(columns.iter().enumerate().map(|(col_idx, _)| {
+                                let cell = row_cells.get(col_idx).cloned().unwrap_or_default();
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(cell)
+                            }))
+                    }))
+                    .into_any_element()
+            }
             UiNodeKind::Callout { title, text, tone } => {
                 let tone_color = ui_tone_color(*tone, cx);
                 v_flex()

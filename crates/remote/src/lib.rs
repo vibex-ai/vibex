@@ -15,8 +15,8 @@ use vibex_agent::{
 };
 use vibex_config_switch::ProviderConfigService;
 use vibex_core::{
-    AgentSessionState, DeviceId, ErrorCategory, EventId, FetchTimelineRequest,
-    OpenWorkspaceRequest, ProjectWorkspaceSummary, RemoteActionClass,
+    AgentSessionState, DeviceId, ErrorCategory, EventId, FetchTimelineRequest, McpAppBridgeRequest,
+    McpAppBridgeResponse, OpenWorkspaceRequest, ProjectWorkspaceSummary, RemoteActionClass,
     RemoteAgentAttachRuntimeResponse, RemoteAgentCancelRuntimeSwitchResponse,
     RemoteAgentCatchUpRequest, RemoteAgentCatchUpResponse, RemoteAgentContinueTurnResponse,
     RemoteAgentCreateSessionResponse, RemoteAgentCreateTerminalSessionResponse,
@@ -26,8 +26,9 @@ use vibex_core::{
     RemoteAgentForkSessionResponse, RemoteAgentImportSessionCloneBundleResponse,
     RemoteAgentInterruptResponse, RemoteAgentMessageSubmissionResponse,
     RemoteAgentProjectionCapabilityResponse, RemoteAgentProjectionPreviewResponse,
-    RemoteAgentReadUiSurfaceHtmlResponse, RemoteAgentReadUiSurfaceSnapshotResponse,
-    RemoteAgentRenameSessionResponse, RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
+    RemoteAgentProxyMcpAppBridgeResponse, RemoteAgentReadUiSurfaceHtmlResponse,
+    RemoteAgentReadUiSurfaceSnapshotResponse, RemoteAgentRenameSessionResponse,
+    RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
     RemoteAgentResolveElicitationResponse, RemoteAgentResolvePermissionResponse,
     RemoteAgentRestartTerminalSessionResponse, RemoteAgentRuntimeEventsResponse,
     RemoteAgentRuntimeOptionsResponse, RemoteAgentRuntimeProbeCancelResponse,
@@ -37,14 +38,15 @@ use vibex_core::{
     RemoteAgentSendMessageResponse, RemoteAgentSessionActionResponse,
     RemoteAgentSessionDetailResponse, RemoteAgentSessionListResponse,
     RemoteAgentSessionTokenUsageResponse, RemoteAgentSetDesiredRuntimeResponse,
-    RemoteAgentSubmitUiSurfaceResponse, RemoteAgentSubscriptionQuotaListResponse,
-    RemoteAgentSubscriptionQuotaResponse, RemoteAgentTimelineCursor,
-    RemoteAgentTimelineDisplaySettingsResponse, RemoteAgentTimelineFetchResponse,
-    RemoteAgentTimelineItemFetchResponse, RemoteAgentTurnIndexFetchResponse,
-    RemoteAgentUnarchiveSessionResponse, RemoteAgentUploadSessionCloneArtifactChunkResponse,
-    RemoteAgentUsageStatisticsResponse, RemoteAuditAction, RemoteAuditOutcome, RemoteAuditRecord,
-    RemoteAuditTargetKind, RemoteAuthContext, RemoteAuthProof, RemoteCapabilitySummary,
-    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteCreatePairingCodeRequest,
+    RemoteAgentSetUiSurfacePinnedResponse, RemoteAgentSubmitUiSurfaceResponse,
+    RemoteAgentSubscriptionQuotaListResponse, RemoteAgentSubscriptionQuotaResponse,
+    RemoteAgentTimelineCursor, RemoteAgentTimelineDisplaySettingsResponse,
+    RemoteAgentTimelineFetchResponse, RemoteAgentTimelineItemFetchResponse,
+    RemoteAgentTurnIndexFetchResponse, RemoteAgentUnarchiveSessionResponse,
+    RemoteAgentUploadSessionCloneArtifactChunkResponse, RemoteAgentUsageStatisticsResponse,
+    RemoteAuditAction, RemoteAuditOutcome, RemoteAuditRecord, RemoteAuditTargetKind,
+    RemoteAuthContext, RemoteAuthProof, RemoteCapabilitySummary, RemoteClaimPairingCodeRequest,
+    RemoteClaimPairingCodeResponse, RemoteCreatePairingCodeRequest,
     RemoteCreatePairingCodeResponse, RemoteDeepLinkResolution, RemoteDeepLinkResolutionStatus,
     RemoteDeleteDeviceRequest, RemoteDeviceDetail, RemoteDevicePermissionLevel, RemoteDeviceStatus,
     RemoteFileCopyResponse, RemoteFileCreateDirectoryResponse, RemoteFileDeleteResponse,
@@ -148,6 +150,7 @@ struct RemoteRouterState {
     runtime_catalog: Option<Arc<dyn RemoteRuntimeOptionCatalogSource>>,
     runtime_probes: Option<Arc<dyn RemoteAgentRuntimeProbeSource>>,
     agent_usage: Option<Arc<dyn RemoteAgentUsageSource>>,
+    mcp_app_bridge: Option<Arc<dyn RemoteMcpAppBridgeSource>>,
     agent_auth_contexts: Option<Arc<dyn RemoteAgentAuthContextSource>>,
     scheduled_tasks: Option<Arc<dyn RemoteScheduledTaskSource>>,
     automation: Option<Arc<dyn RemoteAutomationSource>>,
@@ -322,6 +325,15 @@ pub trait RemoteAgentUsageSource: Send + Sync {
         &self,
         force_refresh: bool,
     ) -> VibexResult<vibex_core::AgentSubscriptionQuotaList>;
+}
+
+/// Authority-side MCP Apps (SEP-1865) bridge proxy consumed by the gateway.
+#[async_trait]
+pub trait RemoteMcpAppBridgeSource: Send + Sync {
+    async fn proxy_mcp_app_bridge(
+        &self,
+        request: McpAppBridgeRequest,
+    ) -> VibexResult<McpAppBridgeResponse>;
 }
 
 /// Authority-side scheduled-task management consumed by the gateway.
@@ -1002,6 +1014,7 @@ impl RemoteRouterState {
             runtime_catalog: None,
             runtime_probes: None,
             agent_usage: None,
+            mcp_app_bridge: None,
             agent_auth_contexts: None,
             scheduled_tasks: None,
             automation: None,
@@ -1030,6 +1043,7 @@ impl RemoteRouterState {
             runtime_catalog: None,
             runtime_probes: None,
             agent_usage: None,
+            mcp_app_bridge: None,
             agent_auth_contexts: None,
             scheduled_tasks: None,
             automation: None,
@@ -1063,6 +1077,7 @@ impl RemoteRouterState {
             runtime_catalog: None,
             runtime_probes: None,
             agent_usage: None,
+            mcp_app_bridge: None,
             agent_auth_contexts: None,
             scheduled_tasks: None,
             automation: None,
@@ -1098,6 +1113,7 @@ impl RemoteRouterState {
             runtime_catalog: None,
             runtime_probes: None,
             agent_usage: None,
+            mcp_app_bridge: None,
             agent_auth_contexts: None,
             scheduled_tasks: None,
             automation: None,
@@ -1358,6 +1374,11 @@ impl RemoteDispatcher {
 
     pub fn with_agent_usage_source(mut self, source: Arc<dyn RemoteAgentUsageSource>) -> Self {
         self.state.agent_usage = Some(source);
+        self
+    }
+
+    pub fn with_mcp_app_bridge_source(mut self, source: Arc<dyn RemoteMcpAppBridgeSource>) -> Self {
+        self.state.mcp_app_bridge = Some(source);
         self
     }
 
@@ -6973,6 +6994,36 @@ async fn dispatch_agent_request(
             serde_json::to_value(RemoteAgentReadUiSurfaceSnapshotResponse { response })
                 .map_err(remote_payload_encode_error)
         }
+        RemoteAgentRequest::SetUiSurfacePinned(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ResolveElicitation,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let item = manager.set_ui_surface_pinned(request.request)?;
+            serde_json::to_value(RemoteAgentSetUiSurfacePinnedResponse { item })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::ProxyMcpAppBridge(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ResolveElicitation,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let source = state.mcp_app_bridge.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "mcp_app_bridge_unavailable",
+                    "MCP App bridge service is not enabled on this authority",
+                )
+            })?;
+            let response = source.proxy_mcp_app_bridge(request.request).await?;
+            serde_json::to_value(RemoteAgentProxyMcpAppBridgeResponse { response })
+                .map_err(remote_payload_encode_error)
+        }
         RemoteAgentRequest::CatchUp(request) => {
             authorize_agent_action(
                 &manager,
@@ -11708,6 +11759,7 @@ mod tests {
                 runtime_catalog: None,
                 runtime_probes: None,
                 agent_usage: None,
+                mcp_app_bridge: None,
                 agent_auth_contexts: None,
                 scheduled_tasks: None,
                 automation: None,

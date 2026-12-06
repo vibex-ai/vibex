@@ -53,6 +53,8 @@ public final class MainActivity extends Activity {
     private int activeTransportMask = -1;
     private boolean activeValidated;
     private android.app.Dialog htmlSheetDialog;
+    private android.webkit.WebView htmlSheetWebView;
+    private String htmlSheetSurfaceId;
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -85,6 +87,10 @@ public final class MainActivity extends Activity {
             String htmlSheetJson = NativeHost.nativeTakeHtmlSheetJson();
             if (htmlSheetJson != null) {
                 openSandboxedHtmlSheet(htmlSheetJson);
+            }
+            String htmlBridgeRepliesJson = NativeHost.nativeTakeHtmlSheetBridgeRepliesJson();
+            if (htmlBridgeRepliesJson != null) {
+                deliverHtmlSheetBridgeReplies(htmlBridgeRepliesJson);
             }
             int connectionService = NativeHost.nativeTakeConnectionService();
             if (connectionService == 1) {
@@ -306,6 +312,9 @@ public final class MainActivity extends Activity {
             if (title.trim().isEmpty()) {
                 title = "Agent Canvas";
             }
+            String originLabel = obj.optString("originLabel", "").trim();
+            final boolean isMcpApp = originLabel.startsWith("MCP");
+            String headerTitle = originLabel.isEmpty() ? title : (originLabel + " · " + title);
             final String html = obj.optString("html", "");
             if (html.isEmpty()) {
                 return;
@@ -340,7 +349,7 @@ public final class MainActivity extends Activity {
             header.setPadding(padH, padV, padH, padV);
 
             android.widget.TextView titleView = new android.widget.TextView(this);
-            titleView.setText(title);
+            titleView.setText(headerTitle);
             titleView.setTextColor(textColor);
             titleView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
             titleView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -371,7 +380,7 @@ public final class MainActivity extends Activity {
             settings.setDomStorageEnabled(false);
             settings.setSupportMultipleWindows(false);
             settings.setJavaScriptCanOpenWindowsAutomatically(false);
-            settings.setBlockNetworkLoads(true);
+            settings.setBlockNetworkLoads(!isMcpApp);
 
             final String themeMode = isDark ? "dark" : "light";
             webView.setWebViewClient(new android.webkit.WebViewClient() {
@@ -398,17 +407,23 @@ public final class MainActivity extends Activity {
                             }
                             try {
                                 org.json.JSONObject msg = new org.json.JSONObject(messageJson);
-                                if (!"vibex:action".equals(msg.optString("type", ""))) {
-                                    return;
-                                }
+                                String msgType = msg.optString("type", "");
                                 String targetSurface = msg.optString("surfaceId", surfaceId);
                                 int targetRevision = msg.optInt("revision", revision);
-                                String actionId = msg.optString("actionId", "");
-                                org.json.JSONObject payloadObj = msg.optJSONObject("payload");
-                                String valuesJson =
-                                        payloadObj != null ? payloadObj.toString() : "{}";
-                                NativeHost.nativeHtmlSheetAction(
-                                        targetSurface, targetRevision, actionId, valuesJson);
+                                if ("vibex:action".equals(msgType)) {
+                                    String actionId = msg.optString("actionId", "");
+                                    org.json.JSONObject payloadObj = msg.optJSONObject("payload");
+                                    String valuesJson =
+                                            payloadObj != null ? payloadObj.toString() : "{}";
+                                    NativeHost.nativeHtmlSheetAction(
+                                            targetSurface, targetRevision, actionId, valuesJson);
+                                } else if ("vibex:mcp_request".equals(msgType)) {
+                                    NativeHost.nativeHtmlSheetAction(
+                                            targetSurface,
+                                            targetRevision,
+                                            "__vibex_mcp_request__",
+                                            messageJson);
+                                }
                             } catch (Exception ignored) {
                             }
                         }
@@ -434,6 +449,8 @@ public final class MainActivity extends Activity {
             dialog.setOnDismissListener(d -> {
                 if (htmlSheetDialog == dialog) {
                     htmlSheetDialog = null;
+                    htmlSheetWebView = null;
+                    htmlSheetSurfaceId = null;
                 }
                 webView.stopLoading();
                 webView.removeJavascriptInterface("VibexAndroidBridge");
@@ -441,7 +458,49 @@ public final class MainActivity extends Activity {
             });
             webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
             htmlSheetDialog = dialog;
+            htmlSheetWebView = webView;
+            htmlSheetSurfaceId = surfaceId;
             dialog.show();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void deliverHtmlSheetBridgeReplies(String rawJson) {
+        try {
+            org.json.JSONArray replies = new org.json.JSONArray(rawJson);
+            for (int i = 0; i < replies.length(); i++) {
+                org.json.JSONObject reply = replies.optJSONObject(i);
+                if (reply == null) {
+                    continue;
+                }
+                String targetSurface = reply.optString("surfaceId", "");
+                String requestId = reply.optString("requestId", "");
+                String responseJson = reply.optString("responseJson", "{}");
+                String openUrl = reply.optString("openUrl", "").trim();
+
+                if (htmlSheetWebView != null
+                        && !requestId.isEmpty()
+                        && (targetSurface.isEmpty()
+                                || targetSurface.equals(htmlSheetSurfaceId))) {
+                    String quotedId = org.json.JSONObject.quote(requestId);
+                    String js =
+                            "window.__vibexResolveBridge && window.__vibexResolveBridge("
+                                    + quotedId
+                                    + ", "
+                                    + responseJson
+                                    + ");";
+                    htmlSheetWebView.evaluateJavascript(js, null);
+                }
+
+                if (!openUrl.isEmpty()) {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(openUrl));
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
         } catch (Exception ignored) {
         }
     }

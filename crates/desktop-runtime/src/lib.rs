@@ -17,6 +17,7 @@ mod home_lock;
 mod im_channel;
 mod lan_pairing;
 mod management;
+pub mod mcp_app_bridge;
 pub mod network_proxy;
 mod operator;
 mod phone;
@@ -63,10 +64,11 @@ use vibex_core::{
     AgentAuthContextMutationResult, AgentAuthContextRefreshModelsRequest,
     AgentAuthContextVerifyRequest, AgentAuthenticateRequest, AgentAuthenticateResult,
     AgentAuthenticationCancelRequest, AgentId, AgentLogoutRequest, AgentRuntimeKind, AgentSession,
-    AgentTimelineDisplaySettings, AgentTokenUsage, FetchTimelineRequest, OpenWorkspaceRequest,
-    ProjectId, ProjectRecord, ProviderProfileId, TerminalCreateRequest, TerminalId,
-    TerminalSession, TerminalSwitchShellRequest, TimelinePage, TimelinePayload, VibexError,
-    VibexResult, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord, unix_timestamp_ms,
+    AgentTimelineDisplaySettings, AgentTokenUsage, FetchTimelineRequest, McpAppBridgeRequest,
+    McpAppBridgeResponse, OpenWorkspaceRequest, ProjectId, ProjectRecord, ProviderProfileId,
+    TerminalCreateRequest, TerminalId, TerminalSession, TerminalSwitchShellRequest, TimelinePage,
+    TimelinePayload, VibexError, VibexResult, VibexSessionId, WorkspaceId, WorkspaceMode,
+    WorkspaceRecord, unix_timestamp_ms,
 };
 use vibex_db::{
     TerminalSessionRepository, WorkspaceRepository, apply_migrations, default_database_path,
@@ -79,9 +81,9 @@ use vibex_model_gateway::{GatewayLimits as ModelGatewayLimits, ModelGatewayServi
 use vibex_remote::{
     RemoteAgentRuntimeProbeSource, RemoteAgentUsageSource, RemoteDispatcher, RemoteGateway,
     RemoteGatewayConfig, RemoteGatewayDeploymentMode, RemoteGatewayPeerLimits,
-    RemoteGatewayTlsIdentity, RemoteGatewayTlsPolicy, RemoteRouter, RemoteServiceConfig,
-    RemoteWorkbenchRuntime, RemoteWorktreeLifecycleSource, RemoteWorktreeSnapshotSource,
-    build_router_with_dispatcher,
+    RemoteGatewayTlsIdentity, RemoteGatewayTlsPolicy, RemoteMcpAppBridgeSource, RemoteRouter,
+    RemoteServiceConfig, RemoteWorkbenchRuntime, RemoteWorktreeLifecycleSource,
+    RemoteWorktreeSnapshotSource, build_router_with_dispatcher,
 };
 use vibex_terminal::TerminalManager;
 
@@ -118,6 +120,9 @@ pub use lan_pairing::{
 pub use management::{
     BackupProgress, ExternalOpenUrl, ManagementMutationGuard, ProviderManagementFacade,
     validate_external_open_url,
+};
+pub use mcp_app_bridge::{
+    HttpMcpAppTransport, McpAppBridgeConfig, McpAppBridgeService, RegisteredMcpAppServer,
 };
 pub use operator::{
     MAX_OPERATOR_WAIT_MS, OperatorRuntimeController, RuntimeOperatorPort,
@@ -3195,6 +3200,7 @@ pub struct DesktopRuntime {
     session_group_presentation: Arc<SessionGroupPresentationBridge>,
     vibex_use: Arc<VibexUseService>,
     timeline_display_settings: Arc<TimelineDisplaySettingsBridge>,
+    mcp_app_bridge: Arc<McpAppBridgeService>,
     polling: DesktopPollingPolicy,
     events: broadcast::Sender<DesktopEvent>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -3517,6 +3523,7 @@ impl DesktopRuntime {
             &(vibex_use.clone() as Arc<dyn vibex_core::VibexUseToolHost>),
         )?;
         let files = FileHandle::new(db_path.clone());
+        let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let remote_dispatcher = remote_dispatcher
             // The same service the desktop writes through, listeners and all.
             // Without this a paired client's Provider write lands in the
@@ -3584,6 +3591,9 @@ impl DesktopRuntime {
                 usage: usage.clone(),
                 agent_quota: agent_quota.clone(),
                 lifecycle: runtime_lifecycle.clone(),
+            }))
+            .with_mcp_app_bridge_source(Arc::new(McpAppBridgeSource {
+                bridge: mcp_app_bridge.clone(),
             }))
             .with_sidebar_organization_source(sidebar_organization.clone())
             .with_team_service(vibex_use.clone())
@@ -3787,6 +3797,7 @@ impl DesktopRuntime {
             session_group_presentation,
             vibex_use,
             timeline_display_settings,
+            mcp_app_bridge,
             polling: DesktopPollingPolicy::default(),
             browser: browser.clone(),
             computer: computer.clone(),
@@ -5070,6 +5081,11 @@ impl DesktopRuntime {
         Arc::clone(&self.browser)
     }
 
+    /// Host-side MCP Apps (SEP-1865) bridge proxy service.
+    pub fn mcp_app_bridge(&self) -> Arc<McpAppBridgeService> {
+        Arc::clone(&self.mcp_app_bridge)
+    }
+
     /// The Android virtual-screen phone control runtime over `RemoteGateway`.
     /// Applies the reader's Relay live-preview preference to the running
     /// gateway.
@@ -5830,6 +5846,20 @@ impl RemoteAgentUsageSource for AgentUsageSource {
         force_refresh: bool,
     ) -> VibexResult<vibex_core::AgentSubscriptionQuotaList> {
         Ok(self.agent_quota.list_all_quotas(force_refresh).await)
+    }
+}
+
+struct McpAppBridgeSource {
+    bridge: Arc<McpAppBridgeService>,
+}
+
+#[async_trait]
+impl RemoteMcpAppBridgeSource for McpAppBridgeSource {
+    async fn proxy_mcp_app_bridge(
+        &self,
+        request: McpAppBridgeRequest,
+    ) -> VibexResult<McpAppBridgeResponse> {
+        self.bridge.proxy_bridge(request).await
     }
 }
 
