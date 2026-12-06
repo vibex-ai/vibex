@@ -10,6 +10,7 @@ use crate::agent::{
     ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
     SendAgentMessageRequest,
 };
+use crate::ui_surface::{DismissUiSurfaceRequest, SubmitUiSurfaceRequest};
 use crate::agent_auth::{
     AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
     AgentAuthContextAuthenticateResult, AgentAuthContextCancelAuthenticationRequest,
@@ -583,6 +584,8 @@ pub enum RemoteAgentOperationKind {
     Interrupt,
     ResolvePermission,
     ResolveElicitation,
+    SubmitUiSurface,
+    DismissUiSurface,
     CatchUp,
     GetRuntimeSnapshot,
     GetRuntimeProcessSnapshot,
@@ -1486,6 +1489,32 @@ pub struct RemoteAgentResolveElicitationResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSubmitUiSurfaceRequest {
+    pub auth: RemoteAuthProof,
+    pub request: SubmitUiSurfaceRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSubmitUiSurfaceResponse {
+    pub item: TimelineItem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentDismissUiSurfaceRequest {
+    pub auth: RemoteAuthProof,
+    pub request: DismissUiSurfaceRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentDismissUiSurfaceResponse {
+    pub item: TimelineItem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteAgentTimelineCursor {
     pub session_id: VibexSessionId,
     pub after_sequence: i64,
@@ -1621,6 +1650,8 @@ pub enum RemoteAgentRequest {
     Interrupt(RemoteAgentInterruptRequest),
     ResolvePermission(RemoteAgentResolvePermissionRequest),
     ResolveElicitation(RemoteAgentResolveElicitationRequest),
+    SubmitUiSurface(RemoteAgentSubmitUiSurfaceRequest),
+    DismissUiSurface(RemoteAgentDismissUiSurfaceRequest),
     CatchUp(RemoteAgentCatchUpRequest),
     GetRuntimeSnapshot(RemoteAgentRuntimeSnapshotRequest),
     GetRuntimeProcessSnapshot(RemoteAgentRuntimeProcessSnapshotRequest),
@@ -1703,6 +1734,8 @@ impl RemoteAgentRequest {
             Self::Interrupt(_) => RemoteAgentOperationKind::Interrupt,
             Self::ResolvePermission(_) => RemoteAgentOperationKind::ResolvePermission,
             Self::ResolveElicitation(_) => RemoteAgentOperationKind::ResolveElicitation,
+            Self::SubmitUiSurface(_) => RemoteAgentOperationKind::SubmitUiSurface,
+            Self::DismissUiSurface(_) => RemoteAgentOperationKind::DismissUiSurface,
             Self::CatchUp(_) => RemoteAgentOperationKind::CatchUp,
             Self::GetRuntimeSnapshot(_) => RemoteAgentOperationKind::GetRuntimeSnapshot,
             Self::GetRuntimeProcessSnapshot(_) => {

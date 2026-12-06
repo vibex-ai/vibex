@@ -749,6 +749,8 @@ impl App {
                     self.open_elicitation();
                 } else if self.selected_block_is_a_pending_question(false) {
                     self.open_approval();
+                } else if let Some(surface_id) = self.selected_block_waiting_ui_surface_id() {
+                    self.show_ui_surface(&surface_id);
                 }
                 if self.overlay.is_some() {
                     return Outcome::effects(vec![]);
@@ -5112,6 +5114,21 @@ impl App {
                 Intent::OverlayToggleValue => self.toggle_elicitation_choice(),
                 _ => Outcome::quiet(),
             },
+            Overlay::UiSurface { .. } => match intent {
+                Intent::ElicitationSubmit => self.submit_ui_surface_default(),
+                Intent::ConfirmOverlay => self.confirm_ui_surface(),
+                Intent::ApprovalDeny => self.dismiss_ui_surface(),
+                Intent::ElicitationFieldNext | Intent::OverlayNextField => {
+                    self.step_ui_surface_step(1)
+                }
+                Intent::ElicitationFieldPrevious | Intent::OverlayPreviousField => {
+                    self.step_ui_surface_step(-1)
+                }
+                Intent::SelectNext => self.step_ui_surface_cursor(1),
+                Intent::SelectPrevious => self.step_ui_surface_cursor(-1),
+                Intent::OverlayToggleValue => self.toggle_ui_surface_choice(),
+                _ => Outcome::quiet(),
+            },
             Overlay::RuntimePicker { view, selected } => {
                 self.perform_runtime_picker(intent, view, selected)
             }
@@ -6585,6 +6602,10 @@ impl App {
                 self.overlay = None;
                 return true;
             }
+            Some(Overlay::UiSurface { .. }) if self.active_ui_surface().is_none() => {
+                self.overlay = None;
+                return true;
+            }
             _ => {}
         }
         if self.overlay.is_some() || !self.page_owns_session() {
@@ -6594,6 +6615,7 @@ impl App {
         // on the loop's own clock rather than on an event.
         let elicitations = self.elicitations();
         let approvals = self.approvals();
+        let ui_surfaces = self.waiting_ui_surfaces();
         // Whatever has been answered or withdrawn is forgotten, so a request id
         // the runtime reuses — or a card that comes back from the dead — is
         // offered again rather than silently swallowed.
@@ -6604,6 +6626,11 @@ impl App {
                 approvals
                     .iter()
                     .map(|approval| format!("permission:{}", approval.request_id)),
+            )
+            .chain(
+                ui_surfaces
+                    .iter()
+                    .map(|surface| format!("ui_surface:{}", surface.payload.surface_id)),
             )
             .collect::<std::collections::BTreeSet<_>>();
         self.offered_questions.retain(|key| live.contains(key));
@@ -6623,13 +6650,340 @@ impl App {
             .first()
             .map(|approval| format!("permission:{}", approval.request_id))
             .filter(|key| !self.offered_questions.contains(key));
+        let fresh_ui_surface = ui_surfaces
+            .iter()
+            .map(|surface| surface.payload.surface_id.to_string())
+            .find(|id| {
+                !self
+                    .offered_questions
+                    .contains(&format!("ui_surface:{id}"))
+            });
         let before = self.overlay.clone();
         if let Some(request) = fresh_elicitation {
             self.show_elicitation(&request);
         } else if fresh_approval.is_some() {
             self.open_approval();
+        } else if let Some(surface_id) = fresh_ui_surface {
+            self.show_ui_surface(&surface_id);
         }
         self.overlay != before
+    }
+
+    fn show_ui_surface(&mut self, surface_id: &str) {
+        self.offered_questions
+            .insert(format!("ui_surface:{surface_id}"));
+        if let Some(resolved) = self
+            .waiting_ui_surfaces()
+            .into_iter()
+            .find(|surface| surface.payload.surface_id.as_str() == surface_id)
+        {
+            let entry = self
+                .ui_surface_forms
+                .entry(surface_id.to_string())
+                .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+            if let Some(spec) = &resolved.payload.spec {
+                entry.sync_defaults_from_spec(spec);
+            }
+        }
+        self.overlay = Some(Overlay::UiSurface {
+            surface_id: surface_id.to_string(),
+            step: 0,
+            choice: 0,
+        });
+    }
+
+    fn selected_block_waiting_ui_surface_id(&self) -> Option<String> {
+        use vibex_desktop_model::TimelineRowKind;
+        let index = self.selection_for(Scope::Agent);
+        let block = self.transcript.block(index)?;
+        if block.kind != TimelineRowKind::UiSurface || !block.pending_permission {
+            return None;
+        }
+        let surface_id = block.id.strip_prefix("ui-surface:")?;
+        self.waiting_ui_surfaces()
+            .into_iter()
+            .find(|surface| surface.payload.surface_id.as_str() == surface_id)
+            .map(|surface| surface.payload.surface_id.to_string())
+    }
+
+    fn step_ui_surface_step(&mut self, delta: isize) -> Outcome {
+        let Some((resolved, step, _)) = self.active_ui_surface() else {
+            return Outcome::quiet();
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        let count = steps.len().max(1);
+        let next = ((step as isize + delta).rem_euclid(count as isize)) as usize;
+        self.overlay = Some(Overlay::UiSurface {
+            surface_id: resolved.payload.surface_id.to_string(),
+            step: next,
+            choice: 0,
+        });
+        Outcome::effects(vec![])
+    }
+
+    fn step_ui_surface_cursor(&mut self, delta: isize) -> Outcome {
+        let Some((resolved, step, choice)) = self.active_ui_surface() else {
+            return Outcome::quiet();
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        let count = steps
+            .get(step)
+            .map(crate::ui_surface::UiSurfaceStep::choice_count)
+            .unwrap_or(0);
+        if count == 0 {
+            return Outcome::quiet();
+        }
+        let next = ((choice as isize + delta).rem_euclid(count as isize)) as usize;
+        self.overlay = Some(Overlay::UiSurface {
+            surface_id: resolved.payload.surface_id.to_string(),
+            step,
+            choice: next,
+        });
+        Outcome::effects(vec![])
+    }
+
+    fn toggle_ui_surface_choice(&mut self) -> Outcome {
+        let Some((resolved, step_idx, choice)) = self.active_ui_surface() else {
+            return Outcome::quiet();
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        let Some(step) = steps.get(step_idx) else {
+            return Outcome::quiet();
+        };
+        let surface_id = resolved.payload.surface_id.to_string();
+        let form = self
+            .ui_surface_forms
+            .entry(surface_id)
+            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        match step {
+            crate::ui_surface::UiSurfaceStep::CheckboxGroup {
+                state_key, options, ..
+            } => {
+                if let Some(opt) = options.get(choice) {
+                    form.toggle_checkbox(state_key, &opt.value);
+                }
+            }
+            crate::ui_surface::UiSurfaceStep::Select {
+                state_key, options, ..
+            } => {
+                if let Some(opt) = options.get(choice) {
+                    form.set_string(state_key, opt.value.clone());
+                }
+            }
+            _ => {}
+        }
+        Outcome::effects(vec![])
+    }
+
+    pub fn select_ui_surface_option(&mut self, index: usize) -> Outcome {
+        let Some((resolved, step_idx, _)) = self.active_ui_surface() else {
+            return Outcome::quiet();
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        let Some(step) = steps.get(step_idx) else {
+            return Outcome::quiet();
+        };
+        if index >= step.choice_count() {
+            return Outcome::quiet();
+        }
+        self.overlay = Some(Overlay::UiSurface {
+            surface_id: resolved.payload.surface_id.to_string(),
+            step: step_idx,
+            choice: index,
+        });
+        match step {
+            crate::ui_surface::UiSurfaceStep::CheckboxGroup { .. } => {
+                self.toggle_ui_surface_choice()
+            }
+            crate::ui_surface::UiSurfaceStep::Select { .. }
+            | crate::ui_surface::UiSurfaceStep::Actions { .. } => self.confirm_ui_surface(),
+            crate::ui_surface::UiSurfaceStep::TextInput { .. } => Outcome::quiet(),
+        }
+    }
+
+    fn confirm_ui_surface(&mut self) -> Outcome {
+        let Some((resolved, step_idx, choice)) = self.active_ui_surface() else {
+            return Outcome::quiet();
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        let Some(step) = steps.get(step_idx) else {
+            return Outcome::quiet();
+        };
+        let surface_id = resolved.payload.surface_id.to_string();
+        match step {
+            crate::ui_surface::UiSurfaceStep::Select {
+                state_key, options, ..
+            } => {
+                if let Some(opt) = options.get(choice) {
+                    let form = self.ui_surface_forms.entry(surface_id.clone()).or_insert_with(
+                        || vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()),
+                    );
+                    form.set_string(state_key, opt.value.clone());
+                }
+                if step_idx + 1 < steps.len() {
+                    self.overlay = Some(Overlay::UiSurface {
+                        surface_id,
+                        step: step_idx + 1,
+                        choice: 0,
+                    });
+                }
+                Outcome::effects(vec![])
+            }
+            crate::ui_surface::UiSurfaceStep::TextInput { .. }
+            | crate::ui_surface::UiSurfaceStep::CheckboxGroup { .. } => {
+                if step_idx + 1 < steps.len() {
+                    self.overlay = Some(Overlay::UiSurface {
+                        surface_id,
+                        step: step_idx + 1,
+                        choice: 0,
+                    });
+                    Outcome::effects(vec![])
+                } else {
+                    self.submit_ui_surface_default()
+                }
+            }
+            crate::ui_surface::UiSurfaceStep::Actions { buttons } => {
+                let Some(btn) = buttons.get(choice) else {
+                    return Outcome::quiet();
+                };
+                if btn.is_dismiss {
+                    self.dismiss_ui_surface()
+                } else {
+                    self.submit_ui_surface_with_action(
+                        btn.action_id.clone(),
+                        Some(btn.label.clone()),
+                    )
+                }
+            }
+        }
+    }
+
+    fn submit_ui_surface_default(&mut self) -> Outcome {
+        let Some((resolved, _, _)) = self.active_ui_surface() else {
+            return Outcome::quiet();
+        };
+        let first_action = resolved
+            .payload
+            .spec
+            .as_ref()
+            .and_then(|spec| {
+                spec.buttons()
+                    .into_iter()
+                    .next()
+                    .map(|(id, label, _, _)| (Some(id.to_string()), Some(label.to_string())))
+            })
+            .unwrap_or((Some("submit".to_string()), Some("Submit".to_string())));
+        self.submit_ui_surface_with_action(first_action.0, first_action.1)
+    }
+
+    fn submit_ui_surface_with_action(
+        &mut self,
+        action_id: Option<String>,
+        label: Option<String>,
+    ) -> Outcome {
+        let Some((resolved, _, _)) = self.active_ui_surface() else {
+            return Outcome::quiet();
+        };
+        let Some(session_id) = self.active_session().map(|session| session.id.clone()) else {
+            return Outcome::quiet();
+        };
+        let surface_id = resolved.payload.surface_id.to_string();
+        let form = self
+            .ui_surface_forms
+            .entry(surface_id.clone())
+            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        if let Some(spec) = &resolved.payload.spec
+            && form.validate(spec).is_err()
+        {
+            return Outcome::effects(vec![]);
+        }
+        let request = form.build_submit_request(
+            session_id,
+            &resolved.payload,
+            action_id,
+            label,
+            None,
+        );
+        self.overlay = None;
+        self.ui_surface_forms.remove(&surface_id);
+        Outcome::effects(vec![Effect::SubmitUiSurface { request }])
+    }
+
+    fn dismiss_ui_surface(&mut self) -> Outcome {
+        let Some((resolved, _, _)) = self.active_ui_surface() else {
+            return Outcome::quiet();
+        };
+        let Some(session_id) = self.active_session().map(|session| session.id.clone()) else {
+            return Outcome::quiet();
+        };
+        let surface_id = resolved.payload.surface_id.clone();
+        self.overlay = None;
+        self.ui_surface_forms.remove(surface_id.as_str());
+        let request = vibex_ui::UiSurfaceFormState::build_dismiss_request(
+            session_id,
+            &resolved.payload,
+            Some("dismissed from tui".to_string()),
+            None,
+        );
+        Outcome::effects(vec![Effect::DismissUiSurface { request }])
+    }
+
+    pub fn ui_surface_type_char(&mut self, character: char) {
+        let Some((resolved, step_idx, _)) = self.active_ui_surface() else {
+            return;
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        let Some(crate::ui_surface::UiSurfaceStep::TextInput { state_key, .. }) =
+            steps.get(step_idx)
+        else {
+            return;
+        };
+        let surface_id = resolved.payload.surface_id.to_string();
+        let form = self
+            .ui_surface_forms
+            .entry(surface_id)
+            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        let mut current = form.string_value(state_key);
+        current.push(character);
+        form.set_string(state_key, current);
+    }
+
+    pub fn ui_surface_backspace(&mut self) {
+        let Some((resolved, step_idx, _)) = self.active_ui_surface() else {
+            return;
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        let Some(crate::ui_surface::UiSurfaceStep::TextInput { state_key, .. }) =
+            steps.get(step_idx)
+        else {
+            return;
+        };
+        let surface_id = resolved.payload.surface_id.to_string();
+        let form = self
+            .ui_surface_forms
+            .entry(surface_id)
+            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        let mut current = form.string_value(state_key);
+        current.pop();
+        form.set_string(state_key, current);
+    }
+
+    pub fn ui_surface_clear_field(&mut self) {
+        let Some((resolved, step_idx, _)) = self.active_ui_surface() else {
+            return;
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        let Some(crate::ui_surface::UiSurfaceStep::TextInput { state_key, .. }) =
+            steps.get(step_idx)
+        else {
+            return;
+        };
+        let surface_id = resolved.payload.surface_id.to_string();
+        let form = self
+            .ui_surface_forms
+            .entry(surface_id)
+            .or_insert_with(|| vibex_ui::UiSurfaceFormState::from_spec(resolved.payload.spec.as_ref()));
+        form.set_string(state_key, String::new());
     }
 
     /// Whether the transcript cursor is on a question the Agent is blocked on.

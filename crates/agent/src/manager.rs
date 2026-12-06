@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
@@ -24,7 +24,7 @@ use vibex_core::{
     DelegationRuntimeSummary, DelegationTaskEventKind, DelegationTaskPhase, ElicitationRequest,
     ExecutionOutcome, ExecutionResultRange, FetchTimelineItemRequest, FetchTimelineRequest,
     FetchTurnIndexRequest, ForkAgentSessionRequest, GoalChangeKind, GoalPayload, GoalSnapshot,
-    LocalHistoryImportResult, LocalHistoryScanResult, LocalHistorySelection,
+    IntelligentUiMode, LocalHistoryImportResult, LocalHistoryScanResult, LocalHistorySelection,
     LocalHistoryTimelineEntry, McpSecretTarget, McpServer, McpServerSecretReference,
     McpServerTransportKind, MessageAttachment, MessageProvenance, MessageSubmissionId,
     PermissionRequest, ProjectId, PromptKind, PromptStatus, ProviderBinding,
@@ -37,12 +37,12 @@ use vibex_core::{
     SteerAgentMessageResult, SteerMessageOutcome, SystemNoticeLevel, SystemNoticePayload,
     TimelineErrorPayload, TimelineItem, TimelineLiveEvent, TimelinePage, TimelinePayload,
     TimelinePayloadDepth, TimelineRedactionState, TimelineSource, TimelineTurnIndex, TransportKind,
-    TurnExecutionAttribution, UsageExecutionId, UserMessageDelivery, UserMessagePayload,
-    VibexError, VibexExecutionId, VibexOperationId, VibexResult, VibexSessionId, VibexUseRef,
-    VibexUseToolHost, WorkspaceId, agent_id_for_provider_kind,
-    agent_session_turn_requires_continuation, builtin_agent_definitions,
-    latest_timeline_turn_ended_normally, normalize_agent_session_title, turn_startup_notice,
-    unix_timestamp_ms,
+    TurnExecutionAttribution, UiSurfaceActionPayload, UiSurfaceId, UsageExecutionId,
+    UserMessageDelivery, UserMessagePayload, VibexError, VibexExecutionId, VibexOperationId,
+    VibexResult, VibexSessionId, VibexUseRef, VibexUseToolHost, WorkspaceId,
+    agent_id_for_provider_kind, agent_session_turn_requires_continuation,
+    builtin_agent_definitions, latest_timeline_turn_ended_normally, normalize_agent_session_title,
+    turn_startup_notice, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentAuthContextRepository, AgentAuthenticationOperationRepository, AgentConfigRepository,
@@ -52,8 +52,8 @@ use vibex_db::{
     MessageSubmissionRepository, PermissionRepository, PromptRepository, ProviderProfileRepository,
     RuntimeBindingRepository, RuntimeSwitchRepository, SessionOwnershipRepository,
     SessionRepository, SessionTerminalRepository, SkillRepository, TimelineAppend,
-    TimelineRepository, VibexUseEventRepository, VibexUseExecutionRepository, WorkspaceRepository,
-    apply_migrations, open_database, transition_delegation,
+    TimelineRepository, UiSurfaceRepository, VibexUseEventRepository, VibexUseExecutionRepository,
+    WorkspaceRepository, apply_migrations, open_database, transition_delegation,
 };
 
 use crate::adapter::{
@@ -85,7 +85,12 @@ mod delegation_cancellation;
 mod delegation_creation;
 mod delegation_execution;
 mod delegation_interrupt;
+mod ui_surface;
 pub use delegation_execution::delegation_prompt_context;
+pub use ui_surface::{
+    DEFAULT_UI_SURFACE_WAIT_TIMEOUT_MS, MAX_UI_SURFACE_WAIT_TIMEOUT_MS,
+    MIN_UI_SURFACE_WAIT_TIMEOUT_MS,
+};
 
 const CONTINUE_AGENT_TURN_PROMPT: &str = "Continue from where you stopped. Review the conversation context, avoid repeating completed work, and proceed with the remaining task.";
 const CONTINUE_TURN_TIMELINE_WINDOW: u32 = 500;
@@ -238,6 +243,8 @@ pub struct AgentManager {
     /// Both the `vibex_set_session_title` catalogue entry and the per-turn
     /// title prompt read this flag.
     auto_session_title_enabled: AtomicBool,
+    /// Runtime-wide Intelligent UI mode (Off / NativeOnly / Full).
+    intelligent_ui_mode: AtomicU8,
     /// Monotonic count of explicit Agent title updates per session.
     ///
     /// A turn captures the epoch before dispatching to the provider; if the
@@ -248,6 +255,8 @@ pub struct AgentManager {
     execution_observers: StdMutex<HashSet<VibexExecutionId>>,
     execution_progress: Arc<tokio::sync::Notify>,
     elicitation_resolution_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    ui_surface_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    ui_surface_waiters: StdMutex<HashMap<UiSurfaceId, tokio::sync::oneshot::Sender<UiSurfaceActionPayload>>>,
     /// One read connection shared by the paged timeline reads.
     ///
     /// Every page used to open its own connection, and a full-history read —
@@ -761,11 +770,14 @@ impl AgentManager {
             agent_tool_preferences: StdMutex::new(vibex_core::AgentToolPreferences::default()),
             message_reactions_enabled: AtomicBool::new(true),
             auto_session_title_enabled: AtomicBool::new(true),
+            intelligent_ui_mode: AtomicU8::new(IntelligentUiMode::default().to_u8()),
             agent_title_epochs: StdMutex::new(HashMap::new()),
             delegation_lifecycle_locks: StdMutex::new(HashMap::new()),
             execution_observers: StdMutex::new(HashSet::new()),
             execution_progress: Arc::new(tokio::sync::Notify::new()),
             elicitation_resolution_locks: StdMutex::new(HashMap::new()),
+            ui_surface_locks: StdMutex::new(HashMap::new()),
+            ui_surface_waiters: StdMutex::new(HashMap::new()),
             timeline_reader: StdMutex::new(None),
             stream_writer: StdMutex::new(None),
             context_bridge,
@@ -3594,6 +3606,10 @@ impl AgentManager {
         // message or an old client from reaching the ACP materialization path,
         // which would fail much later with a misleading error.
         self.reject_terminal_session(&request.session_id)?;
+        let _ = self.dismiss_waiting_ui_surfaces_for_session(
+            &request.session_id,
+            "user_sent_message",
+        );
         let coordinator = self
             .message_submission
             .get()
@@ -3617,6 +3633,10 @@ impl AgentManager {
         request: SendAgentMessageRequest,
     ) -> VibexResult<()> {
         self.reject_terminal_session(&request.session_id)?;
+        let _ = self.dismiss_waiting_ui_surfaces_for_session(
+            &request.session_id,
+            "user_sent_message",
+        );
         let coordinator = self
             .message_submission
             .get()
@@ -4414,7 +4434,12 @@ impl AgentManager {
             PermissionRepository::pending_for_session(conn, session_id)?;
         let still_pending_elicitations =
             ElicitationRepository::pending_for_session(conn, session_id)?;
-        if !still_pending_permissions.is_empty() || !still_pending_elicitations.is_empty() {
+        let still_waiting_ui_surfaces =
+            UiSurfaceRepository::list_waiting_surfaces(conn, session_id)?;
+        if !still_pending_permissions.is_empty()
+            || !still_pending_elicitations.is_empty()
+            || !still_waiting_ui_surfaces.is_empty()
+        {
             return Ok(());
         }
         if self.session_turn_in_flight(session_id) {

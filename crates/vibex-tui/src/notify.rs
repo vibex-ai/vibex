@@ -1253,9 +1253,12 @@ fn notification_candidate(event: &BackendEvent) -> Option<(NotificationKind, Str
 fn notification_kind(payload: &TimelinePayload) -> Option<NotificationKind> {
     match payload {
         TimelinePayload::Error(_) => Some(NotificationKind::Failed),
-        TimelinePayload::PermissionRequest(_) | TimelinePayload::ElicitationRequest(_) => {
-            Some(NotificationKind::NeedsInput)
-        }
+        TimelinePayload::PermissionRequest(_)
+        | TimelinePayload::ElicitationRequest(_)
+        | TimelinePayload::UiSurface(vibex_core::UiSurfacePayload {
+            status: vibex_core::UiSurfaceStatus::Waiting,
+            ..
+        }) => Some(NotificationKind::NeedsInput),
         TimelinePayload::AgentMessage(message) if message.is_final => {
             Some(NotificationKind::Completed)
         }

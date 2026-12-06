@@ -104,6 +104,20 @@ impl ImAgentPort for AgentManagerImPort {
         self.manager.resolve_elicitation(request).await
     }
 
+    async fn submit_ui_surface(
+        &self,
+        request: vibex_core::SubmitUiSurfaceRequest,
+    ) -> VibexResult<TimelineItem> {
+        self.manager.submit_ui_surface(request).await
+    }
+
+    async fn dismiss_ui_surface(
+        &self,
+        request: vibex_core::DismissUiSurfaceRequest,
+    ) -> VibexResult<TimelineItem> {
+        self.manager.dismiss_ui_surface(request).await
+    }
+
     async fn set_desired_runtime(
         &self,
         request: SetDesiredAgentSessionRuntimeRequest,

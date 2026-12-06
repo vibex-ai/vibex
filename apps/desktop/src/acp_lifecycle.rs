@@ -552,6 +552,8 @@ fn event_kind(event: &ProviderEvent) -> &'static str {
         TimelineItemKind::PermissionResolution => "permission_resolution",
         TimelineItemKind::ElicitationRequest => "elicitation_request",
         TimelineItemKind::ElicitationResolution => "elicitation_resolution",
+        TimelineItemKind::UiSurface => "ui_surface",
+        TimelineItemKind::UiSurfaceAction => "ui_surface_action",
         TimelineItemKind::Retry => "retry",
         TimelineItemKind::Error => "error",
     }

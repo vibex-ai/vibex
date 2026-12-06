@@ -1647,6 +1647,28 @@ impl Dispatch {
                     Err(error) => self.failure("resolve_elicitation", error),
                 }
             }
+            Effect::SubmitUiSurface { request } => {
+                match self
+                    .facade
+                    .agent()
+                    .submit_ui_surface(vibex_backend::MutationRequest::new(request))
+                    .await
+                {
+                    Ok(_) => self.ok("submit_ui_surface"),
+                    Err(error) => self.failure("submit_ui_surface", error),
+                }
+            }
+            Effect::DismissUiSurface { request } => {
+                match self
+                    .facade
+                    .agent()
+                    .dismiss_ui_surface(vibex_backend::MutationRequest::new(request))
+                    .await
+                {
+                    Ok(_) => self.ok("dismiss_ui_surface"),
+                    Err(error) => self.failure("dismiss_ui_surface", error),
+                }
+            }
             Effect::SwitchRuntime {
                 session_id,
                 selection,

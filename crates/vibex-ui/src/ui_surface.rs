@@ -1,0 +1,501 @@
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+use vibex_core::{
+    DeviceId, DismissUiSurfaceRequest, SubmitUiSurfaceRequest, TimelineItem, TimelinePayload,
+    UiInteractionMode, UiNode, UiNodeKind, UiResolutionKind, UiSpecDocument,
+    UiSurfaceActionPayload, UiSurfaceId, UiSurfacePayload, UiSurfaceStatus, VibexSessionId,
+    validate_ui_surface_values,
+};
+
+/// Platform-neutral form state for an interactive UI surface card.
+///
+/// Desktop (GPUI), mobile (`nsh`), and TUI clients share this state container so
+/// defaults, checkbox toggles, client-side validation, and submission payload
+/// assembly behave identically across every surface.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UiSurfaceFormState {
+    pub values: BTreeMap<String, Value>,
+    pub field_errors: BTreeMap<String, String>,
+    pub submit_error: Option<String>,
+    pub submitting: bool,
+    pub expanded_after_settled: bool,
+    pub show_raw_json: bool,
+}
+
+impl UiSurfaceFormState {
+    pub fn from_spec(spec: Option<&UiSpecDocument>) -> Self {
+        let values = spec
+            .map(UiSpecDocument::default_values)
+            .unwrap_or_default();
+        Self {
+            values,
+            ..Self::default()
+        }
+    }
+
+    /// Merges defaults from a newer surface revision without clobbering values
+    /// the user has already edited locally.
+    pub fn sync_defaults_from_spec(&mut self, spec: &UiSpecDocument) {
+        for (key, value) in spec.default_values() {
+            self.values.entry(key).or_insert(value);
+        }
+    }
+
+    pub fn string_value(&self, key: &str) -> String {
+        match self.values.get(key) {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Number(num)) => num.to_string(),
+            Some(Value::Bool(flag)) => flag.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn set_string(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        self.field_errors.remove(&key);
+        self.submit_error = None;
+        self.values.insert(key, Value::String(value.into()));
+    }
+
+    pub fn selected_array(&self, key: &str) -> Vec<String> {
+        match self.values.get(key) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(ToOwned::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn is_checked(&self, key: &str, option_value: &str) -> bool {
+        self.selected_array(key)
+            .iter()
+            .any(|existing| existing == option_value)
+    }
+
+    pub fn toggle_checkbox(&mut self, key: &str, option_value: &str) {
+        let mut selected = self.selected_array(key);
+        if let Some(index) = selected.iter().position(|item| item == option_value) {
+            selected.remove(index);
+        } else {
+            selected.push(option_value.to_string());
+        }
+        self.field_errors.remove(key);
+        self.submit_error = None;
+        self.values.insert(
+            key.to_string(),
+            Value::Array(selected.into_iter().map(Value::String).collect()),
+        );
+    }
+
+    /// Validates current form values against a declarative spec and records
+    /// per-field error strings for inline display.
+    pub fn validate(&mut self, spec: &UiSpecDocument) -> Result<(), String> {
+        self.field_errors.clear();
+        self.submit_error = None;
+        collect_required_field_errors(&spec.root, &self.values, &mut self.field_errors);
+        if let Some((_key, first)) = self.field_errors.iter().next() {
+            let message = first.clone();
+            self.submit_error = Some(message.clone());
+            return Err(message);
+        }
+        if let Err(err) = validate_ui_surface_values(spec, &self.values) {
+            let message = err.to_string();
+            self.submit_error = Some(message.clone());
+            return Err(message);
+        }
+        Ok(())
+    }
+
+    pub fn build_submit_request(
+        &self,
+        session_id: VibexSessionId,
+        surface: &UiSurfacePayload,
+        action_id: Option<String>,
+        label: Option<String>,
+        actor_device_id: Option<DeviceId>,
+    ) -> SubmitUiSurfaceRequest {
+        SubmitUiSurfaceRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: surface.revision,
+            action_id,
+            label,
+            values: self.values.clone(),
+            actor_device_id,
+        }
+    }
+
+    pub fn build_dismiss_request(
+        session_id: VibexSessionId,
+        surface: &UiSurfacePayload,
+        reason: Option<String>,
+        actor_device_id: Option<DeviceId>,
+    ) -> DismissUiSurfaceRequest {
+        DismissUiSurfaceRequest {
+            session_id,
+            surface_id: surface.surface_id.clone(),
+            revision: surface.revision,
+            reason,
+            actor_device_id,
+        }
+    }
+}
+
+fn collect_required_field_errors(
+    node: &UiNode,
+    values: &BTreeMap<String, Value>,
+    errors: &mut BTreeMap<String, String>,
+) {
+    match &node.kind {
+        UiNodeKind::Stack { children, .. }
+        | UiNodeKind::Grid { children, .. }
+        | UiNodeKind::Section { children, .. } => {
+            for child in children {
+                collect_required_field_errors(child, values, errors);
+            }
+        }
+        UiNodeKind::TextInput {
+            state_key,
+            label,
+            required,
+            ..
+        }
+        | UiNodeKind::Select {
+            state_key,
+            label,
+            required,
+            ..
+        } if *required => {
+            let empty = match values.get(state_key) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                _ => false,
+            };
+            if empty {
+                errors.insert(state_key.clone(), format!("{label} is required"));
+            }
+        }
+        UiNodeKind::CheckboxGroup {
+            state_key,
+            label,
+            required,
+            ..
+        } if *required => {
+            let empty = match values.get(state_key) {
+                Some(Value::Array(items)) => items.is_empty(),
+                _ => true,
+            };
+            if empty {
+                errors.insert(
+                    state_key.clone(),
+                    format!("Select at least one option for {label}"),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Authoritative folded view of one UI surface across all its revisions and
+/// settlement actions in a session timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedUiSurface {
+    pub payload: UiSurfacePayload,
+    pub effective_status: UiSurfaceStatus,
+    pub action: Option<UiSurfaceActionPayload>,
+    pub latest_sequence: i64,
+}
+
+impl ResolvedUiSurface {
+    pub fn is_waiting(&self) -> bool {
+        self.effective_status == UiSurfaceStatus::Waiting
+    }
+
+    pub fn is_blocking(&self) -> bool {
+        self.payload.interaction == UiInteractionMode::Blocking
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.effective_status.is_terminal()
+    }
+
+    /// Settled/dismissed interactive cards collapse to a compact 1-line summary
+    /// by default until expanded for read-only review.
+    pub fn collapsed_by_default(&self) -> bool {
+        self.is_settled()
+    }
+
+    pub fn status_badge(&self) -> &'static str {
+        match self.effective_status {
+            UiSurfaceStatus::Streaming => "Updating",
+            UiSurfaceStatus::Active => "Active",
+            UiSurfaceStatus::Waiting => {
+                if self.is_blocking() {
+                    "Action needed"
+                } else {
+                    "Ready"
+                }
+            }
+            UiSurfaceStatus::Settled => "Submitted",
+            UiSurfaceStatus::Dismissed => "Dismissed",
+            UiSurfaceStatus::Error => "Error",
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        if let Some(action) = &self.action
+            && !action.summary.trim().is_empty()
+        {
+            return action.summary.clone();
+        }
+        match self.effective_status {
+            UiSurfaceStatus::Settled => "Submitted".to_string(),
+            UiSurfaceStatus::Dismissed => "Dismissed".to_string(),
+            UiSurfaceStatus::Error => "Error".to_string(),
+            UiSurfaceStatus::Streaming => "Updating…".to_string(),
+            UiSurfaceStatus::Waiting => self
+                .payload
+                .subtitle
+                .clone()
+                .unwrap_or_else(|| "Waiting for response".to_string()),
+            UiSurfaceStatus::Active => self.payload.subtitle.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// Folds `TimelinePayload::UiSurface` revisions and `TimelinePayload::UiSurfaceAction`
+/// items into the latest authoritative state per `UiSurfaceId`.
+pub fn resolve_session_ui_surfaces(
+    items: &[TimelineItem],
+) -> BTreeMap<UiSurfaceId, ResolvedUiSurface> {
+    let mut resolved: BTreeMap<UiSurfaceId, ResolvedUiSurface> = BTreeMap::new();
+    for item in items {
+        match &item.payload {
+            TimelinePayload::UiSurface(surface) => {
+                match resolved.get_mut(&surface.surface_id) {
+                    Some(entry) => {
+                        if surface.revision >= entry.payload.revision {
+                            let preserve_settled = entry.action.is_some()
+                                && surface.status == UiSurfaceStatus::Waiting;
+                            entry.payload = surface.clone();
+                            if !preserve_settled {
+                                entry.effective_status = surface.status;
+                            }
+                            entry.latest_sequence = entry.latest_sequence.max(item.sequence);
+                        }
+                    }
+                    None => {
+                        resolved.insert(
+                            surface.surface_id.clone(),
+                            ResolvedUiSurface {
+                                effective_status: surface.status,
+                                payload: surface.clone(),
+                                action: None,
+                                latest_sequence: item.sequence,
+                            },
+                        );
+                    }
+                }
+            }
+            TimelinePayload::UiSurfaceAction(action) => {
+                if let Some(entry) = resolved.get_mut(&action.surface_id) {
+                    entry.effective_status = match action.action {
+                        UiResolutionKind::Submit | UiResolutionKind::Action => {
+                            UiSurfaceStatus::Settled
+                        }
+                        UiResolutionKind::Dismiss => UiSurfaceStatus::Dismissed,
+                    };
+                    entry.action = Some(action.clone());
+                    entry.latest_sequence = entry.latest_sequence.max(item.sequence);
+                }
+            }
+            _ => {}
+        }
+    }
+    resolved
+}
+
+/// Returns all UI surfaces currently awaiting user action in timeline order.
+pub fn waiting_ui_surfaces(items: &[TimelineItem]) -> Vec<ResolvedUiSurface> {
+    let mut waiting: Vec<_> = resolve_session_ui_surfaces(items)
+        .into_values()
+        .filter(ResolvedUiSurface::is_waiting)
+        .collect();
+    waiting.sort_by_key(|surface| surface.latest_sequence);
+    waiting
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use vibex_core::{
+        TimelineItemId, TimelineItemKind, TimelinePayloadDepth, TimelineRedactionState,
+        TimelineSource, UiButtonKind, UiGap, UiOption, UiStackDirection, UiSurfaceMode,
+    };
+
+    fn sample_spec() -> UiSpecDocument {
+        UiSpecDocument {
+            version: 1,
+            root: UiNode {
+                id: "root".to_string(),
+                kind: UiNodeKind::Stack {
+                    direction: UiStackDirection::Vertical,
+                    gap: UiGap::Md,
+                    children: vec![
+                        UiNode {
+                            id: "branch".to_string(),
+                            kind: UiNodeKind::TextInput {
+                                state_key: "branch".to_string(),
+                                label: "Target branch".to_string(),
+                                description: None,
+                                placeholder: Some("main".to_string()),
+                                default: Some("release".to_string()),
+                                multiline: false,
+                                required: true,
+                            },
+                        },
+                        UiNode {
+                            id: "checks".to_string(),
+                            kind: UiNodeKind::CheckboxGroup {
+                                state_key: "checks".to_string(),
+                                label: "Checks".to_string(),
+                                description: None,
+                                options: vec![
+                                    UiOption {
+                                        label: "Lint".to_string(),
+                                        value: "lint".to_string(),
+                                        description: None,
+                                    },
+                                    UiOption {
+                                        label: "Test".to_string(),
+                                        value: "test".to_string(),
+                                        description: None,
+                                    },
+                                ],
+                                default: vec!["lint".to_string()],
+                                required: true,
+                            },
+                        },
+                        UiNode {
+                            id: "deploy".to_string(),
+                            kind: UiNodeKind::Button {
+                                action_id: "deploy".to_string(),
+                                label: "Deploy".to_string(),
+                                kind: UiButtonKind::Primary,
+                                submit: true,
+                            },
+                        },
+                    ],
+                },
+            },
+        }
+    }
+
+    fn timeline_item(
+        seq: i64,
+        session_id: &VibexSessionId,
+        payload: TimelinePayload,
+    ) -> TimelineItem {
+        TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: seq,
+            timestamp_ms: 1_700_000_000_000 + seq,
+            kind: match &payload {
+                TimelinePayload::UiSurface(_) => TimelineItemKind::UiSurface,
+                TimelinePayload::UiSurfaceAction(_) => TimelineItemKind::UiSurfaceAction,
+                _ => TimelineItemKind::SystemNotice,
+            },
+            source: TimelineSource::Agent,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Detail,
+            payload,
+        }
+    }
+
+    #[test]
+    fn form_state_seeds_defaults_toggles_checkboxes_and_validates() {
+        let spec = sample_spec();
+        let mut form = UiSurfaceFormState::from_spec(Some(&spec));
+        assert_eq!(form.string_value("branch"), "release");
+        assert!(form.is_checked("checks", "lint"));
+        assert!(!form.is_checked("checks", "test"));
+
+        form.toggle_checkbox("checks", "test");
+        assert!(form.is_checked("checks", "test"));
+        assert!(form.validate(&spec).is_ok());
+
+        form.set_string("branch", "   ");
+        assert!(form.validate(&spec).is_err());
+        assert!(form.field_errors.contains_key("branch"));
+
+        form.set_string("branch", "main");
+        assert!(!form.field_errors.contains_key("branch"));
+        assert!(form.validate(&spec).is_ok());
+    }
+
+    #[test]
+    fn resolve_session_ui_surfaces_folds_revisions_and_settlement() {
+        let session_id = VibexSessionId::new();
+        let surface_id = UiSurfaceId::new();
+        let spec = sample_spec();
+
+        let rev1 = UiSurfacePayload {
+            surface_id: surface_id.clone(),
+            revision: 1,
+            mode: UiSurfaceMode::Spec,
+            interaction: UiInteractionMode::Blocking,
+            status: UiSurfaceStatus::Waiting,
+            title: "Deploy v1".to_string(),
+            subtitle: None,
+            origin_label: "Agent UI".to_string(),
+            fallback_markdown: "Deploy v1".to_string(),
+            spec: Some(spec.clone()),
+            html_meta: None,
+        };
+        let mut rev2 = rev1.clone();
+        rev2.revision = 2;
+        rev2.title = "Deploy v2".to_string();
+
+        let action = UiSurfaceActionPayload {
+            surface_id: surface_id.clone(),
+            revision: 2,
+            action: UiResolutionKind::Submit,
+            action_id: Some("deploy".to_string()),
+            label: Some("Deploy".to_string()),
+            values: BTreeMap::from([("branch".to_string(), json!("main"))]),
+            reason: None,
+            summary: "Deploy (branch=main)".to_string(),
+            actor_device_id: None,
+        };
+
+        let items = vec![
+            timeline_item(1, &session_id, TimelinePayload::UiSurface(rev1)),
+            timeline_item(2, &session_id, TimelinePayload::UiSurface(rev2)),
+        ];
+        let waiting = waiting_ui_surfaces(&items);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].payload.revision, 2);
+        assert_eq!(waiting[0].payload.title, "Deploy v2");
+
+        let mut settled_items = items;
+        settled_items.push(timeline_item(
+            3,
+            &session_id,
+            TimelinePayload::UiSurfaceAction(action),
+        ));
+        assert!(waiting_ui_surfaces(&settled_items).is_empty());
+
+        let map = resolve_session_ui_surfaces(&settled_items);
+        let entry = map.get(&surface_id).expect("surface present");
+        assert_eq!(entry.effective_status, UiSurfaceStatus::Settled);
+        assert!(entry.collapsed_by_default());
+        assert_eq!(entry.summary_line(), "Deploy (branch=main)");
+    }
+}

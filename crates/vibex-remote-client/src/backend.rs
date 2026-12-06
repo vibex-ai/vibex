@@ -45,21 +45,22 @@ use vibex_core::{
     BrowserSession, BrowserSessionId, BrowserSessionSnapshot, BrowserTab, BrowserTabId,
     BrowserUnavailableReason, CancelAgentSessionRuntimeSwitchRequest, ContinueAgentTurnRequest,
     CreateAgentSessionRequest, DiagnosticExportOutcome, DiagnosticExportPayload,
-    FetchTimelineRequest, FileMutationRequest, FileReadRequest, FileReadResponse,
-    FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteRequest,
-    ForkAgentSessionRequest, GetMessageSubmissionRequest, GitBranchCheckoutRequest,
-    GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest, GitCommitRequest,
-    GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest, GitHistoryResponse,
-    GitProjectEligibility, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
-    GitStatusSummary, GitWorktreeArchiveRequest, GitWorktreeAssistanceSessionRequest,
-    GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeCreateRequest,
-    GitWorktreeCreateResult, GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest,
-    GitWorktreeLifecycleSnapshot, GitWorktreeMergePlan, GitWorktreeMergeRequest,
-    GitWorktreeOperationRecord, GitWorktreeOperationRequest, GitWorktreeReadinessRecord,
-    GitWorktreeReadinessRequest, GitWorktreeRestoreRequest, ManagementSnapshotPayload,
-    MessageSubmissionState, OpenWorkspaceRequest, ProjectId, ProjectWorkspaceSummary,
-    ProviderConfiguredModel, ProviderHealthSummary, ProviderNativeExportApplyRequest,
-    ProviderNativeExportApplyResult, ProviderNativeExportListRequest, ProviderNativeExportPreview,
+    DismissUiSurfaceRequest, FetchTimelineRequest, FileMutationRequest, FileReadRequest,
+    FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
+    FileWriteRequest, ForkAgentSessionRequest, GetMessageSubmissionRequest,
+    GitBranchCheckoutRequest, GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest,
+    GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
+    GitHistoryResponse, GitProjectEligibility, GitRemoteActionRequest, GitRemoteActionResult,
+    GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
+    GitWorktreeAssistanceSessionRequest, GitWorktreeConflictResolveRequest,
+    GitWorktreeConflictStageRequest, GitWorktreeCreateRequest, GitWorktreeCreateResult,
+    GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
+    GitWorktreeMergePlan, GitWorktreeMergeRequest, GitWorktreeOperationRecord,
+    GitWorktreeOperationRequest, GitWorktreeReadinessRecord, GitWorktreeReadinessRequest,
+    GitWorktreeRestoreRequest, ManagementSnapshotPayload, MessageSubmissionState,
+    OpenWorkspaceRequest, ProjectId, ProjectWorkspaceSummary, ProviderConfiguredModel,
+    ProviderHealthSummary, ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
+    ProviderNativeExportListRequest, ProviderNativeExportPreview,
     ProviderNativeExportPreviewRequest, ProviderNativeExportRecordSummary,
     ProviderNativeExportRollbackRequest, ProviderNativeExportRollbackResult,
     ProviderNativeImportCreateRequest, ProviderNativeImportCreateResult,
@@ -76,6 +77,7 @@ use vibex_core::{
     RemoteAgentCreateSessionRequest, RemoteAgentCreateSessionResponse,
     RemoteAgentCreateTerminalSessionRequest, RemoteAgentCreateTerminalSessionResponse,
     RemoteAgentDeepLinkResolveRequest, RemoteAgentDeepLinkResolveResponse,
+    RemoteAgentDismissUiSurfaceRequest, RemoteAgentDismissUiSurfaceResponse,
     RemoteAgentDownloadSessionCloneArtifactChunkRequest,
     RemoteAgentDownloadSessionCloneArtifactChunkResponse,
     RemoteAgentExportSessionCloneBundleRequest, RemoteAgentExportSessionCloneBundleResponse,
@@ -96,7 +98,8 @@ use vibex_core::{
     RemoteAgentSessionActionResponse, RemoteAgentSessionDetailRequest,
     RemoteAgentSessionDetailResponse, RemoteAgentSessionListRequest,
     RemoteAgentSessionListResponse, RemoteAgentSetDesiredRuntimeRequest,
-    RemoteAgentSetDesiredRuntimeResponse, RemoteAgentTimelineDisplaySettingsRequest,
+    RemoteAgentSetDesiredRuntimeResponse, RemoteAgentSubmitUiSurfaceRequest,
+    RemoteAgentSubmitUiSurfaceResponse, RemoteAgentTimelineDisplaySettingsRequest,
     RemoteAgentTimelineDisplaySettingsResponse, RemoteAgentTimelineFetchRequest,
     RemoteAgentTimelineFetchResponse, RemoteAgentTimelineItemFetchRequest,
     RemoteAgentTimelineItemFetchResponse, RemoteAgentTurnIndexFetchRequest,
@@ -139,9 +142,10 @@ use vibex_core::{
     ScheduledTaskAttentionSummary, ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord,
     ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun,
     ScheduledTaskRunListRequest, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
-    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, TerminalCreateRequest,
-    TerminalId, TerminalResizeRequest, TerminalSession, TerminalSnapshot, TerminalWriteRequest,
-    TimelineItem, TimelineLiveEvent, TimelinePage, VibexSessionId, WorkspaceId,
+    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, SubmitUiSurfaceRequest,
+    TerminalCreateRequest, TerminalId, TerminalResizeRequest, TerminalSession, TerminalSnapshot,
+    TerminalWriteRequest, TimelineItem, TimelineLiveEvent, TimelinePage, VibexSessionId,
+    WorkspaceId,
 };
 
 use crate::binary::{
@@ -1890,6 +1894,56 @@ impl AgentBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<RemoteAgentResolveElicitationResponse>(value)?.item)
+        })
+    }
+
+    fn submit_ui_surface(
+        &self,
+        request: MutationRequest<SubmitUiSurfaceRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteAgentRequest::SubmitUiSurface(RemoteAgentSubmitUiSurfaceRequest {
+                auth: this.auth(),
+                request: request.payload,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Interactive,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentSubmitUiSurfaceResponse>(value)?.item)
+        })
+    }
+
+    fn dismiss_ui_surface(
+        &self,
+        request: MutationRequest<DismissUiSurfaceRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload = RemoteAgentRequest::DismissUiSurface(RemoteAgentDismissUiSurfaceRequest {
+                auth: this.auth(),
+                request: request.payload,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Interactive,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentDismissUiSurfaceResponse>(value)?.item)
         })
     }
 

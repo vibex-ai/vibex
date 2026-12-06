@@ -2485,6 +2485,8 @@ pub fn kind_id(kind: TimelineRowKind) -> &'static str {
         TimelineRowKind::PermissionResolution => "permission_resolution",
         TimelineRowKind::ElicitationRequest => "elicitation_request",
         TimelineRowKind::ElicitationResolution => "elicitation_resolution",
+        TimelineRowKind::UiSurface => "ui_surface",
+        TimelineRowKind::UiSurfaceAction => "ui_surface_action",
         TimelineRowKind::Retry => "retry",
         TimelineRowKind::Error => "error",
     }
@@ -2511,6 +2513,8 @@ pub fn kind_label(kind: TimelineRowKind, strings: Strings) -> &'static str {
         TimelineRowKind::PermissionResolution => strings.transcript_permission(),
         TimelineRowKind::ElicitationRequest => strings.transcript_elicitation(),
         TimelineRowKind::ElicitationResolution => strings.transcript_elicitation(),
+        TimelineRowKind::UiSurface => "Agent UI",
+        TimelineRowKind::UiSurfaceAction => "Agent UI",
         TimelineRowKind::Retry => strings.transcript_retry(),
         TimelineRowKind::Error => strings.transcript_error(),
     }
@@ -2523,6 +2527,7 @@ fn is_markdown(kind: TimelineRowKind) -> bool {
         TimelineRowKind::AgentMessage
             | TimelineRowKind::Reasoning
             | TimelineRowKind::Plan
+            | TimelineRowKind::UiSurface
             | TimelineRowKind::Error
             | TimelineRowKind::SystemNotice
             | TimelineRowKind::GitNotice

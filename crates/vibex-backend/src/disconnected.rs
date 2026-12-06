@@ -24,7 +24,8 @@ use vibex_core::{
     BrowserActionRecord, BrowserAvailability, BrowserSession, BrowserSessionId,
     BrowserSessionSnapshot, BrowserTab, BrowserTabId, CancelAgentSessionRuntimeSwitchRequest,
     ContinueAgentTurnRequest, CreateAgentSessionRequest, DiagnosticExportOutcome,
-    DiagnosticExportPayload, FetchTimelineRequest, FileMutationRequest, FileReadRequest,
+    DiagnosticExportPayload, DismissUiSurfaceRequest, FetchTimelineRequest, FileMutationRequest,
+    FileReadRequest,
     FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
     FileWriteRequest, GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest,
     GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
@@ -69,9 +70,9 @@ use vibex_core::{
     SkillMarketDocumentRequest, SkillMarketInstallRequest, SkillMarketInstallResult,
     SkillMarketSearchRequest, SkillMarketSearchResponse, SkillMarketSummaryRequest,
     SkillMarketSummaryResponse, SkillSetAgentMatrixRequest, SkillUpdateRequest,
-    SkillValidateRequest, SkillValidationResult, TerminalCreateRequest, TerminalId,
-    TerminalResizeRequest, TerminalSession, TerminalSnapshot, TerminalWriteRequest, TimelineItem,
-    TimelinePage, VibexSessionId, WorkspaceId,
+    SkillValidateRequest, SkillValidationResult, SubmitUiSurfaceRequest, TerminalCreateRequest,
+    TerminalId, TerminalResizeRequest, TerminalSession, TerminalSnapshot, TerminalWriteRequest,
+    TimelineItem, TimelinePage, VibexSessionId, WorkspaceId,
 };
 
 use crate::{
@@ -174,6 +175,20 @@ impl AgentBackend for DisconnectedBackend {
     fn resolve_elicitation(
         &self,
         _request: MutationRequest<ResolveElicitationRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        disconnected_future!()
+    }
+
+    fn submit_ui_surface(
+        &self,
+        _request: MutationRequest<SubmitUiSurfaceRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        disconnected_future!()
+    }
+
+    fn dismiss_ui_surface(
+        &self,
+        _request: MutationRequest<DismissUiSurfaceRequest>,
     ) -> BackendFuture<'_, TimelineItem> {
         disconnected_future!()
     }

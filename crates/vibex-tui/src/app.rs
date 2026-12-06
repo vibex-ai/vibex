@@ -265,6 +265,12 @@ pub enum Overlay {
         field: usize,
         choice: usize,
     },
+    /// Interactive modal for a waiting declarative UI surface.
+    UiSurface {
+        surface_id: String,
+        step: usize,
+        choice: usize,
+    },
     /// The runtime and model picker.
     ///
     /// `view` is which half of it is on screen and `selected` indexes the rows
@@ -1345,6 +1351,7 @@ pub struct App {
     /// more than one question, and what was typed for one must never be sent
     /// with another.
     pub elicitation_drafts: std::collections::BTreeMap<String, crate::reduce::ElicitationDraft>,
+    pub ui_surface_forms: std::collections::BTreeMap<String, vibex_ui::UiSurfaceFormState>,
     /// The Agent's blocking questions this client has already put in front of
     /// the reader, keyed `elicitation:<id>` or `permission:<id>`.
     ///
@@ -2194,6 +2201,7 @@ impl App {
             new_session_runtime: None,
             run_option_prompt: None,
             elicitation_drafts: std::collections::BTreeMap::new(),
+            ui_surface_forms: std::collections::BTreeMap::new(),
             offered_questions: std::collections::BTreeSet::new(),
             session_cards: std::collections::BTreeSet::new(),
             search: None,
@@ -3794,6 +3802,47 @@ impl App {
         self.elicitation_drafts.get(request_id)
     }
 
+    pub fn waiting_ui_surfaces(&self) -> Vec<vibex_ui::ResolvedUiSurface> {
+        self.agent.state.waiting_ui_surfaces()
+    }
+
+    pub fn active_ui_surface(&self) -> Option<(vibex_ui::ResolvedUiSurface, usize, usize)> {
+        let Some(Overlay::UiSurface {
+            surface_id,
+            step,
+            choice,
+        }) = self.overlay.as_ref()
+        else {
+            return None;
+        };
+        let resolved = self
+            .waiting_ui_surfaces()
+            .into_iter()
+            .find(|surface| surface.payload.surface_id.as_str() == surface_id)?;
+        Some((resolved, *step, *choice))
+    }
+
+    pub fn ui_surface_step_takes_text_keys(&self) -> bool {
+        let Some((resolved, step_idx, _)) = self.active_ui_surface() else {
+            return false;
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        steps
+            .get(step_idx)
+            .is_some_and(crate::ui_surface::UiSurfaceStep::is_text_input)
+    }
+
+    pub fn ui_surface_step_choices(&self) -> usize {
+        let Some((resolved, step_idx, _)) = self.active_ui_surface() else {
+            return 0;
+        };
+        let steps = crate::ui_surface::extract_steps(&resolved.payload);
+        steps
+            .get(step_idx)
+            .map(crate::ui_surface::UiSurfaceStep::choice_count)
+            .unwrap_or(0)
+    }
+
     pub fn pending_permission_count(&self) -> usize {
         self.approvals().len()
     }
@@ -4569,6 +4618,14 @@ impl App {
             Some(Overlay::Elicitation { .. }) => {
                 self.elicitation_field_takes_text_keys()
                     || (self.elicitation_field_choices() > 0
+                        && matches!(
+                            chord.code,
+                            KeyCode::Char(character) if character.is_ascii_digit()
+                        ))
+            }
+            Some(Overlay::UiSurface { .. }) => {
+                self.ui_surface_step_takes_text_keys()
+                    || (self.ui_surface_step_choices() > 0
                         && matches!(
                             chord.code,
                             KeyCode::Char(character) if character.is_ascii_digit()
@@ -9083,6 +9140,7 @@ pub fn row_is_rendered(row: &TimelineRow) -> bool {
             | vibex_desktop_model::TimelineRowKind::Plan
             | vibex_desktop_model::TimelineRowKind::PermissionResolution
             | vibex_desktop_model::TimelineRowKind::ElicitationResolution
+            | vibex_desktop_model::TimelineRowKind::UiSurfaceAction
     ) && !is_runtime_startup_notice(row)
 }
 
@@ -9730,6 +9788,12 @@ pub enum Effect {
         request_id: vibex_core::RequestId,
         resolution: vibex_core::ElicitationResolution,
     },
+    SubmitUiSurface {
+        request: vibex_core::SubmitUiSurfaceRequest,
+    },
+    DismissUiSurface {
+        request: vibex_core::DismissUiSurfaceRequest,
+    },
     SwitchRuntime {
         session_id: VibexSessionId,
         selection: vibex_core::SessionRuntimeSelection,
@@ -10102,6 +10166,8 @@ impl Effect {
             Effect::SteerMessage { .. } => "steer_message",
             Effect::ResolvePermission { .. } => "resolve_permission",
             Effect::ResolveElicitation { .. } => "resolve_elicitation",
+            Effect::SubmitUiSurface { .. } => "submit_ui_surface",
+            Effect::DismissUiSurface { .. } => "dismiss_ui_surface",
             Effect::SwitchRuntime { .. } => "switch_runtime",
             Effect::ListWorkspaces => "workspaces",
             Effect::OpenWorkspace { .. } => "open_workspace",

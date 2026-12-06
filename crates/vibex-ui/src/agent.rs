@@ -9,12 +9,13 @@ use vibex_backend::{
 };
 use vibex_core::{
     AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState, ContinueAgentTurnRequest,
-    CreateAgentSessionRequest, ElicitationAnswerValue, ElicitationFieldKind, ElicitationRequest,
-    ElicitationRequestStatus, ElicitationResolution, ElicitationResolutionAction,
-    FetchTimelineRequest, PermissionRequestStatus, RenameAgentSessionRequest,
-    ResolveElicitationRequest, ResolvePermissionRequest, SendAgentMessageRequest,
-    SessionRuntimeOptionCatalog, TimelineItem, TimelineItemId, TimelineLiveEvent, TimelinePage,
-    TimelinePayload, TimelinePayloadDepth, VibexError, VibexResult, VibexSessionId,
+    CreateAgentSessionRequest, DismissUiSurfaceRequest, ElicitationAnswerValue,
+    ElicitationFieldKind, ElicitationRequest, ElicitationRequestStatus, ElicitationResolution,
+    ElicitationResolutionAction, FetchTimelineRequest, PermissionRequestStatus,
+    RenameAgentSessionRequest, ResolveElicitationRequest, ResolvePermissionRequest,
+    SendAgentMessageRequest, SessionRuntimeOptionCatalog, SubmitUiSurfaceRequest, TimelineItem,
+    TimelineItemId, TimelineLiveEvent, TimelinePage, TimelinePayload, TimelinePayloadDepth,
+    UiSurfaceId, VibexError, VibexResult, VibexSessionId,
 };
 use vibex_desktop_model::{
     AgentSidebarRow, ReasoningDisplayMode, SidebarState, TimelineConversationTurn, TimelineModel,
@@ -23,7 +24,8 @@ use vibex_desktop_model::{
 
 use crate::{
     AgentWorkflowView, ApprovalSurfaceModel, AsyncPhase, AsyncState, ElicitationSurfaceModel,
-    ShellKind, WorkflowViewGeneration,
+    ResolvedUiSurface, ShellKind, WorkflowViewGeneration, resolve_session_ui_surfaces,
+    waiting_ui_surfaces,
 };
 
 /// The state a layout should show for a session.
@@ -568,6 +570,14 @@ impl AgentWorkflowState {
 
     pub fn pending_elicitation_resolution(&self, request_id: &str) -> bool {
         self.pending_elicitation_resolutions.contains(request_id)
+    }
+
+    pub fn ui_surfaces(&self) -> BTreeMap<UiSurfaceId, ResolvedUiSurface> {
+        resolve_session_ui_surfaces(&self.timeline.items)
+    }
+
+    pub fn waiting_ui_surfaces(&self) -> Vec<ResolvedUiSurface> {
+        waiting_ui_surfaces(&self.timeline.items)
     }
 }
 
@@ -1755,6 +1765,28 @@ impl AgentWorkflowController {
         }
         let backend = self.backend.clone();
         Box::pin(async move { backend.resolve_elicitation(request).await })
+    }
+
+    pub fn submit_ui_surface(
+        &self,
+        request: MutationRequest<SubmitUiSurfaceRequest>,
+    ) -> BackendFuture<'static, TimelineItem> {
+        if let Err(error) = self.require(BackendOperation::AgentRespondElicitation) {
+            return error_future(error);
+        }
+        let backend = self.backend.clone();
+        Box::pin(async move { backend.submit_ui_surface(request).await })
+    }
+
+    pub fn dismiss_ui_surface(
+        &self,
+        request: MutationRequest<DismissUiSurfaceRequest>,
+    ) -> BackendFuture<'static, TimelineItem> {
+        if let Err(error) = self.require(BackendOperation::AgentRespondElicitation) {
+            return error_future(error);
+        }
+        let backend = self.backend.clone();
+        Box::pin(async move { backend.dismiss_ui_surface(request).await })
     }
 
     pub fn apply_timeline_mutation(

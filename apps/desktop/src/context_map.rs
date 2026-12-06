@@ -700,6 +700,8 @@ pub fn build_session_context_map(
             | TimelinePayload::PermissionResolution(_)
             | TimelinePayload::ElicitationRequest(_)
             | TimelinePayload::ElicitationResolution(_)
+            | TimelinePayload::UiSurface(_)
+            | TimelinePayload::UiSurfaceAction(_)
             | TimelinePayload::Retry(_)
             | TimelinePayload::Error(_) => {}
         }

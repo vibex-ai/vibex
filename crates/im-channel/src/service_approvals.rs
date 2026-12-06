@@ -459,4 +459,253 @@ impl ImChannelService {
         }
         Ok(())
     }
+
+    /// Delivers a declarative Agent UI surface to an IM chat.
+    ///
+    /// Display-only surfaces render as plain fallback Markdown. Waiting
+    /// interactive surfaces with simple buttons or a single choice field get
+    /// native inline action buttons; multi-field forms include a concise note
+    /// directing the user to reply in chat or open Vibex.
+    pub(super) async fn send_ui_surface(
+        &self,
+        binding: &ImBindingRecord,
+        surface: &vibex_core::UiSurfacePayload,
+    ) -> VibexResult<()> {
+        let Some(runtime) = self
+            .inner
+            .channels
+            .read()
+            .await
+            .get(&binding.channel_id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let locale = self.locale_for_channel(&binding.channel_id);
+        let mut text = surface.fallback_markdown.trim().to_string();
+        if text.is_empty() {
+            text = format!("**{}**", surface.title);
+        }
+        if surface.status != vibex_core::UiSurfaceStatus::Waiting {
+            self.send_to_binding(binding, &text).await?;
+            return Ok(());
+        }
+
+        let mut button_specs = extract_im_ui_surface_buttons(surface);
+        if button_specs.is_empty() {
+            let note = locale.text(
+                "\n\nThis form has multiple fields. Reply directly in chat or open Vibex to complete it.",
+                "\n\n这张表单包含多个字段，可直接在聊天中回复，或打开 Vibex 填写提交。",
+                "\n\n這張表單包含多個欄位，可直接在聊天中回覆，或開啟 Vibex 填寫提交。",
+            );
+            text.push_str(note);
+        }
+        button_specs.push((
+            locale.text("Dismiss", "关闭", "關閉").to_string(),
+            UiSurfaceImButtonKind::Dismiss,
+        ));
+
+        let conn = self.open()?;
+        let now = unix_timestamp_ms();
+        let mut buttons = Vec::with_capacity(button_specs.len());
+        for (label, button_kind) in button_specs {
+            let action_id = ImActionId::new();
+            let payload = UiSurfaceActionButtonPayload {
+                surface_id: surface.surface_id.as_str().to_string(),
+                revision: surface.revision,
+                kind: button_kind,
+            };
+            ImActionRepository::insert(
+                &conn,
+                &ImActionRecord {
+                    action_id: action_id.clone(),
+                    short_code: action_short_code(&action_id),
+                    card_id: None,
+                    channel_id: binding.channel_id.clone(),
+                    binding_id: binding.binding_id.clone(),
+                    kind: format!("{UI_SURFACE_ACTION_PREFIX}{}", surface.surface_id.as_str()),
+                    payload_json: serde_json::to_string(&payload).map_err(|_| {
+                        VibexError::validation(
+                            "im_action_payload_invalid",
+                            "UI surface action payload could not be encoded",
+                        )
+                    })?,
+                    expires_at_ms: now.saturating_add(PAIRING_TTL_MS),
+                    consumed_at_ms: None,
+                    consumed_by_principal_id: None,
+                    created_at_ms: now,
+                },
+            )?;
+            buttons.push(ImButton { action_id, label });
+        }
+
+        let target = ImTarget {
+            chat_id: binding.external_chat_id.clone(),
+            thread_key: binding.thread_key.clone(),
+        };
+        runtime
+            .outbox
+            .send(target, text, buttons, false, OutboundPriority::Critical)
+            .await
+            .map_err(im_error_to_vibex)?;
+        Ok(())
+    }
+
+    pub(super) async fn apply_ui_surface_action(
+        &self,
+        event: &ImInboundEvent,
+        binding: &ImBindingRecord,
+        principal: &ImPrincipalRecord,
+        payload: &UiSurfaceActionButtonPayload,
+    ) -> VibexResult<String> {
+        let locale = self.locale(event);
+        let surface_id = vibex_core::UiSurfaceId::parse(payload.surface_id.clone())?;
+        let (audit_action, response_text) = match &payload.kind {
+            UiSurfaceImButtonKind::Submit {
+                action_id,
+                label,
+                field_name,
+                field_value,
+            } => {
+                let mut values = std::collections::BTreeMap::new();
+                if let (Some(name), Some(value)) = (field_name, field_value) {
+                    values.insert(name.clone(), serde_json::Value::String(value.clone()));
+                }
+                self.inner
+                    .agent
+                    .submit_ui_surface(vibex_core::SubmitUiSurfaceRequest {
+                        session_id: binding.session_id.clone(),
+                        surface_id: surface_id.clone(),
+                        revision: payload.revision,
+                        action_id: action_id.clone(),
+                        label: label.clone(),
+                        values,
+                        actor_device_id: None,
+                    })
+                    .await?;
+                (
+                    "ui_surface_submitted",
+                    locale.text("Submitted.", "已提交。", "已提交。").to_string(),
+                )
+            }
+            UiSurfaceImButtonKind::Dismiss => {
+                self.inner
+                    .agent
+                    .dismiss_ui_surface(vibex_core::DismissUiSurfaceRequest {
+                        session_id: binding.session_id.clone(),
+                        surface_id: surface_id.clone(),
+                        revision: payload.revision,
+                        reason: Some("im_dismissed".to_string()),
+                        actor_device_id: None,
+                    })
+                    .await?;
+                (
+                    "ui_surface_dismissed",
+                    locale.text("Dismissed.", "已关闭。", "已關閉。").to_string(),
+                )
+            }
+        };
+        self.close_ui_surface(surface_id.as_str()).await?;
+        self.audit(
+            &self.open()?,
+            &binding.channel_id,
+            Some(&principal.principal_id),
+            audit_action,
+            Some("ui_surface"),
+            Some(surface_id.as_str()),
+            "allowed",
+            None,
+        )?;
+        Ok(response_text)
+    }
+
+    pub(super) async fn close_ui_surface(&self, surface_id: &str) -> VibexResult<()> {
+        let conn = self.open()?;
+        let since = unix_timestamp_ms();
+        let mut statement = conn
+            .prepare(
+                "SELECT action_id FROM im_actions
+                 WHERE kind = ?1 AND consumed_at_ms IS NULL",
+            )
+            .map_err(|_| {
+                VibexError::storage("im_action_lookup_failed", "IM action lookup failed")
+            })?;
+        let kind = format!("{UI_SURFACE_ACTION_PREFIX}{surface_id}");
+        let action_ids = statement
+            .query_map([kind], |row| row.get::<_, String>(0))
+            .map_err(|_| VibexError::storage("im_action_lookup_failed", "IM action lookup failed"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
+                VibexError::storage("im_action_lookup_failed", "IM action lookup failed")
+            })?;
+        for action_id in action_ids {
+            if let Ok(action_id) = ImActionId::parse(action_id) {
+                let _ = ImActionRepository::invalidate_for_card(&conn, action_id.as_str(), since);
+            }
+        }
+        Ok(())
+    }
 }
+
+fn extract_im_ui_surface_buttons(
+    surface: &vibex_core::UiSurfacePayload,
+) -> Vec<(String, UiSurfaceImButtonKind)> {
+    let Some(spec) = &surface.spec else {
+        return Vec::new();
+    };
+    let field_count = spec.input_field_count();
+    if field_count == 0 {
+        let buttons = spec.buttons();
+        if !buttons.is_empty() && buttons.len() <= 8 {
+            return buttons
+                .into_iter()
+                .map(|(action_id, label, _kind, _submit)| {
+                    (
+                        label.to_string(),
+                        UiSurfaceImButtonKind::Submit {
+                            action_id: Some(action_id.to_string()),
+                            label: Some(label.to_string()),
+                            field_name: None,
+                            field_value: None,
+                        },
+                    )
+                })
+                .collect();
+        }
+    } else if field_count == 1
+        && let Some((field_name, options)) = find_single_select(&spec.root)
+        && !options.is_empty()
+        && options.len() <= 8
+    {
+        return options
+            .iter()
+            .map(|opt| {
+                (
+                    opt.label.clone(),
+                    UiSurfaceImButtonKind::Submit {
+                        action_id: None,
+                        label: Some(opt.label.clone()),
+                        field_name: Some(field_name.to_string()),
+                        field_value: Some(opt.value.clone()),
+                    },
+                )
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+fn find_single_select(node: &vibex_core::UiNode) -> Option<(&str, &[vibex_core::UiOption])> {
+    match &node.kind {
+        vibex_core::UiNodeKind::Select {
+            state_key, options, ..
+        } => Some((state_key.as_str(), options.as_slice())),
+        vibex_core::UiNodeKind::Stack { children, .. }
+        | vibex_core::UiNodeKind::Grid { children, .. }
+        | vibex_core::UiNodeKind::Section { children, .. } => {
+            children.iter().find_map(find_single_select)
+        }
+        _ => None,
+    }
+}
+

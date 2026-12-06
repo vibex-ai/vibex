@@ -10297,6 +10297,11 @@ fn render_overlay(
         // The question card is not a box over the page: it is drawn in the
         // composer's band, which the frame paints before it gets here.
         Overlay::Elicitation { .. } => {}
+        Overlay::UiSurface {
+            surface_id,
+            step,
+            choice,
+        } => render_ui_surface_modal(frame, area, app, surface_id, *step, *choice, theme),
         Overlay::RuntimePicker { view, selected } => {
             render_runtime_picker(frame, area, app, *view, *selected, theme);
         }
@@ -10638,6 +10643,231 @@ fn render_approval(
     }
     frame.render_widget(
         Paragraph::new(Text::from(lines)).wrap(Wrap { trim: true }),
+        layout.content,
+    );
+}
+
+fn render_ui_surface_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut App,
+    surface_id: &str,
+    step_idx: usize,
+    choice: usize,
+    theme: &TuiTheme,
+) {
+    let Some(resolved) = app
+        .waiting_ui_surfaces()
+        .into_iter()
+        .find(|surface| surface.payload.surface_id.as_str() == surface_id)
+    else {
+        return;
+    };
+    let strings = app.strings;
+    let steps = crate::ui_surface::extract_steps(&resolved.payload);
+    let active_step = steps.get(step_idx);
+    let mut hints = vec![
+        ModalHint::new("Tab", strings.hint_next()),
+        ModalHint::new("↑↓", strings.hint_nav()),
+    ];
+    if matches!(
+        active_step,
+        Some(crate::ui_surface::UiSurfaceStep::CheckboxGroup { .. })
+    ) {
+        hints.push(ModalHint::new("Space", strings.hint_toggle()));
+    }
+    hints.push(ModalHint::new("Enter", strings.confirm()));
+    hints.push(ModalHint::new("Esc", strings.hint_back()));
+
+    let header_title = format!("Agent UI · {}", resolved.payload.title);
+    let chrome = modal_chrome(app, &header_title, ModalSizing::picker(), hints);
+    let Some(layout) = render_modal(frame, area, &chrome, theme, app) else {
+        return;
+    };
+
+    let form_state = app.ui_surface_forms.get(surface_id);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // Render compact preview of non-input content from the spec (tables, kv, metrics, callouts).
+    if let Some(spec) = &resolved.payload.spec {
+        for preview_line in crate::ui_surface::render_spec_for_terminal(spec)
+            .into_iter()
+            .filter(|line| !line.starts_with("? ") && !line.starts_with("[ "))
+            .take(8)
+        {
+            lines.push(Line::from(Span::styled(preview_line, theme.muted())));
+        }
+        if !lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+    }
+
+    // Step indicator strip when multiple steps exist.
+    if steps.len() > 1 {
+        let step_spans: Vec<Span<'static>> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| {
+                let label = format!(" {}. {} ", i + 1, step.title());
+                if i == step_idx {
+                    Span::styled(label, theme.accent().add_modifier(Modifier::BOLD))
+                } else {
+                    Span::styled(label, theme.muted())
+                }
+            })
+            .collect();
+        lines.push(Line::from(step_spans));
+        lines.push(Line::from(""));
+    }
+
+    if let Some(step) = active_step {
+        match step {
+            crate::ui_surface::UiSurfaceStep::Select {
+                state_key,
+                label,
+                description,
+                options,
+                required,
+            } => {
+                let req = if *required { " *" } else { "" };
+                lines.push(Line::from(Span::styled(
+                    format!("{label}{req}"),
+                    theme.strong(),
+                )));
+                if let Some(desc) = description {
+                    lines.push(Line::from(Span::styled(desc.clone(), theme.muted())));
+                }
+                let selected_val = form_state
+                    .map(|form| form.string_value(state_key))
+                    .unwrap_or_default();
+                for (idx, opt) in options.iter().enumerate() {
+                    let marker = if idx == choice { "▸" } else { " " };
+                    let dot = if selected_val == opt.value { "●" } else { "○" };
+                    let style = if idx == choice {
+                        theme.accent().add_modifier(Modifier::BOLD)
+                    } else {
+                        theme.base()
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!("{marker} [{}] {dot} {}", idx + 1, opt.label),
+                        style,
+                    )));
+                    if let Some(desc) = &opt.description {
+                        lines.push(Line::from(Span::styled(
+                            format!("      {desc}"),
+                            theme.muted(),
+                        )));
+                    }
+                }
+                if let Some(err) = form_state.and_then(|form| form.field_errors.get(state_key)) {
+                    lines.push(Line::from(Span::styled(err.clone(), theme.warning())));
+                }
+            }
+            crate::ui_surface::UiSurfaceStep::TextInput {
+                state_key,
+                label,
+                description,
+                placeholder,
+                required,
+            } => {
+                let req = if *required { " *" } else { "" };
+                lines.push(Line::from(Span::styled(
+                    format!("{label}{req}"),
+                    theme.strong(),
+                )));
+                if let Some(desc) = description {
+                    lines.push(Line::from(Span::styled(desc.clone(), theme.muted())));
+                }
+                let val = form_state
+                    .map(|form| form.string_value(state_key))
+                    .unwrap_or_default();
+                if val.is_empty() {
+                    let hint = placeholder
+                        .as_deref()
+                        .unwrap_or("Type your answer and press Enter");
+                    lines.push(Line::from(Span::styled(format!("> {hint}"), theme.muted())));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        format!("> {val}_"),
+                        theme.accent().add_modifier(Modifier::BOLD),
+                    )));
+                }
+                if let Some(err) = form_state.and_then(|form| form.field_errors.get(state_key)) {
+                    lines.push(Line::from(Span::styled(err.clone(), theme.warning())));
+                }
+            }
+            crate::ui_surface::UiSurfaceStep::CheckboxGroup {
+                state_key,
+                label,
+                description,
+                options,
+                required,
+            } => {
+                let req = if *required { " *" } else { "" };
+                lines.push(Line::from(Span::styled(
+                    format!("{label}{req}"),
+                    theme.strong(),
+                )));
+                if let Some(desc) = description {
+                    lines.push(Line::from(Span::styled(desc.clone(), theme.muted())));
+                }
+                let checked = form_state
+                    .map(|form| form.selected_array(state_key))
+                    .unwrap_or_default();
+                for (idx, opt) in options.iter().enumerate() {
+                    let marker = if idx == choice { "▸" } else { " " };
+                    let box_mark = if checked.iter().any(|v| v == &opt.value) {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    let style = if idx == choice {
+                        theme.accent().add_modifier(Modifier::BOLD)
+                    } else {
+                        theme.base()
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!("{marker} [{}] {box_mark} {}", idx + 1, opt.label),
+                        style,
+                    )));
+                }
+                if let Some(err) = form_state.and_then(|form| form.field_errors.get(state_key)) {
+                    lines.push(Line::from(Span::styled(err.clone(), theme.warning())));
+                }
+            }
+            crate::ui_surface::UiSurfaceStep::Actions { buttons } => {
+                lines.push(Line::from(Span::styled("Actions", theme.strong())));
+                if let Some(form) = form_state
+                    && !form.field_errors.is_empty()
+                {
+                    for (field, err) in &form.field_errors {
+                        lines.push(Line::from(Span::styled(
+                            format!("! {field}: {err}"),
+                            theme.warning(),
+                        )));
+                    }
+                    lines.push(Line::from(""));
+                }
+                for (idx, btn) in buttons.iter().enumerate() {
+                    let marker = if idx == choice { "▸" } else { " " };
+                    let style = if idx == choice {
+                        theme.accent().add_modifier(Modifier::BOLD)
+                    } else if btn.is_dismiss {
+                        theme.muted()
+                    } else {
+                        theme.base()
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!("{marker} [{}] {}", idx + 1, btn.label),
+                        style,
+                    )));
+                }
+            }
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
         layout.content,
     );
 }

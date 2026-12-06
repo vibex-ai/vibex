@@ -113,6 +113,8 @@ pub enum EntryKind {
     Permission,
     /// A question request or its resolution.
     Question,
+    /// A declarative Agent UI surface.
+    UiSurface,
     /// The fold above one turn's working rows.
     ProcessHeader,
     ActivityGroup,
@@ -223,6 +225,8 @@ pub struct TimelineEntry {
     /// as the desktop draws it: it says what the message did without a line of
     /// status text above the bubble.
     pub delivery: Option<MessageDelivery>,
+    /// Declarative UI surface payload when `kind == EntryKind::UiSurface`.
+    pub smart_card: Option<crate::ui::smart_card::SmartCardModel>,
 }
 
 /// How a message reached the turn it belongs to.
@@ -690,6 +694,8 @@ pub struct SessionHost {
     pub pending: Signal<Option<PendingPermission>>,
     /// The question the Agent waits on, shown above the composer.
     pub question: Signal<Option<PendingQuestion>>,
+    /// The declarative UI surface the Agent waits on, shown above the composer.
+    pub ui_surface: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
     /// An answer to either is in flight.
     pub resolving: Signal<bool>,
     pub on_select: Rc<dyn Fn(&str)>,
@@ -698,6 +704,7 @@ pub struct SessionHost {
     pub on_disconnect: Rc<dyn Fn()>,
     pub on_permission: PermissionAction,
     pub on_question: QuestionAction,
+    pub on_ui_surface: crate::ui::smart_card::SmartCardAction,
     /// The `/` commands the session offers, filtered by what is typed.
     pub commands: Signal<Vec<CommandEntry>>,
     pub on_command_query: CommandQuery,
@@ -1348,6 +1355,7 @@ fn shell(
     let jump_to_message = signal(None::<i64>);
     let scroll_to_end_rev = signal(0u64);
     let runtime_panel = signal(RuntimePanel::Model);
+    let smart_card_sheet_model = signal(None::<crate::ui::smart_card::SmartCardModel>);
     let creating = host.new_session_open;
     // Whether the group tabs take the bar's room above the transcript: the
     // connection strip below them uses the same answer, so the two never both
@@ -1500,6 +1508,7 @@ fn shell(
                                         scroll_to_end_rev,
                                         pager,
                                         tab,
+                                        smart_card_sheet_model,
                                     )
                                 }
                             }),
@@ -1549,6 +1558,42 @@ fn shell(
                 ))
                 .child(when(
                     move || {
+                        !is_terminal()
+                            && host.pending.get().is_none()
+                            && host.question.get().is_none()
+                            && host.ui_surface.get().is_some()
+                    },
+                    {
+                        let ui_surface = host.ui_surface;
+                        let resolving = host.resolving;
+                        let on_ui_surface = host.on_ui_surface.clone();
+                        let open_files = host.on_open_files.clone();
+                        let open_file = host.on_open_file.clone();
+                        move || {
+                            let on_open_file: crate::ui::smart_card::SmartCardOpenFile = {
+                                let open_files = open_files.clone();
+                                let open_file = open_file.clone();
+                                Rc::new(move |path| {
+                                    open_files();
+                                    open_file(path, None);
+                                    tab.set(WorkbenchTab::Files);
+                                    pager.open(ShellPage::Workbench);
+                                })
+                            };
+                            let on_open_sheet: Rc<dyn Fn(crate::ui::smart_card::SmartCardModel)> =
+                                Rc::new(move |card| smart_card_sheet_model.set(Some(card)));
+                            crate::ui::smart_card::pending_smart_card(
+                                ui_surface,
+                                resolving,
+                                on_ui_surface.clone(),
+                                on_open_file,
+                                on_open_sheet,
+                            )
+                        }
+                    },
+                ))
+                .child(when(
+                    move || {
                         terminal.with(|session| {
                             session.as_ref().is_some_and(|session| !session.terminal)
                         })
@@ -1583,6 +1628,25 @@ fn shell(
             runtime_panel,
         ))
         .child(history_sheet(host.clone(), jump_to_message, composer_input))
+        .child({
+            let resolving = host.resolving;
+            let on_ui_surface = host.on_ui_surface.clone();
+            let open_files = host.on_open_files.clone();
+            let open_file = host.on_open_file.clone();
+            let on_open_file: crate::ui::smart_card::SmartCardOpenFile = Rc::new(move |path| {
+                smart_card_sheet_model.set(None);
+                open_files();
+                open_file(path, None);
+                tab.set(WorkbenchTab::Files);
+                pager.open(ShellPage::Workbench);
+            });
+            crate::ui::smart_card::smart_card_sheet(
+                smart_card_sheet_model,
+                resolving,
+                on_ui_surface,
+                on_open_file,
+            )
+        })
 }
 
 /// The conversation's top bar: three objects on the page rather than a strip
@@ -2211,6 +2275,7 @@ fn timeline_view(
     scroll_to_end_rev: Signal<u64>,
     pager: Pager,
     tab: Signal<WorkbenchTab>,
+    smart_card_sheet_model: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
 ) -> impl IntoElement {
     // The strips above take the bar's room when one of them is shown; the list
     // takes it only when none is (see its `content_padding_top`).
@@ -2343,6 +2408,9 @@ fn timeline_view(
                 pager.open(ShellPage::Workbench);
             })
         },
+        resolving: host.resolving,
+        on_ui_surface: host.on_ui_surface.clone(),
+        open_smart_card_sheet: Rc::new(move |card| smart_card_sheet_model.set(Some(card))),
     };
     let list_ref = element_ref();
     effect(move || {
@@ -2989,6 +3057,9 @@ struct TranscriptActions {
     /// reads it: the matched words are marked where they sit, and the row
     /// holding the current hit paints it stronger than the rest.
     find: FindMarking,
+    resolving: Signal<bool>,
+    on_ui_surface: crate::ui::smart_card::SmartCardAction,
+    open_smart_card_sheet: Rc<dyn Fn(crate::ui::smart_card::SmartCardModel)>,
 }
 
 /// The find bar's query, as the rows read it.
@@ -3395,6 +3466,9 @@ fn entry_element(
         clock,
         tick,
         find,
+        resolving,
+        on_ui_surface,
+        open_smart_card_sheet,
         ..
     } = actions;
 
@@ -3596,15 +3670,18 @@ fn entry_element(
         ))
         .child(when(
             move || kind.with(|kind| *kind == Some(EntryKind::Changes)),
-            move || {
-                changes_card(
-                    title,
-                    entry,
-                    reveal.clone(),
-                    open_file.clone(),
-                    find.query,
-                    find_active,
-                )
+            {
+                let open_file = open_file.clone();
+                move || {
+                    changes_card(
+                        title,
+                        entry,
+                        reveal.clone(),
+                        open_file.clone(),
+                        find.query,
+                        find_active,
+                    )
+                }
             },
         ))
         .child(when(
@@ -3612,6 +3689,28 @@ fn entry_element(
                 kind.with(|kind| matches!(kind, Some(EntryKind::Permission | EntryKind::Question)))
             },
             move || decision_card(title, body, meta, find.query, find_active),
+        ))
+        .child(when(
+            move || kind.with(|kind| *kind == Some(EntryKind::UiSurface)),
+            {
+                let on_ui_surface = on_ui_surface.clone();
+                let open_file = open_file.clone();
+                let open_smart_card_sheet = open_smart_card_sheet.clone();
+                move || {
+                    if let Some(model) = entry.with_untracked(|e| e.as_ref().and_then(|e| e.smart_card.clone())) {
+                        crate::ui::smart_card::timeline_smart_card(
+                            model,
+                            resolving,
+                            on_ui_surface.clone(),
+                            open_file.clone(),
+                            open_smart_card_sheet.clone(),
+                        )
+                        .into_element()
+                    } else {
+                        decision_card(title, body, meta, find.query, find_active).into_element()
+                    }
+                }
+            },
         ))
 }
 

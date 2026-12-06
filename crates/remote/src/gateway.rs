@@ -6546,6 +6546,8 @@ fn mutation_requires_idempotency(kind: &str) -> bool {
             | "interrupt"
             | "resolve_permission"
             | "resolve_elicitation"
+            | "submit_ui_surface"
+            | "dismiss_ui_surface"
             | "attach_runtime"
             | "detach_runtime"
             | "file_write"
@@ -7422,6 +7424,8 @@ mod tests {
     #[test]
     fn elicitation_resolution_requires_mutation_idempotency() {
         assert!(mutation_requires_idempotency("resolve_elicitation"));
+        assert!(mutation_requires_idempotency("submit_ui_surface"));
+        assert!(mutation_requires_idempotency("dismiss_ui_surface"));
     }
 
     #[test]

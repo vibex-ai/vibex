@@ -1728,6 +1728,9 @@ pub struct SessionUiState {
     pub enhanced_command_execution_display: bool,
     #[serde(default = "default_enhanced_file_operation_display")]
     pub enhanced_file_operation_display: bool,
+    /// Controls whether Agents can generate declarative interactive UI cards.
+    #[serde(default)]
+    pub intelligent_ui_mode: vibex_core::IntelligentUiMode,
     /// Whether runs of tool calls stay folded into their one-line summary
     /// while the Agent is working.
     ///
@@ -1839,6 +1842,7 @@ impl Default for SessionUiState {
             show_agent_generation_status: true,
             enhanced_command_execution_display: false,
             enhanced_file_operation_display: true,
+            intelligent_ui_mode: vibex_core::IntelligentUiMode::default(),
             auto_collapse_tool_calls: false,
             auto_continue_enabled_by_default: true,
             auto_continue_disabled_project_ids: BTreeSet::new(),

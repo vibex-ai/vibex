@@ -1084,6 +1084,40 @@ fn handle_key(
                 _ => {}
             }
         }
+        if let Some(Overlay::UiSurface { .. }) = app.overlay {
+            let typing = app.ui_surface_step_takes_text_keys();
+            let choices = app.ui_surface_step_choices();
+            match key.code {
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    if typing {
+                        app.ui_surface_type_char(character);
+                        return Ok(false);
+                    }
+                    if choices > 0
+                        && let Some(digit) = character.to_digit(10)
+                        && digit >= 1
+                        && (digit as usize) <= choices
+                    {
+                        let outcome = app.select_ui_surface_option((digit - 1) as usize);
+                        dispatch_all(worker, &outcome);
+                        return Ok(false);
+                    }
+                }
+                KeyCode::Backspace if typing => {
+                    app.ui_surface_backspace();
+                    return Ok(false);
+                }
+                KeyCode::Delete if typing => {
+                    app.ui_surface_clear_field();
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
         // The directory picker is a place a reader walks: `←` climbs out of the
         // directory and `→` opens the highlighted row, the two arrows every
         // file manager answers to. `Space` takes the directory the picker is

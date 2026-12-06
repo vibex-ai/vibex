@@ -33,7 +33,8 @@ use vibex_core::{
     BrowserActionRecord, BrowserAvailability, BrowserCaptureQuality, BrowserSession,
     BrowserSessionId, BrowserSessionSnapshot, BrowserTab, BrowserTabId,
     CancelAgentSessionRuntimeSwitchRequest, ContinueAgentTurnRequest, CreateAgentSessionRequest,
-    DiagnosticExportOutcome, DiagnosticExportPayload, FetchTimelineRequest, FileMutationRequest,
+    DiagnosticExportOutcome, DiagnosticExportPayload, DismissUiSurfaceRequest,
+    FetchTimelineRequest, FileMutationRequest,
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest, ForkAgentSessionRequest, GatewayAgentUpdateRequest,
     GatewayCapabilityField, GatewayCapabilitySuggestion, GatewayRequestSummary,
@@ -84,9 +85,9 @@ use vibex_core::{
     SkillMarketInstallRequest, SkillMarketInstallResult, SkillMarketSearchRequest,
     SkillMarketSearchResponse, SkillMarketSummaryRequest, SkillMarketSummaryResponse,
     SkillSetAgentMatrixRequest, SkillUpdateRequest, SkillValidateRequest, SkillValidationResult,
-    SteerAgentMessageRequest, SteerAgentMessageResult, TerminalCreateRequest, TerminalId,
-    TerminalResizeRequest, TerminalSession, TerminalSnapshot, TerminalStatus, TerminalWriteRequest,
-    TimelineItem, TimelinePage, VibexSessionId, WorkspaceId,
+    SteerAgentMessageRequest, SteerAgentMessageResult, SubmitUiSurfaceRequest,
+    TerminalCreateRequest, TerminalId, TerminalResizeRequest, TerminalSession, TerminalSnapshot,
+    TerminalStatus, TerminalWriteRequest, TimelineItem, TimelinePage, VibexSessionId, WorkspaceId,
 };
 use vibex_desktop_runtime::{
     AuthoritativeRefetch, DesktopEvent, DesktopEventReceiver, DesktopEventStream, DesktopRuntime,
@@ -767,6 +768,40 @@ impl AgentBackend for NativeBackend {
                 .agent()
                 .manager()
                 .resolve_elicitation(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn submit_ui_surface(
+        &self,
+        request: MutationRequest<SubmitUiSurfaceRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent()
+                .manager()
+                .submit_ui_surface(request.payload)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn dismiss_ui_surface(
+        &self,
+        request: MutationRequest<DismissUiSurfaceRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .agent()
+                .manager()
+                .dismiss_ui_surface(request.payload)
                 .await
                 .map_err(Into::into)
         })

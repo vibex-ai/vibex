@@ -329,6 +329,7 @@ pub struct SessionService {
     question: Signal<Option<PendingQuestion>>,
     /// The question the card shows, kept for typed submissions.
     question_request: Rc<RefCell<Option<ElicitationRequest>>>,
+    ui_surface: Signal<Option<vibex_mobile_ui::ui::smart_card::SmartCardModel>>,
     commands: Signal<Vec<CommandEntry>>,
     commands_scope: Rc<RefCell<Option<PaletteScope>>>,
     commands_generation: Rc<Cell<u64>>,
@@ -730,6 +731,7 @@ impl SessionService {
             pending: signal(None),
             question: signal(None),
             question_request: Rc::new(RefCell::new(None)),
+            ui_surface: signal(None),
             commands: signal(Vec::new()),
             commands_scope: Rc::new(RefCell::new(None)),
             commands_generation: Rc::new(Cell::new(0)),
@@ -1135,6 +1137,7 @@ impl SessionService {
             runtime: self.runtime,
             pending: self.pending,
             question: self.question,
+            ui_surface: self.ui_surface,
             commands: self.commands,
             mentions: self.mentions,
             skills: self.skills,
@@ -1691,6 +1694,10 @@ impl SessionService {
                 Rc::new(move |request_id: &str, response: QuestionResponse| {
                     service.resolve_question(request_id, response)
                 })
+            },
+            on_ui_surface: {
+                let service = self.clone();
+                Rc::new(move |event| service.handle_ui_surface_action(event))
             },
             on_command_query: {
                 let service = self.clone();
@@ -5888,6 +5895,9 @@ impl SessionService {
                 if row.kind == TimelineRowKind::Reasoning && !show_reasoning {
                     continue;
                 }
+                if row.kind == TimelineRowKind::UiSurfaceAction {
+                    continue;
+                }
                 let mut entry = self.entry_from_row(row, turn, &model.items);
                 entry.parent_id = group_parent
                     .map(|(id, _)| id.to_owned())
@@ -6096,6 +6106,9 @@ impl SessionService {
                 .then(|| user_message_reaction(&row.item_ids, items))
                 .flatten(),
             delivery: delivery_of(payload),
+            smart_card: (kind == EntryKind::UiSurface)
+                .then(|| smart_card_from_row(row, items))
+                .flatten(),
             activity: shared.map(|shared| ActivityView {
                 glyph: activity_glyph(shared.icon()),
                 target: shared.target().to_owned(),
@@ -6328,12 +6341,14 @@ impl SessionService {
         let Some(active) = self.active.get_untracked() else {
             self.pending.set(None);
             self.question.set(None);
+            self.ui_surface.set(None);
             *self.question_request.borrow_mut() = None;
             return;
         };
         let mut pending = None;
         let mut question = None;
         let mut question_request = None;
+        let ui_surface;
         {
             let model = self.model.borrow();
             // A resolution is its own row: answering a request appends one
@@ -6373,10 +6388,118 @@ impl SessionService {
                     break;
                 }
             }
+            ui_surface = if model
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id.as_str() == active)
+            {
+                vibex_ui::waiting_ui_surfaces(&model.items)
+                    .into_iter()
+                    .next()
+                    .map(|surface| smart_card_from_resolved(&surface))
+            } else {
+                None
+            };
         }
         self.pending.set(pending);
         self.question.set(question);
+        self.ui_surface.set(ui_surface);
         *self.question_request.borrow_mut() = question_request;
+    }
+
+    /// Submits or dismisses a declarative Agent UI surface and re-reads the transcript.
+    fn handle_ui_surface_action(
+        &self,
+        event: vibex_mobile_ui::ui::smart_card::SmartCardActionEvent,
+    ) {
+        if self.resolving.get_untracked() {
+            return;
+        }
+        let Some(active) = self.active.get_untracked() else {
+            return;
+        };
+        let Ok(session_id) = VibexSessionId::parse(active) else {
+            return;
+        };
+        self.resolving.set(true);
+        self.error.set(None);
+        let service = self.clone();
+        let backend = self.backend.clone();
+        spawn(async move {
+            let request_session = session_id.clone();
+            let result: Result<Result<(), vibex_backend::BackendError>, tokio::task::JoinError> =
+                crate::runtime::handle()
+                    .spawn(async move {
+                        match event {
+                            vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::Submit {
+                                surface_id,
+                                revision,
+                                action_id,
+                                label,
+                                values,
+                            } => {
+                                let surface_id = vibex_core::UiSurfaceId::parse(surface_id)
+                                    .map_err(|err| {
+                                        BackendError::failed("invalid_surface_id", err.to_string())
+                                    })?;
+                                backend
+                                    .submit_ui_surface(MutationRequest::new(
+                                        vibex_core::SubmitUiSurfaceRequest {
+                                            session_id: request_session,
+                                            surface_id,
+                                            revision,
+                                            action_id,
+                                            label,
+                                            values,
+                                            actor_device_id: None,
+                                        },
+                                    ))
+                                    .await
+                                    .map(|_| ())
+                            }
+                            vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::Dismiss {
+                                surface_id,
+                                revision,
+                            } => {
+                                let surface_id = vibex_core::UiSurfaceId::parse(surface_id)
+                                    .map_err(|err| {
+                                        BackendError::failed("invalid_surface_id", err.to_string())
+                                    })?;
+                                backend
+                                    .dismiss_ui_surface(MutationRequest::new(
+                                        vibex_core::DismissUiSurfaceRequest {
+                                            session_id: request_session,
+                                            surface_id,
+                                            revision,
+                                            reason: Some("dismissed from mobile".to_string()),
+                                            actor_device_id: None,
+                                        },
+                                    ))
+                                    .await
+                                    .map(|_| ())
+                            }
+                        }
+                    })
+                    .await;
+            let is_active = service.active.get_untracked().as_deref() == Some(session_id.as_str());
+            if is_active {
+                service.resolving.set(false);
+            }
+            match result {
+                Ok(Ok(())) => {
+                    if is_active {
+                        service.ui_surface.set(None);
+                    }
+                    service.reload(&session_id);
+                    crate::settings::haptic(nsh_core::Haptic::Selection);
+                }
+                Ok(Err(error)) => service.fail(&error),
+                Err(error) => service.fail(&BackendError::failed(
+                    "session_task_failed",
+                    format!("resolving the UI surface did not finish: {error}"),
+                )),
+            }
+        });
     }
 
     /// Answers a permission card and re-reads the transcript.
@@ -12645,6 +12768,10 @@ fn timeline_item_is_in_progress(item: &vibex_core::TimelineItem) -> bool {
         TimelinePayload::ElicitationRequest(request) => {
             request.status == ElicitationRequestStatus::Pending
         }
+        TimelinePayload::UiSurface(surface) => matches!(
+            surface.status,
+            vibex_core::UiSurfaceStatus::Streaming | vibex_core::UiSurfaceStatus::Waiting
+        ),
         _ => false,
     }
 }
@@ -14211,6 +14338,34 @@ fn row_meta(payload: Option<&TimelinePayload>) -> String {
             }
             _ => String::new(),
         },
+        TimelinePayload::UiSurface(surface) => match surface.status {
+            vibex_core::UiSurfaceStatus::Streaming => {
+                copy::text("Updating", "更新中", "更新中").to_owned()
+            }
+            vibex_core::UiSurfaceStatus::Waiting => {
+                copy::text("Waiting", "待输入", "待輸入").to_owned()
+            }
+            vibex_core::UiSurfaceStatus::Active => {
+                copy::text("Active", "活跃", "活躍").to_owned()
+            }
+            vibex_core::UiSurfaceStatus::Settled => {
+                copy::text("Submitted", "已提交", "已提交").to_owned()
+            }
+            vibex_core::UiSurfaceStatus::Dismissed => {
+                copy::text("Dismissed", "已关闭", "已關閉").to_owned()
+            }
+            vibex_core::UiSurfaceStatus::Error => {
+                copy::text("Error", "错误", "錯誤").to_owned()
+            }
+        },
+        TimelinePayload::UiSurfaceAction(action) => match action.action {
+            vibex_core::UiResolutionKind::Submit | vibex_core::UiResolutionKind::Action => {
+                copy::text("Submitted", "已提交", "已提交").to_owned()
+            }
+            vibex_core::UiResolutionKind::Dismiss => {
+                copy::text("Dismissed", "已关闭", "已關閉").to_owned()
+            }
+        },
         _ => String::new(),
     }
 }
@@ -14463,7 +14618,276 @@ fn entry_kind(kind: vibex_desktop_model::TimelineRowKind) -> EntryKind {
         | Row::ImageGeneration => EntryKind::Tool,
         Row::PermissionRequest | Row::PermissionResolution => EntryKind::Permission,
         Row::ElicitationRequest | Row::ElicitationResolution => EntryKind::Question,
+        Row::UiSurface | Row::UiSurfaceAction => EntryKind::UiSurface,
         Row::GitNotice | Row::SystemNotice => EntryKind::Notice,
+    }
+}
+
+fn smart_card_from_row(
+    row: &TimelineRow,
+    items: &[vibex_core::TimelineItem],
+) -> Option<vibex_mobile_ui::ui::smart_card::SmartCardModel> {
+    let resolved = vibex_ui::resolve_session_ui_surfaces(items);
+    if let Some(surface_id_str) = row.id.strip_prefix("ui-surface:")
+        && let Ok(surface_id) = vibex_core::UiSurfaceId::parse(surface_id_str.to_string())
+        && let Some(entry) = resolved.get(&surface_id)
+    {
+        return Some(smart_card_from_resolved(entry));
+    }
+    let payload = row_payload(row, items)?;
+    let TimelinePayload::UiSurface(surface) = payload else {
+        return None;
+    };
+    resolved
+        .get(&surface.surface_id)
+        .map(smart_card_from_resolved)
+}
+
+fn smart_card_from_resolved(
+    resolved: &vibex_ui::ResolvedUiSurface,
+) -> vibex_mobile_ui::ui::smart_card::SmartCardModel {
+    use vibex_mobile_ui::ui::smart_card::*;
+    let status = match resolved.effective_status {
+        vibex_core::UiSurfaceStatus::Streaming => SmartCardStatus::Streaming,
+        vibex_core::UiSurfaceStatus::Waiting => SmartCardStatus::Waiting,
+        vibex_core::UiSurfaceStatus::Active => SmartCardStatus::Active,
+        vibex_core::UiSurfaceStatus::Settled => SmartCardStatus::Settled,
+        vibex_core::UiSurfaceStatus::Dismissed => SmartCardStatus::Dismissed,
+        vibex_core::UiSurfaceStatus::Error => SmartCardStatus::Error,
+    };
+    let summary = resolved
+        .action
+        .as_ref()
+        .map(|action| {
+            if let Some(label) = &action.label {
+                label.clone()
+            } else if !action.values.is_empty() {
+                action
+                    .values
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            } else {
+                format!("{:?}", action.action)
+            }
+        })
+        .unwrap_or_default();
+    let submitted_values = resolved
+        .action
+        .as_ref()
+        .map(|a| a.values.clone())
+        .unwrap_or_default();
+    let has_wide_table = resolved
+        .payload
+        .spec
+        .as_ref()
+        .is_some_and(|spec| spec.has_wide_table(3));
+    let input_field_count = resolved
+        .payload
+        .spec
+        .as_ref()
+        .map(vibex_core::UiSpecDocument::input_field_count)
+        .unwrap_or(0);
+    SmartCardModel {
+        surface_id: resolved.payload.surface_id.to_string(),
+        revision: resolved.payload.revision,
+        title: resolved.payload.title.clone(),
+        status,
+        blocking: resolved.payload.interaction == vibex_core::UiInteractionMode::Blocking,
+        summary,
+        fallback_markdown: resolved.payload.fallback_markdown.clone(),
+        root: resolved
+            .payload
+            .spec
+            .as_ref()
+            .map(|spec| smart_card_node_from_ui_node(&spec.root)),
+        submitted_values,
+        has_wide_table,
+        input_field_count,
+    }
+}
+
+fn smart_card_tone(tone: vibex_core::UiSemanticTone) -> vibex_mobile_ui::ui::smart_card::SmartCardTone {
+    use vibex_mobile_ui::ui::smart_card::SmartCardTone;
+    match tone {
+        vibex_core::UiSemanticTone::Neutral => SmartCardTone::Neutral,
+        vibex_core::UiSemanticTone::Accent => SmartCardTone::Accent,
+        vibex_core::UiSemanticTone::Success => SmartCardTone::Success,
+        vibex_core::UiSemanticTone::Warning => SmartCardTone::Warning,
+        vibex_core::UiSemanticTone::Danger => SmartCardTone::Danger,
+    }
+}
+
+fn smart_card_node_from_ui_node(
+    node: &vibex_core::UiNode,
+) -> vibex_mobile_ui::ui::smart_card::SmartCardNode {
+    use vibex_mobile_ui::ui::smart_card::*;
+    match &node.kind {
+        vibex_core::UiNodeKind::Stack {
+            direction,
+            children,
+            ..
+        } => SmartCardNode::Stack {
+            horizontal: *direction == vibex_core::UiStackDirection::Horizontal,
+            children: children.iter().map(smart_card_node_from_ui_node).collect(),
+        },
+        vibex_core::UiNodeKind::Grid {
+            columns, children, ..
+        } => SmartCardNode::Grid {
+            columns: *columns,
+            children: children.iter().map(smart_card_node_from_ui_node).collect(),
+        },
+        vibex_core::UiNodeKind::Section {
+            title,
+            subtitle,
+            children,
+        } => SmartCardNode::Section {
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            children: children.iter().map(smart_card_node_from_ui_node).collect(),
+        },
+        vibex_core::UiNodeKind::Divider => SmartCardNode::Divider,
+        vibex_core::UiNodeKind::Text {
+            text,
+            tone,
+            emphasis,
+            monospace,
+        } => SmartCardNode::Text {
+            text: text.clone(),
+            tone: smart_card_tone(*tone),
+            emphasis: *emphasis,
+            monospace: *monospace,
+        },
+        vibex_core::UiNodeKind::Metric {
+            label,
+            value,
+            delta,
+            tone,
+        } => SmartCardNode::Metric {
+            label: label.clone(),
+            value: value.clone(),
+            delta: delta.clone(),
+            tone: smart_card_tone(*tone),
+        },
+        vibex_core::UiNodeKind::Badge { label, tone } => SmartCardNode::Badge {
+            label: label.clone(),
+            tone: smart_card_tone(*tone),
+        },
+        vibex_core::UiNodeKind::Kv { items } => SmartCardNode::Kv {
+            items: items
+                .iter()
+                .map(|item| SmartCardKvItem {
+                    key: item.key.clone(),
+                    value: item.value.clone(),
+                    monospace: false,
+                })
+                .collect(),
+        },
+        vibex_core::UiNodeKind::Table { columns, rows } => SmartCardNode::Table {
+            columns: columns
+                .iter()
+                .map(|col| SmartCardTableColumn {
+                    key: col.key.clone(),
+                    label: col.label.clone(),
+                })
+                .collect(),
+            rows: rows.clone(),
+        },
+        vibex_core::UiNodeKind::Callout { title, text, tone } => SmartCardNode::Callout {
+            title: title.clone(),
+            text: text.clone(),
+            tone: smart_card_tone(*tone),
+        },
+        vibex_core::UiNodeKind::Select {
+            state_key,
+            label,
+            description,
+            options,
+            default,
+            required,
+        } => SmartCardNode::Select {
+            state_key: state_key.clone(),
+            label: label.clone(),
+            description: description.clone(),
+            options: options
+                .iter()
+                .map(|opt| SmartCardOption {
+                    value: opt.value.clone(),
+                    label: opt.label.clone(),
+                    description: opt.description.clone(),
+                })
+                .collect(),
+            default: default.clone(),
+            required: *required,
+        },
+        vibex_core::UiNodeKind::TextInput {
+            state_key,
+            label,
+            description,
+            placeholder,
+            default,
+            multiline,
+            required,
+        } => SmartCardNode::TextInput {
+            state_key: state_key.clone(),
+            label: label.clone(),
+            description: description.clone(),
+            placeholder: placeholder.clone(),
+            default: default.clone(),
+            multiline: *multiline,
+            required: *required,
+        },
+        vibex_core::UiNodeKind::CheckboxGroup {
+            state_key,
+            label,
+            description,
+            options,
+            default,
+            required,
+        } => SmartCardNode::CheckboxGroup {
+            state_key: state_key.clone(),
+            label: label.clone(),
+            description: description.clone(),
+            options: options
+                .iter()
+                .map(|opt| SmartCardOption {
+                    value: opt.value.clone(),
+                    label: opt.label.clone(),
+                    description: opt.description.clone(),
+                })
+                .collect(),
+            default: default.clone(),
+            required: *required,
+        },
+        vibex_core::UiNodeKind::Button {
+            action_id,
+            label,
+            kind,
+            submit,
+        } => SmartCardNode::Button {
+            action_id: action_id.clone(),
+            label: label.clone(),
+            kind: match kind {
+                vibex_core::UiButtonKind::Primary => SmartCardButtonKind::Primary,
+                vibex_core::UiButtonKind::Secondary | vibex_core::UiButtonKind::Ghost => {
+                    SmartCardButtonKind::Secondary
+                }
+                vibex_core::UiButtonKind::Danger => SmartCardButtonKind::Danger,
+            },
+            submit: *submit,
+        },
+        vibex_core::UiNodeKind::FileLink {
+            path,
+            line,
+            end_line,
+            label,
+        } => SmartCardNode::FileLink {
+            path: path.clone(),
+            line: *line,
+            end_line: *end_line,
+            label: label.clone(),
+        },
     }
 }
 

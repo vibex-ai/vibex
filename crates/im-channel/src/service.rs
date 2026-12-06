@@ -1484,6 +1484,55 @@ impl ImChannelService {
                 .await?;
             return Ok(());
         }
+        if action.kind.starts_with(UI_SURFACE_ACTION_PREFIX) {
+            let payload: UiSurfaceActionButtonPayload = serde_json::from_str(&action.payload_json)
+                .map_err(|_| {
+                    VibexError::validation(
+                        "im_action_payload_invalid",
+                        "UI surface action payload is invalid",
+                    )
+                })?;
+            if !ImActionRepository::consume(
+                &conn,
+                action_id,
+                &principal.principal_id,
+                unix_timestamp_ms(),
+            )? {
+                self.reply(
+                    event,
+                    runtime,
+                    self.locale(event).text(
+                        "That card was already handled.",
+                        "这张卡片已经处理过了。",
+                        "這張卡片已經處理過了。",
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+            match self
+                .apply_ui_surface_action(event, &binding, &principal, &payload)
+                .await
+            {
+                Ok(status) => {
+                    self.reply_card_with(event, runtime, &status, OutboundPriority::BestEffort)
+                        .await?;
+                }
+                Err(_) => {
+                    self.reply(
+                        event,
+                        runtime,
+                        self.locale(event).text(
+                            "That card is no longer active.",
+                            "这张卡片已失效或已在其他端提交。",
+                            "這張卡片已失效或已在其他端提交。",
+                        ),
+                    )
+                    .await?;
+                }
+            }
+            return Ok(());
+        }
         // Command cards share the action table with approvals; a non-approval
         // kind is answered here and never reaches the approval payload.
         if self
@@ -2634,6 +2683,27 @@ struct ElicitationActionPayload {
 /// an old row is read back.
 const ELICITATION_ACTION_PREFIX: &str = "elicitation:";
 
+#[derive(Debug, Serialize, Deserialize)]
+struct UiSurfaceActionButtonPayload {
+    surface_id: String,
+    revision: u32,
+    kind: UiSurfaceImButtonKind,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum UiSurfaceImButtonKind {
+    Submit {
+        action_id: Option<String>,
+        label: Option<String>,
+        field_name: Option<String>,
+        field_value: Option<String>,
+    },
+    Dismiss,
+}
+
+const UI_SURFACE_ACTION_PREFIX: &str = "ui_surface:";
+
 fn choose_option(
     request: &PermissionRequest,
     choice: ApprovalChoice,
@@ -2730,6 +2800,8 @@ fn timeline_event_id(payload: &TimelinePayload) -> Option<&'static str> {
         TimelinePayload::PermissionResolution(_) => Some("permission_resolution"),
         TimelinePayload::ElicitationRequest(_) => Some("elicitation_request"),
         TimelinePayload::ElicitationResolution(_) => Some("elicitation_resolution"),
+        TimelinePayload::UiSurface(_) => Some("ui_surface"),
+        TimelinePayload::UiSurfaceAction(_) => Some("ui_surface_action"),
         TimelinePayload::Error(_) => Some("error"),
         _ => None,
     }

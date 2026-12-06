@@ -405,6 +405,18 @@ impl ImChannelService {
                     self.close_elicitation(resolution.request_id.as_str())
                         .await?;
                 }
+                TimelinePayload::UiSurface(surface) => {
+                    self.send_ui_surface(&binding, surface).await?;
+                    ImBindingRepository::set_delivered_sequence(
+                        &conn,
+                        &binding.binding_id,
+                        event.sequence,
+                        unix_timestamp_ms(),
+                    )?;
+                }
+                TimelinePayload::UiSurfaceAction(action) => {
+                    self.close_ui_surface(action.surface_id.as_str()).await?;
+                }
 
                 _ => {}
             }

@@ -21,6 +21,7 @@ pub mod theme_catalog;
 pub mod theme_files;
 pub mod timeline;
 pub mod tool_detail;
+pub mod ui_surface;
 #[cfg(feature = "gpui-component")]
 pub mod wallpaper;
 pub mod workflow;
@@ -40,6 +41,7 @@ pub use team::*;
 pub use terminal::*;
 pub use theme_catalog::*;
 pub use theme_files::*;
+pub use ui_surface::*;
 #[cfg(feature = "gpui-component")]
 pub use wallpaper::*;
 pub use workflow::*;

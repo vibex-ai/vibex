@@ -29,7 +29,7 @@ pub use budget::*;
 
 use crate::{
     AgentDelegationId, AgentId, MessageSubmissionId, ProviderProfileId, SessionRuntimeSelection,
-    VibexExecutionId, VibexOperationId, VibexSessionId,
+    UiSurfaceId, VibexExecutionId, VibexOperationId, VibexSessionId,
 };
 
 // ---------------------------------------------------------------------------
@@ -134,6 +134,7 @@ pub enum VibexUseResourceKind {
     RuntimeOption,
     Catalog,
     Resource,
+    UiSurface,
 }
 
 impl VibexUseResourceKind {
@@ -148,6 +149,7 @@ impl VibexUseResourceKind {
             Self::RuntimeOption => "runtime-option",
             Self::Catalog => "catalog",
             Self::Resource => "resource",
+            Self::UiSurface => "ui",
         }
     }
 
@@ -162,6 +164,7 @@ impl VibexUseResourceKind {
             "runtime-option" => Self::RuntimeOption,
             "catalog" => Self::Catalog,
             "resource" => Self::Resource,
+            "ui" => Self::UiSurface,
             _ => return None,
         })
     }
@@ -211,6 +214,10 @@ impl VibexUseRef {
 
     pub fn runtime_option(id: &str) -> Self {
         Self::new(VibexUseResourceKind::RuntimeOption, id)
+    }
+
+    pub fn ui_surface(id: &UiSurfaceId) -> Self {
+        Self::new(VibexUseResourceKind::UiSurface, id.as_str())
     }
 
     pub fn resource(session_id: &VibexSessionId, sequence: i64) -> Self {
@@ -830,6 +837,11 @@ pub struct VibexUseCapabilitySnapshot {
     /// `vibex_set_session_title` nor nudges the model toward it.
     #[serde(default = "default_auto_session_title_available")]
     pub auto_session_title_available: bool,
+    /// Whether the shell enables Intelligent UI declarative cards. When false
+    /// the runtime neither advertises `vibex_render_ui`/`vibex_update_ui` nor
+    /// accepts UI surface tool calls.
+    #[serde(default = "default_intelligent_ui_available")]
+    pub intelligent_ui_available: bool,
     pub presentation: VibexUsePresentationCapability,
     /// Tools this caller may actually use. A tool that cannot succeed is not
     /// advertised as available.
@@ -896,10 +908,12 @@ pub enum VibexUseTool {
     DissolveGroup,
     React,
     SetSessionTitle,
+    RenderUi,
+    UpdateUi,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -924,6 +938,8 @@ impl VibexUseTool {
         Self::DissolveGroup,
         Self::React,
         Self::SetSessionTitle,
+        Self::RenderUi,
+        Self::UpdateUi,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -952,6 +968,8 @@ impl VibexUseTool {
             Self::DissolveGroup => "vibex_dissolve_group",
             Self::React => "vibex_react",
             Self::SetSessionTitle => "vibex_set_session_title",
+            Self::RenderUi => "vibex_render_ui",
+            Self::UpdateUi => "vibex_update_ui",
         }
     }
 
@@ -1032,6 +1050,11 @@ const fn default_auto_session_title_available() -> bool {
     true
 }
 
+/// Declarative Intelligent UI is on for a shell that predates the preference.
+const fn default_intelligent_ui_available() -> bool {
+    true
+}
+
 /// Builds the whole catalogue. Tools whose capability is missing are omitted
 /// instead of being advertised and then failing.
 pub fn vibex_use_tool_definitions(
@@ -1045,6 +1068,9 @@ pub fn vibex_use_tool_definitions(
             }
             if matches!(tool, VibexUseTool::SetSessionTitle) {
                 return capability.auto_session_title_available;
+            }
+            if matches!(tool, VibexUseTool::RenderUi | VibexUseTool::UpdateUi) {
+                return capability.intelligent_ui_available;
             }
             if tool.is_presentation() {
                 // `list_groups` is still meaningful without a shell because it
@@ -1181,6 +1207,20 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              skip it on brief confirmations or follow-ups when the current title still fits. \
              Keep the title short, descriptive, and in the user's language. Manually renamed \
              session titles are preserved and will not be overwritten."
+        }
+        VibexUseTool::RenderUi => {
+            "Render a structured native UI card inside the current session timeline across \
+             desktop, mobile, terminal, and IM clients. Prefer plain Markdown for normal prose, \
+             code snippets, and simple lists. Use vibex_render_ui when structured layout or \
+             interactive input genuinely helps: side-by-side comparisons, KPI/metric summaries, \
+             file-linked checklists, or multi-field decision forms. Set interaction='blocking' \
+             to pause and receive the user's submitted values directly as the tool result, or \
+             'passive' (default) to display a card without blocking."
+        }
+        VibexUseTool::UpdateUi => {
+            "Update an existing UI card created earlier in this session by surfaceRef. \
+             Use this to advance a checklist, refresh metrics, or update status instead of \
+             emitting duplicate cards."
         }
     }
 }
@@ -1536,6 +1576,61 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 )
             },
             "required": ["title"]
+        }),
+        VibexUseTool::RenderUi => json!({
+            "type": "object",
+            "properties": {
+                "title": string("Short title shown in the card header."),
+                "subtitle": string("Optional one-line subtitle shown under the title."),
+                "interaction": {
+                    "type": "string",
+                    "enum": ["passive", "blocking"],
+                    "description": "'passive' (default) renders immediately and returns surfaceRef; 'blocking' waits until the user submits or dismisses the card and returns their values."
+                },
+                "spec": {
+                    "type": "object",
+                    "description": "Declarative UI tree: { version: 1, root: UiNode }. Each UiNode has { id, type, ... }. Supported node types: stack (direction?: vertical|horizontal, gap?: none|xs|sm|md|lg, children), grid (columns: 1..4, gap?, children), section (title, subtitle?, children), divider, text (text, tone?: neutral|info|success|warning|danger, emphasis?, monospace?), metric (label, value, delta?, tone?), badge (label, tone?), kv (items: [{ key, value, tone? }]), table (columns: [{ label, align? }], rows: string[][]), callout (title?, text, tone?), select (state_key, label, description?, options: [{ value, label, description? }], default?, required?), text_input (state_key, label, description?, placeholder?, default?, multiline?, required?), checkbox_group (state_key, label, description?, options: [{ value, label, description? }], default?: string[], required?), button (action_id, label, kind?: primary|secondary|danger|ghost, submit?), file_link (path, line?, end_line?, label?).",
+                    "properties": {
+                        "version": { "type": "integer", "minimum": 1, "maximum": 1 },
+                        "root": { "type": "object" }
+                    },
+                    "required": ["version", "root"]
+                },
+                "fallbackMarkdown": string(
+                    "Optional concise Markdown representation used for copy/export, notifications, and IM/text fallback. Auto-generated from spec if omitted."
+                ),
+                "timeoutMs": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 1800000,
+                    "description": "Optional wait timeout in milliseconds when interaction='blocking' (default 600000)."
+                }
+            },
+            "required": ["title", "spec"]
+        }),
+        VibexUseTool::UpdateUi => json!({
+            "type": "object",
+            "properties": {
+                "surfaceRef": string("vibex://ui/... reference returned by an earlier vibex_render_ui call."),
+                "title": string("Optional updated title."),
+                "subtitle": string("Optional updated subtitle."),
+                "spec": {
+                    "type": "object",
+                    "description": "Replacement declarative UI tree { version: 1, root: UiNode }.",
+                    "properties": {
+                        "version": { "type": "integer", "minimum": 1, "maximum": 1 },
+                        "root": { "type": "object" }
+                    },
+                    "required": ["version", "root"]
+                },
+                "fallbackMarkdown": string("Optional updated Markdown fallback."),
+                "status": {
+                    "type": "string",
+                    "enum": ["streaming", "waiting", "active", "settled", "dismissed", "error"],
+                    "description": "Optional status transition for the surface."
+                }
+            },
+            "required": ["surfaceRef"]
         }),
     }
 }
@@ -3076,6 +3171,7 @@ mod tests {
             can_read_any_session: false,
             reactions_available: true,
             auto_session_title_available: true,
+            intelligent_ui_available: true,
             presentation: VibexUsePresentationCapability::default(),
             available_tools: Vec::new(),
         };
@@ -3085,6 +3181,8 @@ mod tests {
         assert!(names.contains(&"vibex_list_groups"));
         assert!(names.contains(&"vibex_react"));
         assert!(names.contains(&"vibex_set_session_title"));
+        assert!(names.contains(&"vibex_render_ui"));
+        assert!(names.contains(&"vibex_update_ui"));
         assert!(!names.contains(&"vibex_create_group"));
         assert!(!names.contains(&"vibex_present_group"));
 
@@ -3105,6 +3203,15 @@ mod tests {
             .collect();
         assert!(!names.contains(&"vibex_set_session_title".to_string()));
         assert!(names.contains(&"vibex_react".to_string()));
+
+        let mut ui_off = capability.clone();
+        ui_off.intelligent_ui_available = false;
+        let names: Vec<String> = vibex_use_tool_definitions(&ui_off)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(!names.contains(&"vibex_render_ui".to_string()));
+        assert!(!names.contains(&"vibex_update_ui".to_string()));
 
         let mut budget_exhausted = capability.clone();
         budget_exhausted.can_delegate = false;

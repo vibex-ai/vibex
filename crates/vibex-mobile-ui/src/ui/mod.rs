@@ -13,5 +13,6 @@ pub mod compose;
 pub mod field;
 pub mod menu;
 pub mod sheet;
+pub mod smart_card;
 pub mod surface;
 pub mod toast;

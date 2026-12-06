@@ -90,6 +90,8 @@ mod session_clone;
 pub use session_clone::*;
 mod operator;
 pub use operator::*;
+mod ui_surface;
+pub use ui_surface::*;
 
 pub type DbConnection = Connection;
 
@@ -104,7 +106,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 92;
+pub const CURRENT_SCHEMA_VERSION: i64 = 93;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -13098,6 +13100,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_session_title_instruction_echo(conn, &mut applied)?;
     apply_cloned_session_runtime_hints(conn, &mut applied)?;
     apply_operator_access(conn, &mut applied)?;
+    apply_ui_surfaces(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -20022,6 +20025,7 @@ mod tests {
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
+                "93:ui_surfaces",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -20198,6 +20202,7 @@ mod tests {
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
+                "93:ui_surfaces",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -20359,6 +20364,7 @@ mod tests {
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
+                "93:ui_surfaces",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -20554,6 +20560,7 @@ mod tests {
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
+                "93:ui_surfaces",
             ]
         );
         assert_eq!(
@@ -22018,6 +22025,7 @@ mod tests {
                 "90:agent_session_title_instruction_echo",
                 "91:cloned_session_runtime_hints",
                 "92:operator_access",
+                "93:ui_surfaces",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

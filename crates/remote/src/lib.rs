@@ -21,12 +21,12 @@ use vibex_core::{
     RemoteAgentCatchUpRequest, RemoteAgentCatchUpResponse, RemoteAgentContinueTurnResponse,
     RemoteAgentCreateSessionResponse, RemoteAgentCreateTerminalSessionResponse,
     RemoteAgentDeepLinkResolveResponse, RemoteAgentDetachRuntimeResponse,
-    RemoteAgentDownloadSessionCloneArtifactChunkResponse, RemoteAgentExecuteCommandResponse,
-    RemoteAgentExportSessionCloneBundleResponse, RemoteAgentForkSessionResponse,
-    RemoteAgentImportSessionCloneBundleResponse, RemoteAgentInterruptResponse,
-    RemoteAgentMessageSubmissionResponse, RemoteAgentProjectionCapabilityResponse,
-    RemoteAgentProjectionPreviewResponse, RemoteAgentRenameSessionResponse,
-    RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
+    RemoteAgentDismissUiSurfaceResponse, RemoteAgentDownloadSessionCloneArtifactChunkResponse,
+    RemoteAgentExecuteCommandResponse, RemoteAgentExportSessionCloneBundleResponse,
+    RemoteAgentForkSessionResponse, RemoteAgentImportSessionCloneBundleResponse,
+    RemoteAgentInterruptResponse, RemoteAgentMessageSubmissionResponse,
+    RemoteAgentProjectionCapabilityResponse, RemoteAgentProjectionPreviewResponse,
+    RemoteAgentRenameSessionResponse, RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
     RemoteAgentResolveElicitationResponse, RemoteAgentResolvePermissionResponse,
     RemoteAgentRestartTerminalSessionResponse, RemoteAgentRuntimeEventsResponse,
     RemoteAgentRuntimeOptionsResponse, RemoteAgentRuntimeProbeCancelResponse,
@@ -36,11 +36,12 @@ use vibex_core::{
     RemoteAgentSendMessageResponse, RemoteAgentSessionActionResponse,
     RemoteAgentSessionDetailResponse, RemoteAgentSessionListResponse,
     RemoteAgentSessionTokenUsageResponse, RemoteAgentSetDesiredRuntimeResponse,
-    RemoteAgentSubscriptionQuotaListResponse, RemoteAgentSubscriptionQuotaResponse,
-    RemoteAgentTimelineCursor, RemoteAgentTimelineDisplaySettingsResponse,
-    RemoteAgentTimelineFetchResponse, RemoteAgentTimelineItemFetchResponse,
-    RemoteAgentTurnIndexFetchResponse, RemoteAgentUnarchiveSessionResponse,
-    RemoteAgentUploadSessionCloneArtifactChunkResponse, RemoteAgentUsageStatisticsResponse,
+    RemoteAgentSubmitUiSurfaceResponse, RemoteAgentSubscriptionQuotaListResponse,
+    RemoteAgentSubscriptionQuotaResponse, RemoteAgentTimelineCursor,
+    RemoteAgentTimelineDisplaySettingsResponse, RemoteAgentTimelineFetchResponse,
+    RemoteAgentTimelineItemFetchResponse, RemoteAgentTurnIndexFetchResponse,
+    RemoteAgentUnarchiveSessionResponse, RemoteAgentUploadSessionCloneArtifactChunkResponse,
+    RemoteAgentUsageStatisticsResponse,
     RemoteAuditAction, RemoteAuditOutcome, RemoteAuditRecord, RemoteAuditTargetKind,
     RemoteAuthContext, RemoteAuthProof, RemoteCapabilitySummary, RemoteClaimPairingCodeRequest,
     RemoteClaimPairingCodeResponse, RemoteCreatePairingCodeRequest,
@@ -6894,6 +6895,58 @@ async fn dispatch_agent_request(
             )?;
             let item = item_result?;
             serde_json::to_value(RemoteAgentResolveElicitationResponse { item })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::SubmitUiSurface(mut request) => {
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ResolveElicitation,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            request.request.actor_device_id = Some(auth.device_id);
+            let device_id = request.request.actor_device_id.clone();
+            let surface_id = request.request.surface_id.clone();
+            let item_result = manager.submit_ui_surface(request.request).await;
+            audit_agent_mutation(
+                &manager,
+                device_id,
+                RemoteAuditTargetKind::Elicitation,
+                surface_id.as_str(),
+                "UI surface submission",
+                item_result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let item = item_result?;
+            serde_json::to_value(RemoteAgentSubmitUiSurfaceResponse { item })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::DismissUiSurface(mut request) => {
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ResolveElicitation,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            request.request.actor_device_id = Some(auth.device_id);
+            let device_id = request.request.actor_device_id.clone();
+            let surface_id = request.request.surface_id.clone();
+            let item_result = manager.dismiss_ui_surface(request.request).await;
+            audit_agent_mutation(
+                &manager,
+                device_id,
+                RemoteAuditTargetKind::Elicitation,
+                surface_id.as_str(),
+                "UI surface dismissal",
+                item_result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let item = item_result?;
+            serde_json::to_value(RemoteAgentDismissUiSurfaceResponse { item })
                 .map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::CatchUp(request) => {

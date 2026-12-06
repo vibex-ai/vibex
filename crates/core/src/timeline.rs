@@ -11,6 +11,7 @@ use crate::ids::{
     CorrelationId, ProviderProfileId, RuntimeBindingId, TimelineItemId, VibexSessionId,
 };
 use crate::permission::{PermissionRequest, PermissionResolution};
+use crate::ui_surface::{UiSurfaceActionPayload, UiSurfacePayload};
 use crate::{RuntimeAuthSource, RuntimeModelSelection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,8 @@ pub enum TimelineItemKind {
     PermissionResolution,
     ElicitationRequest,
     ElicitationResolution,
+    UiSurface,
+    UiSurfaceAction,
     Retry,
     Error,
 }
@@ -1178,6 +1181,8 @@ pub enum TimelinePayload {
     PermissionResolution(PermissionResolution),
     ElicitationRequest(ElicitationRequest),
     ElicitationResolution(ElicitationResolution),
+    UiSurface(UiSurfacePayload),
+    UiSurfaceAction(UiSurfaceActionPayload),
     Retry(AgentRetryPayload),
     Error(TimelineErrorPayload),
 }
@@ -1204,6 +1209,8 @@ impl TimelinePayload {
             Self::PermissionResolution(_) => TimelineItemKind::PermissionResolution,
             Self::ElicitationRequest(_) => TimelineItemKind::ElicitationRequest,
             Self::ElicitationResolution(_) => TimelineItemKind::ElicitationResolution,
+            Self::UiSurface(_) => TimelineItemKind::UiSurface,
+            Self::UiSurfaceAction(_) => TimelineItemKind::UiSurfaceAction,
             Self::Retry(_) => TimelineItemKind::Retry,
             Self::Error(_) => TimelineItemKind::Error,
         }
@@ -1576,6 +1583,18 @@ impl TimelinePayload {
             // never a page's cost driver.
             Self::PermissionRequest(_) | Self::ElicitationRequest(_) => 256,
             Self::PermissionResolution(_) | Self::ElicitationResolution(_) => 0,
+            Self::UiSurface(surface) => {
+                text(&surface.title)
+                    + optional(&surface.subtitle)
+                    + text(&surface.fallback_markdown)
+                    + surface
+                        .spec
+                        .as_ref()
+                        .map_or(0, |spec| spec.node_count() * 128)
+            }
+            Self::UiSurfaceAction(action) => {
+                optional(&action.action_id) + text(&action.summary) + 64
+            }
         };
         body.saturating_add(ENVELOPE_BYTES)
     }

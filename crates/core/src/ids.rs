@@ -153,6 +153,7 @@ vibex_id!(SessionGroupId, "group");
 vibex_id!(OperatorPrincipalId, "opprincipal");
 vibex_id!(OperatorTokenId, "optoken");
 vibex_id!(OperatorAuditId, "opaudit");
+vibex_id!(UiSurfaceId, "uisurf");
 
 impl UsageExecutionId {
     pub fn from_message_submission(submission_id: &MessageSubmissionId) -> Self {

@@ -12,15 +12,16 @@ use vibex_core::{
     AgentSessionRuntimeSelectionEvent, AgentSessionRuntimeSelectionState, AgentSubscriptionQuota,
     AgentSubscriptionQuotaList, AgentTimelineDisplaySettings, AgentTokenUsage,
     AgentUsageStatistics, AgentUsageStatisticsRequest, CancelAgentSessionRuntimeSwitchRequest,
-    ContinueAgentTurnRequest, CreateAgentSessionRequest, FetchTimelineItemRequest,
-    FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
+    ContinueAgentTurnRequest, CreateAgentSessionRequest, DismissUiSurfaceRequest,
+    FetchTimelineItemRequest, FetchTimelineRequest, FetchTurnIndexRequest, ForkAgentSessionRequest,
     GetMessageSubmissionRequest, MessageSubmissionLiveEvent, MessageSubmissionState,
     ProviderConfiguredModel, ProviderProfile, RemoteDeepLinkResolution, RenameAgentSessionRequest,
     ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
     RuntimeSessionEvent, SendAgentMessageRequest, SessionCloneBundle, SessionCloneExportRequest,
     SessionCloneImportRequest, SessionCloneImportResult, SessionRuntimeOptionCatalog,
     SetDesiredAgentSessionRuntimeRequest, SteerAgentMessageRequest, SteerAgentMessageResult,
-    TimelineItem, TimelineLiveEvent, TimelinePage, TimelineTurnIndex, VibexSessionId,
+    SubmitUiSurfaceRequest, TimelineItem, TimelineLiveEvent, TimelinePage, TimelineTurnIndex,
+    VibexSessionId,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult, MutationRequest};
@@ -458,6 +459,30 @@ pub trait AgentBackend: BackendBound {
         &self,
         request: MutationRequest<ResolveElicitationRequest>,
     ) -> BackendFuture<'_, TimelineItem>;
+
+    fn submit_ui_surface(
+        &self,
+        _request: MutationRequest<SubmitUiSurfaceRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "ui_surface_unavailable",
+                "Interactive UI surfaces are unavailable on this backend",
+            ))
+        })
+    }
+
+    fn dismiss_ui_surface(
+        &self,
+        _request: MutationRequest<DismissUiSurfaceRequest>,
+    ) -> BackendFuture<'_, TimelineItem> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "ui_surface_unavailable",
+                "Interactive UI surfaces are unavailable on this backend",
+            ))
+        })
+    }
 
     /// Rewrites the latest user message of a session and re-runs its turn.
     fn replace_user_message(

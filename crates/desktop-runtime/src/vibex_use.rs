@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::OptionalExtension as _;
 use tokio::sync::Notify;
-use vibex_agent::manager::DelegationStartOutcome;
+use vibex_agent::manager::{DEFAULT_UI_SURFACE_WAIT_TIMEOUT_MS, DelegationStartOutcome};
 use vibex_agent::observability::{RuntimeMetricName, RuntimeMetricResult};
 use vibex_agent::{AgentManager, AgentSessionTitleOutcome};
 use vibex_core::{
@@ -26,14 +26,15 @@ use vibex_core::{
     AgentSessionState, CreateAgentDelegationRequest, CreateAgentSessionRequest, DelegationAccepted,
     DelegationBlockedOn, DelegationCompletionPolicy, DelegationContextRef, DelegationExecution,
     DelegationOwnershipKind, DelegationRuntimeSummary, DelegationTaskEventKind,
-    DelegationTaskPhase, DelegationTaskView, DiscoverResponse, ErrorCategory, ExecutionOutcome,
-    GroupPresentationCommand, MessageAccepted, MessageProvenance, MessageSubmissionId,
-    PresentationActivationPolicy, PresentationOutcome, PresentationState, SendAgentMessageRequest,
-    SessionGroupId, SessionGroupLayoutIntent, SessionGroupLayoutPreset, SessionGroupScope,
-    SessionListPage, SessionReadAnchor, SessionReadCursor, SessionReadEntry, SessionReadPage,
-    SessionReadView, SessionRuntimeOption, SessionRuntimeSelection, SessionTreeNode,
-    SystemNoticeLevel, SystemNoticePayload, TaskListPage, TimelineItem, TimelineItemKind,
-    TimelinePayload, TimelineRedactionState, TimelineSource, UserMessageDelivery,
+    DelegationTaskPhase, DelegationTaskView, DiscoverResponse, DismissUiSurfaceRequest,
+    ErrorCategory, ExecutionOutcome, GroupPresentationCommand, MessageAccepted, MessageProvenance,
+    MessageSubmissionId, PresentationActivationPolicy, PresentationOutcome, PresentationState,
+    SendAgentMessageRequest, SessionGroupId, SessionGroupLayoutIntent, SessionGroupLayoutPreset,
+    SessionGroupScope, SessionListPage, SessionReadAnchor, SessionReadCursor, SessionReadEntry,
+    SessionReadPage, SessionReadView, SessionRuntimeOption, SessionRuntimeSelection,
+    SessionTreeNode, SystemNoticeLevel, SystemNoticePayload, TaskListPage, TimelineItem,
+    TimelineItemKind, TimelinePayload, TimelineRedactionState, TimelineSource, UiInteractionMode,
+    UiResolutionKind, UiSurfaceId, UiSurfaceStatus, UserMessageDelivery,
     VIBEX_USE_APPROVAL_READ_CHARS, VIBEX_USE_APPROVAL_UNTRUSTED_NOTICE,
     VIBEX_USE_DEFAULT_READ_CHARS, VIBEX_USE_DEFAULT_READ_ITEMS, VIBEX_USE_IDEMPOTENCY_KEY_CHARS,
     VIBEX_USE_MAX_BATCH_REFS, VIBEX_USE_MAX_CONTEXT_REFS, VIBEX_USE_MAX_GROUP_MEMBERS,
@@ -506,6 +507,7 @@ impl VibexUseService {
             can_read_any_session: false,
             reactions_available: self.manager.message_reactions_enabled(),
             auto_session_title_available: self.manager.auto_session_title_enabled(),
+            intelligent_ui_available: self.manager.intelligent_ui_mode().is_tier1_enabled(),
             presentation,
             available_tools: Vec::new(),
         };
@@ -2776,6 +2778,164 @@ impl VibexUseService {
         }))
     }
 
+    async fn render_ui(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        if !self.manager.intelligent_ui_mode().is_tier1_enabled() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "Intelligent UI is disabled",
+            ));
+        }
+        let title = arguments
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                VibexError::validation(use_codes::REQUEST_INVALID, "title is required")
+            })?;
+        let subtitle = arguments
+            .get("subtitle")
+            .and_then(serde_json::Value::as_str);
+        let interaction = match arguments
+            .get("interaction")
+            .and_then(serde_json::Value::as_str)
+        {
+            None | Some("passive") => UiInteractionMode::Passive,
+            Some("blocking") => UiInteractionMode::Blocking,
+            Some(other) => {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!("unsupported interaction mode `{other}`"),
+                ));
+            }
+        };
+        let spec_value = arguments.get("spec").ok_or_else(|| {
+            VibexError::validation(use_codes::REQUEST_INVALID, "spec is required")
+        })?;
+        let fallback_markdown = arguments
+            .get("fallbackMarkdown")
+            .and_then(serde_json::Value::as_str);
+        let timeout_ms = arguments
+            .get("timeoutMs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(DEFAULT_UI_SURFACE_WAIT_TIMEOUT_MS);
+
+        let is_blocking = interaction == UiInteractionMode::Blocking;
+        let (record, _item, waiter) = self.manager.render_ui_surface_with_waiter(
+            &actor.session_id,
+            title,
+            subtitle,
+            interaction,
+            spec_value,
+            fallback_markdown,
+            is_blocking,
+        )?;
+        let surface_ref = VibexUseRef::ui_surface(&record.id).as_uri();
+
+        if let Some(rx) = waiter {
+            if let Some(action) = self.manager.wait_ui_surface(&record.id, timeout_ms, rx).await {
+                let status = match action.action {
+                    UiResolutionKind::Submit => "submitted",
+                    UiResolutionKind::Dismiss => "dismissed",
+                    UiResolutionKind::Action => "action",
+                };
+                return Ok(serde_json::json!({
+                    "status": status,
+                    "surfaceRef": surface_ref,
+                    "revision": action.revision,
+                    "actionId": action.action_id,
+                    "values": action.values,
+                    "summary": action.summary,
+                }));
+            }
+            let _ = self
+                .manager
+                .dismiss_ui_surface(DismissUiSurfaceRequest {
+                    session_id: actor.session_id.clone(),
+                    surface_id: record.id.clone(),
+                    revision: record.revision,
+                    reason: Some("timeout".to_string()),
+                    actor_device_id: None,
+                })
+                .await;
+            return Ok(serde_json::json!({
+                "status": "timed_out",
+                "surfaceRef": surface_ref,
+                "revision": record.revision,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "status": "rendered",
+            "surfaceRef": surface_ref,
+            "revision": record.revision,
+            "mode": "spec",
+        }))
+    }
+
+    fn update_ui(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        if !self.manager.intelligent_ui_mode().is_tier1_enabled() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "Intelligent UI is disabled",
+            ));
+        }
+        let surface_ref = vibex_core::parse_ref(
+            arguments,
+            "surfaceRef",
+            VibexUseResourceKind::UiSurface,
+        )?;
+        let surface_id = UiSurfaceId::parse(&surface_ref.id).map_err(|err| {
+            VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!("invalid surfaceRef: {err}"),
+            )
+        })?;
+        let title = arguments.get("title").and_then(serde_json::Value::as_str);
+        let subtitle = arguments
+            .get("subtitle")
+            .map(|value| value.as_str());
+        let spec_value = arguments.get("spec").filter(|value| !value.is_null());
+        let fallback_markdown = arguments
+            .get("fallbackMarkdown")
+            .and_then(serde_json::Value::as_str);
+        let status = match arguments.get("status") {
+            Some(value) if !value.is_null() => {
+                let parsed: UiSurfaceStatus =
+                    serde_json::from_value(value.clone()).map_err(|err| {
+                        VibexError::validation(
+                            use_codes::REQUEST_INVALID,
+                            format!("invalid UI surface status: {err}"),
+                        )
+                    })?;
+                Some(parsed)
+            }
+            _ => None,
+        };
+
+        let (updated, _item) = self.manager.update_ui_surface(
+            &actor.session_id,
+            &surface_id,
+            title,
+            subtitle,
+            spec_value,
+            fallback_markdown,
+            status,
+        )?;
+
+        Ok(serde_json::json!({
+            "status": "updated",
+            "surfaceRef": VibexUseRef::ui_surface(&updated.id).as_uri(),
+            "revision": updated.revision,
+        }))
+    }
+
     fn resolve_group_members(
         &self,
         conn: &DbConnection,
@@ -4970,6 +5130,8 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::DissolveGroup => self.dissolve_group(&actor, &arguments).await,
                 VibexUseTool::React => self.react(&actor, &arguments),
                 VibexUseTool::SetSessionTitle => self.set_session_title(&actor, &arguments),
+                VibexUseTool::RenderUi => self.render_ui(&actor, &arguments).await,
+                VibexUseTool::UpdateUi => self.update_ui(&actor, &arguments),
             };
             self.record_operation_response(&actor, tool, &arguments, &result)?;
             if matches!(
@@ -5437,6 +5599,8 @@ fn timeline_item_kind_name(kind: TimelineItemKind) -> &'static str {
         Kind::PermissionResolution => "permission_resolution",
         Kind::ElicitationRequest => "elicitation_request",
         Kind::ElicitationResolution => "elicitation_resolution",
+        Kind::UiSurface => "ui_surface",
+        Kind::UiSurfaceAction => "ui_surface_action",
         Kind::Retry => "retry",
         Kind::Error => "error",
     }
@@ -5475,6 +5639,8 @@ fn view_includes(view: SessionReadView, item: &TimelineItem) -> bool {
                 | TimelineItemKind::Retry
                 | TimelineItemKind::PermissionRequest
                 | TimelineItemKind::ElicitationRequest
+                | TimelineItemKind::UiSurface
+                | TimelineItemKind::UiSurfaceAction
         ),
         SessionReadView::Summary => matches!(
             item.kind,
@@ -5484,6 +5650,8 @@ fn view_includes(view: SessionReadView, item: &TimelineItem) -> bool {
                 | TimelineItemKind::Error
                 | TimelineItemKind::PermissionRequest
                 | TimelineItemKind::ElicitationRequest
+                | TimelineItemKind::UiSurface
+                | TimelineItemKind::UiSurfaceAction
         ),
     }
 }
@@ -5529,6 +5697,8 @@ fn item_text(item: &TimelineItem) -> Option<String> {
         }
         TimelinePayload::ElicitationRequest(payload) => payload.message.clone(),
         TimelinePayload::ElicitationResolution(payload) => format!("{:?}", payload.action),
+        TimelinePayload::UiSurface(payload) => payload.fallback_markdown.clone(),
+        TimelinePayload::UiSurfaceAction(payload) => payload.summary.clone(),
         TimelinePayload::Retry(payload) => payload.reason.clone().unwrap_or_else(|| {
             format!(
                 "retry attempt {}/{}",

@@ -37,6 +37,8 @@ mod timeline_loading;
 mod timeline_phone;
 #[path = "timeline_tool_detail.rs"]
 mod timeline_tool_detail;
+#[path = "ui_surface_card.rs"]
+mod ui_surface_card;
 use gpui::{
     AccessibleAction, Anchor, Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App,
     AvailableSpace, Bounds, BoxShadow, ClickEvent, ClipboardEntry, ClipboardItem, Context,
@@ -4229,6 +4231,9 @@ fn timeline_item_is_in_progress(item: &vibex_core::TimelineItem) -> bool {
         TimelinePayload::ElicitationRequest(request) => {
             request.status == vibex_core::ElicitationRequestStatus::Pending
         }
+        TimelinePayload::UiSurface(surface) => {
+            surface.status == vibex_core::UiSurfaceStatus::Waiting
+        }
         _ => false,
     }
 }
@@ -8409,6 +8414,28 @@ fn timeline_item_resident_bytes(item: &TimelineItem) -> usize {
                     .max_attempts
                     .map_or(0, |value| value.to_string().len()),
             ),
+        TimelinePayload::UiSurface(surface) => surface
+            .surface_id
+            .as_str()
+            .len()
+            .saturating_add(surface.title.len())
+            .saturating_add(option_len(&surface.subtitle))
+            .saturating_add(surface.origin_label.len())
+            .saturating_add(surface.fallback_markdown.len())
+            .saturating_add(
+                surface
+                    .spec
+                    .as_ref()
+                    .map_or(0, |spec| spec.node_count().saturating_mul(128)),
+            ),
+        TimelinePayload::UiSurfaceAction(action) => action
+            .surface_id
+            .as_str()
+            .len()
+            .saturating_add(option_len(&action.action_id))
+            .saturating_add(option_len(&action.label))
+            .saturating_add(option_len(&action.reason))
+            .saturating_add(action.summary.len()),
         TimelinePayload::Error(error) => error.code.len().saturating_add(error.message.len()),
     };
     std::mem::size_of::<TimelineItem>()
@@ -8993,6 +9020,27 @@ fn update_pending_user_requests(
                     pending,
                     session_id,
                     resolution.request_id.as_str(),
+                );
+            }
+            TimelinePayload::UiSurface(surface) => {
+                if surface.status == vibex_core::UiSurfaceStatus::Waiting {
+                    changed |= pending
+                        .entry(session_id.to_string())
+                        .or_default()
+                        .insert(surface.surface_id.to_string());
+                } else {
+                    changed |= resolve_pending_user_request(
+                        pending,
+                        session_id,
+                        surface.surface_id.as_str(),
+                    );
+                }
+            }
+            TimelinePayload::UiSurfaceAction(action) => {
+                changed |= resolve_pending_user_request(
+                    pending,
+                    session_id,
+                    action.surface_id.as_str(),
                 );
             }
             TimelinePayload::UserMessage(message)
@@ -12875,6 +12923,8 @@ pub struct VibexWorkbench {
     /// entity until its request is settled or its session goes away.
     elicitation_inputs: BTreeMap<String, Entity<InputState>>,
     elicitation_drafts: BTreeMap<String, ElicitationFormDraft>,
+    ui_surface_inputs: BTreeMap<String, ui_surface_card::UiSurfaceInputEntity>,
+    ui_surface_forms: BTreeMap<String, vibex_ui::UiSurfaceFormState>,
     composer_submission_locators: Vec<ComposerSubmissionLocator>,
     composer_submission_states: Vec<MessageSubmissionState>,
     submission_poll_task: Option<Task<()>>,
@@ -15160,6 +15210,8 @@ impl VibexWorkbench {
             elicitation_form_sessions: BTreeMap::new(),
             elicitation_inputs: BTreeMap::new(),
             elicitation_drafts: BTreeMap::new(),
+            ui_surface_inputs: BTreeMap::new(),
+            ui_surface_forms: BTreeMap::new(),
             composer_submission_locators: Vec::new(),
             composer_submission_states: Vec::new(),
             submission_poll_task: None,
@@ -22472,6 +22524,10 @@ impl VibexWorkbench {
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = None;
         self.runtime = Some(runtime.clone());
+        runtime
+            .agent()
+            .manager()
+            .set_intelligent_ui_mode(self.ui_state.session.intelligent_ui_mode);
         self.sync_timeline_display_settings_to_runtime();
         self.start_sidebar_organization_bridge(&runtime, cx);
         self.start_session_group_presentation_bridge(&runtime, cx);
@@ -57023,6 +57079,22 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn set_intelligent_ui_mode(
+        &mut self,
+        mode: vibex_core::IntelligentUiMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.session.intelligent_ui_mode == mode {
+            return;
+        }
+        self.ui_state.session.intelligent_ui_mode = mode;
+        if let Some(runtime) = &self.runtime {
+            runtime.agent().manager().set_intelligent_ui_mode(mode);
+        }
+        self.queue_ui_state();
+        cx.notify();
+    }
+
     /// Keeps runs of tool calls folded while the Agent works.
     ///
     /// The fold changes which rows are drawn, not which rows exist, so the
@@ -77160,6 +77232,9 @@ impl VibexWorkbench {
             TimelineRowKind::PermissionRequest | TimelineRowKind::ElicitationRequest => {
                 (Icon::new(IconName::Info), cx.theme().warning)
             }
+            TimelineRowKind::UiSurface => {
+                (Icon::new(IconName::LayoutDashboard), cx.theme().info)
+            }
             TimelineRowKind::Collaboration => {
                 (Icon::new(IconName::Bot), cx.theme().muted_foreground)
             }
@@ -77646,6 +77721,13 @@ impl VibexWorkbench {
                     self.render_elicitation_request_card(row, window, cx)
                 }
             }
+            TimelineRowKind::UiSurface => {
+                if self.rendering_child_agent_timeline() {
+                    self.render_fallback_process_row(row, cx)
+                } else {
+                    self.render_ui_surface_card(row, window, cx)
+                }
+            }
             TimelineRowKind::Command
                 if !self.rendering_child_agent_timeline()
                     && self.ui_state.session.enhanced_command_execution_display =>
@@ -77676,7 +77758,8 @@ impl VibexWorkbench {
             TimelineRowKind::GitNotice
             | TimelineRowKind::SystemNotice
             | TimelineRowKind::PermissionResolution
-            | TimelineRowKind::ElicitationResolution => self.render_fallback_process_row(row, cx),
+            | TimelineRowKind::ElicitationResolution
+            | TimelineRowKind::UiSurfaceAction => self.render_fallback_process_row(row, cx),
         };
         let element = if let Some(content) = content_before_actions {
             v_flex()
@@ -80369,7 +80452,14 @@ impl VibexWorkbench {
             TimelineRowKind::GitNotice
             | TimelineRowKind::SystemNotice
             | TimelineRowKind::PermissionResolution
-            | TimelineRowKind::ElicitationResolution => 24.0,
+            | TimelineRowKind::ElicitationResolution
+            | TimelineRowKind::UiSurfaceAction => 24.0,
+            TimelineRowKind::UiSurface => {
+                let Some(vibex_core::TimelinePayload::UiSurface(surface)) = payload else {
+                    return 64.0;
+                };
+                self.estimated_ui_surface_height(row, surface)
+            }
             TimelineRowKind::PermissionRequest => {
                 let Some(vibex_core::TimelinePayload::PermissionRequest(request)) = payload else {
                     return 24.0;
@@ -99830,8 +99920,13 @@ fn timeline_notification_kind(
     if preferences.notify_agent_needs_input
         && events.iter().any(|event| {
             matches!(
-                event.item.payload,
-                TimelinePayload::PermissionRequest(_) | TimelinePayload::ElicitationRequest(_)
+                &event.item.payload,
+                TimelinePayload::PermissionRequest(_)
+                    | TimelinePayload::ElicitationRequest(_)
+                    | TimelinePayload::UiSurface(vibex_core::UiSurfacePayload {
+                        status: vibex_core::UiSurfaceStatus::Waiting,
+                        ..
+                    })
             )
         })
     {
@@ -104756,6 +104851,17 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    fn set_intelligent_ui_mode(
+        &mut self,
+        mode: vibex_core::IntelligentUiMode,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .workbench
+            .update(cx, |this, cx| this.set_intelligent_ui_mode(mode, cx));
+        cx.notify();
+    }
+
     fn set_reasoning_expanded_by_default(&mut self, expanded: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.set_reasoning_expanded_by_default(expanded, cx)
@@ -106958,6 +107064,54 @@ impl FoundationSettings {
                             strings.enhanced_file_operation_display,
                             strings.enhanced_file_operation_display_description,
                             enhanced_file_operation_switch,
+                            stacked,
+                            cx,
+                        ),
+                        setting_row(
+                            locale::text("Intelligent UI", "智能 UI 卡片", "智慧 UI 卡片"),
+                            locale::text(
+                                "Allow Agents to render interactive declarative UI cards in the timeline.",
+                                "允许 Agent 在时间线中渲染交互式声明式 UI 卡片。",
+                                "允許 Agent 在時間線中渲染互動式聲明式 UI 卡片。",
+                            ),
+                            settings_segmented_control(
+                                "intelligent-ui-mode",
+                                vec![
+                                    settings_segmented_option(
+                                        locale::text("Off", "关闭", "關閉"),
+                                        session.intelligent_ui_mode
+                                            == vibex_core::IntelligentUiMode::Off,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_intelligent_ui_mode(
+                                                vibex_core::IntelligentUiMode::Off,
+                                                cx,
+                                            )
+                                        }),
+                                    ),
+                                    settings_segmented_option(
+                                        locale::text("Native", "仅原生", "僅原生"),
+                                        session.intelligent_ui_mode
+                                            == vibex_core::IntelligentUiMode::NativeOnly,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_intelligent_ui_mode(
+                                                vibex_core::IntelligentUiMode::NativeOnly,
+                                                cx,
+                                            )
+                                        }),
+                                    ),
+                                    settings_segmented_option(
+                                        locale::text("Full", "完整", "完整"),
+                                        session.intelligent_ui_mode
+                                            == vibex_core::IntelligentUiMode::Full,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_intelligent_ui_mode(
+                                                vibex_core::IntelligentUiMode::Full,
+                                                cx,
+                                            )
+                                        }),
+                                    ),
+                                ],
+                            ),
                             stacked,
                             cx,
                         ),
@@ -120050,6 +120204,8 @@ fn activity_row_kind_label(kind: TimelineRowKind) -> &'static str {
         TimelineRowKind::PermissionResolution => locale::text("Permission", "权限", "權限"),
         TimelineRowKind::ElicitationRequest => locale::text("Question", "提问", "提問"),
         TimelineRowKind::ElicitationResolution => locale::text("Answer", "回答", "回答"),
+        TimelineRowKind::UiSurface => locale::text("Agent UI", "Agent 卡片", "Agent 卡片"),
+        TimelineRowKind::UiSurfaceAction => locale::text("UI Action", "卡片响应", "卡片回應"),
         TimelineRowKind::Retry => locale::text("Retry", "重试", "重試"),
         TimelineRowKind::Error => locale::text("Error", "错误", "錯誤"),
     }

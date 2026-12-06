@@ -47,6 +47,7 @@ pub mod terminal;
 pub mod terminal_agent;
 pub mod time;
 pub mod timeline;
+pub mod ui_surface;
 pub mod usage;
 pub mod vibex_use;
 pub mod workbench;
@@ -255,8 +256,8 @@ pub use ids::{
     ProviderProfileId, RelayConnectionId, RelayFrameId, RelayPeerId, RelayRoomId, RelaySessionId,
     RequestId, RuntimeBindingId, RuntimeClientId, RuntimeLeaseId, RuntimeProcessId,
     RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId, ScheduledTaskId,
-    ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId, UsageExecutionId,
-    VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
+    ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId, UiSurfaceId,
+    UsageExecutionId, VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
 };
 pub use im::*;
 pub use local_history::{
@@ -434,6 +435,8 @@ pub use remote::{
     RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
     RemoteAgentResolveElicitationRequest, RemoteAgentResolveElicitationResponse,
     RemoteAgentResolvePermissionRequest, RemoteAgentResolvePermissionResponse,
+    RemoteAgentDismissUiSurfaceRequest, RemoteAgentDismissUiSurfaceResponse,
+    RemoteAgentSubmitUiSurfaceRequest, RemoteAgentSubmitUiSurfaceResponse,
     RemoteAgentRestartTerminalSessionResponse, RemoteAgentRollbackManagedAgentRequest,
     RemoteAgentRollbackManagedAgentResponse, RemoteAgentRuntimeEventsRequest,
     RemoteAgentRuntimeEventsResponse, RemoteAgentRuntimeOptionsRequest,
@@ -689,6 +692,7 @@ pub use timeline::{
     is_runtime_startup_message, latest_timeline_turn_ended_normally, turn_startup_notice,
     user_message_display_text, utf16_offset_to_byte,
 };
+pub use ui_surface::*;
 pub use usage::{
     AgentTurnUsageFact, AgentUsageAggregate, AgentUsageAnnualDay, AgentUsageAnnualProjection,
     AgentUsageBreakdowns, AgentUsageCacheHitRate, AgentUsageCounterOrigin, AgentUsageCounterScope,

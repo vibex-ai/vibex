@@ -5,7 +5,8 @@ use vibex_core::{
     AgentDelegationId, AgentMessagePhase, AgentSession, AgentSessionState,
     ElicitationRequestStatus, GoalAction, GoalChangeKind, GoalSnapshot, PermissionRequestStatus,
     PlanStepPayload, PlanStepStatus, RetryPhase, TimelineItem, TimelineItemKind, TimelinePayload,
-    TimelineTurnStart, ToolCallPayload, ToolCallStatus, VibexSessionId, unix_timestamp_ms,
+    TimelineTurnStart, ToolCallPayload, ToolCallStatus, UiSurfaceStatus, VibexSessionId,
+    unix_timestamp_ms,
 };
 
 use crate::{ReasoningDisplayMode, SidebarState};
@@ -177,6 +178,8 @@ pub enum TimelineRowKind {
     PermissionResolution,
     ElicitationRequest,
     ElicitationResolution,
+    UiSurface,
+    UiSurfaceAction,
     Retry,
     Error,
 }
@@ -681,6 +684,7 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
                     && row.streaming)
                     && row.kind != TimelineRowKind::PermissionResolution
                     && row.kind != TimelineRowKind::ElicitationResolution
+                    && row.kind != TimelineRowKind::UiSurfaceAction
                     && !matches!(
                         row.kind,
                         TimelineRowKind::Plan | TimelineRowKind::TodoUpdate
@@ -1204,6 +1208,13 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
             _ => None,
         })
         .collect::<BTreeSet<_>>();
+    let settled_ui_surface_ids = items
+        .iter()
+        .filter_map(|item| match &item.payload {
+            TimelinePayload::UiSurfaceAction(action) => Some(action.surface_id.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
     let mut rows = Vec::<TimelineRow>::new();
     for item in items.iter().copied() {
         let correlation = item
@@ -1551,6 +1562,49 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
                 false,
                 false,
             )),
+            TimelinePayload::UiSurface(surface) => {
+                let key = format!("ui-surface:{}", surface.surface_id);
+                let is_waiting = surface.status == UiSurfaceStatus::Waiting
+                    && !settled_ui_surface_ids.contains(surface.surface_id.as_str());
+                let is_streaming = surface.status == UiSurfaceStatus::Streaming;
+                if let Some(previous) = rows.iter_mut().find(|row| row.id == key) {
+                    previous.title = surface.title.clone();
+                    previous.body = surface.fallback_markdown.clone();
+                    previous.streaming = is_streaming;
+                    previous.pending_permission = is_waiting;
+                    record_row_item(previous, item);
+                    merge_runtime_attribution(previous, item);
+                } else {
+                    let mut row = simple_row(
+                        item,
+                        key,
+                        TimelineRowKind::UiSurface,
+                        surface.title.clone(),
+                        surface.fallback_markdown.clone(),
+                        is_streaming,
+                        false,
+                    );
+                    row.pending_permission = is_waiting;
+                    rows.push(row);
+                }
+            }
+            TimelinePayload::UiSurfaceAction(action) => {
+                let key = format!("ui-surface:{}", action.surface_id);
+                if let Some(previous) = rows.iter_mut().find(|row| row.id == key) {
+                    previous.pending_permission = false;
+                    previous.streaming = false;
+                    record_row_item(previous, item);
+                }
+                rows.push(simple_row(
+                    item,
+                    format!("ui-surface-action:{}", action.surface_id),
+                    TimelineRowKind::UiSurfaceAction,
+                    "UI action recorded",
+                    action.summary.clone(),
+                    false,
+                    false,
+                ));
+            }
             TimelinePayload::Retry(retry) => {
                 let key = correlation
                     .as_deref()
@@ -1911,6 +1965,16 @@ pub fn pending_permission_ids(items: &[TimelineItem]) -> BTreeSet<String> {
             }
             TimelinePayload::ElicitationResolution(resolution) => {
                 pending.remove(resolution.request_id.as_str());
+            }
+            TimelinePayload::UiSurface(surface) => {
+                if surface.status == UiSurfaceStatus::Waiting {
+                    pending.insert(surface.surface_id.to_string());
+                } else {
+                    pending.remove(surface.surface_id.as_str());
+                }
+            }
+            TimelinePayload::UiSurfaceAction(action) => {
+                pending.remove(action.surface_id.as_str());
             }
             _ => {}
         }

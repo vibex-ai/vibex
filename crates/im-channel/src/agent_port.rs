@@ -2,9 +2,10 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 use vibex_core::{
     AgentNotificationIntent, AgentSession, AgentSessionRuntimeSelectionState,
-    CreateAgentSessionRequest, FetchTimelineRequest, ImRuntimeOptions, ResolveElicitationRequest,
-    ResolvePermissionRequest, SendAgentMessageRequest, SetDesiredAgentSessionRuntimeRequest,
-    TimelineItem, TimelineLiveEvent, TimelinePage, VibexResult, VibexSessionId,
+    CreateAgentSessionRequest, DismissUiSurfaceRequest, FetchTimelineRequest, ImRuntimeOptions,
+    ResolveElicitationRequest, ResolvePermissionRequest, SendAgentMessageRequest,
+    SetDesiredAgentSessionRuntimeRequest, SubmitUiSurfaceRequest, TimelineItem, TimelineLiveEvent,
+    TimelinePage, VibexResult, VibexSessionId,
 };
 
 /// The narrow slice of the authoritative Agent runtime an IM channel needs.
@@ -48,6 +49,24 @@ pub trait ImAgentPort: Send + Sync + 'static {
         &self,
         request: ResolveElicitationRequest,
     ) -> VibexResult<TimelineItem>;
+    async fn submit_ui_surface(
+        &self,
+        _request: SubmitUiSurfaceRequest,
+    ) -> VibexResult<TimelineItem> {
+        Err(vibex_core::VibexError::capability(
+            "im_ui_surface_unavailable",
+            "this channel host cannot submit UI surface cards",
+        ))
+    }
+    async fn dismiss_ui_surface(
+        &self,
+        _request: DismissUiSurfaceRequest,
+    ) -> VibexResult<TimelineItem> {
+        Err(vibex_core::VibexError::capability(
+            "im_ui_surface_unavailable",
+            "this channel host cannot dismiss UI surface cards",
+        ))
+    }
 
     /// Applies a new desired runtime selection.
     ///

@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use vibex_core::{
     AgentSessionState, ElicitationRequestStatus, PermissionRequestStatus, TimelineItem,
-    TimelineItemKind, TimelineLiveEvent, TimelinePayload, TimelineTurnStart, UserMessageDelivery,
-    VibexSessionId,
+    TimelineItemKind, TimelineLiveEvent, TimelinePayload, TimelineTurnStart, UiSurfaceStatus,
+    UserMessageDelivery, VibexSessionId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +358,16 @@ impl TimelineModel {
                 TimelinePayload::ElicitationResolution(resolution) => {
                     pending.remove(resolution.request_id.as_str());
                 }
+                TimelinePayload::UiSurface(surface) => {
+                    if surface.status == UiSurfaceStatus::Waiting {
+                        pending.insert(surface.surface_id.to_string());
+                    } else {
+                        pending.remove(surface.surface_id.as_str());
+                    }
+                }
+                TimelinePayload::UiSurfaceAction(action) => {
+                    pending.remove(action.surface_id.as_str());
+                }
                 _ => {}
             }
         }
@@ -415,6 +425,16 @@ pub fn live_turn_pending_permission_ids(items: &[TimelineItem]) -> BTreeSet<Stri
             }
             TimelinePayload::ElicitationResolution(resolution) => {
                 pending.remove(resolution.request_id.as_str());
+            }
+            TimelinePayload::UiSurface(surface) => {
+                if surface.status == UiSurfaceStatus::Waiting {
+                    pending.insert(surface.surface_id.to_string());
+                } else {
+                    pending.remove(surface.surface_id.as_str());
+                }
+            }
+            TimelinePayload::UiSurfaceAction(action) => {
+                pending.remove(action.surface_id.as_str());
             }
             _ => {}
         }
@@ -505,6 +525,7 @@ fn resolved_user_input_ids<'a>(items: &[&'a TimelineItem]) -> BTreeSet<&'a str> 
             TimelinePayload::ElicitationResolution(resolution) => {
                 Some(resolution.request_id.as_str())
             }
+            TimelinePayload::UiSurfaceAction(action) => Some(action.surface_id.as_str()),
             _ => None,
         })
         .collect()
@@ -552,6 +573,15 @@ fn finish_turn_ref(turn: &mut TimelineTurnRef<'_>, resolved: &BTreeSet<&str>) {
                     && !resolved.contains(request.id.as_str()) =>
             {
                 pending_permission_ids.insert(request.id.to_string());
+            }
+            TimelinePayload::UiSurface(surface) => {
+                if surface.status == UiSurfaceStatus::Waiting
+                    && !resolved.contains(surface.surface_id.as_str())
+                {
+                    pending_permission_ids.insert(surface.surface_id.to_string());
+                } else {
+                    pending_permission_ids.remove(surface.surface_id.as_str());
+                }
             }
             _ => {}
         }
