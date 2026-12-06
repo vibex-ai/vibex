@@ -1,0 +1,251 @@
+//! Compact Bot header banner rendered inside the mobile session screen when
+//! chatting with a persistent Vibex Bot. Touch-first, static at rest, zero
+//! hover dependencies.
+
+use std::rc::Rc;
+
+use nsh_core::{element::ImageSrc, prelude::*};
+
+use crate::{
+    copy, theme,
+    ui::{action, surface},
+};
+
+/// Compact summary for the active Bot chat banner on mobile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotChatBannerView {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub expression_label: String,
+    pub is_paused: bool,
+    pub authority_host_label: String,
+    pub is_headless_server: bool,
+    pub avatar_svg: Option<String>,
+    pub active_worker_count: usize,
+    pub needs_you_count: usize,
+    pub first_look_summary: Option<String>,
+}
+
+/// Host callbacks and reactive state for the mobile Bot chat banner.
+#[derive(Clone)]
+pub struct BotChatBannerHost {
+    pub banner: Signal<Option<BotChatBannerView>>,
+    pub busy: Signal<bool>,
+    pub on_start_fresh: Rc<dyn Fn(&str)>,
+    pub on_toggle_pause: Rc<dyn Fn(&str, bool)>,
+    pub on_open_activity: Rc<dyn Fn(&str)>,
+    pub on_open_needs_you: Rc<dyn Fn()>,
+}
+
+pub fn bot_chat_banner(host: BotChatBannerHost) -> impl IntoElement {
+    let banner = host.banner;
+    let busy = host.busy;
+    when(
+        move || banner.with(Option::is_some),
+        move || {
+            let on_fresh = host.on_start_fresh.clone();
+            let on_pause = host.on_toggle_pause.clone();
+            let on_activity = host.on_open_activity.clone();
+            let on_needs_you = host.on_open_needs_you.clone();
+
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(theme::SPACING_MD))
+                .py(px(theme::SPACING_SM))
+                .bg(theme::block_surface)
+                .border_b(px(1.0))
+                .border_color(theme::border_subtle)
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_SM))
+                        .child(when(
+                            move || {
+                                banner.with(|b| {
+                                    b.as_ref().and_then(|v| v.avatar_svg.as_ref()).is_some()
+                                })
+                            },
+                            move || {
+                                let svg = banner.with(|b| {
+                                    b.as_ref()
+                                        .and_then(|v| v.avatar_svg.clone())
+                                        .unwrap_or_default()
+                                });
+                                image(ImageSrc::svg_markup(&svg))
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(7.0))
+                            },
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(theme::SPACING_SM))
+                                        .child(
+                                            text(move || {
+                                                banner.with(|b| {
+                                                    b.as_ref()
+                                                        .map(|v| v.bot_name.clone())
+                                                        .unwrap_or_default()
+                                                })
+                                            })
+                                            .truncate()
+                                            .text_size(px(theme::font_detail()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::foreground),
+                                        )
+                                        .child(surface::badge(
+                                            move || {
+                                                SharedString::from(banner.with(|b| {
+                                                    b.as_ref()
+                                                        .map(|v| v.expression_label.clone())
+                                                        .unwrap_or_default()
+                                                }))
+                                            },
+                                            theme::text_secondary,
+                                        )),
+                                )
+                                .child(
+                                    text(move || {
+                                        banner.with(|b| {
+                                            let Some(v) = b.as_ref() else {
+                                                return String::new();
+                                            };
+                                            let host_kind = if v.is_headless_server {
+                                                copy::text(
+                                                    "Always-on Home",
+                                                    "常驻 Home",
+                                                    "常駐 Home",
+                                                )
+                                            } else {
+                                                copy::text("Desktop Home", "桌面 Home", "桌面 Home")
+                                            };
+                                            if v.active_worker_count > 0 {
+                                                format!(
+                                                    "{host_kind} · {} · {} workers",
+                                                    v.authority_host_label, v.active_worker_count
+                                                )
+                                            } else {
+                                                format!("{host_kind} · {}", v.authority_host_label)
+                                            }
+                                        })
+                                    })
+                                    .truncate()
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::text_muted),
+                                ),
+                        ),
+                )
+                .child(when(
+                    move || {
+                        banner.with(|b| {
+                            b.as_ref()
+                                .and_then(|v| v.first_look_summary.as_ref())
+                                .is_some()
+                        })
+                    },
+                    move || {
+                        text(move || {
+                            banner.with(|b| {
+                                b.as_ref()
+                                    .and_then(|v| v.first_look_summary.clone())
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .text_size(px(theme::font_caption()))
+                        .text_color(theme::text_secondary)
+                    },
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(theme::SPACING_SM))
+                        .child(
+                            action::tonal(copy::text("Activity", "动态", "動態"), move || {
+                                if let Some(id) =
+                                    banner.with(|b| b.as_ref().map(|v| v.bot_id.clone()))
+                                {
+                                    on_activity(&id);
+                                }
+                            })
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .disabled(move || busy.get()),
+                        )
+                        .child(
+                            action::tonal(
+                                copy::text("Start fresh", "新开对话", "新開對話"),
+                                move || {
+                                    if let Some(id) =
+                                        banner.with(|b| b.as_ref().map(|v| v.bot_id.clone()))
+                                    {
+                                        on_fresh(&id);
+                                    }
+                                },
+                            )
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .disabled(move || busy.get()),
+                        )
+                        .child(
+                            action::tonal(
+                                copy::text("Pause / Resume", "暂停 / 恢复", "暫停 / 恢復"),
+                                move || {
+                                    if let Some((id, paused)) = banner.with(|b| {
+                                        b.as_ref().map(|v| (v.bot_id.clone(), v.is_paused))
+                                    }) {
+                                        on_pause(&id, !paused);
+                                    }
+                                },
+                            )
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .disabled(move || busy.get()),
+                        )
+                        .child(when(
+                            move || {
+                                banner.with(|b| b.as_ref().is_some_and(|v| v.needs_you_count > 0))
+                            },
+                            move || {
+                                let on_needs_you = on_needs_you.clone();
+                                action::solid(
+                                    copy::text("Needs you", "待你确认", "待你確認"),
+                                    move || on_needs_you(),
+                                )
+                                .h(px(theme::SEGMENT_HEIGHT))
+                            },
+                        )),
+                )
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_chat_banner_view_keeps_compact_status() {
+        let view = BotChatBannerView {
+            bot_id: "bot-1".to_string(),
+            bot_name: "Nova".to_string(),
+            expression_label: "Working".to_string(),
+            is_paused: false,
+            authority_host_label: "mac-mini".to_string(),
+            is_headless_server: true,
+            avatar_svg: None,
+            active_worker_count: 2,
+            needs_you_count: 1,
+            first_look_summary: Some("First Look: 2/3 checks verified".to_string()),
+        };
+        assert!(view.is_headless_server);
+        assert_eq!(view.active_worker_count, 2);
+    }
+}

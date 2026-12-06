@@ -3,10 +3,46 @@ use serde::{Deserialize, Serialize};
 use crate::agent::AgentSessionSafety;
 use crate::error::RedactedDiagnostic;
 use crate::ids::{
-    ProjectId, ProviderProfileId, ScheduledTaskId, ScheduledTaskRunId, VibexSessionId, WorkspaceId,
+    BotId, ProjectId, ProviderProfileId, ScheduledTaskId, ScheduledTaskRunId, VibexSessionId,
+    WorkspaceId,
 };
 use crate::provider::ProviderKind;
 use crate::workspace::WorkspaceMode;
+
+/// Execution mode for a Bot-targeted scheduled routine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledTaskBotRoutineMode {
+    #[default]
+    HomeSession,
+    FreshRoutineSession,
+    LookAround,
+}
+
+/// Optional deterministic pre-check kind evaluated before waking an Agent turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledTaskPrecheckKind {
+    #[default]
+    None,
+    GitHeadChanged,
+    OpenBotItemsStale,
+}
+
+/// Destination of a scheduled task trigger.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduledTaskTarget {
+    #[default]
+    FreshWorkspaceSession,
+    BotRoutine {
+        bot_id: BotId,
+        #[serde(default)]
+        mode: ScheduledTaskBotRoutineMode,
+        #[serde(default)]
+        precheck: ScheduledTaskPrecheckKind,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +98,8 @@ pub struct ScheduledTask {
     pub schedule: ScheduledTaskSchedule,
     pub status: ScheduledTaskStatus,
     pub safety: AgentSessionSafety,
+    #[serde(default)]
+    pub target: ScheduledTaskTarget,
     pub next_run_at_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -318,6 +356,7 @@ mod tests {
                 ask_on_risk: true,
                 bypass_all_permissions: false,
             },
+            target: ScheduledTaskTarget::FreshWorkspaceSession,
             next_run_at_ms: Some(1_800_000_100_000),
             created_at_ms: 1,
             updated_at_ms: 2,

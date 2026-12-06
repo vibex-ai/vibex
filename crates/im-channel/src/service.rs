@@ -1727,6 +1727,18 @@ impl ImChannelService {
                 }
             }
             "/unbind" => self.handle_unbind(event, runtime, principal).await?,
+            "/bots" => {
+                self.handle_bots_command(event, runtime, principal, args)
+                    .await?
+            }
+            "/fresh" => {
+                self.handle_fresh_bot_chat(event, runtime, principal)
+                    .await?
+            }
+            "/pause" => {
+                self.handle_pause_bot(event, runtime, principal, args)
+                    .await?
+            }
             _ => {
                 self.reply(
                     event,
@@ -2358,6 +2370,7 @@ impl ImChannelService {
             thread_key: event.thread_key.clone(),
             thread_kind: event.thread_kind.clone(),
             session_id: session.id.clone(),
+            target_bot_id: existing.and_then(|binding| binding.target_bot_id.clone()),
             created_by_principal_id: Some(principal.principal_id.clone()),
             status: ImBindingStatus::Active,
             last_delivered_sequence: 0,
@@ -2368,6 +2381,280 @@ impl ImChannelService {
             created_at_ms: existing.map(|binding| binding.created_at_ms).unwrap_or(now),
             updated_at_ms: now,
         }
+    }
+
+    async fn handle_bots_command(
+        self: &Arc<Self>,
+        event: &ImInboundEvent,
+        runtime: &ChannelRuntime,
+        principal: &ImPrincipalRecord,
+        args: &str,
+    ) -> VibexResult<()> {
+        let target_slug = args.trim();
+        let conn = self.open()?;
+        let bots = vibex_db::BotRepository::list(&conn, false)?;
+        if target_slug.is_empty() {
+            if bots.is_empty() {
+                self.reply(
+                    event,
+                    runtime,
+                    "No Bots configured yet. Create a Bot in Vibex Desktop first.",
+                )
+                .await?;
+                return Ok(());
+            }
+            let mut lines =
+                vec!["Available Bots (use /bots <slug> to bind this chat):".to_string()];
+            for bot in bots {
+                let open_count = vibex_db::BotItemRepository::list_by_bot(&conn, &bot.id, false)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let state_tag = if bot.paused { "paused" } else { "active" };
+                lines.push(format!(
+                    "- {} (`{}`) · {} · {} open item(s)",
+                    bot.name, bot.slug, state_tag, open_count
+                ));
+            }
+            self.reply(event, runtime, &lines.join("\n")).await?;
+            return Ok(());
+        }
+
+        let Some(bot) = bots.into_iter().find(|b| {
+            b.slug.eq_ignore_ascii_case(target_slug) || b.name.eq_ignore_ascii_case(target_slug)
+        }) else {
+            self.reply(
+                event,
+                runtime,
+                &format!("Bot `{target_slug}` was not found. Send /bots to list available Bots."),
+            )
+            .await?;
+            return Ok(());
+        };
+
+        let existing = self.binding_for(&conn, event)?;
+        let is_thread = !event.thread_key.is_empty();
+        let session = if is_thread {
+            let ext_ref = format!(
+                "{}:{}:{}",
+                event.channel_id.as_str(),
+                event.external_chat_id,
+                event.thread_key
+            );
+            if let Some(link) =
+                vibex_db::BotSessionRepository::find_im_thread(&conn, &bot.id, &ext_ref)?
+            {
+                self.inner
+                    .config
+                    .agent
+                    .get_session(&link.session_id)
+                    .await?
+            } else {
+                let home_root = vibex_db::WorkspaceRepository::get(&conn, &bot.home_workspace_id)?
+                    .map(|(_project, w)| w.root_path)
+                    .unwrap_or_else(|| self.inner.config.home_dir.to_string_lossy().to_string());
+                let default_rt = match bot.default_runtime.clone() {
+                    Some(rt) => rt,
+                    None => {
+                        let home_sid = bot.home_session_id.as_ref().ok_or_else(|| {
+                            VibexError::validation(
+                                "bot_home_session_missing",
+                                "bot has no home session",
+                            )
+                        })?;
+                        self.inner
+                            .config
+                            .agent
+                            .runtime_selection(home_sid)
+                            .await?
+                            .desired
+                    }
+                };
+                let created = self
+                    .inner
+                    .config
+                    .agent
+                    .create_session(CreateAgentSessionRequest {
+                        runtime: default_rt,
+                        workspace_root: home_root,
+                        workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+                        title: Some(format!("{} (IM Thread)", bot.name)),
+                        safety: Some(bot.safety.clone()),
+                        session_id: None,
+                        defer_runtime_materialization: true,
+                        tools: bot.tools.clone(),
+                    })
+                    .await?;
+                vibex_db::BotSessionRepository::link(
+                    &conn,
+                    &vibex_core::BotSessionLink {
+                        bot_id: bot.id.clone(),
+                        session_id: created.id.clone(),
+                        kind: vibex_core::BotSessionKind::ImThread,
+                        external_ref: Some(ext_ref),
+                        is_home: false,
+                        created_at_ms: unix_timestamp_ms(),
+                    },
+                )?;
+                created
+            }
+        } else {
+            let home_sid = bot.home_session_id.as_ref().ok_or_else(|| {
+                VibexError::validation("bot_home_session_missing", "bot has no home session")
+            })?;
+            self.inner.config.agent.get_session(home_sid).await?
+        };
+
+        let mut binding = self.make_binding(event, principal, &session, existing.as_ref());
+        binding.target_bot_id = Some(bot.id.clone());
+        ImBindingRepository::upsert(&conn, &binding)?;
+        let _ = vibex_db::set_im_binding_target_bot(&conn, &binding.binding_id, Some(&bot.id));
+        self.reply(
+            event,
+            runtime,
+            &format!("Bound this chat to Bot **{}** (`{}`).", bot.name, bot.slug),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn handle_fresh_bot_chat(
+        self: &Arc<Self>,
+        event: &ImInboundEvent,
+        runtime: &ChannelRuntime,
+        principal: &ImPrincipalRecord,
+    ) -> VibexResult<()> {
+        let conn = self.open()?;
+        let Some(existing) = self.binding_for(&conn, event)? else {
+            self.reply(
+                event,
+                runtime,
+                "This chat is not bound to a Bot. Use /bots <slug> first.",
+            )
+            .await?;
+            return Ok(());
+        };
+        let bot_id = match existing.target_bot_id.clone() {
+            Some(id) => id,
+            None => {
+                match vibex_db::BotSessionRepository::get_by_session(&conn, &existing.session_id)? {
+                    Some(link) => link.bot_id,
+                    None => {
+                        self.reply(event, runtime, "Current session is not attached to a Bot.")
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let Some(bot) = vibex_db::BotRepository::get(&conn, &bot_id)? else {
+            self.reply(event, runtime, "Bound Bot no longer exists.")
+                .await?;
+            return Ok(());
+        };
+        let home_root = vibex_db::WorkspaceRepository::get(&conn, &bot.home_workspace_id)?
+            .map(|(_project, w)| w.root_path)
+            .unwrap_or_else(|| self.inner.config.home_dir.to_string_lossy().to_string());
+        let desired_rt = match bot.default_runtime.clone() {
+            Some(rt) => rt,
+            None => {
+                self.inner
+                    .config
+                    .agent
+                    .runtime_selection(&existing.session_id)
+                    .await?
+                    .desired
+            }
+        };
+        let created = self
+            .inner
+            .config
+            .agent
+            .create_session(CreateAgentSessionRequest {
+                runtime: desired_rt,
+                workspace_root: home_root,
+                workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+                title: Some(format!("{} Home", bot.name)),
+                safety: Some(bot.safety.clone()),
+                session_id: None,
+                defer_runtime_materialization: true,
+                tools: bot.tools.clone(),
+            })
+            .await?;
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: created.id.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: unix_timestamp_ms(),
+            },
+        )?;
+        vibex_db::BotRepository::set_home_session(&conn, &bot.id, Some(&created.id))?;
+        let mut updated = self.make_binding(event, principal, &created, Some(&existing));
+        updated.target_bot_id = Some(bot.id.clone());
+        ImBindingRepository::upsert(&conn, &updated)?;
+        let _ = vibex_db::set_im_binding_target_bot(&conn, &updated.binding_id, Some(&bot.id));
+        self.reply(
+            event,
+            runtime,
+            &format!(
+                "Started a fresh home conversation for Bot **{}**. Durable memory is preserved.",
+                bot.name
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn handle_pause_bot(
+        self: &Arc<Self>,
+        event: &ImInboundEvent,
+        runtime: &ChannelRuntime,
+        _principal: &ImPrincipalRecord,
+        args: &str,
+    ) -> VibexResult<()> {
+        let conn = self.open()?;
+        let Some(existing) = self.binding_for(&conn, event)? else {
+            self.reply(event, runtime, "This chat is not bound to a Bot.")
+                .await?;
+            return Ok(());
+        };
+        let bot_id = match existing.target_bot_id.clone() {
+            Some(id) => id,
+            None => {
+                match vibex_db::BotSessionRepository::get_by_session(&conn, &existing.session_id)? {
+                    Some(link) => link.bot_id,
+                    None => {
+                        self.reply(event, runtime, "Current session is not attached to a Bot.")
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let Some(bot) = vibex_db::BotRepository::get(&conn, &bot_id)? else {
+            self.reply(event, runtime, "Bound Bot no longer exists.")
+                .await?;
+            return Ok(());
+        };
+        let next_paused = match args.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "pause" => true,
+            "off" | "false" | "resume" => false,
+            _ => !bot.paused,
+        };
+        let updated = vibex_db::BotRepository::set_paused(&conn, &bot.id, next_paused)?;
+        let msg = if updated.paused {
+            format!(
+                "Paused Bot **{}**. Automated routines and worker wakes are silenced until resumed.",
+                updated.name
+            )
+        } else {
+            format!("Resumed Bot **{}**.", updated.name)
+        };
+        self.reply(event, runtime, &msg).await?;
+        Ok(())
     }
 
     async fn send_to_binding(
@@ -2840,6 +3127,7 @@ fn binding_summary(record: ImBindingRecord) -> ImBindingSummary {
         thread_key: record.thread_key,
         thread_kind: record.thread_kind,
         session_id: record.session_id,
+        target_bot_id: record.target_bot_id,
         status: record.status,
         title: record.title,
         last_delivered_sequence: record.last_delivered_sequence,

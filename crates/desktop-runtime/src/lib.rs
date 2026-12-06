@@ -7,6 +7,7 @@ mod agent_daemons;
 mod agent_install;
 mod agent_quota;
 mod auth_catalog;
+mod bot;
 mod browser;
 mod catalog;
 pub mod composer;
@@ -90,6 +91,7 @@ use vibex_terminal::TerminalManager;
 use acp_terminal::DesktopAcpTerminalHost;
 
 pub use agent_auth_context::AgentAuthContextService;
+pub use bot::BotHandle;
 pub use browser::BrowserRuntime;
 pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
@@ -3165,6 +3167,7 @@ pub struct DesktopRuntime {
     config: DesktopRuntimeConfig,
     app_update: AppUpdateService,
     agent: AgentHandle,
+    bots: BotHandle,
     /// Computer-use service, its engine helper and its loopback MCP endpoint.
     /// The helper owns the OS grants, so this runtime is the only thing that
     /// may start it.
@@ -3522,6 +3525,16 @@ impl DesktopRuntime {
         manager.install_vibex_use_host(
             &(vibex_use.clone() as Arc<dyn vibex_core::VibexUseToolHost>),
         )?;
+        let bots = BotHandle::new(
+            config.home_dir.clone(),
+            db_path.clone(),
+            manager.clone(),
+            runtime_selection.clone(),
+            runtime_catalog.clone(),
+            config.remote_gateway.service.service_name.clone(),
+            config.mode == DesktopRuntimeMode::Headless,
+        );
+        vibex_use.attach_bots(bots.clone());
         let files = FileHandle::new(db_path.clone());
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let remote_dispatcher = remote_dispatcher
@@ -3597,6 +3610,7 @@ impl DesktopRuntime {
             }))
             .with_sidebar_organization_source(sidebar_organization.clone())
             .with_team_service(vibex_use.clone())
+            .with_bot_service(Arc::new(bots.clone()))
             .with_timeline_display_settings_source(timeline_display_settings.clone());
         // The broker is started here, after the service it forwards to. A
         // session that is offered the tools is therefore always a session the
@@ -3766,6 +3780,7 @@ impl DesktopRuntime {
             config,
             app_update,
             agent,
+            bots,
             providers,
             workspace: workspace_handle,
             files,
@@ -3811,6 +3826,12 @@ impl DesktopRuntime {
             home_lock: Mutex::new(home_lock),
             shutting_down: AtomicBool::new(false),
         });
+        {
+            let bot_tasks = runtime.bots.start_background_tasks();
+            if let Ok(mut guard) = runtime.tasks.lock() {
+                guard.extend(bot_tasks);
+            }
+        }
         runtime.operator.attach_runtime(Arc::downgrade(&runtime));
         // IM channels connect after the runtime owns its Agent manager. A
         // channel that cannot connect degrades to a status row; it never blocks
@@ -5031,6 +5052,12 @@ impl DesktopRuntime {
     /// own user intents.
     pub fn vibex_use(&self) -> Arc<VibexUseService> {
         self.vibex_use.clone()
+    }
+
+    /// Persistent Bot orchestration, isolated home memory, and Worker wake
+    /// service owned by this authoritative runtime.
+    pub fn bots(&self) -> BotHandle {
+        self.bots.clone()
     }
 
     /// Starts serving Vibex-use tool calls for one shell.

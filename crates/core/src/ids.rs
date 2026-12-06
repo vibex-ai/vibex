@@ -154,6 +154,9 @@ vibex_id!(OperatorPrincipalId, "opprincipal");
 vibex_id!(OperatorTokenId, "optoken");
 vibex_id!(OperatorAuditId, "opaudit");
 vibex_id!(UiSurfaceId, "uisurf");
+vibex_id!(BotId, "bot");
+vibex_id!(BotItemId, "bot_item");
+vibex_id!(BotWaitId, "bot_wait");
 
 impl UsageExecutionId {
     pub fn from_message_submission(submission_id: &MessageSubmissionId) -> Self {

@@ -11,6 +11,7 @@ pub mod agent_model_source;
 pub mod agent_provider_runtime;
 pub mod agent_quota;
 pub mod automation_graph;
+pub mod bot;
 pub mod browser;
 pub mod canonical_json;
 pub mod computer;
@@ -133,6 +134,7 @@ pub use automation_graph::{
     AutomationRunStepUpdateRequest, AutomationRunTrigger, AutomationRunUpdateRequest,
     AutomationTerminalCheckConfig,
 };
+pub use bot::*;
 pub use browser::{
     AGENT_DELEGATION_MCP_SERVER_ID, BROWSER_ACTION_HIGHLIGHT_MS, BROWSER_BACKGROUND_IDLE_MS,
     BROWSER_CDP_COMMAND_TIMEOUT_MS, BROWSER_MAX_BACKGROUND_SESSIONS,
@@ -185,8 +187,9 @@ pub use computer::{
 };
 pub use delegation::{
     AgentDelegation, AgentDelegationStatus, CancelAgentDelegationRequest,
-    CreateAgentDelegationRequest, ExecutionSettlement, GetAgentDelegationRequest,
-    SessionController, legacy_status_for_phase, phase_for_legacy_status,
+    CreateAgentDelegationRequest, DelegationCollaborationKind, DelegationWakeMode,
+    ExecutionSettlement, GetAgentDelegationRequest, SessionController, legacy_status_for_phase,
+    phase_for_legacy_status,
 };
 pub use diagnostics::{
     DIAGNOSTIC_BUNDLE_SCHEMA_VERSION, DiagnosticBundle, DiagnosticBundleMetadata,
@@ -249,15 +252,15 @@ pub use ids::{
     AgentDelegationId, AgentModelProviderBindingId, AgentModelRouteBindingId,
     AgentProviderProjectionDescriptorId, AgentRuntimeProbeId, AgentRuntimeProfileId,
     AutomationEdgeId, AutomationGraphId, AutomationNodeId, AutomationRunId, AutomationRunStepId,
-    BrowserSessionId, BrowserTabId, ChannelId, ComputerSessionId, CorrelationId, DeviceId, EventId,
-    HookId, ImActionId, ImBindingId, ImChannelId, ImMessageId, ImPairingId, ImPrincipalId,
-    McpServerId, MessageSubmissionId, ModelProviderProfileId, ModelRouteId, ModelRouteMemberId,
-    NativeStateHomeId, OperatorAuditId, OperatorPrincipalId, OperatorTokenId, ProjectId, PromptId,
-    ProviderProfileId, RelayConnectionId, RelayFrameId, RelayPeerId, RelayRoomId, RelaySessionId,
-    RequestId, RuntimeBindingId, RuntimeClientId, RuntimeLeaseId, RuntimeProcessId,
-    RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId, ScheduledTaskId,
-    ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId, UiSurfaceId,
-    UsageExecutionId, VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
+    BotId, BotItemId, BotWaitId, BrowserSessionId, BrowserTabId, ChannelId, ComputerSessionId,
+    CorrelationId, DeviceId, EventId, HookId, ImActionId, ImBindingId, ImChannelId, ImMessageId,
+    ImPairingId, ImPrincipalId, McpServerId, MessageSubmissionId, ModelProviderProfileId,
+    ModelRouteId, ModelRouteMemberId, NativeStateHomeId, OperatorAuditId, OperatorPrincipalId,
+    OperatorTokenId, ProjectId, PromptId, ProviderProfileId, RelayConnectionId, RelayFrameId,
+    RelayPeerId, RelayRoomId, RelaySessionId, RequestId, RuntimeBindingId, RuntimeClientId,
+    RuntimeLeaseId, RuntimeProcessId, RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId,
+    ScheduledTaskId, ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId,
+    UiSurfaceId, UsageExecutionId, VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
 };
 pub use im::*;
 pub use local_history::{
@@ -657,11 +660,12 @@ pub use runtime::{
 pub use scheduled_task::{
     ScheduledTask, ScheduledTaskAttentionKind, ScheduledTaskAttentionListRequest,
     ScheduledTaskAttentionSummary, ScheduledTaskAuditListRequest, ScheduledTaskAuditOutcome,
-    ScheduledTaskAuditRecord, ScheduledTaskCreateRequest, ScheduledTaskDailySchedule,
-    ScheduledTaskIntervalSchedule, ScheduledTaskListRequest, ScheduledTaskOneShotSchedule,
-    ScheduledTaskRun, ScheduledTaskRunCreateRequest, ScheduledTaskRunListRequest,
-    ScheduledTaskRunStatus, ScheduledTaskRunTrigger, ScheduledTaskRunUpdateRequest,
-    ScheduledTaskSchedule, ScheduledTaskStatus, ScheduledTaskUpdateRequest,
+    ScheduledTaskAuditRecord, ScheduledTaskBotRoutineMode, ScheduledTaskCreateRequest,
+    ScheduledTaskDailySchedule, ScheduledTaskIntervalSchedule, ScheduledTaskListRequest,
+    ScheduledTaskOneShotSchedule, ScheduledTaskPrecheckKind, ScheduledTaskRun,
+    ScheduledTaskRunCreateRequest, ScheduledTaskRunListRequest, ScheduledTaskRunStatus,
+    ScheduledTaskRunTrigger, ScheduledTaskRunUpdateRequest, ScheduledTaskSchedule,
+    ScheduledTaskStatus, ScheduledTaskTarget, ScheduledTaskUpdateRequest,
 };
 pub use terminal::{
     CreateTerminalSessionRequest, SessionTransport, TerminalActivity, TerminalActivitySource,

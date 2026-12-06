@@ -1,0 +1,756 @@
+//! Bounded Markdown memory service for Vibex Bots with secret redaction,
+//! automatic overflow archiving, append-only Undo journal, and anti-accidental
+//! deletion turn baselines.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use vibex_core::{
+    BOT_MEMORY_MAX_BYTES, BOT_MEMORY_MAX_LINES, BOT_THREAD_MEMORY_MAX_BYTES,
+    BOT_THREAD_MEMORY_MAX_LINES, BotId, BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot,
+    BotMemoryTopicSummary, BotRecord, VibexError, VibexResult, VibexSessionId, unix_timestamp_ms,
+};
+
+use crate::home_fs::{BotHomeFs, BotHomePaths, atomic_write};
+use crate::redaction::redact_secrets;
+
+/// Request to save a durable fact/preference/note into a Bot's Markdown memory.
+#[derive(Debug, Clone)]
+pub struct MemorySaveRequest {
+    pub scope: BotMemoryScope,
+    pub session_id: Option<VibexSessionId>,
+    pub topic: Option<String>,
+    pub section: Option<String>,
+    pub content: String,
+    pub until: Option<String>,
+}
+
+/// Snapshot captured before a Bot turn begins so the host can detect accidental
+/// mass deletion of `MEMORY.md` if a tool edited the file directly.
+#[derive(Debug, Clone)]
+pub struct MemoryTurnBaseline {
+    pub bot_id: BotId,
+    pub captured_at_ms: i64,
+    pub global_content: String,
+    pub global_lines: usize,
+}
+
+/// Summary of memory mutations made by other sessions of the same Bot since the
+/// last turn in the current session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryDelta {
+    pub timestamp_ms: i64,
+    pub action: String,
+    pub summary: String,
+}
+
+/// Thread-safe per-Bot memory manager.
+#[derive(Debug, Clone)]
+pub struct BotMemoryService {
+    home_fs: BotHomeFs,
+    locks: Arc<Mutex<HashMap<BotId, Arc<Mutex<()>>>>>,
+}
+
+impl BotMemoryService {
+    pub fn new(home_fs: BotHomeFs) -> Self {
+        Self {
+            home_fs,
+            locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn bot_lock(&self, bot_id: &BotId) -> Arc<Mutex<()>> {
+        let mut map = self.locks.lock().expect("bot memory lock map poisoned");
+        map.entry(bot_id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Saves a redacted entry into `MEMORY.md`, a thread note, or a topic file,
+    /// enforcing line/byte budgets and recording an undoable journal entry.
+    pub fn save_memory(
+        &self,
+        bot_id: &BotId,
+        slug: &str,
+        request: MemorySaveRequest,
+    ) -> VibexResult<BotMemoryJournalEntry> {
+        let lock = self.bot_lock(bot_id);
+        let _guard = lock.lock().expect("bot memory mutex poisoned");
+
+        let paths = self.home_fs.paths_for_slug(slug);
+        let (target_path, target_label, max_lines, max_bytes) = resolve_memory_target(
+            &paths,
+            request.scope,
+            request.session_id.as_ref(),
+            request.topic.as_deref(),
+        )?;
+
+        let redacted = redact_secrets(request.content.trim());
+        let clean_body = redacted.sanitized.replace('\r', "");
+        if clean_body.trim().is_empty() {
+            return Err(VibexError::validation(
+                "bot_memory_empty",
+                "memory content must not be empty",
+            ));
+        }
+
+        let mut bullet = format!("- {}", clean_body.trim().trim_start_matches("- ").trim());
+        if let Some(until) = request
+            .until
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_iso_date(until)?;
+            bullet.push_str(&format!(" · until {until}"));
+        }
+
+        let previous_content = read_optional_file(&target_path)?;
+        let merged =
+            append_bullet_to_markdown(&previous_content, request.section.as_deref(), &bullet);
+        let (bounded, archived_lines) = enforce_budget(&merged, max_lines, max_bytes);
+
+        atomic_write(&target_path, bounded.as_bytes())?;
+        if !archived_lines.is_empty() {
+            append_to_archive(&paths.memory_archive_path, &target_label, &archived_lines)?;
+        }
+
+        let entry = BotMemoryJournalEntry {
+            id: format!("mem_{}", uuid::Uuid::new_v4().simple()),
+            bot_id: bot_id.clone(),
+            timestamp_ms: unix_timestamp_ms(),
+            action: "save".to_string(),
+            scope: request.scope,
+            target_file: target_label,
+            summary: truncate_summary(&bullet, 120),
+            previous_content,
+            new_content: bounded,
+            archived_lines,
+            undone: false,
+        };
+        append_journal_entry(&paths.journal_path, &entry)?;
+        Ok(entry)
+    }
+
+    /// Removes lines matching `query` (case-insensitive substring) from the
+    /// target memory file and records an undoable journal entry.
+    pub fn forget_memory(
+        &self,
+        bot_id: &BotId,
+        slug: &str,
+        scope: BotMemoryScope,
+        session_id: Option<&VibexSessionId>,
+        topic: Option<&str>,
+        query: &str,
+    ) -> VibexResult<Option<BotMemoryJournalEntry>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Err(VibexError::validation(
+                "bot_memory_forget_empty",
+                "forget query must not be empty",
+            ));
+        }
+
+        let lock = self.bot_lock(bot_id);
+        let _guard = lock.lock().expect("bot memory mutex poisoned");
+
+        let paths = self.home_fs.paths_for_slug(slug);
+        let (target_path, target_label, _, _) =
+            resolve_memory_target(&paths, scope, session_id, topic)?;
+        let previous_content = read_optional_file(&target_path)?;
+        if previous_content.is_empty() {
+            return Ok(None);
+        }
+
+        let mut kept = Vec::new();
+        let mut removed = Vec::new();
+        for line in previous_content.lines() {
+            if !line.trim_start().starts_with('#') && line.to_lowercase().contains(&needle) {
+                removed.push(line.to_string());
+            } else {
+                kept.push(line.to_string());
+            }
+        }
+        if removed.is_empty() {
+            return Ok(None);
+        }
+
+        let mut new_content = kept.join("\n");
+        if !new_content.ends_with('\n') {
+            new_content.push('\n');
+        }
+        atomic_write(&target_path, new_content.as_bytes())?;
+
+        let entry = BotMemoryJournalEntry {
+            id: format!("mem_{}", uuid::Uuid::new_v4().simple()),
+            bot_id: bot_id.clone(),
+            timestamp_ms: unix_timestamp_ms(),
+            action: "forget".to_string(),
+            scope,
+            target_file: target_label,
+            summary: format!(
+                "Removed {} line(s) matching '{}'",
+                removed.len(),
+                truncate_summary(query.trim(), 60)
+            ),
+            previous_content,
+            new_content,
+            archived_lines: removed,
+            undone: false,
+        };
+        append_journal_entry(&paths.journal_path, &entry)?;
+        Ok(Some(entry))
+    }
+
+    /// Reverts a previous memory journal entry, restoring its `previous_content`.
+    pub fn undo_memory_entry(
+        &self,
+        bot_id: &BotId,
+        slug: &str,
+        journal_id: &str,
+    ) -> VibexResult<BotMemoryJournalEntry> {
+        let lock = self.bot_lock(bot_id);
+        let _guard = lock.lock().expect("bot memory mutex poisoned");
+
+        let paths = self.home_fs.paths_for_slug(slug);
+        let mut entries = read_journal_entries(&paths.journal_path)?;
+        let Some(pos) = entries.iter().position(|e| e.id == journal_id) else {
+            return Err(VibexError::validation(
+                "bot_memory_journal_not_found",
+                format!("memory journal entry '{journal_id}' not found"),
+            ));
+        };
+        if entries[pos].undone {
+            return Ok(entries[pos].clone());
+        }
+
+        let target_path = paths.home_dir.join(&entries[pos].target_file);
+        atomic_write(&target_path, entries[pos].previous_content.as_bytes())?;
+        entries[pos].undone = true;
+        let updated = entries[pos].clone();
+        write_journal_entries(&paths.journal_path, &entries)?;
+        Ok(updated)
+    }
+
+    /// Captures a baseline snapshot of `MEMORY.md` before a Bot turn executes.
+    pub fn capture_turn_baseline(
+        &self,
+        bot_id: &BotId,
+        slug: &str,
+    ) -> VibexResult<MemoryTurnBaseline> {
+        let paths = self.home_fs.paths_for_slug(slug);
+        let global_content = read_optional_file(&paths.memory_md_path)?;
+        let global_lines = global_content.lines().count();
+        Ok(MemoryTurnBaseline {
+            bot_id: bot_id.clone(),
+            captured_at_ms: unix_timestamp_ms(),
+            global_content,
+            global_lines,
+        })
+    }
+
+    /// Guards against accidental mass deletion of `MEMORY.md` during a turn when
+    /// no explicit `vibex_bot_memory_forget` call occurred.
+    pub fn reconcile_turn_baseline(
+        &self,
+        slug: &str,
+        baseline: &MemoryTurnBaseline,
+        explicit_forget_called: bool,
+    ) -> VibexResult<bool> {
+        if explicit_forget_called || baseline.global_lines < 6 {
+            return Ok(false);
+        }
+        let lock = self.bot_lock(&baseline.bot_id);
+        let _guard = lock.lock().expect("bot memory mutex poisoned");
+
+        let paths = self.home_fs.paths_for_slug(slug);
+        let current = read_optional_file(&paths.memory_md_path)?;
+        let current_lines = current.lines().count();
+        if current_lines * 2 < baseline.global_lines {
+            atomic_write(&paths.memory_md_path, baseline.global_content.as_bytes())?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Returns memory mutations recorded after `since_ms` for cross-session delta injection.
+    pub fn recent_deltas_since(
+        &self,
+        slug: &str,
+        since_ms: i64,
+        limit: usize,
+    ) -> VibexResult<Vec<MemoryDelta>> {
+        let paths = self.home_fs.paths_for_slug(slug);
+        let entries = read_journal_entries(&paths.journal_path)?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| !e.undone && e.timestamp_ms > since_ms)
+            .rev()
+            .take(limit)
+            .map(|e| MemoryDelta {
+                timestamp_ms: e.timestamp_ms,
+                action: e.action,
+                summary: e.summary,
+            })
+            .collect())
+    }
+
+    /// Loads the full `BotMemorySnapshot` for UI Memory & Persona panels.
+    pub fn load_memory_snapshot(
+        &self,
+        bot: &BotRecord,
+        thread_session_id: Option<&VibexSessionId>,
+    ) -> VibexResult<BotMemorySnapshot> {
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let soul_drift = self.home_fs.detect_soul_drift(&paths, &bot.soul_sha256)?;
+        let global_markdown = read_optional_file(&paths.memory_md_path)?;
+        let global_lines = global_markdown.lines().count();
+        let global_bytes = global_markdown.len();
+
+        let (thread_markdown, thread_lines, thread_bytes) = if let Some(sid) = thread_session_id {
+            let content = read_optional_file(&paths.thread_memory_path(sid.as_str()))?;
+            if content.is_empty() {
+                (None, 0, 0)
+            } else {
+                let lines = content.lines().count();
+                let bytes = content.len();
+                (Some(content), lines, bytes)
+            }
+        } else {
+            (None, 0, 0)
+        };
+
+        let topic_files = list_topic_files(&paths)?;
+        let mut recent_journal = read_journal_entries(&paths.journal_path)?;
+        recent_journal.reverse();
+        recent_journal.truncate(30);
+
+        Ok(BotMemorySnapshot {
+            bot_id: bot.id.clone(),
+            home_dir: paths.home_dir.to_string_lossy().to_string(),
+            soul: bot.soul.clone(),
+            soul_drift,
+            global_markdown,
+            global_lines,
+            global_bytes,
+            global_max_lines: BOT_MEMORY_MAX_LINES,
+            global_max_bytes: BOT_MEMORY_MAX_BYTES,
+            thread_session_id: thread_session_id.cloned(),
+            thread_markdown,
+            thread_lines,
+            thread_bytes,
+            topic_files,
+            recent_journal,
+        })
+    }
+}
+
+fn resolve_memory_target(
+    paths: &BotHomePaths,
+    scope: BotMemoryScope,
+    session_id: Option<&VibexSessionId>,
+    topic: Option<&str>,
+) -> VibexResult<(PathBuf, String, usize, usize)> {
+    match scope {
+        BotMemoryScope::Global => Ok((
+            paths.memory_md_path.clone(),
+            "memory/MEMORY.md".to_string(),
+            BOT_MEMORY_MAX_LINES,
+            BOT_MEMORY_MAX_BYTES,
+        )),
+        BotMemoryScope::Thread => {
+            let sid = session_id.ok_or_else(|| {
+                VibexError::validation(
+                    "bot_thread_memory_missing_session",
+                    "thread-scoped memory requires a session_id",
+                )
+            })?;
+            let path = paths.thread_memory_path(sid.as_str());
+            let label = format!(
+                "memory/threads/{}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("thread.md")
+            );
+            Ok((
+                path,
+                label,
+                BOT_THREAD_MEMORY_MAX_LINES,
+                BOT_THREAD_MEMORY_MAX_BYTES,
+            ))
+        }
+        BotMemoryScope::Topic => {
+            let topic = topic
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "bot_topic_memory_missing_topic",
+                        "topic-scoped memory requires a non-empty topic name",
+                    )
+                })?;
+            let path = paths.topic_memory_path(topic);
+            let label = format!(
+                "memory/{}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("topic.md")
+            );
+            Ok((
+                path,
+                label,
+                BOT_MEMORY_MAX_LINES * 2,
+                BOT_MEMORY_MAX_BYTES * 2,
+            ))
+        }
+    }
+}
+
+fn read_optional_file(path: &Path) -> VibexResult<String> {
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    fs::read_to_string(path).map_err(|err| {
+        VibexError::storage(
+            "bot_memory_read_failed",
+            format!("failed to read {}: {err}", path.display()),
+        )
+    })
+}
+
+fn append_bullet_to_markdown(existing: &str, section: Option<&str>, bullet: &str) -> String {
+    let base = if existing.trim().is_empty() {
+        "# Memory\n".to_string()
+    } else {
+        existing.to_string()
+    };
+
+    // Deduplicate identical bullet lines
+    if base.lines().any(|line| line.trim() == bullet.trim()) {
+        return base;
+    }
+
+    if let Some(sec) = section.map(str::trim).filter(|s| !s.is_empty()) {
+        let heading = format!("## {sec}");
+        let lines: Vec<&str> = base.lines().collect();
+        if let Some(idx) = lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case(&heading))
+        {
+            let mut insert_at = idx + 1;
+            while insert_at < lines.len() && !lines[insert_at].trim_start().starts_with("## ") {
+                insert_at += 1;
+            }
+            let mut out: Vec<String> = lines[..insert_at].iter().map(|s| s.to_string()).collect();
+            out.push(bullet.to_string());
+            out.extend(lines[insert_at..].iter().map(|s| s.to_string()));
+            let mut joined = out.join("\n");
+            if !joined.ends_with('\n') {
+                joined.push('\n');
+            }
+            return joined;
+        }
+        let mut out = base;
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(&heading);
+        out.push('\n');
+        out.push_str(bullet);
+        out.push('\n');
+        return out;
+    }
+
+    let mut out = base;
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(bullet);
+    out.push('\n');
+    out
+}
+
+fn enforce_budget(content: &str, max_lines: usize, max_bytes: usize) -> (String, Vec<String>) {
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let mut archived = Vec::new();
+
+    while lines.len() > max_lines || joined_len(&lines) > max_bytes {
+        // Evict the oldest non-heading bullet line first so document structure stays intact
+        if let Some(idx) = lines
+            .iter()
+            .position(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        {
+            archived.push(lines.remove(idx));
+        } else if lines.len() > 1 {
+            archived.push(lines.remove(0));
+        } else {
+            break;
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    (out, archived)
+}
+
+fn joined_len(lines: &[String]) -> usize {
+    lines.iter().map(|l| l.len() + 1).sum()
+}
+
+fn append_to_archive(archive_path: &Path, source_label: &str, lines: &[String]) -> VibexResult<()> {
+    if let Some(parent) = archive_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            VibexError::storage(
+                "bot_memory_archive_failed",
+                format!("failed to create archive parent dir: {err}"),
+            )
+        })?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(archive_path)
+        .map_err(|err| {
+            VibexError::storage(
+                "bot_memory_archive_failed",
+                format!("failed to open archive file: {err}"),
+            )
+        })?;
+    writeln!(
+        file,
+        "\n<!-- archived from {source_label} at {} -->",
+        unix_timestamp_ms()
+    )
+    .map_err(|err| {
+        VibexError::storage("bot_memory_archive_failed", format!("write error: {err}"))
+    })?;
+    for line in lines {
+        writeln!(file, "{line}").map_err(|err| {
+            VibexError::storage("bot_memory_archive_failed", format!("write error: {err}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn append_journal_entry(path: &Path, entry: &BotMemoryJournalEntry) -> VibexResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            VibexError::storage(
+                "bot_journal_write_failed",
+                format!("failed to create journal dir: {err}"),
+            )
+        })?;
+    }
+    let line = serde_json::to_string(entry).map_err(|err| {
+        VibexError::storage(
+            "bot_journal_serialize_failed",
+            format!("failed to serialize memory journal entry: {err}"),
+        )
+    })?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|err| {
+            VibexError::storage(
+                "bot_journal_write_failed",
+                format!("failed to open journal file: {err}"),
+            )
+        })?;
+    writeln!(file, "{line}").map_err(|err| {
+        VibexError::storage(
+            "bot_journal_write_failed",
+            format!("failed to write journal line: {err}"),
+        )
+    })
+}
+
+fn read_journal_entries(path: &Path) -> VibexResult<Vec<BotMemoryJournalEntry>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path).map_err(|err| {
+        VibexError::storage(
+            "bot_journal_read_failed",
+            format!("failed to read journal: {err}"),
+        )
+    })?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<BotMemoryJournalEntry>(trimmed) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
+fn write_journal_entries(path: &Path, entries: &[BotMemoryJournalEntry]) -> VibexResult<()> {
+    let mut buf = String::new();
+    for entry in entries {
+        let line = serde_json::to_string(entry).map_err(|err| {
+            VibexError::storage(
+                "bot_journal_serialize_failed",
+                format!("failed to serialize journal: {err}"),
+            )
+        })?;
+        buf.push_str(&line);
+        buf.push('\n');
+    }
+    atomic_write(path, buf.as_bytes())
+}
+
+fn list_topic_files(paths: &BotHomePaths) -> VibexResult<Vec<BotMemoryTopicSummary>> {
+    if !paths.memory_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut topics = Vec::new();
+    let entries = fs::read_dir(&paths.memory_dir).map_err(|err| {
+        VibexError::storage(
+            "bot_memory_topics_failed",
+            format!("failed to list memory topics: {err}"),
+        )
+    })?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".md")
+            || name.eq_ignore_ascii_case("MEMORY.md")
+            || name.eq_ignore_ascii_case("archive.md")
+        {
+            continue;
+        }
+        let slug = name.trim_end_matches(".md").to_string();
+        let content = fs::read_to_string(&path).unwrap_or_default();
+        let title = content
+            .lines()
+            .find(|l| l.trim_start().starts_with("# "))
+            .map(|l| l.trim_start_matches("# ").trim().to_string())
+            .unwrap_or_else(|| slug.clone());
+        topics.push(BotMemoryTopicSummary {
+            slug,
+            title,
+            lines: content.lines().count(),
+            bytes: content.len(),
+        });
+    }
+    topics.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(topics)
+}
+
+fn validate_iso_date(date: &str) -> VibexResult<()> {
+    let bytes = date.as_bytes();
+    let valid = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit());
+    if !valid {
+        return Err(VibexError::validation(
+            "bot_memory_invalid_until_date",
+            "until date must use YYYY-MM-DD format",
+        ));
+    }
+    Ok(())
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_redacts_enforces_budget_and_undoes() {
+        let root = std::env::temp_dir().join(format!("vibex-bot-mem-{}", uuid::Uuid::new_v4()));
+        let home_fs = BotHomeFs::new(root.clone());
+        home_fs
+            .ensure_bot_layout("partner", "Partner", "# Partner\n")
+            .unwrap();
+        let svc = BotMemoryService::new(home_fs.clone());
+        let bot_id = BotId::new();
+
+        let entry = svc
+            .save_memory(
+                &bot_id,
+                "partner",
+                MemorySaveRequest {
+                    scope: BotMemoryScope::Global,
+                    session_id: None,
+                    topic: None,
+                    section: Some("Preferences".to_string()),
+                    content: "Prefer cargo nextest, never store sk-proj-abcdefghijklmnopqrstuvwx"
+                        .to_string(),
+                    until: Some("2027-01-01".to_string()),
+                },
+            )
+            .expect("save memory");
+
+        assert!(entry.new_content.contains("## Preferences"));
+        assert!(entry.new_content.contains("· until 2027-01-01"));
+        assert!(!entry.new_content.contains("sk-proj-"));
+        assert!(entry.new_content.contains("[REDACTED "));
+
+        // Undo restores the original content
+        let undone = svc
+            .undo_memory_entry(&bot_id, "partner", &entry.id)
+            .expect("undo");
+        assert!(undone.undone);
+        let paths = home_fs.paths_for_slug("partner");
+        let after_undo = fs::read_to_string(&paths.memory_md_path).unwrap();
+        assert_eq!(after_undo, "# Memory\n");
+
+        // Anti-accidental deletion guard
+        for idx in 0..10 {
+            svc.save_memory(
+                &bot_id,
+                "partner",
+                MemorySaveRequest {
+                    scope: BotMemoryScope::Global,
+                    session_id: None,
+                    topic: None,
+                    section: None,
+                    content: format!("Fact #{idx}"),
+                    until: None,
+                },
+            )
+            .unwrap();
+        }
+        let baseline = svc.capture_turn_baseline(&bot_id, "partner").unwrap();
+        fs::write(&paths.memory_md_path, "# Memory\n").unwrap();
+        let restored = svc
+            .reconcile_turn_baseline("partner", &baseline, false)
+            .unwrap();
+        assert!(restored);
+        assert!(
+            fs::read_to_string(&paths.memory_md_path)
+                .unwrap()
+                .contains("Fact #9")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

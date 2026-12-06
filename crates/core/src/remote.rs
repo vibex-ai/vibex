@@ -542,6 +542,7 @@ pub enum RemoteAgentOperationKind {
     ControlTeamTask,
     PresentTeam,
     AcknowledgeTeamEvents,
+    BotRpc,
 
     ListSessions,
     ListArchivedSessions,
@@ -1664,6 +1665,7 @@ pub enum RemoteAgentRequest {
     ControlTeamTask(crate::RemoteTeamMutationRequest<crate::TeamTaskControlRequest>),
     PresentTeam(crate::RemoteTeamMutationRequest<crate::TeamPresentationRequest>),
     AcknowledgeTeamEvents(crate::RemoteTeamMutationRequest<crate::TeamAcknowledgeRequest>),
+    BotRpc(crate::RemoteBotRpcRequest),
 
     ListSessions(RemoteAgentSessionListRequest),
     ListArchivedSessions(RemoteAgentArchivedSessionListRequest),
@@ -1746,6 +1748,7 @@ impl RemoteAgentRequest {
             Self::ControlTeamTask(_) => RemoteAgentOperationKind::ControlTeamTask,
             Self::PresentTeam(_) => RemoteAgentOperationKind::PresentTeam,
             Self::AcknowledgeTeamEvents(_) => RemoteAgentOperationKind::AcknowledgeTeamEvents,
+            Self::BotRpc(_) => RemoteAgentOperationKind::BotRpc,
 
             Self::ListSessions(_) => RemoteAgentOperationKind::ListSessions,
             Self::ListArchivedSessions(_) => RemoteAgentOperationKind::ListArchivedSessions,

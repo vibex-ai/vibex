@@ -299,6 +299,14 @@ impl ImBindingStatus {
     }
 }
 
+/// Target entity bound to an external IM conversation or thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum ImBindingTarget {
+    Session(VibexSessionId),
+    Bot(crate::ids::BotId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImBindingSummary {
@@ -308,6 +316,8 @@ pub struct ImBindingSummary {
     pub thread_key: String,
     pub thread_kind: Option<String>,
     pub session_id: VibexSessionId,
+    #[serde(default)]
+    pub target_bot_id: Option<crate::ids::BotId>,
     pub status: ImBindingStatus,
     pub title: Option<String>,
     pub last_delivered_sequence: i64,

@@ -1,0 +1,1338 @@
+//! Persistence for persistent Vibex Bots in `vibex.db` (schema migration 95).
+//!
+//! Stores authoritative `BotRecord`, session role links (`bot_sessions`),
+//! numbered work items (`bot_items`), one-shot waits (`bot_waits`), and
+//! cross-device inbox marks (`bot_inbox_marks`), plus additive columns on
+//! `agent_delegations`, `im_bindings`, and `scheduled_tasks`.
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use vibex_core::{
+    AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy, BotId,
+    BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
+    BotLookAroundConfig, BotMemoryConfig, BotPrRef, BotRecord, BotSessionLink, BotTemplateId,
+    BotWait, BotWaitId, BotWaitStatus, DelegationCollaborationKind, DelegationWakeMode,
+    ImBindingId, ProjectId, ScheduledTaskId, ScheduledTaskTarget, SessionRuntimeSelection,
+    SessionToolSettings, VibexError, VibexResult, VibexSessionId, WorkspaceId, unix_timestamp_ms,
+};
+
+use crate::{
+    enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db, migration_applied,
+    optional_json_from_db_sql, parse_id_sql, parse_optional_id_sql, storage_err,
+};
+
+const BOT_TABLES: &[&str] = &[
+    "bots",
+    "bot_sessions",
+    "bot_items",
+    "bot_waits",
+    "bot_inbox_marks",
+];
+
+const BOT_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS bots (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    template_id TEXT,
+    avatar_json TEXT NOT NULL,
+    reply_style TEXT NOT NULL DEFAULT 'concise',
+    soul TEXT NOT NULL,
+    soul_sha256 TEXT NOT NULL,
+    paused INTEGER NOT NULL DEFAULT 0,
+    first_look_completed INTEGER NOT NULL DEFAULT 0,
+    config_json TEXT NOT NULL,
+    accepted_offers_json TEXT NOT NULL DEFAULT '[]',
+    home_workspace_id TEXT NOT NULL,
+    home_session_id TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    archived_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_bots_archived_updated
+    ON bots(archived_at_ms, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS bot_sessions (
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    external_ref TEXT,
+    is_home INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, session_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_sessions_session
+    ON bot_sessions(session_id);
+
+CREATE INDEX IF NOT EXISTS idx_bot_sessions_bot_kind
+    ON bot_sessions(bot_id, kind, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS bot_items (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT,
+    status TEXT NOT NULL,
+    origin_session_id TEXT,
+    linked_delegation_ids_json TEXT NOT NULL DEFAULT '[]',
+    linked_pr_refs_json TEXT NOT NULL DEFAULT '[]',
+    question_json TEXT,
+    snoozed_until_ms INTEGER,
+    dismissed_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (bot_id, number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_items_bot_status_updated
+    ON bot_items(bot_id, status, updated_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_bot_items_snoozed
+    ON bot_items(snoozed_until_ms)
+    WHERE snoozed_until_ms IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS bot_waits (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+    item_id TEXT REFERENCES bot_items(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL,
+    trigger_json TEXT NOT NULL DEFAULT '{}',
+    prompt TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 2,
+    due_at_ms INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_waits_status_due
+    ON bot_waits(status, due_at_ms ASC);
+
+CREATE INDEX IF NOT EXISTS idx_bot_waits_bot_session
+    ON bot_waits(bot_id, session_id, status);
+
+CREATE TABLE IF NOT EXISTS bot_inbox_marks (
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (target_kind, target_id)
+);
+"#;
+
+fn default_bot_safety() -> AgentSessionSafety {
+    AgentSessionSafety::workspace_write_ask_on_risk()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotPersistedConfig {
+    #[serde(default)]
+    default_runtime: Option<SessionRuntimeSelection>,
+    #[serde(default)]
+    autonomy_preset: BotAutonomyPreset,
+    #[serde(default = "default_bot_safety")]
+    safety: AgentSessionSafety,
+    #[serde(default)]
+    tools: SessionToolSettings,
+    #[serde(default)]
+    execution_policy: BotExecutionPolicy,
+    #[serde(default)]
+    allowed_project_ids: Vec<ProjectId>,
+    #[serde(default)]
+    skill_project_ids: Vec<ProjectId>,
+    #[serde(default)]
+    memory_config: BotMemoryConfig,
+    #[serde(default)]
+    look_around: BotLookAroundConfig,
+}
+
+impl Default for BotPersistedConfig {
+    fn default() -> Self {
+        Self {
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: default_bot_safety(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+        }
+    }
+}
+
+fn table_exists(conn: &Connection, table: &str) -> VibexResult<bool> {
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(storage_err(
+            "migration_check_failed",
+            "failed to inspect sqlite_master for bot tables",
+        ))?
+        .is_some();
+    Ok(exists)
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> VibexResult<bool> {
+    if !table_exists(conn, table)? {
+        return Ok(false);
+    }
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).map_err(storage_err(
+        "migration_check_failed",
+        "failed to inspect table columns for bot migration",
+    ))?;
+    let mut rows = stmt.query([]).map_err(storage_err(
+        "migration_check_failed",
+        "failed to query table_info for bot migration",
+    ))?;
+    while let Some(row) = rows.next().map_err(storage_err(
+        "migration_check_failed",
+        "failed to iterate table_info rows",
+    ))? {
+        let name: String = row.get(1).map_err(storage_err(
+            "migration_check_failed",
+            "failed to read column name",
+        ))?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn bot_tables_present(conn: &Connection) -> VibexResult<bool> {
+    for table in BOT_TABLES {
+        if !table_exists(conn, table)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn apply_bots(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+    const VERSION: i64 = 95;
+    const NAME: &str = "bots";
+
+    let has_wake_mode = table_has_column(conn, "agent_delegations", "wake_mode")?;
+    let has_collab_kind = table_has_column(conn, "agent_delegations", "collaboration_kind")?;
+    let has_im_target_bot = table_has_column(conn, "im_bindings", "target_bot_id")?;
+    let has_sched_target = table_has_column(conn, "scheduled_tasks", "target_json")?;
+
+    if migration_applied(conn, VERSION)?
+        && bot_tables_present(conn)?
+        && has_wake_mode
+        && has_collab_kind
+        && has_im_target_bot
+        && has_sched_target
+    {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start bots migration",
+    ))?;
+
+    tx.execute_batch(BOT_SCHEMA_SQL).map_err(storage_err(
+        "migration_apply_failed",
+        "failed to create bot tables",
+    ))?;
+
+    if !has_wake_mode && table_exists(&tx, "agent_delegations")? {
+        tx.execute(
+            "ALTER TABLE agent_delegations ADD COLUMN wake_mode TEXT NOT NULL DEFAULT 'pull_only'",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add agent_delegations.wake_mode column",
+        ))?;
+    }
+    if !has_collab_kind && table_exists(&tx, "agent_delegations")? {
+        tx.execute(
+            "ALTER TABLE agent_delegations ADD COLUMN collaboration_kind TEXT NOT NULL DEFAULT 'worker_task'",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add agent_delegations.collaboration_kind column",
+        ))?;
+    }
+    if !has_im_target_bot && table_exists(&tx, "im_bindings")? {
+        tx.execute("ALTER TABLE im_bindings ADD COLUMN target_bot_id TEXT", [])
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to add im_bindings.target_bot_id column",
+            ))?;
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_im_bindings_target_bot ON im_bindings(target_bot_id)",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to create idx_im_bindings_target_bot",
+        ))?;
+    }
+    if !has_sched_target && table_exists(&tx, "scheduled_tasks")? {
+        tx.execute(
+            "ALTER TABLE scheduled_tasks ADD COLUMN target_json TEXT",
+            [],
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add scheduled_tasks.target_json column",
+        ))?;
+    }
+
+    let now_ms = unix_timestamp_ms();
+    let already_recorded = migration_applied(&tx, VERSION)?;
+    if !already_recorded {
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            params![VERSION, NAME, now_ms],
+        )
+        .map_err(storage_err(
+            "migration_record_failed",
+            "failed to record bots migration",
+        ))?;
+    }
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit bots migration",
+    ))?;
+    if !already_recorded {
+        applied.push(format!("{VERSION}:{NAME}"));
+    }
+    Ok(())
+}
+
+fn map_bot_row(row: &Row<'_>) -> rusqlite::Result<BotRecord> {
+    let config: BotPersistedConfig = json_from_db_sql(row.get("config_json")?)?;
+    let template_id: Option<BotTemplateId> = match row.get::<_, Option<String>>("template_id")? {
+        Some(raw) => Some(enum_from_db_sql(raw)?),
+        None => None,
+    };
+    Ok(BotRecord {
+        id: parse_id_sql(row.get("id")?, BotId::parse)?,
+        slug: row.get("slug")?,
+        name: row.get("name")?,
+        description: row.get("description")?,
+        template_id,
+        avatar: json_from_db_sql(row.get("avatar_json")?)?,
+        reply_style: enum_from_db_sql(row.get("reply_style")?)?,
+        soul: row.get("soul")?,
+        soul_sha256: row.get("soul_sha256")?,
+        paused: row.get::<_, i64>("paused")? != 0,
+        first_look_completed: row.get::<_, i64>("first_look_completed")? != 0,
+        default_runtime: config.default_runtime,
+        autonomy_preset: config.autonomy_preset,
+        safety: config.safety,
+        tools: config.tools,
+        execution_policy: config.execution_policy,
+        allowed_project_ids: config.allowed_project_ids,
+        skill_project_ids: config.skill_project_ids,
+        home_workspace_id: parse_id_sql(row.get("home_workspace_id")?, WorkspaceId::parse)?,
+        home_session_id: parse_optional_id_sql(row.get("home_session_id")?, VibexSessionId::parse)?,
+        accepted_offers: json_from_db_sql(row.get("accepted_offers_json")?)?,
+        memory_config: config.memory_config,
+        look_around: config.look_around,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+        archived_at_ms: row.get("archived_at_ms")?,
+    })
+}
+
+fn config_from_bot(bot: &BotRecord) -> BotPersistedConfig {
+    BotPersistedConfig {
+        default_runtime: bot.default_runtime.clone(),
+        autonomy_preset: bot.autonomy_preset,
+        safety: bot.safety.clone(),
+        tools: bot.tools.clone(),
+        execution_policy: bot.execution_policy.clone(),
+        allowed_project_ids: bot.allowed_project_ids.clone(),
+        skill_project_ids: bot.skill_project_ids.clone(),
+        memory_config: bot.memory_config.clone(),
+        look_around: bot.look_around.clone(),
+    }
+}
+
+pub struct BotRepository;
+
+impl BotRepository {
+    pub fn insert(conn: &Connection, bot: &BotRecord) -> VibexResult<()> {
+        let template_id = bot.template_id.as_ref().map(enum_to_db).transpose()?;
+        let avatar_json = json_to_db(&bot.avatar)?;
+        let reply_style = enum_to_db(&bot.reply_style)?;
+        let config_json = json_to_db(&config_from_bot(bot))?;
+        let accepted_offers_json = json_to_db(&bot.accepted_offers)?;
+        conn.execute(
+            "INSERT INTO bots (
+                id, slug, name, description, template_id, avatar_json, reply_style,
+                soul, soul_sha256, paused, first_look_completed, config_json,
+                accepted_offers_json, home_workspace_id, home_session_id,
+                created_at_ms, updated_at_ms, archived_at_ms
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15,
+                ?16, ?17, ?18
+            )",
+            params![
+                bot.id.as_str(),
+                bot.slug,
+                bot.name,
+                bot.description,
+                template_id,
+                avatar_json,
+                reply_style,
+                bot.soul,
+                bot.soul_sha256,
+                i64::from(bot.paused),
+                i64::from(bot.first_look_completed),
+                config_json,
+                accepted_offers_json,
+                bot.home_workspace_id.as_str(),
+                bot.home_session_id.as_ref().map(VibexSessionId::as_str),
+                bot.created_at_ms,
+                bot.updated_at_ms,
+                bot.archived_at_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_insert_failed",
+            "failed to insert bot record",
+        ))?;
+        Ok(())
+    }
+
+    pub fn update(conn: &Connection, bot: &BotRecord) -> VibexResult<()> {
+        let template_id = bot.template_id.as_ref().map(enum_to_db).transpose()?;
+        let avatar_json = json_to_db(&bot.avatar)?;
+        let reply_style = enum_to_db(&bot.reply_style)?;
+        let config_json = json_to_db(&config_from_bot(bot))?;
+        let accepted_offers_json = json_to_db(&bot.accepted_offers)?;
+        let updated = conn
+            .execute(
+                "UPDATE bots SET
+                    slug = ?2,
+                    name = ?3,
+                    description = ?4,
+                    template_id = ?5,
+                    avatar_json = ?6,
+                    reply_style = ?7,
+                    soul = ?8,
+                    soul_sha256 = ?9,
+                    paused = ?10,
+                    first_look_completed = ?11,
+                    config_json = ?12,
+                    accepted_offers_json = ?13,
+                    home_workspace_id = ?14,
+                    home_session_id = ?15,
+                    updated_at_ms = ?16,
+                    archived_at_ms = ?17
+                 WHERE id = ?1",
+                params![
+                    bot.id.as_str(),
+                    bot.slug,
+                    bot.name,
+                    bot.description,
+                    template_id,
+                    avatar_json,
+                    reply_style,
+                    bot.soul,
+                    bot.soul_sha256,
+                    i64::from(bot.paused),
+                    i64::from(bot.first_look_completed),
+                    config_json,
+                    accepted_offers_json,
+                    bot.home_workspace_id.as_str(),
+                    bot.home_session_id.as_ref().map(VibexSessionId::as_str),
+                    bot.updated_at_ms,
+                    bot.archived_at_ms,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_update_failed",
+                "failed to update bot record",
+            ))?;
+        if updated == 0 {
+            return Err(VibexError::storage("bot_not_found", "bot not found"));
+        }
+        Ok(())
+    }
+
+    pub fn get(conn: &Connection, bot_id: &BotId) -> VibexResult<Option<BotRecord>> {
+        conn.query_row(
+            "SELECT * FROM bots WHERE id = ?1",
+            params![bot_id.as_str()],
+            map_bot_row,
+        )
+        .optional()
+        .map_err(storage_err("bot_get_failed", "failed to load bot record"))
+    }
+
+    pub fn get_by_slug(conn: &Connection, slug: &str) -> VibexResult<Option<BotRecord>> {
+        conn.query_row(
+            "SELECT * FROM bots WHERE slug = ?1",
+            params![slug],
+            map_bot_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_get_by_slug_failed",
+            "failed to load bot record by slug",
+        ))
+    }
+
+    pub fn list(conn: &Connection, include_archived: bool) -> VibexResult<Vec<BotRecord>> {
+        let sql = if include_archived {
+            "SELECT * FROM bots ORDER BY created_at_ms ASC"
+        } else {
+            "SELECT * FROM bots WHERE archived_at_ms IS NULL ORDER BY created_at_ms ASC"
+        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(storage_err("bot_list_failed", "failed to prepare bot list"))?;
+        let rows = stmt
+            .query_map([], map_bot_row)
+            .map_err(storage_err("bot_list_failed", "failed to query bot list"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err("bot_list_failed", "failed to map bot row"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_paused(conn: &Connection, bot_id: &BotId, paused: bool) -> VibexResult<BotRecord> {
+        let now = unix_timestamp_ms();
+        let updated = conn
+            .execute(
+                "UPDATE bots SET paused = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                params![bot_id.as_str(), i64::from(paused), now],
+            )
+            .map_err(storage_err(
+                "bot_pause_failed",
+                "failed to update bot pause state",
+            ))?;
+        if updated == 0 {
+            return Err(VibexError::storage("bot_not_found", "bot not found"));
+        }
+        Self::get(conn, bot_id)?
+            .ok_or_else(|| VibexError::storage("bot_not_found", "bot not found"))
+    }
+
+    pub fn set_all_paused(conn: &Connection, paused: bool) -> VibexResult<usize> {
+        let now = unix_timestamp_ms();
+        conn.execute(
+            "UPDATE bots SET paused = ?1, updated_at_ms = ?2 WHERE archived_at_ms IS NULL",
+            params![i64::from(paused), now],
+        )
+        .map_err(storage_err(
+            "bot_pause_all_failed",
+            "failed to update pause state for all bots",
+        ))
+    }
+
+    pub fn set_home_session(
+        conn: &Connection,
+        bot_id: &BotId,
+        session_id: Option<&VibexSessionId>,
+    ) -> VibexResult<()> {
+        let now = unix_timestamp_ms();
+        conn.execute(
+            "UPDATE bots SET home_session_id = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![bot_id.as_str(), session_id.map(VibexSessionId::as_str), now],
+        )
+        .map_err(storage_err(
+            "bot_home_session_update_failed",
+            "failed to update bot home session",
+        ))?;
+        Ok(())
+    }
+
+    pub fn mark_first_look_completed(conn: &Connection, bot_id: &BotId) -> VibexResult<()> {
+        let now = unix_timestamp_ms();
+        conn.execute(
+            "UPDATE bots SET first_look_completed = 1, updated_at_ms = ?2 WHERE id = ?1",
+            params![bot_id.as_str(), now],
+        )
+        .map_err(storage_err(
+            "bot_first_look_update_failed",
+            "failed to mark bot first look completed",
+        ))?;
+        Ok(())
+    }
+
+    pub fn record_accepted_offer(
+        conn: &Connection,
+        bot_id: &BotId,
+        offer_id: &str,
+    ) -> VibexResult<BotRecord> {
+        let mut bot = Self::get(conn, bot_id)?
+            .ok_or_else(|| VibexError::storage("bot_not_found", "bot not found"))?;
+        if !bot
+            .accepted_offers
+            .iter()
+            .any(|existing| existing == offer_id)
+        {
+            bot.accepted_offers.push(offer_id.to_string());
+            bot.updated_at_ms = unix_timestamp_ms();
+            Self::update(conn, &bot)?;
+        }
+        Ok(bot)
+    }
+
+    pub fn delete(conn: &Connection, bot_id: &BotId) -> VibexResult<bool> {
+        let deleted = conn
+            .execute("DELETE FROM bots WHERE id = ?1", params![bot_id.as_str()])
+            .map_err(storage_err("bot_delete_failed", "failed to delete bot"))?;
+        Ok(deleted > 0)
+    }
+}
+
+fn map_bot_session_row(row: &Row<'_>) -> rusqlite::Result<BotSessionLink> {
+    Ok(BotSessionLink {
+        bot_id: parse_id_sql(row.get("bot_id")?, BotId::parse)?,
+        session_id: parse_id_sql(row.get("session_id")?, VibexSessionId::parse)?,
+        kind: enum_from_db_sql(row.get("kind")?)?,
+        external_ref: row.get("external_ref")?,
+        is_home: row.get::<_, i64>("is_home")? != 0,
+        created_at_ms: row.get("created_at_ms")?,
+    })
+}
+
+pub struct BotSessionRepository;
+
+impl BotSessionRepository {
+    pub fn link(conn: &Connection, link: &BotSessionLink) -> VibexResult<()> {
+        let kind = enum_to_db(&link.kind)?;
+        if link.is_home {
+            conn.execute(
+                "UPDATE bot_sessions SET is_home = 0 WHERE bot_id = ?1 AND is_home = 1",
+                params![link.bot_id.as_str()],
+            )
+            .map_err(storage_err(
+                "bot_session_clear_home_failed",
+                "failed to clear previous bot home flag",
+            ))?;
+        }
+        conn.execute(
+            "INSERT INTO bot_sessions (
+                bot_id, session_id, kind, external_ref, is_home, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(bot_id, session_id) DO UPDATE SET
+                kind = excluded.kind,
+                external_ref = excluded.external_ref,
+                is_home = excluded.is_home",
+            params![
+                link.bot_id.as_str(),
+                link.session_id.as_str(),
+                kind,
+                link.external_ref,
+                i64::from(link.is_home),
+                link.created_at_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_session_link_failed",
+            "failed to link session to bot",
+        ))?;
+        Ok(())
+    }
+
+    pub fn get_by_session(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<BotSessionLink>> {
+        conn.query_row(
+            "SELECT * FROM bot_sessions WHERE session_id = ?1",
+            params![session_id.as_str()],
+            map_bot_session_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_session_lookup_failed",
+            "failed to lookup bot session link",
+        ))
+    }
+
+    pub fn list_by_bot(conn: &Connection, bot_id: &BotId) -> VibexResult<Vec<BotSessionLink>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM bot_sessions WHERE bot_id = ?1 ORDER BY is_home DESC, created_at_ms DESC",
+            )
+            .map_err(storage_err(
+                "bot_session_list_failed",
+                "failed to prepare bot_sessions query",
+            ))?;
+        let rows = stmt
+            .query_map(params![bot_id.as_str()], map_bot_session_row)
+            .map_err(storage_err(
+                "bot_session_list_failed",
+                "failed to query bot_sessions",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_session_list_failed",
+                "failed to map bot_sessions row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_im_thread(
+        conn: &Connection,
+        bot_id: &BotId,
+        external_ref: &str,
+    ) -> VibexResult<Option<BotSessionLink>> {
+        conn.query_row(
+            "SELECT * FROM bot_sessions WHERE bot_id = ?1 AND kind = 'im_thread' AND external_ref = ?2",
+            params![bot_id.as_str(), external_ref],
+            map_bot_session_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_im_thread_lookup_failed",
+            "failed to lookup bot IM thread session",
+        ))
+    }
+}
+
+fn map_bot_item_row(row: &Row<'_>) -> rusqlite::Result<BotItem> {
+    let number: i64 = row.get("number")?;
+    Ok(BotItem {
+        id: parse_id_sql(row.get("id")?, BotItemId::parse)?,
+        bot_id: parse_id_sql(row.get("bot_id")?, BotId::parse)?,
+        number: u64::try_from(number).unwrap_or(0),
+        title: row.get("title")?,
+        summary: row.get("summary")?,
+        status: enum_from_db_sql(row.get("status")?)?,
+        origin_session_id: parse_optional_id_sql(
+            row.get("origin_session_id")?,
+            VibexSessionId::parse,
+        )?,
+        linked_delegation_ids: json_from_db_sql(row.get("linked_delegation_ids_json")?)?,
+        linked_pr_refs: json_from_db_sql(row.get("linked_pr_refs_json")?)?,
+        question: optional_json_from_db_sql(row.get("question_json")?)?,
+        snoozed_until_ms: row.get("snoozed_until_ms")?,
+        dismissed_at_ms: row.get("dismissed_at_ms")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
+}
+
+pub struct BotItemRepository;
+
+impl BotItemRepository {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        conn: &mut Connection,
+        bot_id: &BotId,
+        title: impl Into<String>,
+        summary: Option<String>,
+        status: BotItemStatus,
+        origin_session_id: Option<VibexSessionId>,
+        linked_delegation_ids: Vec<AgentDelegationId>,
+        linked_pr_refs: Vec<BotPrRef>,
+        question: Option<BotItemQuestion>,
+    ) -> VibexResult<BotItem> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err(
+                "bot_item_tx_failed",
+                "failed to start bot item creation transaction",
+            ))?;
+        let next_num: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM bot_items WHERE bot_id = ?1",
+                params![bot_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(storage_err(
+                "bot_item_number_failed",
+                "failed to allocate next bot item number",
+            ))?;
+        let now = unix_timestamp_ms();
+        let item = BotItem {
+            id: BotItemId::new(),
+            bot_id: bot_id.clone(),
+            number: u64::try_from(next_num).unwrap_or(1),
+            title: title.into(),
+            summary,
+            status,
+            origin_session_id,
+            linked_delegation_ids,
+            linked_pr_refs,
+            question,
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        tx.execute(
+            "INSERT INTO bot_items (
+                id, bot_id, number, title, summary, status, origin_session_id,
+                linked_delegation_ids_json, linked_pr_refs_json, question_json,
+                snoozed_until_ms, dismissed_at_ms, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                item.id.as_str(),
+                item.bot_id.as_str(),
+                next_num,
+                item.title,
+                item.summary,
+                enum_to_db(&item.status)?,
+                item.origin_session_id.as_ref().map(VibexSessionId::as_str),
+                json_to_db(&item.linked_delegation_ids)?,
+                json_to_db(&item.linked_pr_refs)?,
+                item.question.as_ref().map(json_to_db).transpose()?,
+                item.snoozed_until_ms,
+                item.dismissed_at_ms,
+                item.created_at_ms,
+                item.updated_at_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_item_insert_failed",
+            "failed to insert bot item",
+        ))?;
+        tx.commit().map_err(storage_err(
+            "bot_item_commit_failed",
+            "failed to commit bot item",
+        ))?;
+        Ok(item)
+    }
+
+    pub fn update(conn: &Connection, item: &BotItem) -> VibexResult<()> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_items SET
+                    title = ?2,
+                    summary = ?3,
+                    status = ?4,
+                    linked_delegation_ids_json = ?5,
+                    linked_pr_refs_json = ?6,
+                    question_json = ?7,
+                    snoozed_until_ms = ?8,
+                    dismissed_at_ms = ?9,
+                    updated_at_ms = ?10
+                 WHERE id = ?1",
+                params![
+                    item.id.as_str(),
+                    item.title,
+                    item.summary,
+                    enum_to_db(&item.status)?,
+                    json_to_db(&item.linked_delegation_ids)?,
+                    json_to_db(&item.linked_pr_refs)?,
+                    item.question.as_ref().map(json_to_db).transpose()?,
+                    item.snoozed_until_ms,
+                    item.dismissed_at_ms,
+                    item.updated_at_ms,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_item_update_failed",
+                "failed to update bot item",
+            ))?;
+        if updated == 0 {
+            return Err(VibexError::storage(
+                "bot_item_not_found",
+                "bot item not found",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn get(conn: &Connection, item_id: &BotItemId) -> VibexResult<Option<BotItem>> {
+        conn.query_row(
+            "SELECT * FROM bot_items WHERE id = ?1",
+            params![item_id.as_str()],
+            map_bot_item_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_item_get_failed",
+            "failed to load bot item",
+        ))
+    }
+
+    pub fn list_by_bot(
+        conn: &Connection,
+        bot_id: &BotId,
+        include_closed: bool,
+    ) -> VibexResult<Vec<BotItem>> {
+        let sql = if include_closed {
+            "SELECT * FROM bot_items WHERE bot_id = ?1 ORDER BY updated_at_ms DESC"
+        } else {
+            "SELECT * FROM bot_items WHERE bot_id = ?1 AND status NOT IN ('done', 'canceled') ORDER BY updated_at_ms DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(storage_err(
+            "bot_item_list_failed",
+            "failed to prepare item list",
+        ))?;
+        let rows = stmt
+            .query_map(params![bot_id.as_str()], map_bot_item_row)
+            .map_err(storage_err(
+                "bot_item_list_failed",
+                "failed to query item list",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_item_list_failed",
+                "failed to map bot item row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_open_all(conn: &Connection) -> VibexResult<Vec<BotItem>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM bot_items WHERE status NOT IN ('done', 'canceled') ORDER BY updated_at_ms DESC",
+            )
+            .map_err(storage_err(
+                "bot_item_list_open_failed",
+                "failed to prepare open bot items query",
+            ))?;
+        let rows = stmt.query_map([], map_bot_item_row).map_err(storage_err(
+            "bot_item_list_open_failed",
+            "failed to query open bot items",
+        ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_item_list_open_failed",
+                "failed to map open bot item row",
+            ))?);
+        }
+        Ok(out)
+    }
+}
+
+fn map_bot_wait_row(row: &Row<'_>) -> rusqlite::Result<BotWait> {
+    let attempt: i64 = row.get("attempt")?;
+    let max_attempts: i64 = row.get("max_attempts")?;
+    Ok(BotWait {
+        id: parse_id_sql(row.get("id")?, BotWaitId::parse)?,
+        bot_id: parse_id_sql(row.get("bot_id")?, BotId::parse)?,
+        session_id: parse_id_sql(row.get("session_id")?, VibexSessionId::parse)?,
+        item_id: parse_optional_id_sql(row.get("item_id")?, BotItemId::parse)?,
+        kind: enum_from_db_sql(row.get("kind")?)?,
+        trigger: json_from_db_sql(row.get("trigger_json")?)?,
+        prompt: row.get("prompt")?,
+        attempt: u32::try_from(attempt).unwrap_or(0),
+        max_attempts: u32::try_from(max_attempts).unwrap_or(2),
+        due_at_ms: row.get("due_at_ms")?,
+        status: enum_from_db_sql(row.get("status")?)?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
+}
+
+pub struct BotWaitRepository;
+
+impl BotWaitRepository {
+    pub fn insert(conn: &Connection, wait: &BotWait) -> VibexResult<()> {
+        conn.execute(
+            "INSERT INTO bot_waits (
+                id, bot_id, session_id, item_id, kind, trigger_json, prompt,
+                attempt, max_attempts, due_at_ms, status, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                wait.id.as_str(),
+                wait.bot_id.as_str(),
+                wait.session_id.as_str(),
+                wait.item_id.as_ref().map(BotItemId::as_str),
+                enum_to_db(&wait.kind)?,
+                json_to_db(&wait.trigger)?,
+                wait.prompt,
+                i64::from(wait.attempt),
+                i64::from(wait.max_attempts),
+                wait.due_at_ms,
+                enum_to_db(&wait.status)?,
+                wait.created_at_ms,
+                wait.updated_at_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_wait_insert_failed",
+            "failed to insert bot wait",
+        ))?;
+        Ok(())
+    }
+
+    pub fn get(conn: &Connection, wait_id: &BotWaitId) -> VibexResult<Option<BotWait>> {
+        conn.query_row(
+            "SELECT * FROM bot_waits WHERE id = ?1",
+            params![wait_id.as_str()],
+            map_bot_wait_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_wait_get_failed",
+            "failed to load bot wait",
+        ))
+    }
+
+    pub fn list_by_bot(
+        conn: &Connection,
+        bot_id: &BotId,
+        pending_only: bool,
+    ) -> VibexResult<Vec<BotWait>> {
+        let sql = if pending_only {
+            "SELECT * FROM bot_waits WHERE bot_id = ?1 AND status = 'pending' ORDER BY due_at_ms ASC"
+        } else {
+            "SELECT * FROM bot_waits WHERE bot_id = ?1 ORDER BY due_at_ms DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(storage_err(
+            "bot_wait_list_failed",
+            "failed to prepare wait list",
+        ))?;
+        let rows = stmt
+            .query_map(params![bot_id.as_str()], map_bot_wait_row)
+            .map_err(storage_err(
+                "bot_wait_list_failed",
+                "failed to query wait list",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_wait_list_failed",
+                "failed to map bot wait row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_due(conn: &Connection, now_ms: i64, limit: usize) -> VibexResult<Vec<BotWait>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM bot_waits WHERE status = 'pending' AND due_at_ms <= ?1 ORDER BY due_at_ms ASC LIMIT ?2",
+            )
+            .map_err(storage_err("bot_wait_due_failed", "failed to prepare due waits"))?;
+        let rows = stmt
+            .query_map(params![now_ms, limit as i64], map_bot_wait_row)
+            .map_err(storage_err(
+                "bot_wait_due_failed",
+                "failed to query due waits",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_wait_due_failed",
+                "failed to map due wait row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_pending_for_bot(conn: &Connection, bot_id: &BotId) -> VibexResult<usize> {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bot_waits WHERE bot_id = ?1 AND status = 'pending'",
+                params![bot_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(storage_err(
+                "bot_wait_count_failed",
+                "failed to count pending waits for bot",
+            ))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    pub fn count_pending_for_session(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<usize> {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bot_waits WHERE session_id = ?1 AND status = 'pending'",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(storage_err(
+                "bot_wait_count_failed",
+                "failed to count pending waits for session",
+            ))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    pub fn set_status(
+        conn: &Connection,
+        wait_id: &BotWaitId,
+        status: BotWaitStatus,
+    ) -> VibexResult<bool> {
+        let now = unix_timestamp_ms();
+        let updated = conn
+            .execute(
+                "UPDATE bot_waits SET status = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                params![wait_id.as_str(), enum_to_db(&status)?, now],
+            )
+            .map_err(storage_err(
+                "bot_wait_status_failed",
+                "failed to update bot wait status",
+            ))?;
+        Ok(updated > 0)
+    }
+}
+
+pub struct BotInboxMarkRepository;
+
+impl BotInboxMarkRepository {
+    pub fn upsert(
+        conn: &Connection,
+        target_kind: &str,
+        target_id: &str,
+        state: BotInboxMarkState,
+    ) -> VibexResult<BotInboxMark> {
+        let now = unix_timestamp_ms();
+        conn.execute(
+            "INSERT INTO bot_inbox_marks (target_kind, target_id, state, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(target_kind, target_id) DO UPDATE SET
+                state = excluded.state,
+                updated_at_ms = excluded.updated_at_ms",
+            params![target_kind, target_id, enum_to_db(&state)?, now],
+        )
+        .map_err(storage_err(
+            "bot_inbox_mark_failed",
+            "failed to upsert bot inbox mark",
+        ))?;
+        Ok(BotInboxMark {
+            target_kind: target_kind.to_string(),
+            target_id: target_id.to_string(),
+            state,
+            updated_at_ms: now,
+        })
+    }
+
+    pub fn list_by_kind(conn: &Connection, target_kind: &str) -> VibexResult<Vec<BotInboxMark>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT target_kind, target_id, state, updated_at_ms FROM bot_inbox_marks WHERE target_kind = ?1",
+            )
+            .map_err(storage_err(
+                "bot_inbox_mark_list_failed",
+                "failed to prepare bot inbox marks",
+            ))?;
+        let rows = stmt
+            .query_map(params![target_kind], |row| {
+                Ok(BotInboxMark {
+                    target_kind: row.get(0)?,
+                    target_id: row.get(1)?,
+                    state: enum_from_db_sql(row.get(2)?)?,
+                    updated_at_ms: row.get(3)?,
+                })
+            })
+            .map_err(storage_err(
+                "bot_inbox_mark_list_failed",
+                "failed to query bot inbox marks",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_inbox_mark_list_failed",
+                "failed to map bot inbox mark",
+            ))?);
+        }
+        Ok(out)
+    }
+}
+
+/// Update the wake mode and collaboration kind of an existing delegation row.
+pub fn set_delegation_wake_policy(
+    conn: &Connection,
+    delegation_id: &AgentDelegationId,
+    wake_mode: DelegationWakeMode,
+    collaboration_kind: DelegationCollaborationKind,
+) -> VibexResult<()> {
+    conn.execute(
+        "UPDATE agent_delegations SET wake_mode = ?2, collaboration_kind = ?3 WHERE delegation_id = ?1",
+        params![
+            delegation_id.as_str(),
+            enum_to_db(&wake_mode)?,
+            enum_to_db(&collaboration_kind)?,
+        ],
+    )
+    .map_err(storage_err(
+        "delegation_wake_update_failed",
+        "failed to update delegation wake policy",
+    ))?;
+    Ok(())
+}
+
+/// Attach or detach a Bot target on an IM channel binding.
+pub fn set_im_binding_target_bot(
+    conn: &Connection,
+    binding_id: &ImBindingId,
+    target_bot_id: Option<&BotId>,
+) -> VibexResult<()> {
+    let now = unix_timestamp_ms();
+    conn.execute(
+        "UPDATE im_bindings SET target_bot_id = ?2, updated_at_ms = ?3 WHERE binding_id = ?1",
+        params![binding_id.as_str(), target_bot_id.map(BotId::as_str), now],
+    )
+    .map_err(storage_err(
+        "im_binding_target_bot_failed",
+        "failed to update IM binding target bot",
+    ))?;
+    Ok(())
+}
+
+/// Persist the target payload (`FreshWorkspaceSession` or `BotRoutine`) for a scheduled task.
+pub fn set_scheduled_task_target(
+    conn: &Connection,
+    task_id: &ScheduledTaskId,
+    target: &ScheduledTaskTarget,
+) -> VibexResult<()> {
+    let now = unix_timestamp_ms();
+    conn.execute(
+        "UPDATE scheduled_tasks SET target_json = ?2, updated_at_ms = ?3 WHERE scheduled_task_id = ?1",
+        params![task_id.as_str(), json_to_db(target)?, now],
+    )
+    .map_err(storage_err(
+        "scheduled_task_target_failed",
+        "failed to update scheduled task target",
+    ))?;
+    Ok(())
+}
+
+/// Load the `ScheduledTaskTarget` for a task (defaults to `FreshWorkspaceSession`).
+pub fn get_scheduled_task_target(
+    conn: &Connection,
+    task_id: &ScheduledTaskId,
+) -> VibexResult<ScheduledTaskTarget> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT target_json FROM scheduled_tasks WHERE scheduled_task_id = ?1",
+            params![task_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err(
+            "scheduled_task_target_get_failed",
+            "failed to query scheduled task target",
+        ))?
+        .flatten();
+    match raw {
+        Some(json) => serde_json::from_str(&json).map_err(|err| {
+            VibexError::storage(
+                "scheduled_task_target_corrupt",
+                format!("invalid scheduled task target JSON: {err}"),
+            )
+        }),
+        None => Ok(ScheduledTaskTarget::FreshWorkspaceSession),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{BotAvatar, BotAvatarColor, BotMascotSpecies, BotOutfitId, BotReplyStyle};
+
+    fn migrated_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        crate::apply_migrations(&mut conn).unwrap();
+        conn
+    }
+
+    fn sample_bot(slug: &str) -> BotRecord {
+        let now = unix_timestamp_ms();
+        BotRecord {
+            id: BotId::new(),
+            slug: slug.to_string(),
+            name: "Engineering Partner".to_string(),
+            description: "Delegates code work".to_string(),
+            template_id: Some(BotTemplateId::EngineeringPartner),
+            avatar: BotAvatar {
+                kind: vibex_core::BotAvatarKind::Mascot {
+                    species: BotMascotSpecies::Fox,
+                },
+                tile_color: BotAvatarColor::Indigo,
+                outfit: Some(BotOutfitId::Headphones),
+                revision: 1,
+            },
+            reply_style: BotReplyStyle::Concise,
+            soul: "# Soul\nBe precise.".to_string(),
+            soul_sha256: "deadbeef".to_string(),
+            paused: false,
+            first_look_completed: false,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::Cautious,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: vec![ProjectId::new()],
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: None,
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            archived_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn bot_crud_and_sequential_items_work() {
+        let mut conn = migrated_conn();
+        let bot = sample_bot("partner-one");
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let loaded = BotRepository::get(&conn, &bot.id).unwrap().unwrap();
+        assert_eq!(loaded.slug, "partner-one");
+
+        let item1 = BotItemRepository::create(
+            &mut conn,
+            &bot.id,
+            "Fix retry counter",
+            None,
+            BotItemStatus::Working,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let item2 = BotItemRepository::create(
+            &mut conn,
+            &bot.id,
+            "Review PR #42",
+            None,
+            BotItemStatus::NeedsYou,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(item1.number, 1);
+        assert_eq!(item2.number, 2);
+
+        let paused = BotRepository::set_paused(&conn, &bot.id, true).unwrap();
+        assert!(paused.paused);
+
+        let mark =
+            BotInboxMarkRepository::upsert(&conn, "needs_you", "card-1", BotInboxMarkState::Read)
+                .unwrap();
+        assert_eq!(mark.state, BotInboxMarkState::Read);
+    }
+}

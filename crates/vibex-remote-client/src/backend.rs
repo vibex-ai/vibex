@@ -853,6 +853,7 @@ impl WebRemoteBackend {
             self.clone(),
             self.clone(),
         )
+        .with_bot(self.clone())
     }
 }
 
@@ -9194,6 +9195,234 @@ fn unavailable() -> DomainCapabilities {
         availability: vibex_backend::CapabilityAvailability::Unsupported,
         operations: BTreeSet::new(),
         permission_required: BTreeSet::new(),
+    }
+}
+
+impl WebRemoteBackend {
+    fn bot_rpc<T: DeserializeOwned + Send + 'static>(
+        &self,
+        action: vibex_core::RemoteBotAction,
+    ) -> BackendFuture<'_, T> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::BotRpc(vibex_core::RemoteBotRpcRequest {
+                auth: this.auth(),
+                request: action,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            decode::<T>(value)
+        })
+    }
+}
+
+impl vibex_backend::BotBackend for WebRemoteBackend {
+    fn subscribe_bot_events(&self) -> BackendResult<Box<dyn vibex_backend::BotEventSubscription>> {
+        Err(BackendError::unsupported(
+            "bot_event_stream_unsupported_remote",
+            "remote clients refresh bot state through authoritative status queries",
+        ))
+    }
+
+    fn list_bots(&self, include_archived: bool) -> BackendFuture<'_, Vec<vibex_core::BotRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBots { include_archived })
+    }
+
+    fn get_bot(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::GetBot { bot_id })
+    }
+
+    fn create_bot(
+        &self,
+        request: vibex_core::CreateBotRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CreateBot(Box::new(request)))
+    }
+
+    fn update_bot(
+        &self,
+        bot_id: vibex_core::BotId,
+        request: vibex_core::UpdateBotRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpdateBot {
+            bot_id,
+            request: Box::new(request),
+        })
+    }
+
+    fn delete_bot(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DeleteBot { bot_id })
+    }
+
+    fn pause_bot(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::PauseBot { bot_id })
+    }
+
+    fn resume_bot(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ResumeBot { bot_id })
+    }
+
+    fn pause_all_bots(&self) -> BackendFuture<'_, usize> {
+        self.bot_rpc(vibex_core::RemoteBotAction::PauseAllBots)
+    }
+
+    fn start_fresh_home_chat(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::StartFreshHomeChat { bot_id })
+    }
+
+    fn create_bot_thread(
+        &self,
+        bot_id: vibex_core::BotId,
+        title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CreateBotThread { bot_id, title })
+    }
+
+    fn list_bot_sessions(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotSessionLink>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotSessions { bot_id })
+    }
+
+    fn send_bot_message(
+        &self,
+        request: vibex_core::SendBotMessageRequest,
+    ) -> BackendFuture<'_, Vec<TimelineItem>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SendBotMessage(Box::new(
+            request,
+        )))
+    }
+
+    fn get_bot_status(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, vibex_core::BotStatusSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::GetBotStatus { bot_id })
+    }
+
+    fn list_bot_statuses(&self) -> BackendFuture<'_, Vec<vibex_core::BotStatusSnapshot>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotStatuses)
+    }
+
+    fn list_needs_you(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotNeedsYouEntry>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListNeedsYou { bot_id })
+    }
+
+    fn mark_inbox_state(
+        &self,
+        bot_id: vibex_core::BotId,
+        item_key: String,
+        state: vibex_core::BotInboxMarkState,
+    ) -> BackendFuture<'_, vibex_core::BotInboxMark> {
+        self.bot_rpc(vibex_core::RemoteBotAction::MarkInboxState {
+            bot_id,
+            item_key,
+            state,
+        })
+    }
+
+    fn memory_snapshot(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, vibex_core::BotMemorySnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::MemorySnapshot { bot_id })
+    }
+
+    fn save_memory(
+        &self,
+        request: vibex_core::SaveBotMemoryRequest,
+    ) -> BackendFuture<'_, vibex_core::BotMemoryJournalEntry> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SaveMemory(request))
+    }
+
+    fn forget_memory(
+        &self,
+        request: vibex_core::ForgetBotMemoryRequest,
+    ) -> BackendFuture<'_, Option<vibex_core::BotMemoryJournalEntry>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ForgetMemory(request))
+    }
+
+    fn undo_memory(
+        &self,
+        bot_id: vibex_core::BotId,
+        entry_id: String,
+    ) -> BackendFuture<'_, vibex_core::BotMemoryJournalEntry> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UndoMemory { bot_id, entry_id })
+    }
+
+    fn resolve_soul_drift(
+        &self,
+        bot_id: vibex_core::BotId,
+        resolution: vibex_core::BotSoulDriftResolution,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ResolveSoulDrift { bot_id, resolution })
+    }
+
+    fn list_items(
+        &self,
+        bot_id: vibex_core::BotId,
+        include_closed: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotItem>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListItems {
+            bot_id,
+            include_closed,
+        })
+    }
+
+    fn snooze_item(
+        &self,
+        item_id: vibex_core::BotItemId,
+        until_ms: i64,
+    ) -> BackendFuture<'_, vibex_core::BotItem> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SnoozeItem { item_id, until_ms })
+    }
+
+    fn dismiss_item(
+        &self,
+        item_id: vibex_core::BotItemId,
+    ) -> BackendFuture<'_, vibex_core::BotItem> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DismissItem { item_id })
+    }
+
+    fn accept_offer(
+        &self,
+        bot_id: vibex_core::BotId,
+        offer_key: String,
+        grant_project_id: Option<ProjectId>,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::AcceptOffer {
+            bot_id,
+            offer_key,
+            grant_project_id,
+        })
+    }
+
+    fn list_waits(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, Vec<vibex_core::BotWait>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListWaits { bot_id })
+    }
+
+    fn cancel_wait(&self, wait_id: vibex_core::BotWaitId) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CancelWait { wait_id })
+    }
+
+    fn hand_over_workspace(
+        &self,
+        request: vibex_core::HandOverWorkspaceRequest,
+    ) -> BackendFuture<'_, vibex_core::HandOverWorkspaceResult> {
+        self.bot_rpc(vibex_core::RemoteBotAction::HandOverWorkspace(Box::new(
+            request,
+        )))
     }
 }
 

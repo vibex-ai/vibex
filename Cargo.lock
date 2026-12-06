@@ -10775,6 +10775,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibex-bot"
+version = "0.1.14"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+ "vibex-core",
+]
+
+[[package]]
 name = "vibex-brands"
 version = "0.1.14"
 dependencies = [
@@ -11032,6 +11044,7 @@ dependencies = [
  "vibex-agent-acp",
  "vibex-app-update",
  "vibex-backup",
+ "vibex-bot",
  "vibex-browser",
  "vibex-computer",
  "vibex-config-switch",

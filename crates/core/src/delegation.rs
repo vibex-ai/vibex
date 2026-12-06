@@ -9,6 +9,28 @@ use crate::{
     AgentDelegationId, AgentId, ProviderProfileId, TimelineItemId, VibexExecutionId, VibexSessionId,
 };
 
+/// How a delegated child notifies its parent when it settles or blocks on input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationWakeMode {
+    /// Ordinary sessions poll with `vibex_wait` / `vibex_get_events`.
+    #[default]
+    PullOnly,
+    /// Persistent Bots reply immediately and are automatically woken by the
+    /// runtime when child workers settle or block on input.
+    AutoWakeParent,
+}
+
+/// High-level collaboration intent for a delegated task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationCollaborationKind {
+    #[default]
+    WorkerTask,
+    Handoff,
+    Consult,
+}
+
 /// A durable, product-owned relationship between a parent session and a
 /// separately executable child session.
 ///
@@ -91,6 +113,12 @@ pub struct AgentDelegation {
     /// but a different fingerprint is a conflict, not a silent reuse.
     #[serde(default)]
     pub payload_fingerprint: Option<String>,
+    /// Wake notification behavior for parent Bots.
+    #[serde(default)]
+    pub wake_mode: DelegationWakeMode,
+    /// Collaboration intent (worker task vs handoff vs read-only consult).
+    #[serde(default)]
+    pub collaboration_kind: DelegationCollaborationKind,
 }
 
 impl AgentDelegation {
@@ -145,6 +173,8 @@ impl AgentDelegation {
             cancellation_requested_at_ms: None,
             finished_at_ms: None,
             payload_fingerprint: None,
+            wake_mode: DelegationWakeMode::PullOnly,
+            collaboration_kind: DelegationCollaborationKind::WorkerTask,
         }
     }
 
@@ -447,6 +477,8 @@ mod tests {
             cancellation_requested_at_ms: None,
             finished_at_ms: Some(20),
             payload_fingerprint: None,
+            wake_mode: DelegationWakeMode::PullOnly,
+            collaboration_kind: DelegationCollaborationKind::WorkerTask,
         }
     }
 

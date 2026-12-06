@@ -106,6 +106,7 @@ pub struct VibexUseService {
     operation_gates: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
     >,
+    bots: std::sync::OnceLock<crate::BotHandle>,
 }
 
 impl VibexUseService {
@@ -129,7 +130,12 @@ impl VibexUseService {
             sidebar,
             activation_revision: AtomicU64::new(activation_revision.max(1)),
             operation_gates: Default::default(),
+            bots: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn attach_bots(&self, bots: crate::BotHandle) {
+        let _ = self.bots.set(bots);
     }
 
     /// Restores retained definitions into a connected client's registry. The
@@ -509,6 +515,11 @@ impl VibexUseService {
             auto_session_title_available: self.manager.auto_session_title_enabled(),
             intelligent_ui_available: self.manager.intelligent_ui_mode().is_tier1_enabled(),
             intelligent_ui_html_available: self.manager.intelligent_ui_mode().is_tier2_enabled(),
+            bot_tools_available: vibex_db::BotSessionRepository::get_by_session(
+                conn,
+                &actor.session_id,
+            )?
+            .is_some(),
             presentation,
             available_tools: Vec::new(),
         };
@@ -1723,6 +1734,32 @@ impl VibexUseService {
                 }
             }
         };
+
+        if let Some(link) =
+            vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?
+        {
+            let _ = vibex_db::set_delegation_wake_policy(
+                &conn,
+                &started.delegation.id,
+                vibex_core::DelegationWakeMode::AutoWakeParent,
+                vibex_core::DelegationCollaborationKind::WorkerTask,
+            );
+            if let Ok(Some(child)) = SessionRepository::get(&conn, &started.child_session_id) {
+                if let Some(bot) = vibex_db::BotRepository::get(&conn, &link.bot_id)? {
+                    if !bot.allowed_project_ids.is_empty()
+                        && child.workspace_id != bot.home_workspace_id
+                        && !bot.allowed_project_ids.contains(&child.project_id)
+                    {
+                        tracing::warn!(
+                            target: "vibex_bot",
+                            bot_id = %bot.id.as_str(),
+                            project_id = %child.project_id.as_str(),
+                            "bot delegated to project outside allowed_project_ids"
+                        );
+                    }
+                }
+            }
+        }
 
         self.record_operation_resource(
             &conn,
@@ -5323,6 +5360,13 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::RenderUi => self.render_ui(&actor, &arguments).await,
                 VibexUseTool::RenderHtml => self.render_html(&actor, &arguments).await,
                 VibexUseTool::UpdateUi => self.update_ui(&actor, &arguments).await,
+                VibexUseTool::BotMemorySave => self.bot_memory_save(&actor, &arguments),
+                VibexUseTool::BotMemoryForget => self.bot_memory_forget(&actor, &arguments),
+                VibexUseTool::BotItemUpsert => self.bot_item_upsert(&actor, &arguments),
+                VibexUseTool::BotCheckBack => self.bot_check_back(&actor, &arguments),
+                VibexUseTool::BotWatchPr => self.bot_watch_pr(&actor, &arguments),
+                VibexUseTool::BotNoop => self.bot_noop(&actor, &arguments),
+                VibexUseTool::BotOffer => self.bot_offer(&actor, &arguments),
             };
             self.record_operation_response(&actor, tool, &arguments, &result)?;
             if matches!(
@@ -5357,6 +5401,274 @@ impl VibexUseToolHost for VibexUseService {
             return Vec::new();
         };
         vibex_core::vibex_use_tool_definitions(&capability)
+    }
+}
+
+impl VibexUseService {
+    fn require_bot_context(
+        &self,
+        actor: &VibexUseActor,
+    ) -> VibexResult<(&crate::BotHandle, vibex_core::BotRecord)> {
+        let bots = self.bots.get().ok_or_else(|| {
+            VibexError::validation(
+                use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                "bot runtime is not attached",
+            )
+        })?;
+        let bot = bots
+            .get_bot_for_session(&actor.session_id)?
+            .ok_or_else(|| {
+                VibexError::validation(
+                    use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                    "bot tools are only available to persistent Bot sessions",
+                )
+            })?;
+        Ok((bots, bot))
+    }
+
+    fn parse_memory_scope(
+        arguments: &serde_json::Value,
+    ) -> VibexResult<vibex_core::BotMemoryScope> {
+        match optional_string(arguments, "scope", 32).as_deref() {
+            None | Some("global") => Ok(vibex_core::BotMemoryScope::Global),
+            Some("thread") => Ok(vibex_core::BotMemoryScope::Thread),
+            Some("topic") => Ok(vibex_core::BotMemoryScope::Topic),
+            Some(other) => Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!("invalid memory scope '{other}'"),
+            )),
+        }
+    }
+
+    fn bot_memory_save(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_context(actor)?;
+        let fact = required_string(arguments, "fact", 4 * 1024)?;
+        let scope = Self::parse_memory_scope(arguments)?;
+        let topic = optional_string(arguments, "topic", 128);
+        let until = optional_string(arguments, "until", 32);
+        let entry = bots.save_memory(
+            &bot.id,
+            vibex_bot::MemorySaveRequest {
+                scope,
+                session_id: Some(actor.session_id.clone()),
+                topic,
+                section: None,
+                content: fact,
+                until,
+            },
+            vibex_core::BotInputAuthority::Owner,
+        )?;
+        serde_json::to_value(&entry).map_err(internal_encode_error)
+    }
+
+    fn bot_memory_forget(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_context(actor)?;
+        let query = required_string(arguments, "query", 512)?;
+        let scope = Self::parse_memory_scope(arguments)?;
+        let topic = optional_string(arguments, "topic", 128);
+        let entry = bots.forget_memory(
+            &bot.id,
+            scope,
+            Some(&actor.session_id),
+            topic.as_deref(),
+            &query,
+        )?;
+        Ok(serde_json::json!({
+            "removed": entry.is_some(),
+            "journalEntry": entry,
+        }))
+    }
+
+    fn bot_item_upsert(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_context(actor)?;
+        let item_id = optional_string(arguments, "itemId", 128)
+            .map(vibex_core::BotItemId::parse)
+            .transpose()?;
+        let title = required_string(arguments, "title", 256)?;
+        let summary = optional_string(arguments, "summary", 2048);
+        let status_str = required_string(arguments, "status", 32)?;
+        let status = match status_str.as_str() {
+            "planned" => vibex_core::BotItemStatus::Planned,
+            "working" => vibex_core::BotItemStatus::Working,
+            "waiting" => vibex_core::BotItemStatus::Waiting,
+            "needs_you" => vibex_core::BotItemStatus::NeedsYou,
+            "done" => vibex_core::BotItemStatus::Done,
+            "canceled" => vibex_core::BotItemStatus::Canceled,
+            other => {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!("invalid bot item status '{other}'"),
+                ));
+            }
+        };
+        let linked_delegation_ids = optional_string(arguments, "delegationId", 128)
+            .map(vibex_core::AgentDelegationId::parse)
+            .transpose()?
+            .into_iter()
+            .collect();
+        let mut linked_pr_refs = Vec::new();
+        if let (Some(repo), Some(pr_number)) = (
+            optional_string(arguments, "prRepo", 256),
+            arguments
+                .get("prNumber")
+                .and_then(serde_json::Value::as_u64),
+        ) {
+            linked_pr_refs.push(vibex_core::BotPrRef {
+                repo,
+                number: pr_number,
+                url: optional_string(arguments, "prUrl", 1024),
+                state: None,
+            });
+        }
+        let question = optional_string(arguments, "questionPrompt", 1024).map(|prompt| {
+            vibex_core::BotItemQuestion {
+                prompt,
+                detail: optional_string(arguments, "questionDetail", 2048),
+                worker_session_id: None,
+                approval_request_id: None,
+                options: Vec::new(),
+            }
+        });
+        let item = bots.upsert_item(
+            &bot.id,
+            item_id,
+            title,
+            summary,
+            status,
+            Some(actor.session_id.clone()),
+            linked_delegation_ids,
+            linked_pr_refs,
+            question,
+        )?;
+        serde_json::to_value(&item).map_err(internal_encode_error)
+    }
+
+    fn bot_check_back(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_context(actor)?;
+        let delay_seconds = arguments
+            .get("delaySeconds")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                VibexError::validation(use_codes::REQUEST_INVALID, "delaySeconds is required")
+            })?;
+        let note = required_string(arguments, "note", 2048)?;
+        let item_id = optional_string(arguments, "itemId", 128)
+            .map(vibex_core::BotItemId::parse)
+            .transpose()?;
+        let wait = bots.schedule_wait(
+            &bot.id,
+            actor.session_id.clone(),
+            item_id,
+            vibex_core::BotWaitKind::CheckBack,
+            delay_seconds,
+            serde_json::json!({ "delaySeconds": delay_seconds }),
+            note,
+        )?;
+        serde_json::to_value(&wait).map_err(internal_encode_error)
+    }
+
+    fn bot_watch_pr(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_context(actor)?;
+        let repo = required_string(arguments, "repo", 256)?;
+        let pr_number = arguments
+            .get("prNumber")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                VibexError::validation(use_codes::REQUEST_INVALID, "prNumber is required")
+            })?;
+        let note = optional_string(arguments, "note", 2048)
+            .unwrap_or_else(|| format!("Check status of {repo}#{pr_number}"));
+        let timeout_minutes = arguments
+            .get("timeoutMinutes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(15)
+            .clamp(5, 1440);
+        let item_id = optional_string(arguments, "itemId", 128)
+            .map(vibex_core::BotItemId::parse)
+            .transpose()?;
+        let wait = bots.schedule_wait(
+            &bot.id,
+            actor.session_id.clone(),
+            item_id,
+            vibex_core::BotWaitKind::WatchPr,
+            timeout_minutes.saturating_mul(60),
+            serde_json::json!({
+                "repo": repo,
+                "prNumber": pr_number,
+                "maxAttempts": arguments.get("maxAttempts").and_then(serde_json::Value::as_u64).unwrap_or(2),
+            }),
+            note,
+        )?;
+        serde_json::to_value(&wait).map_err(internal_encode_error)
+    }
+
+    fn bot_noop(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (_bots, bot) = self.require_bot_context(actor)?;
+        let reason = optional_string(arguments, "reason", 512)
+            .unwrap_or_else(|| "nothing new to report".to_string());
+        tracing::debug!(
+            target: "vibex_bot",
+            bot_id = %bot.id.as_str(),
+            reason = %reason,
+            "bot completed quiet noop turn"
+        );
+        Ok(serde_json::json!({
+            "noop": true,
+            "silent": true,
+            "reason": reason,
+        }))
+    }
+
+    fn bot_offer(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (_bots, bot) = self.require_bot_context(actor)?;
+        let offer_id = required_string(arguments, "offerId", 128)?;
+        let kind = required_string(arguments, "kind", 64)?;
+        let title = required_string(arguments, "title", 256)?;
+        let description = required_string(arguments, "description", 1024)?;
+        let action_label = required_string(arguments, "actionLabel", 64)?;
+        let payload = arguments
+            .get("payload")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let accepted = bot.accepted_offers.contains(&offer_id);
+        let card = vibex_core::BotOfferCard {
+            offer_id,
+            kind,
+            title,
+            description,
+            action_label,
+            payload,
+            accepted,
+        };
+        serde_json::to_value(&card).map_err(internal_encode_error)
     }
 }
 

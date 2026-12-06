@@ -17,16 +17,17 @@ use vibex_core::{
     AutomationRun, AutomationRunCreateRequest, AutomationRunId, AutomationRunListRequest,
     AutomationRunStep, AutomationRunStepCreateRequest, AutomationRunStepId,
     AutomationRunStepListRequest, AutomationRunStepUpdateRequest, AutomationRunUpdateRequest,
-    CorrelationId, DelegationTaskPhase, DeviceId, ElicitationRequest, ElicitationRequestStatus,
-    ElicitationResolution, ElicitationResolutionAction, FileOperationPatchFormat,
-    FileOperationPayload, GitManagedWorktreeRecord, GitManagedWorktreeStatus,
-    GitWorktreeDiagnostic, GitWorktreeOperationCheckpoint, GitWorktreeOperationDetail,
-    GitWorktreeOperationRecord, GitWorktreeOperationStatus, GitWorktreeReadinessRecord,
-    GitWorktreeReconciliationState, Hook, HookCreateRequest, HookId, HookInstallPreview,
-    HookInstallState, LocalHistoryImportRecord, LocalHistoryKey, LocalHistoryMaterializedSession,
-    LocalHistorySource, McpServer, McpServerAgentMatrix, McpServerCreateRequest, McpServerId,
-    McpServerProviderMatrix, McpServerSecretReference, McpServerStatus, PermissionActionDetail,
-    PermissionRequest, PermissionRequestStatus, PermissionResolution, PermissionResponseKind,
+    CorrelationId, DelegationCollaborationKind, DelegationTaskPhase, DelegationWakeMode, DeviceId,
+    ElicitationRequest, ElicitationRequestStatus, ElicitationResolution,
+    ElicitationResolutionAction, FileOperationPatchFormat, FileOperationPayload,
+    GitManagedWorktreeRecord, GitManagedWorktreeStatus, GitWorktreeDiagnostic,
+    GitWorktreeOperationCheckpoint, GitWorktreeOperationDetail, GitWorktreeOperationRecord,
+    GitWorktreeOperationStatus, GitWorktreeReadinessRecord, GitWorktreeReconciliationState, Hook,
+    HookCreateRequest, HookId, HookInstallPreview, HookInstallState, LocalHistoryImportRecord,
+    LocalHistoryKey, LocalHistoryMaterializedSession, LocalHistorySource, McpServer,
+    McpServerAgentMatrix, McpServerCreateRequest, McpServerId, McpServerProviderMatrix,
+    McpServerSecretReference, McpServerStatus, PermissionActionDetail, PermissionRequest,
+    PermissionRequestStatus, PermissionResolution, PermissionResponseKind,
     PermissionResponseOption, ProjectId, ProjectRecord, Prompt, PromptCreateRequest, PromptId,
     PromptKind, PromptStatus, PromptUsage, ProviderCapabilityProbeResult,
     ProviderHealthProbeResult, ProviderInjectionPreview, ProviderInjectionPreviewRequest,
@@ -44,14 +45,14 @@ use vibex_core::{
     ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun,
     ScheduledTaskRunCreateRequest, ScheduledTaskRunId, ScheduledTaskRunListRequest,
     ScheduledTaskRunStatus, ScheduledTaskRunTrigger, ScheduledTaskRunUpdateRequest,
-    ScheduledTaskStatus, ScheduledTaskUpdateRequest, Skill, SkillAgentMatrix, SkillCreateRequest,
-    SkillId, SkillProviderMatrix, SkillStatus, TerminalId, TerminalSession, TimelineItem,
-    TimelineItemId, TimelineItemKind, TimelinePage, TimelinePayload, TimelinePayloadDepth,
-    TimelineRedactionState, TimelineSequenceGap, TimelineSource, TimelineTurnIndex,
-    TimelineTurnIndexEntry, TimelineTurnStart, TurnExecutionAttribution, UserMessagePayload,
-    VibexError, VibexExecutionId, VibexResult, VibexSessionId, WorkspaceId, WorkspaceMode,
-    WorkspaceRecord, agent_id_for_provider_kind, legacy_status_for_phase, phase_for_legacy_status,
-    unix_timestamp_ms,
+    ScheduledTaskStatus, ScheduledTaskTarget, ScheduledTaskUpdateRequest, Skill, SkillAgentMatrix,
+    SkillCreateRequest, SkillId, SkillProviderMatrix, SkillStatus, TerminalId, TerminalSession,
+    TimelineItem, TimelineItemId, TimelineItemKind, TimelinePage, TimelinePayload,
+    TimelinePayloadDepth, TimelineRedactionState, TimelineSequenceGap, TimelineSource,
+    TimelineTurnIndex, TimelineTurnIndexEntry, TimelineTurnStart, TurnExecutionAttribution,
+    UserMessagePayload, VibexError, VibexExecutionId, VibexResult, VibexSessionId, WorkspaceId,
+    WorkspaceMode, WorkspaceRecord, agent_id_for_provider_kind, legacy_status_for_phase,
+    phase_for_legacy_status, unix_timestamp_ms,
 };
 
 mod im;
@@ -92,6 +93,8 @@ mod operator;
 pub use operator::*;
 mod ui_surface;
 pub use ui_surface::*;
+mod bot;
+pub use bot::*;
 
 pub type DbConnection = Connection;
 
@@ -106,7 +109,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 94;
+pub const CURRENT_SCHEMA_VERSION: i64 = 95;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -6389,6 +6392,7 @@ impl ScheduledTaskRepository {
             safety: request
                 .safety
                 .unwrap_or_else(AgentSessionSafety::workspace_write_ask_on_risk),
+            target: ScheduledTaskTarget::default(),
             next_run_at_ms: request.next_run_at_ms,
             created_at_ms: now,
             updated_at_ms: now,
@@ -6422,7 +6426,7 @@ impl ScheduledTaskRepository {
                 SELECT scheduled_task_id, title, prompt, project_id, workspace_id,
                     workspace_root, workspace_mode, provider_kind, provider_profile_id,
                     schedule_json, status, safety_json, next_run_at_ms, created_at_ms,
-                    updated_at_ms, deleted_at_ms
+                    updated_at_ms, deleted_at_ms, target_json
                 FROM scheduled_tasks
                 WHERE (?1 IS NULL OR workspace_id = ?1)
                     AND (?2 IS NULL OR status = ?2)
@@ -6464,7 +6468,7 @@ impl ScheduledTaskRepository {
                 SELECT scheduled_task_id, title, prompt, project_id, workspace_id,
                     workspace_root, workspace_mode, provider_kind, provider_profile_id,
                     schedule_json, status, safety_json, next_run_at_ms, created_at_ms,
-                    updated_at_ms, deleted_at_ms
+                    updated_at_ms, deleted_at_ms, target_json
                 FROM scheduled_tasks
                 WHERE deleted_at_ms IS NULL
                     AND status = ?1
@@ -13102,6 +13106,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_operator_access(conn, &mut applied)?;
     apply_ui_surfaces(conn, &mut applied)?;
     apply_ui_surfaces_pin(conn, &mut applied)?;
+    apply_bots(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -16671,9 +16676,10 @@ fn insert_scheduled_task(conn: &Connection, task: &ScheduledTask) -> VibexResult
         INSERT INTO scheduled_tasks (
             scheduled_task_id, title, prompt, project_id, workspace_id, workspace_root,
             workspace_mode, provider_kind, provider_profile_id, schedule_json, status,
-            safety_json, next_run_at_ms, created_at_ms, updated_at_ms, deleted_at_ms
+            safety_json, next_run_at_ms, created_at_ms, updated_at_ms, deleted_at_ms,
+            target_json
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
         ",
         params![
             task.id.as_str(),
@@ -16693,7 +16699,8 @@ fn insert_scheduled_task(conn: &Connection, task: &ScheduledTask) -> VibexResult
             task.next_run_at_ms,
             task.created_at_ms,
             task.updated_at_ms,
-            task.deleted_at_ms
+            task.deleted_at_ms,
+            json_to_db(&task.target)?,
         ],
     )
     .map_err(storage_err(
@@ -16720,7 +16727,8 @@ fn update_scheduled_task(conn: &Connection, task: &ScheduledTask) -> VibexResult
             safety_json = ?12,
             next_run_at_ms = ?13,
             updated_at_ms = ?14,
-            deleted_at_ms = ?15
+            deleted_at_ms = ?15,
+            target_json = ?16
         WHERE scheduled_task_id = ?1
         ",
         params![
@@ -16740,7 +16748,8 @@ fn update_scheduled_task(conn: &Connection, task: &ScheduledTask) -> VibexResult
             json_to_db(&task.safety)?,
             task.next_run_at_ms,
             task.updated_at_ms,
-            task.deleted_at_ms
+            task.deleted_at_ms,
+            json_to_db(&task.target)?,
         ],
     )
     .map_err(storage_err(
@@ -16772,7 +16781,7 @@ fn get_scheduled_task(
         SELECT scheduled_task_id, title, prompt, project_id, workspace_id,
             workspace_root, workspace_mode, provider_kind, provider_profile_id,
             schedule_json, status, safety_json, next_run_at_ms, created_at_ms,
-            updated_at_ms, deleted_at_ms
+            updated_at_ms, deleted_at_ms, target_json
         FROM scheduled_tasks
         WHERE scheduled_task_id = ?1
             AND (?2 = 1 OR deleted_at_ms IS NULL)
@@ -17449,6 +17458,7 @@ fn map_scheduled_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask
         schedule: json_from_db_sql(row.get(9)?)?,
         status: enum_from_db_sql(row.get(10)?)?,
         safety: json_from_db_sql(row.get(11)?)?,
+        target: optional_json_from_db_sql(row.get(16)?)?.unwrap_or_default(),
         next_run_at_ms: row.get(12)?,
         created_at_ms: row.get(13)?,
         updated_at_ms: row.get(14)?,
@@ -17867,7 +17877,7 @@ fn agent_delegation_select_sql(where_clause: &str) -> String {
             current_execution_id, blocked_on_json, context_refs_json,
             acceptance_criteria_json, requested_runtime_json, effective_runtime_json,
             result_refs_json, cancellation_requested_at_ms, finished_at_ms,
-            payload_fingerprint
+            payload_fingerprint, wake_mode, collaboration_kind
         FROM agent_delegations
         {where_clause}
         "
@@ -17881,6 +17891,14 @@ fn map_agent_delegation(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDelega
     let phase = match row.get::<_, Option<String>>("task_phase")? {
         Some(phase) => enum_from_db_sql(phase)?,
         None => phase_for_legacy_status(status),
+    };
+    let wake_mode = match row.get::<_, Option<String>>("wake_mode")? {
+        Some(value) if !value.trim().is_empty() => enum_from_db_sql(value)?,
+        _ => DelegationWakeMode::default(),
+    };
+    let collaboration_kind = match row.get::<_, Option<String>>("collaboration_kind")? {
+        Some(value) if !value.trim().is_empty() => enum_from_db_sql(value)?,
+        _ => DelegationCollaborationKind::default(),
     };
     Ok(AgentDelegation {
         id: parse_id_sql(row.get("delegation_id")?, AgentDelegationId::parse)?,
@@ -17928,6 +17946,8 @@ fn map_agent_delegation(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentDelega
         cancellation_requested_at_ms: row.get("cancellation_requested_at_ms")?,
         finished_at_ms: row.get("finished_at_ms")?,
         payload_fingerprint: row.get("payload_fingerprint")?,
+        wake_mode,
+        collaboration_kind,
     })
 }
 
@@ -20028,6 +20048,7 @@ mod tests {
                 "92:operator_access",
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
+                "95:bots",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -20206,6 +20227,7 @@ mod tests {
                 "92:operator_access",
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
+                "95:bots",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -20369,6 +20391,7 @@ mod tests {
                 "92:operator_access",
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
+                "95:bots",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -20566,6 +20589,7 @@ mod tests {
                 "92:operator_access",
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
+                "95:bots",
             ]
         );
         assert_eq!(
@@ -22032,6 +22056,7 @@ mod tests {
                 "92:operator_access",
                 "93:ui_surfaces",
                 "94:ui_surfaces_pin",
+                "95:bots",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

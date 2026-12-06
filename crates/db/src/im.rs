@@ -7,7 +7,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use vibex_core::{
-    ImActionId, ImBindingId, ImBindingStatus, ImChannelId, ImChannelKind, ImPairingId,
+    BotId, ImActionId, ImBindingId, ImBindingStatus, ImChannelId, ImChannelKind, ImPairingId,
     ImPrincipalId, ImPrincipalStatus, VibexError, VibexResult, VibexSessionId,
 };
 
@@ -73,6 +73,7 @@ pub struct ImBindingRecord {
     pub thread_key: String,
     pub thread_kind: Option<String>,
     pub session_id: VibexSessionId,
+    pub target_bot_id: Option<BotId>,
     pub created_by_principal_id: Option<ImPrincipalId>,
     pub status: ImBindingStatus,
     pub last_delivered_sequence: i64,
@@ -508,7 +509,8 @@ impl ImBindingRepository {
         conn.query_row(
             "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                     created_by_principal_id, status, last_delivered_sequence, title,
-                    title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms
+                    title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
+                    target_bot_id
              FROM im_bindings WHERE binding_id = ?1",
             params![binding_id.as_str()],
             map_binding,
@@ -526,7 +528,8 @@ impl ImBindingRepository {
         conn.query_row(
             "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                     created_by_principal_id, status, last_delivered_sequence, title,
-                    title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms
+                    title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
+                    target_bot_id
              FROM im_bindings
              WHERE channel_id = ?1 AND external_chat_id = ?2 AND thread_key = ?3",
             params![channel_id.as_str(), external_chat_id, thread_key],
@@ -544,13 +547,35 @@ impl ImBindingRepository {
             .prepare(
                 "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                         created_by_principal_id, status, last_delivered_sequence, title,
-                        title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms
+                        title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
+                        target_bot_id
                  FROM im_bindings WHERE session_id = ?1 AND status = 'active'
                  ORDER BY created_at_ms ASC",
             )
             .map_err(storage_error("im_binding_list_failed"))?;
         let rows = statement
             .query_map(params![session_id.as_str()], map_binding)
+            .map_err(storage_error("im_binding_list_failed"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error("im_binding_list_failed"))
+    }
+
+    pub fn list_active_for_bot(
+        conn: &Connection,
+        bot_id: &BotId,
+    ) -> VibexResult<Vec<ImBindingRecord>> {
+        let mut statement = conn
+            .prepare(
+                "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
+                        created_by_principal_id, status, last_delivered_sequence, title,
+                        title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
+                        target_bot_id
+                 FROM im_bindings WHERE target_bot_id = ?1 AND status = 'active'
+                 ORDER BY created_at_ms ASC",
+            )
+            .map_err(storage_error("im_binding_list_failed"))?;
+        let rows = statement
+            .query_map(params![bot_id.as_str()], map_binding)
             .map_err(storage_error("im_binding_list_failed"))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error("im_binding_list_failed"))
@@ -564,7 +589,8 @@ impl ImBindingRepository {
             .prepare(
                 "SELECT binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
                         created_by_principal_id, status, last_delivered_sequence, title,
-                        title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms
+                        title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms,
+                        target_bot_id
                  FROM im_bindings WHERE channel_id = ?1 ORDER BY updated_at_ms DESC",
             )
             .map_err(storage_error("im_binding_list_failed"))?;
@@ -579,11 +605,12 @@ impl ImBindingRepository {
         conn.execute(
             "INSERT INTO im_bindings (
                 binding_id, channel_id, external_chat_id, thread_key, thread_kind, session_id,
-                created_by_principal_id, status, last_delivered_sequence, title,
+                target_bot_id, created_by_principal_id, status, last_delivered_sequence, title,
                 title_sync_enabled, provider_payload_json, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(channel_id, external_chat_id, thread_key) DO UPDATE SET
                 session_id = excluded.session_id,
+                target_bot_id = excluded.target_bot_id,
                 thread_kind = excluded.thread_kind,
                 created_by_principal_id = excluded.created_by_principal_id,
                 status = 'active',
@@ -599,6 +626,7 @@ impl ImBindingRepository {
                 record.thread_key,
                 record.thread_kind,
                 record.session_id.as_str(),
+                record.target_bot_id.as_ref().map(BotId::as_str),
                 record
                     .created_by_principal_id
                     .as_ref()
@@ -1067,6 +1095,7 @@ fn map_binding(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImBindingRecord> {
         thread_key: row.get(3)?,
         thread_kind: row.get(4)?,
         session_id: parse_id_sql(row.get(5)?, VibexSessionId::parse)?,
+        target_bot_id: parse_optional_id(row, 14, BotId::parse)?,
         created_by_principal_id: parse_optional_id(row, 6, ImPrincipalId::parse)?,
         status: ImBindingStatus::parse(&status)
             .ok_or_else(|| invalid_text(7, "status", &status))?,
@@ -1326,6 +1355,7 @@ mod tests {
                 thread_key: String::new(),
                 thread_kind: None,
                 session_id: VibexSessionId::parse("session_race".to_string()).expect("session id"),
+                target_bot_id: None,
                 created_by_principal_id: None,
                 status: ImBindingStatus::Active,
                 last_delivered_sequence: 0,

@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod async_state;
+pub mod bot;
 pub mod component_model;
 #[cfg(feature = "gpui-component")]
 pub mod component_palette;
@@ -28,6 +29,7 @@ pub mod workflow;
 
 pub use agent::*;
 pub use async_state::*;
+pub use bot::*;
 pub use component_model::*;
 #[cfg(feature = "gpui-component")]
 pub use component_palette::*;

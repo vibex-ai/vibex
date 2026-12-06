@@ -16,6 +16,8 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+#[path = "bot_wiring.rs"]
+mod bot_wiring;
 #[path = "message_schedule.rs"]
 mod message_schedule;
 use message_schedule::{MessageSchedule, MessageScheduleEditor, MessageScheduleTarget};
@@ -13904,6 +13906,7 @@ pub struct VibexWorkbench {
     window_activation_subscription: Option<Subscription>,
     quit_subscription: Option<Subscription>,
     _agent_subscriptions: Vec<Subscription>,
+    bot_shell: bot_wiring::BotShellState,
 }
 
 /// Wires one session's composer textarea to the workbench.
@@ -15638,6 +15641,7 @@ impl VibexWorkbench {
             window_activation_subscription: None,
             quit_subscription: None,
             _agent_subscriptions: agent_subscriptions,
+            bot_shell: bot_wiring::BotShellState::default(),
         };
         this.schedule_startup_loading_indicator(cx);
         this.start_sidebar_auto_archive_schedule(cx);
@@ -21518,6 +21522,7 @@ impl VibexWorkbench {
         // cards show the feature as not set up here rather than as on.
         self.sync_agent_tool_state(cx);
         self.backend = Some(facade);
+        self.sync_bots_from_backend(cx);
         self.attach_remote_event_stream(backend, cx);
         self.load_agent_overview(cx);
         self.runtime_status = RuntimeStatus::Ready;
@@ -22584,6 +22589,7 @@ impl VibexWorkbench {
             management.set_runtime(runtime.clone(), cx);
         });
         self.backend = Some(facade);
+        self.sync_bots_from_backend(cx);
         self.attach_update_status(runtime.clone(), cx);
         self.attach_event_stream(runtime.clone(), cx);
         self.load_local_runtime_name(runtime.clone(), cx);
@@ -28238,7 +28244,35 @@ impl VibexWorkbench {
     /// walk over the sessions rather than a rebuild of the workspaces, the
     /// agent summaries and the organization tree.
     fn sidebar_filtered_groups(&mut self) -> Rc<Vec<SidebarProjectProjection>> {
-        let groups = self.sidebar_workspace_groups("");
+        let mut groups = self.sidebar_workspace_groups("");
+        if !self.bot_shell.bot_owned_workspace_ids.is_empty() {
+            let pruned = groups
+                .iter()
+                .filter_map(|group| {
+                    let workspaces = group
+                        .workspaces
+                        .iter()
+                        .filter(|ws| !self.should_hide_sidebar_workspace(&ws.workspace.id))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let compact_sessions = group
+                        .compact_sessions
+                        .iter()
+                        .filter(|s| !self.should_hide_sidebar_workspace(&s.workspace_id))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    (!workspaces.is_empty() || !compact_sessions.is_empty()).then(|| {
+                        SidebarProjectProjection {
+                            row_id: group.row_id.clone(),
+                            project: group.project.clone(),
+                            workspaces,
+                            compact_sessions,
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            groups = Rc::new(pruned);
+        }
         let filter = self.sidebar_session_filter;
         if !filter.narrowed() {
             return groups;
@@ -35456,6 +35490,7 @@ impl VibexWorkbench {
         {
             self.session_terminal_focus_request = Some(session_id.as_str().to_string());
         }
+        self.sync_selected_bot_from_active_session(cx);
         cx.notify();
     }
 
@@ -41867,6 +41902,9 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let session_id = message.session_id.clone();
+        if self.try_dispatch_bot_composer_message(&session_id, &message.text, cx) {
+            return;
+        }
         let delivery = composer_queue_message_delivery(behavior);
         let Some(runtime) = self.local_authority() else {
             let Some(backend) = self.backend.clone() else {
@@ -56138,6 +56176,9 @@ impl VibexWorkbench {
     /// the workbench's render pass — the panel that owns an element tree also
     /// owns its frame requests. See [`ChildAgentRailView`].
     fn render_right_rail_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(panel) = self.render_active_bot_right_panel(cx) {
+            return panel;
+        }
         if self.child_agent_panel_active {
             // The rail owns its element tree: see [`ChildAgentRailView`]. It is
             // embedded here rather than built inline because everything the rail
@@ -60388,6 +60429,7 @@ impl VibexWorkbench {
                     .flex_none()
                     .bg(cx.theme().sidebar_border.opacity(0.70)),
             )
+            .child(self.render_bot_sidebar(cx))
             .child(
                 h_flex()
                     .min_h(px(24.0))
@@ -72640,6 +72682,7 @@ impl VibexWorkbench {
             None
         };
         let pinned_ui_strip = self.render_pinned_ui_surfaces_strip(cx);
+        let bot_chat_chrome = self.render_active_bot_chat_chrome(cx);
         v_flex()
             .id("agent-workbench")
             .size_full()
@@ -72656,6 +72699,7 @@ impl VibexWorkbench {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
+                    .when_some(bot_chat_chrome, |this, chrome| this.child(chrome))
                     .when_some(pinned_ui_strip, |this, strip| this.child(strip))
                     .child(runtime_controls)
                     .when(pending_permission, |this| {
@@ -117048,6 +117092,10 @@ impl Render for VibexWorkbench {
                 {
                     this.close_attachment_preview(cx);
                     cx.stop_propagation();
+                } else if this.bot_shell.create_draft.is_some() && event.keystroke.key == "escape" {
+                    this.bot_shell.create_draft = None;
+                    cx.notify();
+                    cx.stop_propagation();
                 }
             }))
             .on_drag_move(
@@ -117126,6 +117174,10 @@ impl Render for VibexWorkbench {
                 this.child(preview)
             })
             .when_some(command_palette_overlay, |this, overlay| this.child(overlay))
+            .when_some(
+                self.render_bot_create_dialog_overlay(cx),
+                |this, overlay| this.child(overlay),
+            )
             .when_some(onboarding_overlay, |this, overlay| this.child(overlay))
             .when_some(startup_loading, |this, overlay| this.child(overlay))
     }

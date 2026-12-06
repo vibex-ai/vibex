@@ -5,6 +5,7 @@
 
 mod agent_ordering;
 mod agent_workbench;
+mod bot;
 mod browser;
 mod composer;
 mod computer;
@@ -31,6 +32,7 @@ mod worktree_session;
 
 pub use agent_ordering::*;
 pub use agent_workbench::*;
+pub use bot::*;
 pub use browser::*;
 pub use composer::*;
 pub use computer::*;

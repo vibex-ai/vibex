@@ -86,6 +86,8 @@ use vibex_db::{
 use vibex_fs::WorkspaceFileService;
 use vibex_terminal::TerminalManager;
 
+mod bot;
+pub use bot::RemoteBotService;
 mod team;
 pub use team::RemoteTeamService;
 
@@ -162,6 +164,7 @@ struct RemoteRouterState {
     pairing_publications: Option<Arc<dyn RemotePairingRouteSource>>,
     sidebar_organization: Option<Arc<dyn RemoteSidebarOrganizationSource>>,
     team_service: Option<Arc<dyn RemoteTeamService>>,
+    bot_service: Option<Arc<dyn RemoteBotService>>,
     workbench: Option<RemoteWorkbenchRuntime>,
     provider: Option<RemoteProviderRuntime>,
 }
@@ -1026,6 +1029,7 @@ impl RemoteRouterState {
             management_snapshot: None,
             sidebar_organization: None,
             team_service: None,
+            bot_service: None,
             workbench: None,
             provider: None,
         }
@@ -1055,6 +1059,7 @@ impl RemoteRouterState {
             management_snapshot: None,
             sidebar_organization: None,
             team_service: None,
+            bot_service: None,
             workbench: None,
             provider: None,
         }
@@ -1089,6 +1094,7 @@ impl RemoteRouterState {
             management_snapshot: None,
             sidebar_organization: None,
             team_service: None,
+            bot_service: None,
             workbench: Some(workbench),
             provider: Some(provider),
         }
@@ -1125,6 +1131,7 @@ impl RemoteRouterState {
             management_snapshot: None,
             sidebar_organization: None,
             team_service: None,
+            bot_service: None,
             workbench: Some(workbench),
             provider: Some(provider),
         }
@@ -1275,6 +1282,15 @@ impl RemoteDispatcher {
 
     pub fn supports_team(&self) -> bool {
         self.state.team_service.is_some()
+    }
+
+    pub fn with_bot_service(mut self, service: Arc<dyn RemoteBotService>) -> Self {
+        self.state.bot_service = Some(service);
+        self
+    }
+
+    pub fn supports_bots(&self) -> bool {
+        self.state.bot_service.is_some()
     }
 
     pub fn supports_timeline_display_settings(&self) -> bool {
@@ -5625,6 +5641,43 @@ async fn dispatch_agent_request(
                 correlation_id,
             )?;
             serde_json::to_value(result?).map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::BotRpc(request) => {
+            let is_mutation = request.request.is_mutation();
+            let action_class = if is_mutation {
+                RemoteActionClass::MutateAgentSession
+            } else {
+                RemoteActionClass::ReadAgentSession
+            };
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                action_class,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let service = state.bot_service.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "bot_service_unavailable",
+                    "Bot capabilities are unavailable on this runtime",
+                )
+            })?;
+            let result = service
+                .execute_bot_action(request.request, format!("human:device:{}", auth.device_id))
+                .await;
+            if is_mutation {
+                audit_agent_mutation(
+                    &manager,
+                    Some(auth.device_id),
+                    RemoteAuditTargetKind::AgentSession,
+                    "bot",
+                    "Bot request from a paired device",
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            result
         }
 
         RemoteAgentRequest::ListSessions(request) => {
@@ -11771,6 +11824,7 @@ mod tests {
                 pairing_publications: None,
                 sidebar_organization: None,
                 team_service: None,
+                bot_service: None,
                 workbench: None,
                 provider: None,
             },

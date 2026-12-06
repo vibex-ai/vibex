@@ -185,30 +185,180 @@ impl<'a> ScheduledTaskRunner<'a> {
             task.project_id.as_ref(),
             task.workspace_id.as_ref(),
         )?;
-        let session = match self
-            .manager
-            .create_session(CreateAgentSessionRequest {
-                session_id: None,
-                defer_runtime_materialization: false,
-                runtime: runtime.clone(),
-                workspace_root: task.workspace_root.clone(),
-                workspace_mode: task.workspace_mode,
-                title: Some(format!("Scheduled: {}", task.title)),
-                safety: Some(task.safety.clone()),
-                tools: Default::default(),
-            })
-            .await
-        {
-            Ok(session) => session,
-            Err(err) => {
-                let completed = self.complete_run_with_error(
-                    &task,
-                    run,
-                    ScheduledTaskRunStatus::Failed,
-                    now_ms,
-                    &err,
-                )?;
-                return Ok(outcome_from_run(completed));
+
+        let (session, effective_prompt) = match &task.target {
+            vibex_core::ScheduledTaskTarget::BotRoutine {
+                bot_id,
+                mode,
+                precheck,
+            } => {
+                let conn = self.manager.open_migrated()?;
+                let bot = vibex_db::BotRepository::get(&conn, bot_id)?;
+                let Some(bot) = bot else {
+                    let err = VibexError::validation(
+                        "scheduler/bot_missing",
+                        "target bot for scheduled routine no longer exists",
+                    );
+                    let completed = self.complete_run_with_error(
+                        &task,
+                        run,
+                        ScheduledTaskRunStatus::Skipped,
+                        now_ms,
+                        &err,
+                    )?;
+                    return Ok(outcome_from_run(completed));
+                };
+                if bot.paused || bot.archived_at_ms.is_some() {
+                    let err = VibexError::validation(
+                        "scheduler/bot_paused",
+                        "target bot is paused or archived; routine run skipped",
+                    );
+                    let completed = self.complete_run_with_error(
+                        &task,
+                        run,
+                        ScheduledTaskRunStatus::Skipped,
+                        now_ms,
+                        &err,
+                    )?;
+                    return Ok(outcome_from_run(completed));
+                }
+                if matches!(
+                    precheck,
+                    vibex_core::ScheduledTaskPrecheckKind::OpenBotItemsStale
+                ) {
+                    let open_items =
+                        vibex_db::BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
+                    if open_items.is_empty() {
+                        let err = VibexError::validation(
+                            "scheduler/precheck_noop",
+                            "deterministic precheck found no open bot items; skipped without waking model",
+                        );
+                        let completed = self.complete_run_with_error(
+                            &task,
+                            run,
+                            ScheduledTaskRunStatus::Skipped,
+                            now_ms,
+                            &err,
+                        )?;
+                        return Ok(outcome_from_run(completed));
+                    }
+                }
+                let bot_workspace_root =
+                    vibex_db::WorkspaceRepository::get(&conn, &bot.home_workspace_id)?
+                        .map(|(_project, ws)| ws.root_path)
+                        .unwrap_or_else(|| task.workspace_root.clone());
+                drop(conn);
+
+                let reused_home =
+                    if matches!(mode, vibex_core::ScheduledTaskBotRoutineMode::HomeSession) {
+                        if let Some(home_sid) = bot.home_session_id.as_ref() {
+                            self.manager.get_session(home_sid).await.ok()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                let session = match reused_home {
+                    Some(existing) => existing,
+                    None => {
+                        let session_kind = match mode {
+                            vibex_core::ScheduledTaskBotRoutineMode::LookAround => {
+                                vibex_core::BotSessionKind::LookAroundRun
+                            }
+                            _ => vibex_core::BotSessionKind::RoutineRun,
+                        };
+                        match self
+                            .manager
+                            .create_session(CreateAgentSessionRequest {
+                                session_id: None,
+                                defer_runtime_materialization: false,
+                                runtime: bot
+                                    .default_runtime
+                                    .clone()
+                                    .unwrap_or_else(|| runtime.clone()),
+                                workspace_root: bot_workspace_root,
+                                workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+                                title: Some(format!("Routine: {}", task.title)),
+                                safety: Some(bot.safety.clone()),
+                                tools: bot.tools.clone(),
+                            })
+                            .await
+                        {
+                            Ok(created) => {
+                                if let Ok(conn) = self.manager.open_migrated() {
+                                    let _ = vibex_db::BotSessionRepository::link(
+                                        &conn,
+                                        &vibex_core::BotSessionLink {
+                                            bot_id: bot.id.clone(),
+                                            session_id: created.id.clone(),
+                                            kind: session_kind,
+                                            external_ref: Some(task.id.as_str().to_string()),
+                                            is_home: false,
+                                            created_at_ms: now_ms,
+                                        },
+                                    );
+                                }
+                                created
+                            }
+                            Err(err) => {
+                                let completed = self.complete_run_with_error(
+                                    &task,
+                                    run,
+                                    ScheduledTaskRunStatus::Failed,
+                                    now_ms,
+                                    &err,
+                                )?;
+                                return Ok(outcome_from_run(completed));
+                            }
+                        }
+                    }
+                };
+
+                let quiet_hint = if matches!(
+                    mode,
+                    vibex_core::ScheduledTaskBotRoutineMode::LookAround
+                ) {
+                    "\nIf nothing requires owner attention, call `vibex_bot_noop` and keep the reply silent."
+                } else {
+                    ""
+                };
+                let safe_title = task.title.replace(['[', ']'], "");
+                let wrapped = format!(
+                    "[From Routine: {safe_title} · routine · authority=owner_routine]\n{}{quiet_hint}",
+                    task.prompt
+                );
+                (session, wrapped)
+            }
+            vibex_core::ScheduledTaskTarget::FreshWorkspaceSession => {
+                let session = match self
+                    .manager
+                    .create_session(CreateAgentSessionRequest {
+                        session_id: None,
+                        defer_runtime_materialization: false,
+                        runtime: runtime.clone(),
+                        workspace_root: task.workspace_root.clone(),
+                        workspace_mode: task.workspace_mode,
+                        title: Some(format!("Scheduled: {}", task.title)),
+                        safety: Some(task.safety.clone()),
+                        tools: Default::default(),
+                    })
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(err) => {
+                        let completed = self.complete_run_with_error(
+                            &task,
+                            run,
+                            ScheduledTaskRunStatus::Failed,
+                            now_ms,
+                            &err,
+                        )?;
+                        return Ok(outcome_from_run(completed));
+                    }
+                };
+                (session, task.prompt.clone())
             }
         };
 
@@ -245,7 +395,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                     run.id.as_str()
                 ),
                 desired_runtime: runtime.clone(),
-                text: task.prompt.clone(),
+                text: effective_prompt,
                 attachments: Vec::new(),
                 reasoning_effort: runtime.reasoning_effort.clone(),
                 correlation_id: None,

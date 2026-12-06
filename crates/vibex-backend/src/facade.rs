@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    AgentBackend, BackendCapabilitySnapshot, BrowserBackend, DeviceBackend, FileBackend,
-    GitBackend, ManagementBackend, SidebarBackend, TerminalBackend, WorkspaceBackend,
+    AgentBackend, BackendCapabilitySnapshot, BotBackend, BrowserBackend, DeviceBackend,
+    DisconnectedBackend, FileBackend, GitBackend, ManagementBackend, SidebarBackend,
+    TerminalBackend, WorkspaceBackend,
 };
 
 #[derive(Clone)]
@@ -17,6 +18,7 @@ pub struct BackendFacade {
     management: Arc<dyn ManagementBackend>,
     device: Arc<dyn DeviceBackend>,
     sidebar: Arc<dyn SidebarBackend>,
+    bot: Arc<dyn BotBackend>,
 }
 
 impl BackendFacade {
@@ -71,7 +73,13 @@ impl BackendFacade {
             management,
             device,
             sidebar,
+            bot: Arc::new(DisconnectedBackend),
         }
+    }
+
+    pub fn with_bot(mut self, bot: Arc<dyn BotBackend>) -> Self {
+        self.bot = bot;
+        self
     }
 
     pub fn capabilities(&self) -> BackendCapabilitySnapshot {
@@ -122,5 +130,9 @@ impl BackendFacade {
 
     pub fn sidebar(&self) -> &Arc<dyn SidebarBackend> {
         &self.sidebar
+    }
+
+    pub fn bot(&self) -> &Arc<dyn BotBackend> {
+        &self.bot
     }
 }

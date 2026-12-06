@@ -846,6 +846,10 @@ pub struct VibexUseCapabilitySnapshot {
     /// the runtime omits `vibex_render_html`.
     #[serde(default = "default_intelligent_ui_html_available")]
     pub intelligent_ui_html_available: bool,
+    /// Whether this session belongs to a persistent Bot and may invoke
+    /// `vibex_bot_*` memory, item, wait, noop, and offer tools.
+    #[serde(default)]
+    pub bot_tools_available: bool,
     pub presentation: VibexUsePresentationCapability,
     /// Tools this caller may actually use. A tool that cannot succeed is not
     /// advertised as available.
@@ -915,10 +919,17 @@ pub enum VibexUseTool {
     RenderUi,
     UpdateUi,
     RenderHtml,
+    BotMemorySave,
+    BotMemoryForget,
+    BotItemUpsert,
+    BotCheckBack,
+    BotWatchPr,
+    BotNoop,
+    BotOffer,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 34] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -946,6 +957,13 @@ impl VibexUseTool {
         Self::RenderUi,
         Self::UpdateUi,
         Self::RenderHtml,
+        Self::BotMemorySave,
+        Self::BotMemoryForget,
+        Self::BotItemUpsert,
+        Self::BotCheckBack,
+        Self::BotWatchPr,
+        Self::BotNoop,
+        Self::BotOffer,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -977,11 +995,32 @@ impl VibexUseTool {
             Self::RenderUi => "vibex_render_ui",
             Self::UpdateUi => "vibex_update_ui",
             Self::RenderHtml => "vibex_render_html",
+            Self::BotMemorySave => "vibex_bot_memory_save",
+            Self::BotMemoryForget => "vibex_bot_memory_forget",
+            Self::BotItemUpsert => "vibex_bot_item_upsert",
+            Self::BotCheckBack => "vibex_bot_check_back",
+            Self::BotWatchPr => "vibex_bot_watch_pr",
+            Self::BotNoop => "vibex_bot_noop",
+            Self::BotOffer => "vibex_bot_offer",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    /// Whether the tool is exclusively exposed to persistent Bot sessions.
+    pub const fn is_bot_only(self) -> bool {
+        matches!(
+            self,
+            Self::BotMemorySave
+                | Self::BotMemoryForget
+                | Self::BotItemUpsert
+                | Self::BotCheckBack
+                | Self::BotWatchPr
+                | Self::BotNoop
+                | Self::BotOffer
+        )
     }
 
     /// Whether the tool only reads. Read tools never need a write grant.
@@ -998,6 +1037,7 @@ impl VibexUseTool {
                 | Self::GetEvents
                 | Self::ListGroups
                 | Self::ReadApprovals
+                | Self::BotNoop
         )
     }
 
@@ -1075,6 +1115,9 @@ pub fn vibex_use_tool_definitions(
     VibexUseTool::ALL
         .into_iter()
         .filter(|tool| {
+            if tool.is_bot_only() {
+                return capability.bot_tools_available;
+            }
             if matches!(tool, VibexUseTool::React) {
                 return capability.reactions_available;
             }
@@ -1250,6 +1293,35 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              --foreground, --card, --primary, --muted-foreground, --border, --radius, \
              --chart-1..6, --font-sans, --font-mono), and captures a PNG snapshot for timeline \
              thumbnails, TUI, and IM fallback."
+        }
+        VibexUseTool::BotMemorySave => {
+            "Save a concise, durable fact or preference into this Bot's managed Markdown memory \
+             (global MEMORY.md, current thread-private note, or a topic note). Secrets are \
+             automatically redacted and overflow lines are archived cleanly."
+        }
+        VibexUseTool::BotMemoryForget => {
+            "Explicitly forget an outdated or incorrect line from this Bot's managed Markdown \
+             memory and record an undoable audit entry."
+        }
+        VibexUseTool::BotItemUpsert => {
+            "Create or update a human-facing Bot work item (status: planned, working, waiting, \
+             needs_you, done, canceled) linked to workers, pull requests, or blocking questions."
+        }
+        VibexUseTool::BotCheckBack => {
+            "Schedule a one-shot follow-up check in this conversation between 1 minute and 90 \
+             days from now without interrupting the user."
+        }
+        VibexUseTool::BotWatchPr => {
+            "Register a one-shot wait on a pull request for CI completion, merge conflicts, \
+             review updates, or timeout."
+        }
+        VibexUseTool::BotNoop => {
+            "End a background routine, check-back, or inspection quietly without sending a \
+             notification or raising an unread badge."
+        }
+        VibexUseTool::BotOffer => {
+            "Present an idempotent inline action card inside the chat (such as requesting \
+             repository allow-list access or connecting an IM channel)."
         }
     }
 }
@@ -1707,6 +1779,99 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "fallbackMarkdown": string("Concise Markdown summary shown in copy/export, notifications, and clients that cannot render HTML/images.")
             },
             "required": ["title", "html"]
+        }),
+        VibexUseTool::BotMemorySave => json!({
+            "type": "object",
+            "properties": {
+                "fact": string("Concise durable fact, preference, or decision to store."),
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "thread", "topic"],
+                    "description": "Where to store the fact: 'global' (MEMORY.md), 'thread' (current thread private note), or 'topic' (memory/<topic>.md)."
+                },
+                "topic": string("Topic slug required when scope='topic'."),
+                "until": string("Optional expiration date in YYYY-MM-DD format for time-bounded notes.")
+            },
+            "required": ["fact"]
+        }),
+        VibexUseTool::BotMemoryForget => json!({
+            "type": "object",
+            "properties": {
+                "query": string("Exact line or distinctive substring to remove from managed memory."),
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "thread", "topic"],
+                    "description": "Optional memory scope (defaults to 'global')."
+                },
+                "topic": string("Topic slug when scope='topic'.")
+            },
+            "required": ["query"]
+        }),
+        VibexUseTool::BotItemUpsert => json!({
+            "type": "object",
+            "properties": {
+                "itemId": string("Optional existing BotItemId to update; omit to create a new numbered item."),
+                "title": string("Short human-facing title for the work item."),
+                "summary": string("Optional concise progress summary."),
+                "status": {
+                    "type": "string",
+                    "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"]
+                },
+                "delegationId": string("Optional AgentDelegationId to link."),
+                "prRepo": string("Optional repository identifier for a linked pull request."),
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "prUrl": string("Optional pull request URL."),
+                "questionPrompt": string("Blocking question shown to the user when status='needs_you'."),
+                "questionDetail": string("Optional extra context for the blocking question.")
+            },
+            "required": ["title", "status"]
+        }),
+        VibexUseTool::BotCheckBack => json!({
+            "type": "object",
+            "properties": {
+                "delaySeconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 7776000,
+                    "description": "Seconds from now to wake this conversation (60s to 90 days)."
+                },
+                "note": string("Concise reminder of what to check when the timer fires."),
+                "itemId": string("Optional BotItemId associated with this follow-up.")
+            },
+            "required": ["delaySeconds", "note"]
+        }),
+        VibexUseTool::BotWatchPr => json!({
+            "type": "object",
+            "properties": {
+                "repo": string("Repository identifier (for example owner/repo)."),
+                "prNumber": { "type": "integer", "minimum": 1 },
+                "note": string("What condition to check when woken."),
+                "maxAttempts": { "type": "integer", "minimum": 1, "maximum": 5 },
+                "timeoutMinutes": { "type": "integer", "minimum": 5, "maximum": 1440 },
+                "itemId": string("Optional BotItemId associated with this pull request.")
+            },
+            "required": ["repo", "prNumber"]
+        }),
+        VibexUseTool::BotNoop => json!({
+            "type": "object",
+            "properties": {
+                "reason": string("Short internal reason why no user notification is needed.")
+            }
+        }),
+        VibexUseTool::BotOffer => json!({
+            "type": "object",
+            "properties": {
+                "offerId": string("Stable idempotency key for this offer card."),
+                "kind": {
+                    "type": "string",
+                    "enum": ["grant_project", "bind_im_channel", "create_specialist_bot", "custom"]
+                },
+                "title": string("Short card title."),
+                "description": string("Brief explanation of what accepting this offer will do."),
+                "actionLabel": string("Short imperative button label without trailing ellipsis."),
+                "payload": { "type": "object" }
+            },
+            "required": ["offerId", "kind", "title", "description", "actionLabel"]
         }),
     }
 }
@@ -3249,6 +3414,7 @@ mod tests {
             auto_session_title_available: true,
             intelligent_ui_available: true,
             intelligent_ui_html_available: true,
+            bot_tools_available: false,
             presentation: VibexUsePresentationCapability::default(),
             available_tools: Vec::new(),
         };
@@ -3261,8 +3427,18 @@ mod tests {
         assert!(names.contains(&"vibex_render_ui"));
         assert!(names.contains(&"vibex_update_ui"));
         assert!(names.contains(&"vibex_render_html"));
+        assert!(!names.contains(&"vibex_bot_memory_save"));
         assert!(!names.contains(&"vibex_create_group"));
         assert!(!names.contains(&"vibex_present_group"));
+
+        let mut bot_on = capability.clone();
+        bot_on.bot_tools_available = true;
+        let bot_names: Vec<String> = vibex_use_tool_definitions(&bot_on)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_memory_save"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_noop"));
 
         let mut reactions_off = capability.clone();
         reactions_off.reactions_available = false;

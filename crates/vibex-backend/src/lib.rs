@@ -9,6 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 mod agent;
+mod bot;
 mod browser;
 mod capability;
 mod device;
@@ -27,6 +28,7 @@ mod workspace;
 mod native;
 
 pub use agent::*;
+pub use bot::*;
 pub use browser::*;
 pub use capability::*;
 pub use device::*;

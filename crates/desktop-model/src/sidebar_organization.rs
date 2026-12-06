@@ -135,9 +135,22 @@ pub struct SidebarOrganizationState {
     pub archived_folders: BTreeMap<String, ArchivedSidebarFolder>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub archived_groups: BTreeMap<String, ArchivedSessionGroup>,
+    /// When `false` (the default), worktrees spawned by Bots stay folded out of
+    /// the main Projects tree so Bot-delegated background branches do not clutter
+    /// human workspaces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_bot_created_worktrees: bool,
 }
 
 impl SidebarOrganizationState {
+    pub fn hides_bot_created_worktrees(&self) -> bool {
+        !self.show_bot_created_worktrees
+    }
+
+    pub fn set_hide_bot_created_worktrees(&mut self, hide: bool) {
+        self.show_bot_created_worktrees = !hide;
+    }
+
     pub fn normalize(&mut self) {
         let mut folders = BTreeMap::new();
         for (id, folder) in std::mem::take(&mut self.folders) {
@@ -3114,6 +3127,7 @@ mod tests {
             collapsed_group_ids: BTreeSet::new(),
             archived_folders: BTreeMap::new(),
             archived_groups: BTreeMap::new(),
+            show_bot_created_worktrees: false,
         };
 
         state.normalize();
@@ -3644,6 +3658,7 @@ mod tests {
             collapsed_group_ids: BTreeSet::new(),
             archived_folders: BTreeMap::new(),
             archived_groups: BTreeMap::new(),
+            show_bot_created_worktrees: false,
         };
 
         state.normalize();
@@ -3696,6 +3711,7 @@ mod tests {
             collapsed_group_ids: BTreeSet::new(),
             archived_folders: BTreeMap::new(),
             archived_groups: BTreeMap::new(),
+            show_bot_created_worktrees: false,
         };
 
         state.normalize();

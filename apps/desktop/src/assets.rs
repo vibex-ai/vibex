@@ -2656,6 +2656,7 @@ impl AssetSource for VibexAssets {
             .chain(FILE_INTEGRATION_ASSETS.iter())
             .chain(AGENT_BRAND_ASSETS.iter())
             .chain(MODEL_PROVIDER_ASSETS.iter())
+            .chain(vibex_ui::BOT_SVG_ASSETS.iter())
             .find(|(asset_path, _)| *asset_path == path)
         {
             return Ok(Some(Cow::Borrowed(bytes)));
@@ -2673,6 +2674,7 @@ impl AssetSource for VibexAssets {
                 .chain(FILE_INTEGRATION_ASSETS.iter())
                 .chain(AGENT_BRAND_ASSETS.iter())
                 .chain(MODEL_PROVIDER_ASSETS.iter())
+                .chain(vibex_ui::BOT_SVG_ASSETS.iter())
                 .filter(|(asset_path, _)| asset_path.starts_with(path))
                 .map(|(asset_path, _)| SharedString::from(*asset_path)),
         );

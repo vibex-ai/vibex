@@ -10,6 +10,7 @@ members = [
   "crates/agent-claude",
   "crates/agent-codex",
   "crates/backup",
+  "crates/bot",
   "crates/config-switch",
   "crates/content",
   "crates/core",

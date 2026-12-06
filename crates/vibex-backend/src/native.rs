@@ -161,6 +161,7 @@ impl NativeBackend {
             self.clone(),
             self.clone(),
         )
+        .with_bot(self.clone())
     }
 }
 
@@ -6217,6 +6218,389 @@ impl DeviceBackend for NativeBackend {
                 .management()
                 .remote()
                 .list_audit(request)
+                .map_err(Into::into)
+        })
+    }
+}
+
+struct NativeBotEventSubscription {
+    rx: tokio::sync::broadcast::Receiver<vibex_core::BotEvent>,
+}
+
+impl crate::BotEventSubscription for NativeBotEventSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::BotEvent>> {
+        Box::pin(async move {
+            loop {
+                match self.rx.recv().await {
+                    Ok(event) => return Ok(Some(event)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(None),
+                }
+            }
+        })
+    }
+}
+
+impl crate::BotBackend for NativeBackend {
+    fn subscribe_bot_events(&self) -> BackendResult<Box<dyn crate::BotEventSubscription>> {
+        self.runtime.ensure_accepting_actions()?;
+        Ok(Box::new(NativeBotEventSubscription {
+            rx: self.runtime.bots().subscribe_events(),
+        }))
+    }
+
+    fn list_bots(&self, include_archived: bool) -> BackendFuture<'_, Vec<vibex_core::BotRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_bots(include_archived)
+                .map_err(Into::into)
+        })
+    }
+
+    fn get_bot(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().get_bot(&bot_id).map_err(Into::into)
+        })
+    }
+
+    fn create_bot(
+        &self,
+        request: vibex_core::CreateBotRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().create_bot(request).await.map_err(Into::into)
+        })
+    }
+
+    fn update_bot(
+        &self,
+        bot_id: vibex_core::BotId,
+        mut request: vibex_core::UpdateBotRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            request.bot_id = bot_id;
+            runtime.bots().update_bot(request).map_err(Into::into)
+        })
+    }
+
+    fn delete_bot(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().delete_bot(&bot_id).map_err(Into::into)
+        })
+    }
+
+    fn pause_bot(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().pause_bot(&bot_id).await.map_err(Into::into)
+        })
+    }
+
+    fn resume_bot(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().resume_bot(&bot_id).await.map_err(Into::into)
+        })
+    }
+
+    fn pause_all_bots(&self) -> BackendFuture<'_, usize> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().pause_all_bots().map_err(Into::into)
+        })
+    }
+
+    fn start_fresh_home_chat(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, AgentSession> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .start_fresh_home_chat(&bot_id)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn create_bot_thread(
+        &self,
+        bot_id: vibex_core::BotId,
+        title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .create_bot_thread(&bot_id, vibex_core::BotSessionKind::Thread, title, None)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_bot_sessions(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotSessionLink>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_bot_sessions(&bot_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn send_bot_message(
+        &self,
+        request: vibex_core::SendBotMessageRequest,
+    ) -> BackendFuture<'_, Vec<TimelineItem>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let sender = request.sender_label.as_deref().unwrap_or("You");
+            runtime
+                .bots()
+                .send_bot_message(
+                    &request.bot_id,
+                    request.session_id,
+                    request.text,
+                    request.attachments,
+                    sender,
+                    "desktop_chat",
+                    vibex_core::BotInputAuthority::Owner,
+                )
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn get_bot_status(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, vibex_core::BotStatusSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().get_bot_status(&bot_id).map_err(Into::into)
+        })
+    }
+
+    fn list_bot_statuses(&self) -> BackendFuture<'_, Vec<vibex_core::BotStatusSnapshot>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().list_bot_statuses().map_err(Into::into)
+        })
+    }
+
+    fn list_needs_you(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotNeedsYouEntry>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_needs_you(bot_id.as_ref())
+                .map_err(Into::into)
+        })
+    }
+
+    fn mark_inbox_state(
+        &self,
+        _bot_id: vibex_core::BotId,
+        item_key: String,
+        state: vibex_core::BotInboxMarkState,
+    ) -> BackendFuture<'_, vibex_core::BotInboxMark> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .mark_inbox_state("needs_you", &item_key, state)
+                .map_err(Into::into)
+        })
+    }
+
+    fn memory_snapshot(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, vibex_core::BotMemorySnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .memory_snapshot(&bot_id, None)
+                .map_err(Into::into)
+        })
+    }
+
+    fn save_memory(
+        &self,
+        request: vibex_core::SaveBotMemoryRequest,
+    ) -> BackendFuture<'_, vibex_core::BotMemoryJournalEntry> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .save_memory_request(request, vibex_core::BotInputAuthority::Owner)
+                .map_err(Into::into)
+        })
+    }
+
+    fn forget_memory(
+        &self,
+        request: vibex_core::ForgetBotMemoryRequest,
+    ) -> BackendFuture<'_, Option<vibex_core::BotMemoryJournalEntry>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .forget_memory(
+                    &request.bot_id,
+                    request.scope,
+                    None,
+                    request.topic.as_deref(),
+                    &request.target,
+                )
+                .map_err(Into::into)
+        })
+    }
+
+    fn undo_memory(
+        &self,
+        bot_id: vibex_core::BotId,
+        entry_id: String,
+    ) -> BackendFuture<'_, vibex_core::BotMemoryJournalEntry> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .undo_memory(&bot_id, &entry_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn resolve_soul_drift(
+        &self,
+        bot_id: vibex_core::BotId,
+        resolution: vibex_core::BotSoulDriftResolution,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .resolve_soul_drift(&bot_id, resolution)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_items(
+        &self,
+        bot_id: vibex_core::BotId,
+        include_closed: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotItem>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_items(&bot_id, include_closed)
+                .map_err(Into::into)
+        })
+    }
+
+    fn snooze_item(
+        &self,
+        item_id: vibex_core::BotItemId,
+        until_ms: i64,
+    ) -> BackendFuture<'_, vibex_core::BotItem> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .snooze_item(&item_id, until_ms)
+                .map_err(Into::into)
+        })
+    }
+
+    fn dismiss_item(
+        &self,
+        item_id: vibex_core::BotItemId,
+    ) -> BackendFuture<'_, vibex_core::BotItem> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().dismiss_item(&item_id).map_err(Into::into)
+        })
+    }
+
+    fn accept_offer(
+        &self,
+        bot_id: vibex_core::BotId,
+        offer_key: String,
+        grant_project_id: Option<ProjectId>,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .accept_offer_with_project(&bot_id, &offer_key, grant_project_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_waits(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, Vec<vibex_core::BotWait>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().list_waits(&bot_id, true).map_err(Into::into)
+        })
+    }
+
+    fn cancel_wait(&self, wait_id: vibex_core::BotWaitId) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().cancel_wait(&wait_id).map_err(Into::into)
+        })
+    }
+
+    fn hand_over_workspace(
+        &self,
+        request: vibex_core::HandOverWorkspaceRequest,
+    ) -> BackendFuture<'_, vibex_core::HandOverWorkspaceResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .hand_over_workspace(request)
+                .await
                 .map_err(Into::into)
         })
     }

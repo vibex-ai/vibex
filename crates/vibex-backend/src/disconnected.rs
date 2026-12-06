@@ -1895,6 +1895,191 @@ impl DeviceBackend for DisconnectedBackend {
     }
 }
 
+impl crate::BotBackend for DisconnectedBackend {
+    fn subscribe_bot_events(&self) -> BackendResult<Box<dyn crate::BotEventSubscription>> {
+        Err(Self::error())
+    }
+
+    fn list_bots(&self, _include_archived: bool) -> BackendFuture<'_, Vec<vibex_core::BotRecord>> {
+        disconnected_future!()
+    }
+
+    fn get_bot(&self, _bot_id: vibex_core::BotId) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
+    fn create_bot(
+        &self,
+        _request: vibex_core::CreateBotRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
+    fn update_bot(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _request: vibex_core::UpdateBotRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
+    fn delete_bot(&self, _bot_id: vibex_core::BotId) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn pause_bot(&self, _bot_id: vibex_core::BotId) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
+    fn resume_bot(&self, _bot_id: vibex_core::BotId) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
+    fn pause_all_bots(&self) -> BackendFuture<'_, usize> {
+        disconnected_future!()
+    }
+
+    fn start_fresh_home_chat(&self, _bot_id: vibex_core::BotId) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
+    fn create_bot_thread(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession> {
+        disconnected_future!()
+    }
+
+    fn list_bot_sessions(
+        &self,
+        _bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotSessionLink>> {
+        disconnected_future!()
+    }
+
+    fn send_bot_message(
+        &self,
+        _request: vibex_core::SendBotMessageRequest,
+    ) -> BackendFuture<'_, Vec<TimelineItem>> {
+        disconnected_future!()
+    }
+
+    fn get_bot_status(
+        &self,
+        _bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, vibex_core::BotStatusSnapshot> {
+        disconnected_future!()
+    }
+
+    fn list_bot_statuses(&self) -> BackendFuture<'_, Vec<vibex_core::BotStatusSnapshot>> {
+        disconnected_future!()
+    }
+
+    fn list_needs_you(
+        &self,
+        _bot_id: Option<vibex_core::BotId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotNeedsYouEntry>> {
+        disconnected_future!()
+    }
+
+    fn mark_inbox_state(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _item_key: String,
+        _state: vibex_core::BotInboxMarkState,
+    ) -> BackendFuture<'_, vibex_core::BotInboxMark> {
+        disconnected_future!()
+    }
+
+    fn memory_snapshot(
+        &self,
+        _bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, vibex_core::BotMemorySnapshot> {
+        disconnected_future!()
+    }
+
+    fn save_memory(
+        &self,
+        _request: vibex_core::SaveBotMemoryRequest,
+    ) -> BackendFuture<'_, vibex_core::BotMemoryJournalEntry> {
+        disconnected_future!()
+    }
+
+    fn forget_memory(
+        &self,
+        _request: vibex_core::ForgetBotMemoryRequest,
+    ) -> BackendFuture<'_, Option<vibex_core::BotMemoryJournalEntry>> {
+        disconnected_future!()
+    }
+
+    fn undo_memory(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _entry_id: String,
+    ) -> BackendFuture<'_, vibex_core::BotMemoryJournalEntry> {
+        disconnected_future!()
+    }
+
+    fn resolve_soul_drift(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _resolution: vibex_core::BotSoulDriftResolution,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
+    fn list_items(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _include_closed: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotItem>> {
+        disconnected_future!()
+    }
+
+    fn snooze_item(
+        &self,
+        _item_id: vibex_core::BotItemId,
+        _until_ms: i64,
+    ) -> BackendFuture<'_, vibex_core::BotItem> {
+        disconnected_future!()
+    }
+
+    fn dismiss_item(
+        &self,
+        _item_id: vibex_core::BotItemId,
+    ) -> BackendFuture<'_, vibex_core::BotItem> {
+        disconnected_future!()
+    }
+
+    fn accept_offer(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _offer_key: String,
+        _grant_project_id: Option<ProjectId>,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
+    fn list_waits(
+        &self,
+        _bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotWait>> {
+        disconnected_future!()
+    }
+
+    fn cancel_wait(&self, _wait_id: vibex_core::BotWaitId) -> BackendFuture<'_, bool> {
+        disconnected_future!()
+    }
+
+    fn hand_over_workspace(
+        &self,
+        _request: vibex_core::HandOverWorkspaceRequest,
+    ) -> BackendFuture<'_, vibex_core::HandOverWorkspaceResult> {
+        disconnected_future!()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
