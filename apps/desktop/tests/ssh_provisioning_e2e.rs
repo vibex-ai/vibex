@@ -257,8 +257,8 @@ async fn upgrade_preserves_the_home_and_rolls_back_a_bad_artifact() {
             _ => None,
         })
         .unwrap_or(RemoteArch::X86_64);
-    let old_version =
-        std::env::var("VIBEX_SSH_E2E_OLD_VERSION").unwrap_or_else(|_| "0.1.0-rc.8".to_string());
+    let old_version = std::env::var("VIBEX_SSH_E2E_OLD_VERSION")
+        .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
     let launch = LaunchConfig::new(
         &upgrade_home,
         &upgrade_root,
@@ -289,7 +289,59 @@ async fn upgrade_preserves_the_home_and_rolls_back_a_bad_artifact() {
         sha256: old_sha,
     };
     install_artifact(&command, &old, &upgrade_root, |_, _| {}).expect("install old runtime");
-    supervisor::ensure_started(&command, &launch).expect("start old runtime");
+    let old_status = supervisor::ensure_started(&command, &launch).expect("start old runtime");
+    let installed_version =
+        semver::Version::parse(&old_status.version).expect("parse installed server version");
+    let (upgrade_channel, default_new_version, bad_version) = if installed_version.pre.is_empty() {
+        (
+            SshRuntimeChannel::Stable,
+            format!(
+                "{}.{}.{}",
+                installed_version.major,
+                installed_version.minor,
+                installed_version.patch + 1
+            ),
+            format!(
+                "{}.{}.{}",
+                installed_version.major,
+                installed_version.minor,
+                installed_version.patch + 2
+            ),
+        )
+    } else if installed_version.pre.starts_with("rc") {
+        (
+            SshRuntimeChannel::Rc,
+            format!(
+                "{}.{}.{}-rc.1",
+                installed_version.major,
+                installed_version.minor,
+                installed_version.patch + 1
+            ),
+            format!(
+                "{}.{}.{}-rc.2",
+                installed_version.major,
+                installed_version.minor,
+                installed_version.patch + 1
+            ),
+        )
+    } else {
+        (
+            SshRuntimeChannel::Preview,
+            format!(
+                "{}.{}.{}-preview.1",
+                installed_version.major,
+                installed_version.minor,
+                installed_version.patch + 1
+            ),
+            format!(
+                "{}.{}.{}-preview.2",
+                installed_version.major,
+                installed_version.minor,
+                installed_version.patch + 1
+            ),
+        )
+    };
+    let new_version = std::env::var("VIBEX_SSH_E2E_NEW_VERSION").unwrap_or(default_new_version);
     let identity_path = format!("{upgrade_root}/home/relay/desktop-identity.json");
     let identity_before = remote_file_sha(&command, &identity_path);
 
@@ -305,20 +357,13 @@ async fn upgrade_preserves_the_home_and_rolls_back_a_bad_artifact() {
     let new_bytes = std::fs::read(&new_path).expect("read new artifact");
     let new = LocalArtifact {
         path: new_path,
-        version: "0.1.0-rc.9".to_string(),
+        version: new_version.clone(),
         arch,
         size: new_bytes.len() as u64,
         sha256: format!("{:x}", Sha256::digest(&new_bytes)),
     };
-    let outcome = upgrade_runtime(
-        &command,
-        &launch,
-        &new,
-        SshRuntimeChannel::Rc,
-        false,
-        |_, _| {},
-    )
-    .expect("upgrade to rc.9");
+    let outcome = upgrade_runtime(&command, &launch, &new, upgrade_channel, false, |_, _| {})
+        .expect("upgrade to next version");
     assert!(outcome.cleaned_versions >= 1, "rc.7 should be cleaned");
     assert_eq!(
         remote_file_sha(&command, &identity_path),
@@ -333,7 +378,7 @@ async fn upgrade_preserves_the_home_and_rolls_back_a_bad_artifact() {
     check.run().expect("rc.7 directory should be removed");
     if real_new_binary {
         let status = supervisor::status(&command, &launch).expect("new binary status");
-        assert_eq!(status.version, "0.1.0-rc.9");
+        assert_eq!(status.version, new_version);
     }
 
     let bad_binary = dir.path().join("vibex-server");
@@ -356,20 +401,13 @@ async fn upgrade_preserves_the_home_and_rolls_back_a_bad_artifact() {
     let bad_bytes = std::fs::read(&bad_path).unwrap();
     let bad = LocalArtifact {
         path: bad_path,
-        version: "0.1.0-rc.10".to_string(),
-        arch: RemoteArch::X86_64,
+        version: bad_version,
+        arch,
         size: bad_bytes.len() as u64,
         sha256: format!("{:x}", Sha256::digest(&bad_bytes)),
     };
-    let error = upgrade_runtime(
-        &command,
-        &launch,
-        &bad,
-        SshRuntimeChannel::Rc,
-        false,
-        |_, _| {},
-    )
-    .expect_err("bad runtime must fail and roll back");
+    let error = upgrade_runtime(&command, &launch, &bad, upgrade_channel, false, |_, _| {})
+        .expect_err("bad runtime must fail and roll back");
     assert!(
         error
             .rollback

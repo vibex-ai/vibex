@@ -2931,6 +2931,35 @@ impl SessionRepository {
         Ok(())
     }
 
+    pub fn transition_state(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        expected_state: AgentSessionState,
+        next_state: AgentSessionState,
+    ) -> VibexResult<bool> {
+        let changed_rows = conn
+            .execute(
+                "
+                UPDATE agent_sessions
+                SET state = ?3, updated_at_ms = ?4
+                WHERE session_id = ?1
+                    AND state = ?2
+                    AND deleted_at_ms IS NULL
+                ",
+                params![
+                    session_id.as_str(),
+                    enum_to_db(&expected_state)?,
+                    enum_to_db(&next_state)?,
+                    unix_timestamp_ms()
+                ],
+            )
+            .map_err(storage_err(
+                "session_state_update_failed",
+                "failed to update session state",
+            ))?;
+        Ok(changed_rows > 0)
+    }
+
     pub fn claim_running_turn(
         conn: &Connection,
         session_id: &VibexSessionId,

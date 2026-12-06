@@ -875,10 +875,11 @@ mod tests {
     #[test]
     fn materializes_absolute_image_paths_without_copying() {
         let session_id = VibexSessionId::new();
+        let expected_path = std::env::temp_dir().join("vibex-screenshot.PNG");
         let attachment = MessageAttachment {
             label: "screenshot".to_string(),
             mime_type: None,
-            uri: Some("/tmp/vibex-screenshot.PNG".to_string()),
+            uri: Some(expected_path.to_string_lossy().into_owned()),
             inline_text_offset: None,
         };
 
@@ -886,7 +887,7 @@ mod tests {
 
         assert_eq!(
             materialized[0].local_path.as_deref(),
-            Some(Path::new("/tmp/vibex-screenshot.PNG"))
+            Some(expected_path.as_path())
         );
         assert_eq!(materialized[0].mime_type.as_deref(), Some("image/png"));
         assert!(materialized[0].is_image());

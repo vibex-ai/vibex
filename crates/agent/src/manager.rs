@@ -4417,24 +4417,26 @@ impl AgentManager {
         if !still_pending_permissions.is_empty() || !still_pending_elicitations.is_empty() {
             return Ok(());
         }
-        let Some(latest) = SessionRepository::get(conn, session_id)? else {
-            return Ok(());
-        };
-        if latest.state == AgentSessionState::Running {
-            return Ok(());
-        }
         if self.session_turn_in_flight(session_id) {
             // The provider turn outlived the card: the resolution unblocked it,
-            // so it is working again rather than waiting on the user. Project
-            // `Running` instead of leaving the answered card's `NeedsInput` in
-            // place, which the sidebar would keep painting as a request for an
-            // answer. The turn settles the session when it finishes.
-            if latest.state == AgentSessionState::NeedsInput {
-                SessionRepository::update_state(conn, session_id, AgentSessionState::Running)?;
-            }
+            // so it is working again rather than waiting on the user. Compare-
+            // and-swap from `NeedsInput` instead of an unconditional write so a
+            // turn that finishes and settles to `Idle` concurrently cannot be
+            // overwritten back to `Running`.
+            let _ = SessionRepository::transition_state(
+                conn,
+                session_id,
+                AgentSessionState::NeedsInput,
+                AgentSessionState::Running,
+            )?;
             return Ok(());
         }
-        SessionRepository::update_state(conn, session_id, AgentSessionState::Idle)?;
+        let _ = SessionRepository::transition_state(
+            conn,
+            session_id,
+            AgentSessionState::NeedsInput,
+            AgentSessionState::Idle,
+        )?;
         Ok(())
     }
 

@@ -1691,7 +1691,7 @@ process.stdin.resume();
 "#
         );
         let temp = TempDir::new().unwrap();
-        let (store, _) = fixture_store(&temp, &hanging_script, Duration::from_millis(100));
+        let (store, _) = fixture_store(&temp, &hanging_script, Duration::from_millis(1_500));
         store.install(&descriptor).await.unwrap();
         let err = store.health_probe(&descriptor).await.unwrap_err();
         assert_eq!(err.code, "acp_health_probe_timeout");

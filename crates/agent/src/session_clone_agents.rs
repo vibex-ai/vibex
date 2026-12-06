@@ -3528,8 +3528,18 @@ mod tests {
             .join(&sid)
             .join("session.v3.jsonl.zstd");
         let jsonl = format!(
-            "{{\"type\":\"session\",\"version\":3,\"id\":\"{sid}\",\"cwd\":\"{}\"}}\n{{\"type\":\"message\",\"role\":\"user\",\"content\":\"hello\"}}\n",
-            src_ws.display()
+            "{}\n{}\n",
+            json!({
+                "type": "session",
+                "version": 3,
+                "id": sid,
+                "cwd": src_ws.to_str().unwrap(),
+            }),
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": "hello",
+            }),
         );
         let compressed = zstd::stream::encode_all(jsonl.as_bytes(), 3).unwrap();
         write_file_atomic(&src_file, &compressed).unwrap();
@@ -3573,8 +3583,12 @@ mod tests {
                 .join("src-slug")
                 .join(format!("{cb_sid}.jsonl")),
             format!(
-                "{{\"type\":\"session-meta\",\"sessionId\":\"{cb_sid}\",\"cwd\":\"{}\"}}\n",
-                src_ws.display()
+                "{}\n",
+                json!({
+                    "type": "session-meta",
+                    "sessionId": cb_sid,
+                    "cwd": src_ws.to_str().unwrap(),
+                })
             )
             .as_bytes(),
         )
@@ -3595,8 +3609,9 @@ mod tests {
                 .join(format!("{new_cb}.jsonl")),
         )
         .unwrap();
-        assert!(cb_out.contains(&new_cb));
-        assert!(cb_out.contains(dst_ws.to_str().unwrap()));
+        let cb_line0: Value = serde_json::from_str(cb_out.lines().next().unwrap()).unwrap();
+        assert_eq!(cb_line0["sessionId"], new_cb);
+        assert_eq!(cb_line0["cwd"], dst_ws.to_str().unwrap());
 
         // Gemini
         let gm_src = dir.path().join("src-gemini");
@@ -3657,8 +3672,13 @@ mod tests {
                 .join(dash_wrapped_cwd_slug(src_ws.to_str().unwrap()))
                 .join(format!("2026-11-30T10-00-00-000Z_{pi_sid}.jsonl")),
             format!(
-                "{{\"type\":\"session\",\"version\":3,\"id\":\"{pi_sid}\",\"cwd\":\"{}\"}}\n",
-                src_ws.display()
+                "{}\n",
+                json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": pi_sid,
+                    "cwd": src_ws.to_str().unwrap(),
+                })
             )
             .as_bytes(),
         )
@@ -3779,8 +3799,16 @@ mod tests {
         write_file_atomic(
             &cp_src_dir.join("events.jsonl"),
             format!(
-                "{{\"type\":\"session.start\",\"data\":{{\"sessionId\":\"{cp_sid}\",\"context\":{{\"cwd\":\"{}\"}}}}}}\n",
-                src_ws.display()
+                "{}\n",
+                json!({
+                    "type": "session.start",
+                    "data": {
+                        "sessionId": cp_sid,
+                        "context": {
+                            "cwd": src_ws.to_str().unwrap(),
+                        },
+                    },
+                })
             )
             .as_bytes(),
         )
