@@ -6253,7 +6253,7 @@ impl ManagementCenter {
     fn apply_agent_snapshot(&mut self, agents: Vec<AgentSnapshotEntry>, cx: &mut Context<Self>) {
         self.snapshot.agents = agents
             .into_iter()
-            .filter(|agent| vibex_core::is_user_visible_agent(&agent.id))
+            .filter(AgentSnapshotEntry::is_user_visible)
             .collect();
         self.reconcile_selected_agent();
         self.sync_projection_editor();
@@ -6562,7 +6562,7 @@ impl ManagementCenter {
                     this.snapshot.agents = agents
                         .agents
                         .into_iter()
-                        .filter(|agent| vibex_core::is_user_visible_agent(&agent.id))
+                        .filter(AgentSnapshotEntry::is_user_visible)
                         .collect();
                 }
                 if this.selected_agent_installation_pending() {
@@ -21421,10 +21421,7 @@ impl ManagementCenter {
             .snapshot
             .agents
             .iter()
-            .filter(|agent| {
-                agent.source_kind == vibex_core::AgentSourceKind::Custom
-                    || vibex_core::is_user_visible_agent(&agent.id)
-            })
+            .filter(|agent| agent.is_user_visible())
             .filter(|agent| management_agent_matches_search(agent, &query))
             .cloned()
             .collect::<Vec<_>>();
@@ -44352,10 +44349,7 @@ async fn load_agent_snapshot(backend: BackendFacade) -> VibexResult<Vec<AgentSna
         .map_err(crate::app::remote_error_into_vibex)?
         .agents
         .into_iter()
-        .filter(|agent| {
-            agent.source_kind == vibex_core::AgentSourceKind::Custom
-                || vibex_core::is_user_visible_agent(&agent.id)
-        })
+        .filter(AgentSnapshotEntry::is_user_visible)
         .collect())
 }
 
@@ -44404,7 +44398,7 @@ async fn load_snapshot(
     let mut catalog = bundle.catalog;
     catalog
         .agents
-        .retain(|agent| vibex_core::is_user_visible_agent(&agent.id));
+        .retain(vibex_core::AgentDefinition::is_user_visible);
     let model_provider_agent_ids = vibex_core::model_provider_configurable_agent_ids()?
         .into_iter()
         .map(|agent_id| agent_id.as_str().to_string())

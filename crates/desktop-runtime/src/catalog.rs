@@ -209,7 +209,7 @@ impl RuntimeOptionCatalogService {
         };
         agents
             .agents
-            .retain(|agent| vibex_core::is_user_visible_agent(&agent.id));
+            .retain(vibex_core::AgentSnapshotEntry::is_user_visible);
         let profiles = self.provider_config.list_runtime_profiles()?;
         let snapshots = self.snapshot_map()?;
         let model_snapshots = self.model_snapshot_records()?;

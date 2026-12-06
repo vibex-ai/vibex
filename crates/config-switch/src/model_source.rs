@@ -38,8 +38,8 @@ impl ProviderConfigService {
         request: AgentModelSourceDefaultRequest,
     ) -> VibexResult<AgentModelSourceDefault> {
         validate_default_scope(&request.scope)?;
-        require_agent_definition(&request.agent_id)?;
         let conn = self.open_connection()?;
+        require_agent_definition(&conn, &request.agent_id)?;
         AgentModelSourceDefaultRepository::resolve(&conn, request.scope, request.agent_id)
     }
 
@@ -53,8 +53,8 @@ impl ProviderConfigService {
         request: SetAgentModelSourceDefaultRequest,
     ) -> VibexResult<AgentModelSourceDefault> {
         validate_default_scope(&request.scope)?;
-        require_agent_definition(&request.agent_id)?;
         let mut conn = self.open_connection()?;
+        require_agent_definition(&conn, &request.agent_id)?;
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| {
@@ -166,8 +166,8 @@ impl ProviderConfigService {
         request: ClearAgentModelSourceDefaultRequest,
     ) -> VibexResult<bool> {
         validate_default_scope(&request.scope)?;
-        require_agent_definition(&request.agent_id)?;
         let conn = self.open_connection()?;
+        require_agent_definition(&conn, &request.agent_id)?;
         AgentModelSourceDefaultRepository::clear(&conn, request.scope, request.agent_id)
     }
 

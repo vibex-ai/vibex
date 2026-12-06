@@ -342,18 +342,43 @@ impl ProviderConfigService {
     }
 
     pub fn delete_custom_agent(&self, request: CustomAgentDeleteRequest) -> VibexResult<()> {
-        let conn = self.open_connection()?;
+        let mut conn = self.open_connection()?;
         let definition = CustomAgentDefinitionRepository::get(&conn, &request.agent_id)?
             .ok_or_else(|| {
                 VibexError::validation("custom_agent_not_found", "custom Agent was not found")
             })?;
         CustomAgentDefinitionRepository::delete(&conn, &request.agent_id)?;
+        let now = unix_timestamp_ms();
         let mut config =
             AgentConfigRepository::get(&conn, &request.agent_id)?.unwrap_or(definition);
         config.enabled = false;
-        config.deleted_at_ms = Some(unix_timestamp_ms());
-        config.updated_at_ms = unix_timestamp_ms();
+        config.deleted_at_ms = Some(now);
+        config.updated_at_ms = now;
         AgentConfigRepository::upsert(&conn, &config)?;
+        AgentRuntimeOptionSnapshotRepository::delete(&conn, &request.agent_id)?;
+        AgentAuthCatalogSnapshotRepository::delete_agent(&conn, &request.agent_id)?;
+        let internal_profiles =
+            ProviderProfileRepository::list_by_agent(&conn, &request.agent_id, true)?
+                .into_iter()
+                .filter(|profile| {
+                    !is_local_default_profile(&profile.id)
+                        && provider_option_value(
+                            &profile.provider_options,
+                            INTERNAL_PROFILE_ROLE_OPTION_KEY,
+                        )
+                        .as_deref()
+                            == Some(INTERNAL_AGENT_RUNTIME_PROFILE_ROLE)
+                })
+                .map(|profile| profile.id)
+                .collect::<Vec<_>>();
+        for profile_id in &internal_profiles {
+            ProviderProfileRepository::soft_delete(&mut conn, profile_id)?;
+            self.mark_legacy_projection_deleted(&conn, profile_id, now)?;
+        }
+        drop(conn);
+        for profile_id in &internal_profiles {
+            self.notify_profile_deleted(profile_id);
+        }
         Ok(())
     }
 
@@ -466,7 +491,10 @@ impl ProviderConfigService {
             )
             .with_diagnostic("agentId", agent_id.as_str()));
         }
-        require_agent_definition(&agent_id)?;
+        {
+            let conn = self.open_connection()?;
+            require_agent_definition(&conn, &agent_id)?;
+        }
         self.update_agent_config(AgentUpdateConfigRequest {
             agent_id: agent_id.clone(),
             added: None,
@@ -582,6 +610,23 @@ impl ProviderConfigService {
             acp_config.command = command.command.clone();
             acp_config.args = command.args.clone();
         }
+        let agent_env = if !config.env.is_empty() {
+            &config.env
+        } else {
+            &definition.env
+        };
+        for (key, value) in agent_env {
+            acp_config
+                .env
+                .retain(|reference| reference.key.trim() != key.as_str());
+            acp_config.env.push(AcpProviderEnvReference {
+                key: key.clone(),
+                source: AcpProviderEnvSource::Literal,
+                value: Some(value.clone()),
+                secret_lookup_key: None,
+                redacted_hint: "Agent configuration value".to_string(),
+            });
+        }
         if acp_config.command.trim().is_empty() {
             return Ok(());
         }
@@ -684,7 +729,7 @@ impl ProviderConfigService {
         request: AgentModelProviderProfileListRequest,
     ) -> VibexResult<AgentModelProviderProfileListResponse> {
         let conn = self.open_connection()?;
-        let definition = require_agent_definition(&request.agent_id)?;
+        let definition = require_agent_definition(&conn, &request.agent_id)?;
         let profiles = visible_model_provider_profiles(
             &conn,
             ProviderProfileRepository::list_by_agent(
@@ -716,9 +761,9 @@ impl ProviderConfigService {
         &self,
         request: AgentModelProviderDisplayOrderSetRequest,
     ) -> VibexResult<AgentModelProviderDisplayOrderSetResponse> {
-        require_agent_definition(&request.agent_id)?;
-        let mut seen = HashSet::new();
         let mut conn = self.open_connection()?;
+        require_agent_definition(&conn, &request.agent_id)?;
+        let mut seen = HashSet::new();
         let profiles = visible_model_provider_profiles(
             &conn,
             ProviderProfileRepository::list_by_agent(&conn, &request.agent_id, true)?,
@@ -770,8 +815,8 @@ impl ProviderConfigService {
         &self,
         request: vibex_core::AgentModelProviderDisplayOrderListRequest,
     ) -> VibexResult<vibex_core::AgentModelProviderDisplayOrderListResponse> {
-        require_agent_definition(&request.agent_id)?;
         let conn = self.open_connection()?;
+        require_agent_definition(&conn, &request.agent_id)?;
         Ok(vibex_core::AgentModelProviderDisplayOrderListResponse {
             entries: AgentModelProviderDisplayOrderRepository::list(&conn, &request.agent_id)?,
         })
@@ -782,14 +827,14 @@ impl ProviderConfigService {
         request: AgentModelProviderProfileCreateRequest,
     ) -> VibexResult<ProviderProfile> {
         validate_display_name(&request.display_name)?;
-        require_agent_definition(&request.agent_id)?;
+        let conn = self.open_connection()?;
+        require_agent_definition(&conn, &request.agent_id)?;
         validate_agent_model_interfaces(
             &request.agent_id,
             &request.configured_models,
             request.provider_options.as_ref(),
         )?;
         let provider_kind = agent_configuration_provider_kind(&request.agent_id);
-        let conn = self.open_connection()?;
         let configured_acp_models =
             configured_acp_model_ids(&request.configured_models, request.default_model.as_deref());
         let requested_provider_options =
@@ -1597,8 +1642,8 @@ impl ProviderConfigService {
         &self,
         request: AgentModelProviderFailoverListRequest,
     ) -> VibexResult<AgentModelProviderFailoverListResponse> {
-        require_agent_definition(&request.agent_id)?;
         let conn = self.open_connection()?;
+        require_agent_definition(&conn, &request.agent_id)?;
         Ok(AgentModelProviderFailoverListResponse {
             entries: AgentModelProviderFailoverRepository::list(&conn, &request.agent_id)?,
         })
@@ -1608,9 +1653,9 @@ impl ProviderConfigService {
         &self,
         request: AgentModelProviderFailoverSetRequest,
     ) -> VibexResult<AgentModelProviderFailoverListResponse> {
-        require_agent_definition(&request.agent_id)?;
-        let mut seen = HashSet::new();
         let mut conn = self.open_connection()?;
+        require_agent_definition(&conn, &request.agent_id)?;
+        let mut seen = HashSet::new();
         let mut entries = Vec::new();
         for (order_index, entry) in request.entries.into_iter().enumerate() {
             if !seen.insert(entry.provider_profile_id.clone()) {
@@ -1657,7 +1702,8 @@ impl ProviderConfigService {
         request: ProviderProfileCreateRequest,
     ) -> VibexResult<ProviderProfile> {
         validate_display_name(&request.display_name)?;
-        validate_profile_agent_kind(request.agent_id.as_ref(), request.kind)?;
+        let conn = self.open_connection()?;
+        validate_profile_agent_kind(&conn, request.agent_id.as_ref(), request.kind)?;
         if let Some(agent_id) = request.agent_id.as_ref() {
             validate_agent_model_interfaces(
                 agent_id,
@@ -1668,7 +1714,6 @@ impl ProviderConfigService {
         if request.kind == ProviderKind::Acp {
             validate_acp_profile_options(request.provider_options.as_ref())?;
         }
-        let conn = self.open_connection()?;
         // The legacy row is now built from the shared record rather than the other
         // way round. The shape is still constructed first, because the shared record
         // needs a stable id to derive its own from and the request carries fields —
@@ -2548,8 +2593,8 @@ impl ProviderConfigService {
         &self,
         request: vibex_core::AgentModelProviderBindRequest,
     ) -> VibexResult<ProviderProfile> {
-        require_agent_definition(&request.agent_id)?;
         let conn = self.open_connection()?;
+        require_agent_definition(&conn, &request.agent_id)?;
         // A Provider created on the global page has no legacy row to copy, so the
         // source is materialised from its shared record first. From here on the
         // two entry points behave the same: one legacy Profile per Agent.
@@ -9127,17 +9172,18 @@ fn agent_definition(
         .and_then(custom_agent_definition))
 }
 
-fn require_agent_definition(agent_id: &AgentId) -> VibexResult<AgentDefinition> {
-    builtin_agent_definitions()
-        .into_iter()
-        .find(|definition| definition.id == *agent_id)
-        .ok_or_else(|| {
-            VibexError::validation("agent_not_found", "Agent was not found")
-                .with_diagnostic("agentId", agent_id.as_str())
-        })
+fn require_agent_definition(
+    conn: &vibex_db::DbConnection,
+    agent_id: &AgentId,
+) -> VibexResult<AgentDefinition> {
+    agent_definition(conn, agent_id)?.ok_or_else(|| {
+        VibexError::validation("agent_not_found", "Agent was not found")
+            .with_diagnostic("agentId", agent_id.as_str())
+    })
 }
 
 fn validate_profile_agent_kind(
+    conn: &vibex_db::DbConnection,
     agent_id: Option<&AgentId>,
     provider_kind: ProviderKind,
 ) -> VibexResult<()> {
@@ -9149,7 +9195,7 @@ fn validate_profile_agent_kind(
     if provider_kind == ProviderKind::Acp {
         return Ok(());
     }
-    require_agent_definition(agent_id)?;
+    require_agent_definition(conn, agent_id)?;
     let configuration_kind = agent_model_provider_kind(agent_id);
     if provider_kind != ProviderKind::Acp && provider_kind != configuration_kind {
         return Err(VibexError::validation(
@@ -9180,7 +9226,7 @@ fn require_agent_profile(
     agent_id: &AgentId,
     provider_profile_id: &ProviderProfileId,
 ) -> VibexResult<ProviderProfile> {
-    require_agent_definition(agent_id)?;
+    require_agent_definition(conn, agent_id)?;
     let profile = ProviderProfileRepository::get(conn, provider_profile_id)?.ok_or_else(|| {
         VibexError::validation(
             "provider_profile_not_found",
@@ -9308,7 +9354,7 @@ fn require_failover_agent_profile(
     agent_id: &AgentId,
     provider_profile_id: &ProviderProfileId,
 ) -> VibexResult<ProviderProfile> {
-    require_agent_definition(agent_id)?;
+    require_agent_definition(conn, agent_id)?;
     let profile = ProviderProfileRepository::get(conn, provider_profile_id)?.ok_or_else(|| {
         VibexError::validation(
             "provider_profile_not_found",
@@ -9377,7 +9423,7 @@ fn is_legacy_seeded_agent_runtime_profile(
     {
         return false;
     }
-    let Ok(definition) = require_agent_definition(&profile.agent_id) else {
+    let Ok(definition) = require_agent_definition(conn, &profile.agent_id) else {
         return false;
     };
     profile.display_name == format!("{} ACP", definition.label)
@@ -10444,6 +10490,70 @@ mod tests {
         assert_eq!(custom.command.as_ref().unwrap().args, ["--acp"]);
         assert!(reopened.get_agent_acp_runtime_config(&agent_id).is_ok());
 
+        // Regression guard for #34: management snapshot and per-Agent provider
+        // APIs must resolve persisted custom Agents instead of returning
+        // `agent_not_found`.
+        let model_profiles = reopened
+            .list_agent_model_provider_profiles(AgentModelProviderProfileListRequest {
+                agent_id: agent_id.clone(),
+                include_disabled: true,
+            })
+            .expect("custom Agent must resolve when listing model provider profiles");
+        assert!(model_profiles.profiles.is_empty());
+
+        let global_scope = ProviderProfileDefaultScope {
+            kind: ProviderDefaultScopeKind::Global,
+            project_id: None,
+            workspace_id: None,
+        };
+        let default_provider = reopened
+            .get_agent_model_provider_default(AgentModelProviderDefaultRequest {
+                scope: global_scope.clone(),
+                agent_id: agent_id.clone(),
+            })
+            .expect("custom Agent must resolve when reading default model provider");
+        assert!(default_provider.provider_profile_id.is_none());
+
+        let default_source = reopened
+            .get_agent_model_source_default(vibex_core::AgentModelSourceDefaultRequest {
+                scope: global_scope,
+                agent_id: agent_id.clone(),
+            })
+            .expect("custom Agent must resolve when reading default model source");
+        assert!(default_source.source.is_none());
+
+        let display_order = reopened
+            .get_agent_model_provider_display_order(
+                vibex_core::AgentModelProviderDisplayOrderListRequest {
+                    agent_id: agent_id.clone(),
+                },
+            )
+            .expect("custom Agent must resolve when reading provider display order");
+        assert!(display_order.entries.is_empty());
+
+        let failover = reopened
+            .get_agent_model_provider_failover(AgentModelProviderFailoverListRequest {
+                agent_id: agent_id.clone(),
+            })
+            .expect("custom Agent must resolve when reading failover queue");
+        assert!(failover.entries.is_empty());
+
+        // Seeded internal ACP profile must carry the custom Agent's env.
+        let seeded_profile = reopened
+            .list_runtime_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.agent_id == agent_id && !is_local_default_profile(&profile.id))
+            .expect("custom Agent should seed an internal ACP runtime profile");
+        let launch_config = reopened
+            .get_acp_profile_config_for_launch(seeded_profile.id.clone())
+            .unwrap();
+        assert_eq!(launch_config.command, "my-acp-agent");
+        assert_eq!(launch_config.args, ["--acp"]);
+        assert!(launch_config.env.iter().any(|entry| {
+            entry.key == "EXAMPLE_MODE" && entry.value.as_deref() == Some("safe")
+        }));
+
         reopened
             .delete_custom_agent(CustomAgentDeleteRequest {
                 agent_id: agent_id.clone(),
@@ -10457,6 +10567,52 @@ mod tests {
                 .iter()
                 .any(|agent| agent.id == agent_id)
         );
+        assert!(
+            reopened
+                .list_agent_model_provider_profiles(AgentModelProviderProfileListRequest {
+                    agent_id: agent_id.clone(),
+                    include_disabled: true,
+                })
+                .is_err(),
+            "deleted custom Agent must no longer resolve"
+        );
+
+        // Recreating the same custom Agent ID with a different command/env must
+        // seed a fresh internal ACP profile rather than reusing the deleted one.
+        reopened
+            .create_custom_agent(CustomAgentCreateRequest {
+                agent_id: agent_id.clone(),
+                label: "My ACP Agent v2".to_string(),
+                description: None,
+                command: AgentCommandConfig {
+                    command: "my-acp-agent-v2".to_string(),
+                    args: vec!["--stdio".to_string()],
+                },
+                env: [("EXAMPLE_MODE".to_string(), "fast".to_string())]
+                    .into_iter()
+                    .collect(),
+            })
+            .unwrap();
+        let recreated_profile = reopened
+            .list_runtime_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.agent_id == agent_id && !is_local_default_profile(&profile.id))
+            .expect("recreated custom Agent should have a fresh internal ACP profile");
+        let recreated_launch = reopened
+            .get_acp_profile_config_for_launch(recreated_profile.id)
+            .unwrap();
+        assert_eq!(recreated_launch.command, "my-acp-agent-v2");
+        assert_eq!(recreated_launch.args, ["--stdio"]);
+        assert!(recreated_launch.env.iter().any(|entry| {
+            entry.key == "EXAMPLE_MODE" && entry.value.as_deref() == Some("fast")
+        }));
+
+        reopened
+            .delete_custom_agent(CustomAgentDeleteRequest {
+                agent_id: agent_id.clone(),
+            })
+            .unwrap();
         assert!(
             reopened
                 .create_custom_agent(CustomAgentCreateRequest {

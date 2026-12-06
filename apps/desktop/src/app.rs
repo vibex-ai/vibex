@@ -95176,10 +95176,7 @@ fn new_session_agent_snapshots(agents: Vec<AgentSnapshotEntry>) -> Vec<AgentSnap
 /// see what it is waiting for, and [`is_new_session_agent_available`] is the
 /// narrower question of whether that choice can create a session today.
 fn is_new_session_agent_choice(agent: &AgentSnapshotEntry) -> bool {
-    vibex_core::is_user_visible_agent(&agent.id)
-        && agent.added
-        && agent.enabled
-        && agent.deleted_at_ms.is_none()
+    agent.is_user_visible() && agent.added && agent.enabled && agent.deleted_at_ms.is_none()
 }
 
 fn is_new_session_agent_available(agent: &AgentSnapshotEntry) -> bool {

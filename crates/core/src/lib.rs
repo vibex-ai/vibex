@@ -106,7 +106,8 @@ pub use agent_config::{
     AgentSnapshotEntry, AgentSourceKind, AgentUpdateConfigRequest, CustomAgentCreateRequest,
     CustomAgentDeleteRequest, USER_VISIBLE_AGENT_IDS, acp_registry_agent_id,
     agent_id_for_provider_kind, agent_install_url, builtin_agent_definitions,
-    custom_agent_definition, is_user_visible_agent, supports_native_provider_import,
+    custom_agent_definition, is_user_visible_agent, is_user_visible_agent_source,
+    supports_native_provider_import,
 };
 pub use agent_model_source::{
     AgentModelSourceDefault, AgentModelSourceDefaultRequest, AgentModelSourceRef,

@@ -907,7 +907,7 @@ impl ManagementWorkflowController {
                     self.state.agents = response
                         .agents
                         .iter()
-                        .filter(|agent| vibex_core::is_user_visible_agent(&agent.id))
+                        .filter(|agent| agent.is_user_visible())
                         .map(AgentStatusProjection::from_entry)
                         .collect();
                 }

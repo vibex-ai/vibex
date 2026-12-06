@@ -505,6 +505,20 @@ pub fn is_user_visible_agent(agent_id: &AgentId) -> bool {
     USER_VISIBLE_AGENT_IDS.contains(&agent_id.as_str())
 }
 
+/// Returns whether an Agent is visible in Vibex's user-facing surfaces.
+///
+/// Built-in Agents follow the curated `USER_VISIBLE_AGENT_IDS` rollout list,
+/// while user-registered custom ACP Agents are always visible.
+pub fn is_user_visible_agent_source(agent_id: &AgentId, source_kind: AgentSourceKind) -> bool {
+    source_kind == AgentSourceKind::Custom || is_user_visible_agent(agent_id)
+}
+
+impl AgentDefinition {
+    pub fn is_user_visible(&self) -> bool {
+        is_user_visible_agent_source(&self.id, self.source_kind)
+    }
+}
+
 /// Returns whether Vibex can import a Provider configuration for this Agent.
 ///
 /// Native import reads CC Switch's provider table, and only these app types
@@ -548,6 +562,10 @@ pub fn custom_agent_definition(config: &AgentConfig) -> Option<AgentDefinition> 
 }
 
 impl AgentSnapshotEntry {
+    pub fn is_user_visible(&self) -> bool {
+        is_user_visible_agent_source(&self.id, self.source_kind)
+    }
+
     pub fn from_definition(
         definition: &AgentDefinition,
         config: Option<&AgentConfig>,
@@ -1218,5 +1236,42 @@ mod tests {
                 .all(|definition| !supports_native_provider_import(&definition.id)),
             "a hidden Agent must not advertise provider import"
         );
+    }
+
+    #[test]
+    fn custom_agent_visibility_always_allows_custom_source_kind() {
+        let custom_id = AgentId::parse("code-duck").unwrap();
+        assert!(!is_user_visible_agent(&custom_id));
+        assert!(is_user_visible_agent_source(
+            &custom_id,
+            AgentSourceKind::Custom
+        ));
+        assert!(!is_user_visible_agent_source(
+            &custom_id,
+            AgentSourceKind::Builtin
+        ));
+
+        let config = AgentConfig {
+            agent_id: custom_id.clone(),
+            runtime_kind: AgentRuntimeKind::Acp,
+            source_kind: AgentSourceKind::Custom,
+            label_override: Some("Code Duck".to_string()),
+            description_override: None,
+            enabled: true,
+            order_index: 999,
+            command: Some(AgentCommandConfig {
+                command: "vibe-acp".to_string(),
+                args: Vec::new(),
+            }),
+            env: BTreeMap::new(),
+            params: serde_json::json!({"connection": "acp", "custom": true}),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            deleted_at_ms: None,
+        };
+        let definition = custom_agent_definition(&config).expect("active custom definition");
+        assert!(definition.is_user_visible());
+        let snapshot = AgentSnapshotEntry::from_definition(&definition, Some(&config), None);
+        assert!(snapshot.is_user_visible());
     }
 }

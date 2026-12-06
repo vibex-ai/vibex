@@ -1174,16 +1174,13 @@ pub async fn assemble_management_snapshot(
         })?
         .agents
         .into_iter()
-        .filter(|agent| {
-            agent.source_kind == vibex_core::AgentSourceKind::Custom
-                || vibex_core::is_user_visible_agent(&agent.id)
-        })
+        .filter(vibex_core::AgentSnapshotEntry::is_user_visible)
         .collect::<Vec<_>>();
 
     let mut catalog = provider.list_agent_catalog()?;
     catalog
         .agents
-        .retain(|agent| vibex_core::is_user_visible_agent(&agent.id));
+        .retain(vibex_core::AgentDefinition::is_user_visible);
 
     let profiles = provider.list_profiles()?;
     // The global Providers page reads these two lists: one Profile per shared
@@ -1575,6 +1572,82 @@ mod management_snapshot_tests {
         assert!(
             gateway.runtime.status != vibex_core::ModelGatewayStatus::Starting,
             "a gateway that never started must report a terminal state, not Starting"
+        );
+
+        runtime.shutdown().await.unwrap();
+    }
+
+    /// Regression test for issue #34: adding a custom ACP Agent must not cause
+    /// the subsequent Config Center snapshot refresh to fail with
+    /// `agent_not_found`, and the custom Agent must stay visible in both the
+    /// management bundle and the runtime option catalog.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn management_snapshot_and_runtime_catalog_include_custom_acp_agent() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = DesktopRuntimeConfig::isolated_test(directory.path());
+        let runtime = DesktopRuntime::start(config).await.unwrap();
+        let agent_id = vibex_core::AgentId::parse("code-duck").unwrap();
+
+        runtime
+            .management()
+            .providers()
+            .management()
+            .create_custom_agent(vibex_core::CustomAgentCreateRequest {
+                agent_id: agent_id.clone(),
+                label: "Code Duck".to_string(),
+                description: Some("Mistral Vibe ACP".to_string()),
+                command: vibex_core::AgentCommandConfig {
+                    command: "vibe-acp".to_string(),
+                    args: Vec::new(),
+                },
+                env: Default::default(),
+            })
+            .expect("custom ACP Agent creation must succeed");
+
+        let snapshot = assemble_management_snapshot(
+            &runtime.management(),
+            vibex_core::ProviderProfileDefaultScope {
+                kind: vibex_core::ProviderDefaultScopeKind::Global,
+                project_id: None,
+                workspace_id: None,
+            },
+            false,
+        )
+        .await
+        .expect("Config Center snapshot must assemble with a custom ACP Agent");
+
+        assert!(
+            snapshot.agents.iter().any(|agent| {
+                agent.id == agent_id && agent.source_kind == vibex_core::AgentSourceKind::Custom
+            }),
+            "management snapshot agents must include the custom ACP Agent"
+        );
+        assert!(
+            snapshot.catalog.agents.iter().any(|agent| {
+                agent.id == agent_id && agent.source_kind == vibex_core::AgentSourceKind::Custom
+            }),
+            "management snapshot catalog must include the custom ACP Agent"
+        );
+        assert!(
+            snapshot
+                .agent_details
+                .iter()
+                .any(|detail| detail.agent_id == agent_id),
+            "management snapshot agent_details must include the custom ACP Agent"
+        );
+
+        let runtime_catalog = runtime
+            .agent
+            .runtime_catalog()
+            .list()
+            .await
+            .expect("runtime option catalog must list with a custom ACP Agent");
+        assert!(
+            runtime_catalog
+                .agents
+                .iter()
+                .any(|agent| agent.agent_id == agent_id),
+            "runtime option catalog must retain the custom ACP Agent"
         );
 
         runtime.shutdown().await.unwrap();
