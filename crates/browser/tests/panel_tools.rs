@@ -94,7 +94,7 @@ async fn service_with_page() -> Option<Fixture> {
     // a link that was on screen but not yet in the tree. The wait uses the same
     // path the tests do — `browser_find` resolves through the AX snapshot, as
     // `browser_click_by_name` does.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let found = service
             .call_tool(

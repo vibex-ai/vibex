@@ -1014,8 +1014,11 @@ mod live_tests {
         }
     }
 
+    static LIVE_IMPORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn source_state_round_trips_through_the_readers() {
+        let _guard = LIVE_IMPORT_LOCK.lock().await;
         if discovery::installation_by_id(None).is_none() {
             return;
         }
@@ -1053,6 +1056,7 @@ mod live_tests {
 
     #[tokio::test]
     async fn importing_writes_the_state_into_the_isolated_profile() {
+        let _guard = LIVE_IMPORT_LOCK.lock().await;
         if discovery::installation_by_id(None).is_none() {
             return;
         }

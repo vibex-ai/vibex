@@ -562,6 +562,7 @@ fn launch_system_installer(path: &Path) -> AppUpdateResult<()> {
 fn sync_file(path: &Path) -> AppUpdateResult<()> {
     OpenOptions::new()
         .read(true)
+        .write(cfg!(windows))
         .open(path)
         .and_then(|file| file.sync_all())
         .map_err(|_| {
