@@ -1566,6 +1566,86 @@ fn remote_market_install_writes_header_requirements_into_candidate_headers() {
     }
 }
 
+/// The TUI MCP editor rejects malformed header lines instead of silently
+/// dropping them, preserves colon/equals headers with base64/query values, and
+/// clears stale header text when saving a stdio server.
+#[test]
+fn mcp_editor_validates_headers_and_clears_them_for_stdio() {
+    let mut app = loaded(140, 40);
+    app.show_config_module(ConfigModule::Mcp, None);
+    app.perform(vibex_tui::action::Intent::EditSelectedEntry);
+
+    if let Some(Overlay::Form { form }) = app.overlay.as_mut() {
+        form.field_mut("transport").expect("transport").value = "http".to_string();
+        form.field_mut("url").expect("url").value = "https://mcp.example.test/mcp".to_string();
+        form.field_mut("headers").expect("headers").value =
+            "Authorization: Basic dXNlcjpwYXNz==\nMALFORMED_LINE\n".to_string();
+    } else {
+        panic!("editing MCP server opened no form");
+    }
+
+    let invalid = app.perform(vibex_tui::action::Intent::ConfigFormSave);
+    assert!(
+        invalid.effects.is_empty(),
+        "malformed headers must not emit a save mutation: {:?}",
+        invalid.effects
+    );
+    let Some(Overlay::Form { form }) = app.overlay.as_mut() else {
+        panic!("invalid save should keep the form open");
+    };
+    assert!(
+        form.error.is_some(),
+        "malformed headers must surface an error"
+    );
+
+    form.field_mut("headers").expect("headers").value =
+        "# auth\nAuthorization: Basic dXNlcjpwYXNz==\nX-Legacy = legacy-value\n".to_string();
+    let valid = app.perform(vibex_tui::action::Intent::ConfigFormSave);
+    match valid.effects.as_slice() {
+        [vibex_tui::app::Effect::ConfigMutation { mutation, .. }] => {
+            let vibex_tui::app::ConfigMutation::UpdateMcpServer(request) = mutation else {
+                panic!("the save was not an update: {mutation:?}");
+            };
+            assert_eq!(
+                request.headers,
+                Some(vec![
+                    vibex_core::McpServerHeaderEntry {
+                        name: "Authorization".to_string(),
+                        value: "Basic dXNlcjpwYXNz==".to_string(),
+                    },
+                    vibex_core::McpServerHeaderEntry {
+                        name: "X-Legacy".to_string(),
+                        value: "legacy-value".to_string(),
+                    },
+                ])
+            );
+        }
+        other => panic!("valid save produced {other:?}"),
+    }
+
+    // Switching back to stdio clears headers and does not fail on stale text.
+    let mut stdio_app = loaded(140, 40);
+    stdio_app.show_config_module(ConfigModule::Mcp, None);
+    stdio_app.perform(vibex_tui::action::Intent::EditSelectedEntry);
+    if let Some(Overlay::Form { form }) = stdio_app.overlay.as_mut() {
+        form.field_mut("transport").expect("transport").value = "stdio".to_string();
+        form.field_mut("command").expect("command").value = "npx".to_string();
+        form.field_mut("headers").expect("headers").value = "MALFORMED_LINE".to_string();
+    } else {
+        panic!("second MCP edit opened no form");
+    }
+    let stdio_outcome = stdio_app.perform(vibex_tui::action::Intent::ConfigFormSave);
+    match stdio_outcome.effects.as_slice() {
+        [vibex_tui::app::Effect::ConfigMutation { mutation, .. }] => {
+            let vibex_tui::app::ConfigMutation::UpdateMcpServer(request) = mutation else {
+                panic!("the stdio save was not an update: {mutation:?}");
+            };
+            assert_eq!(request.headers, Some(Vec::new()));
+        }
+        other => panic!("stdio save produced {other:?}"),
+    }
+}
+
 /// The command the form is about to save can be taken away.
 #[test]
 fn a_form_hands_over_the_command_it_is_about_to_save() {

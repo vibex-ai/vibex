@@ -3020,6 +3020,31 @@ const ERROR_MESSAGES: &[MessageTranslation] = &[
         zh_cn: "请检查所选运行时配置并重试。",
         zh_tw: "請檢查所選執行環境設定並重試。",
     },
+    MessageTranslation {
+        en: "An MCP server needs a name",
+        zh_cn: "MCP 服务需要名称",
+        zh_tw: "MCP 服務需要名稱",
+    },
+    MessageTranslation {
+        en: "A stdio MCP server needs a command",
+        zh_cn: "stdio MCP 服务需要命令",
+        zh_tw: "stdio MCP 服務需要命令",
+    },
+    MessageTranslation {
+        en: "An HTTP or SSE MCP server needs a URL",
+        zh_cn: "HTTP 或 SSE MCP 服务需要 URL",
+        zh_tw: "HTTP 或 SSE MCP 服務需要 URL",
+    },
+    MessageTranslation {
+        en: "Each header line must use Name: value format",
+        zh_cn: "每行请求头需使用 Name: value 格式",
+        zh_tw: "每行請求標頭需使用 Name: value 格式",
+    },
+    MessageTranslation {
+        en: "Select at least one Agent",
+        zh_cn: "请至少选择一个 Agent",
+        zh_tw: "請至少選擇一個 Agent",
+    },
 ];
 
 const ERROR_PREFIXES: &[MessageTranslation] = &[
@@ -3932,6 +3957,24 @@ mod tests {
         assert_eq!(
             localize_ui_message_for(ResolvedLocale::En, "已保存 src/main.rs"),
             "Saved src/main.rs"
+        );
+    }
+
+    #[test]
+    fn mcp_editor_validation_errors_localize_directly() {
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "Each header line must use Name: value format",
+            ),
+            "每行请求头需使用 Name: value 格式"
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhTw,
+                "Each header line must use Name: value format",
+            ),
+            "每行請求標頭需使用 Name: value 格式"
         );
     }
 }

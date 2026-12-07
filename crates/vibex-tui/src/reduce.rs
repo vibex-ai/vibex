@@ -3900,11 +3900,15 @@ impl App {
                     .into_iter()
                     .map(|(name, value)| vibex_core::McpServerEnvEntry { name, value })
                     .collect::<Vec<_>>();
-                let headers =
+                let headers = if transport == vibex_core::McpServerTransportKind::Stdio {
+                    Vec::new()
+                } else {
                     parse_header_pairs(form.value("headers").as_deref().unwrap_or_default())
+                        .map_err(|_| strings.config_form_error_header())?
                         .into_iter()
                         .map(|(name, value)| vibex_core::McpServerHeaderEntry { name, value })
-                        .collect::<Vec<_>>();
+                        .collect::<Vec<_>>()
+                };
                 let tags = split_tags(form.value("tags").as_deref().unwrap_or_default());
                 let status = match form.value("status").as_deref() {
                     Some("disabled") => vibex_core::McpServerStatus::Disabled,
@@ -9205,27 +9209,28 @@ fn parse_pairs(text: &str, separator: char) -> Vec<(String, String)> {
 ///
 /// Accepts both standard HTTP header syntax (`:`) and `=` so pasted headers
 /// and legacy `Name=value` drafts are preserved without mis-splitting base64
-/// or query values that contain `=` after `:`.
-fn parse_header_pairs(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            let split_at = match (line.find(':'), line.find('=')) {
-                (Some(colon), Some(equals)) => colon.min(equals),
-                (Some(colon), None) => colon,
-                (None, Some(equals)) => equals,
-                (None, None) => return None,
-            };
-            let name = line[..split_at].trim();
-            if name.is_empty() {
-                return None;
-            }
-            Some((name.to_string(), line[split_at + 1..].trim().to_string()))
-        })
-        .collect()
+/// or query values that contain `=` after `:`. Returns the 1-based line
+/// number of the first malformed line instead of silently dropping headers.
+fn parse_header_pairs(text: &str) -> Result<Vec<(String, String)>, usize> {
+    let mut headers = Vec::new();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let split_at = match (line.find(':'), line.find('=')) {
+            (Some(colon), Some(equals)) => colon.min(equals),
+            (Some(colon), None) => colon,
+            (None, Some(equals)) => equals,
+            (None, None) => return Err(index + 1),
+        };
+        let name = line[..split_at].trim();
+        if name.is_empty() {
+            return Err(index + 1);
+        }
+        headers.push((name.to_string(), line[split_at + 1..].trim().to_string()));
+    }
+    Ok(headers)
 }
 
 /// A comma-separated tag list.

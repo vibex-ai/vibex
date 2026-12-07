@@ -12591,11 +12591,11 @@ impl ManagementCenter {
             );
             return;
         }
-        let mut env_values = Vec::new();
+        let mut submitted_values = Vec::new();
         for (name, input) in &self.mcp_market_install_env {
             let value = input.read(cx).value().trim().to_string();
             if !value.is_empty() {
-                env_values.push(vibex_core::McpServerEnvEntry {
+                submitted_values.push(vibex_core::McpServerEnvEntry {
                     name: name.clone(),
                     value,
                 });
@@ -12603,7 +12603,11 @@ impl ManagementCenter {
         }
         let entry_id = entry.id.clone();
         let display_name = entry.name.clone();
-        let candidate = market_entry_to_candidate(&entry, &env_values);
+        let candidate = market_entry_to_candidate(&entry, &submitted_values);
+        // Header-targeted credentials live on `candidate.headers` only; keep
+        // `env_values` scoped to environment entries so Desktop and TUI send
+        // the same request shape.
+        let env_values = candidate.env.clone();
         let active_locale = locale::current_locale();
         self.mutation = Some(ManagementMutation::McpAction(format!(
             "marketInstall:{entry_id}"
