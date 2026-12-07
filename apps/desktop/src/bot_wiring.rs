@@ -2,24 +2,33 @@
 //!
 //! Included as a private submodule of `crate::app` so `VibexWorkbench` stays
 //! concise and conflict-free while owning full Bot lifecycle, sidebar
-//! projection, chat header, 3-tab right inspector, and New Bot modal state.
+//! projection, chat header, `/btw` ephemeral overlay, idempotent offer cards,
+//! 3-tab right inspector (`Today`, filterable `Items` + detail drawer,
+//! `Up next`, overnight `Tidy-up` undo, bundle export), and New Bot modal.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 
+use base64::Engine as _;
 use gpui::{AnyElement, Context, Task, Window};
+use vibex_bot::BotOfferSpec;
 use vibex_core::{
-    BotId, BotItem, BotItemId, BotMemorySnapshot, BotNeedsYouEntry, BotRecord,
-    BotSoulDriftResolution, BotStatusSnapshot, BotWait, BotWaitId, HandOverTarget,
-    HandOverWorkspaceRequest, ProjectId, ProjectRecord, SendBotMessageRequest, UpdateBotRequest,
-    VibexSessionId, WorkspaceId,
+    BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotId, BotItem, BotItemFilter, BotItemId,
+    BotItemStatus, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotRecord,
+    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
+    BotUpNextSuggestion, BotWait, BotWaitId, HandOverTarget, HandOverWorkspaceRequest, ProjectId,
+    ProjectRecord, SendBotMessageRequest, UpdateBotRequest, VibexSessionId, WorkspaceId,
 };
 use vibex_desktop_model::{BotSidebarProjection, should_hide_bot_worktree};
 
-use crate::bot_chat::{BotChatActions, render_bot_chat_chrome};
+use crate::bot_chat::{BotChatActions, BotChatExtras, render_bot_chat_chrome};
 use crate::bot_create_dialog::{BotCreateDialogActions, BotCreateDraft, render_bot_create_dialog};
-use crate::bot_right_panel::{BotInspectorActions, BotInspectorTab, render_bot_right_panel};
+use crate::bot_right_panel::{
+    BotInspectorActions, BotInspectorExtras, BotInspectorTab, render_bot_right_panel,
+};
 use crate::bot_sidebar::{BotSidebarActions, render_bot_sidebar_section};
+use crate::bot_today::current_local_snooze_presets;
 
 use super::{VibexWorkbench, unix_timestamp_ms};
 
@@ -33,6 +42,14 @@ pub(super) struct BotShellState {
     pub selected_memory: Option<BotMemorySnapshot>,
     pub selected_items: Vec<BotItem>,
     pub selected_waits: Vec<BotWait>,
+    pub selected_today: Option<BotTodayDigest>,
+    pub today_collapsed: bool,
+    pub items_filter: BotItemFilter,
+    pub show_stale_items: bool,
+    pub selected_item_detail_id: Option<BotItemId>,
+    pub selected_suggestions: Vec<BotUpNextSuggestion>,
+    pub active_btw: Option<BotBtwResponse>,
+    pub export_notice: Option<String>,
     pub sidebar_collapsed: bool,
     pub inspector_open: bool,
     pub inspector_tab: BotInspectorTab,
@@ -162,12 +179,17 @@ impl VibexWorkbench {
             .map(|bot| bot.id.clone());
         if matched != self.bot_shell.selected_bot_id {
             self.bot_shell.selected_bot_id = matched.clone();
+            self.bot_shell.selected_item_detail_id = None;
+            self.bot_shell.active_btw = None;
+            self.bot_shell.export_notice = None;
             if let Some(bot_id) = matched {
                 self.refresh_bot_detail(bot_id, cx);
             } else {
                 self.bot_shell.selected_memory = None;
                 self.bot_shell.selected_items.clear();
                 self.bot_shell.selected_waits.clear();
+                self.bot_shell.selected_today = None;
+                self.bot_shell.selected_suggestions.clear();
             }
         }
     }
@@ -181,14 +203,28 @@ impl VibexWorkbench {
             let memory = backend.bot().memory_snapshot(bot_id.clone()).await.ok();
             let items = backend
                 .bot()
-                .list_items(bot_id.clone(), false)
+                .list_items(bot_id.clone(), true)
                 .await
                 .unwrap_or_default();
-            let waits = backend.bot().list_waits(bot_id).await.unwrap_or_default();
-            (memory, items, waits)
+            let waits = backend
+                .bot()
+                .list_waits(bot_id.clone())
+                .await
+                .unwrap_or_default();
+            let today = backend
+                .bot()
+                .get_today_digest(Some(bot_id.clone()), Some(24))
+                .await
+                .ok();
+            let suggestions = backend
+                .bot()
+                .list_suggestions(bot_id)
+                .await
+                .unwrap_or_default();
+            (memory, items, waits, today, suggestions)
         });
         self.bot_shell.detail_task = Some(cx.spawn(async move |this, cx| {
-            let Ok((memory, items, waits)) = runner.await else {
+            let Ok((memory, items, waits, today, suggestions)) = runner.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -196,6 +232,8 @@ impl VibexWorkbench {
                     this.bot_shell.selected_memory = memory;
                     this.bot_shell.selected_items = items;
                     this.bot_shell.selected_waits = waits;
+                    this.bot_shell.selected_today = today;
+                    this.bot_shell.selected_suggestions = suggestions;
                     cx.notify();
                 }
             });
@@ -221,9 +259,10 @@ impl VibexWorkbench {
         )
     }
 
-    /// Routes composer messages for Bot sessions through `BotBackend::send_bot_message`
-    /// so the Manager Bot receives its provenance envelope, `SOUL.md`, memory
-    /// baseline, and active work context. Returns `true` when handled.
+    /// Routes composer messages for Bot sessions through `BotBackend::send_bot_message`,
+    /// or intercepts `/btw <question>` into the ephemeral side-question overlay
+    /// without mutating the main session timeline (`P2-T09`).
+    /// Returns `true` when handled.
     pub(super) fn try_dispatch_bot_composer_message(
         &mut self,
         session_id: &VibexSessionId,
@@ -236,6 +275,37 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return false;
         };
+
+        let trimmed = text.trim();
+        if let Some(question) = parse_btw_question(trimmed) {
+            let request = BotBtwRequest {
+                bot_id,
+                session_id: session_id.clone(),
+                anchor_sequence: None,
+                question: question.to_string(),
+            };
+            let runner =
+                gpui_tokio::Tokio::spawn(cx, async move { backend.bot().ask_btw(request).await });
+            self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+                let result = runner.await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(Ok(response)) => {
+                        this.bot_shell.active_btw = Some(response);
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        this.agent_error = Some(err.message);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.agent_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                });
+            }));
+            return true;
+        }
+
         let request = SendBotMessageRequest {
             bot_id: bot_id.clone(),
             session_id: Some(session_id.clone()),
@@ -344,20 +414,28 @@ impl VibexWorkbench {
     }
 
     /// Renders the Bot chat header, `First Look` checklist, active worker
-    /// strip, and `Needs you` cards when the active session belongs to a Bot.
+    /// strip, `Needs you` cards (with smart Snooze presets), idempotent inline
+    /// offer cards, and ephemeral `/btw` floating overlay.
     pub(super) fn render_active_bot_chat_chrome(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let status = self.active_bot_status()?.clone();
         let inspector_open = self.bot_shell.inspector_open;
+        let snooze_presets = current_local_snooze_presets(unix_timestamp_ms());
+        let offers = self.build_inline_offer_cards(&status.bot);
+
         let weak = cx.weak_entity();
         let w_fresh = weak.clone();
         let w_pause = weak.clone();
         let w_insp = weak.clone();
         let w_worker = weak.clone();
         let w_dismiss = weak.clone();
-        let w_snooze = weak;
+        let w_snooze = weak.clone();
+        let w_offer = weak.clone();
+        let w_btw_close = weak.clone();
+        let w_btw_fork = weak.clone();
+        let w_suggest = weak;
 
         let actions = BotChatActions {
             on_start_fresh: Rc::new(move |bot_id, _, cx| {
@@ -391,15 +469,75 @@ impl VibexWorkbench {
                     this.dismiss_bot_item_from_ui(bot_id, item_id, cx);
                 });
             }),
-            on_snooze_item: Rc::new(move |bot_id, item_id, _, cx| {
+            on_snooze_item: Rc::new(move |bot_id, item_id, until_ms, _, cx| {
                 let _ = w_snooze.update(cx, |this, cx| {
-                    let until_ms = unix_timestamp_ms() + 3_600_000;
                     this.snooze_bot_item_from_ui(bot_id, item_id, until_ms, cx);
+                });
+            }),
+            on_accept_offer: Rc::new(move |bot_id, offer_key, grant_project_id, _, cx| {
+                let _ = w_offer.update(cx, |this, cx| {
+                    this.accept_bot_offer_from_ui(bot_id, offer_key, grant_project_id, cx);
+                });
+            }),
+            on_close_btw: Rc::new(move |_, cx| {
+                let _ = w_btw_close.update(cx, |this, cx| {
+                    this.bot_shell.active_btw = None;
+                    cx.notify();
+                });
+            }),
+            on_fork_btw: Rc::new(move |btw, _, cx| {
+                let _ = w_btw_fork.update(cx, |this, cx| {
+                    this.fork_bot_btw_from_ui(btw, cx);
+                });
+            }),
+            on_apply_suggested_reply: Rc::new(move |text, _, cx| {
+                let _ = w_suggest.update(cx, |this, cx| {
+                    if let Some(session_id) = this.view_session_id.clone() {
+                        let _ = this.try_dispatch_bot_composer_message(&session_id, &text, cx);
+                    }
                 });
             }),
         };
 
-        Some(render_bot_chat_chrome(&status, inspector_open, actions, cx))
+        let extras = BotChatExtras {
+            snooze_presets: &snooze_presets,
+            offers: &offers,
+            active_btw: self.bot_shell.active_btw.as_ref(),
+            suggested_reply: None,
+        };
+
+        Some(render_bot_chat_chrome(
+            &status,
+            inspector_open,
+            extras,
+            actions,
+            cx,
+        ))
+    }
+
+    fn build_inline_offer_cards(&self, bot: &BotRecord) -> Vec<BotOfferCard> {
+        let mut cards = Vec::new();
+        if bot.allowed_project_ids.is_empty() {
+            for (project, workspace) in &self.workspaces {
+                if self
+                    .bot_shell
+                    .bot_home_workspace_ids
+                    .contains(&workspace.id)
+                {
+                    continue;
+                }
+                let spec = BotOfferSpec::AuthorizeProject {
+                    project_id: project.id.clone(),
+                    project_name: project.name.clone(),
+                };
+                let card = spec.to_card(&bot.accepted_offers);
+                if !card.accepted {
+                    cards.push(card);
+                    break;
+                }
+            }
+        }
+        cards
     }
 
     /// Renders the 3-tab Bot Inspector in the right rail when a Bot session is
@@ -412,6 +550,7 @@ impl VibexWorkbench {
             return None;
         }
         let status = self.active_bot_status()?.clone();
+        let snooze_presets = current_local_snooze_presets(unix_timestamp_ms());
         let weak = cx.weak_entity();
         let w_tab = weak.clone();
         let w_close = weak.clone();
@@ -421,7 +560,15 @@ impl VibexWorkbench {
         let w_undo = weak.clone();
         let w_soul = weak.clone();
         let w_look = weak.clone();
-        let w_refresh = weak;
+        let w_refresh = weak.clone();
+        let w_today = weak.clone();
+        let w_filter = weak.clone();
+        let w_stale = weak.clone();
+        let w_detail = weak.clone();
+        let w_status = weak.clone();
+        let w_snooze = weak.clone();
+        let w_sug = weak.clone();
+        let w_export = weak;
 
         let actions = BotInspectorActions {
             on_select_tab: Rc::new(move |tab, _, cx| {
@@ -474,6 +621,61 @@ impl VibexWorkbench {
                     this.refresh_bot_detail(bot_id, cx);
                 });
             }),
+            on_toggle_today: Rc::new(move |_, cx| {
+                let _ = w_today.update(cx, |this, cx| {
+                    this.bot_shell.today_collapsed = !this.bot_shell.today_collapsed;
+                    cx.notify();
+                });
+            }),
+            on_select_items_filter: Rc::new(move |filter, _, cx| {
+                let _ = w_filter.update(cx, |this, cx| {
+                    this.bot_shell.items_filter = filter;
+                    cx.notify();
+                });
+            }),
+            on_toggle_stale_items: Rc::new(move |_, cx| {
+                let _ = w_stale.update(cx, |this, cx| {
+                    this.bot_shell.show_stale_items = !this.bot_shell.show_stale_items;
+                    cx.notify();
+                });
+            }),
+            on_select_item_detail: Rc::new(move |item_id, _, cx| {
+                let _ = w_detail.update(cx, |this, cx| {
+                    this.bot_shell.selected_item_detail_id = item_id;
+                    cx.notify();
+                });
+            }),
+            on_update_item_status: Rc::new(move |bot_id, item_id, new_status, _, cx| {
+                let _ = w_status.update(cx, |this, cx| {
+                    this.update_bot_item_status_from_ui(bot_id, item_id, new_status, cx);
+                });
+            }),
+            on_snooze_item_until: Rc::new(move |bot_id, item_id, until_ms, _, cx| {
+                let _ = w_snooze.update(cx, |this, cx| {
+                    this.snooze_bot_item_from_ui(bot_id, item_id, until_ms, cx);
+                });
+            }),
+            on_update_suggestion: Rc::new(move |bot_id, suggestion_id, new_status, _, cx| {
+                let _ = w_sug.update(cx, |this, cx| {
+                    this.update_bot_suggestion_from_ui(bot_id, suggestion_id, new_status, cx);
+                });
+            }),
+            on_export_bundle: Rc::new(move |bot_id, _, cx| {
+                let _ = w_export.update(cx, |this, cx| {
+                    this.export_bot_bundle_from_ui(bot_id, cx);
+                });
+            }),
+        };
+
+        let extras = BotInspectorExtras {
+            today_digest: self.bot_shell.selected_today.as_ref(),
+            today_collapsed: self.bot_shell.today_collapsed,
+            items_filter: self.bot_shell.items_filter,
+            show_stale_items: self.bot_shell.show_stale_items,
+            selected_item_detail_id: self.bot_shell.selected_item_detail_id.as_ref(),
+            suggestions: &self.bot_shell.selected_suggestions,
+            snooze_presets: &snooze_presets,
+            export_notice: self.bot_shell.export_notice.as_deref(),
         };
 
         Some(render_bot_right_panel(
@@ -482,6 +684,7 @@ impl VibexWorkbench {
             &self.bot_shell.selected_items,
             &self.bot_shell.selected_waits,
             self.bot_shell.inspector_tab,
+            extras,
             actions,
             cx,
         ))
@@ -747,6 +950,31 @@ impl VibexWorkbench {
         }));
     }
 
+    fn update_bot_item_status_from_ui(
+        &mut self,
+        bot_id: BotId,
+        item_id: BotItemId,
+        status: BotItemStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .update_item_status(item_id, status, None)
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let _ = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bot_id, cx);
+            });
+        }));
+    }
+
     fn snooze_bot_item_from_ui(
         &mut self,
         bot_id: BotId,
@@ -765,6 +993,136 @@ impl VibexWorkbench {
             let _ = this.update(cx, |this, cx| {
                 this.refresh_bots_snapshot(cx);
                 this.refresh_bot_detail(bot_id, cx);
+            });
+        }));
+    }
+
+    fn accept_bot_offer_from_ui(
+        &mut self,
+        bot_id: BotId,
+        offer_key: String,
+        grant_project_id: Option<ProjectId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .accept_offer(bot_id, offer_key, grant_project_id)
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let _ = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bid, cx);
+            });
+        }));
+    }
+
+    fn update_bot_suggestion_from_ui(
+        &mut self,
+        bot_id: BotId,
+        suggestion_id: String,
+        status: BotSuggestionStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .update_suggestion(bot_id, suggestion_id, status)
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let _ = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_bot_detail(bid, cx);
+            });
+        }));
+    }
+
+    fn fork_bot_btw_from_ui(&mut self, btw: BotBtwResponse, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let request = BotBtwForkRequest {
+            bot_id: btw.bot_id,
+            source_session_id: btw.session_id,
+            question: btw.question,
+            answer: btw.answer,
+            title: None,
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().fork_btw_to_thread(request).await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(Ok(session)) = runner.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.bot_shell.active_btw = None;
+                    this.refresh_bots_snapshot(cx);
+                    this.load_agent_overview(cx);
+                    this.select_session(session.id, cx);
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    fn export_bot_bundle_from_ui(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().export_bundle(bot_id, true).await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(exported)) => {
+                    let bytes =
+                        base64::engine::general_purpose::STANDARD.decode(&exported.archive_base64);
+                    match bytes {
+                        Ok(raw) => {
+                            let dest = default_bundle_export_path(&exported.file_name);
+                            if let Some(parent) = dest.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            match std::fs::write(&dest, raw) {
+                                Ok(()) => {
+                                    this.bot_shell.export_notice = Some(format!(
+                                        "Exported to {} ({} secret(s) scrubbed).",
+                                        dest.display(),
+                                        exported.redacted_secret_count
+                                    ));
+                                }
+                                Err(err) => {
+                                    this.bot_shell.export_notice =
+                                        Some(format!("Export write failed: {err}"));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            this.bot_shell.export_notice =
+                                Some(format!("Bundle decode failed: {err}"));
+                        }
+                    }
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.bot_shell.export_notice = Some(err.message);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.bot_shell.export_notice = Some(err.to_string());
+                    cx.notify();
+                }
             });
         }));
     }
@@ -905,4 +1263,31 @@ impl VibexWorkbench {
             }
         }));
     }
+}
+
+fn parse_btw_question(trimmed: &str) -> Option<&str> {
+    let rest = trimmed
+        .strip_prefix("/btw")
+        .or_else(|| trimmed.strip_prefix("/BTW"))?;
+    let first = rest.chars().next()?;
+    if !first.is_whitespace() {
+        return None;
+    }
+    let question = rest.trim();
+    if question.is_empty() {
+        None
+    } else {
+        Some(question)
+    }
+}
+
+fn default_bundle_export_path(file_name: &str) -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let downloads = PathBuf::from(&home).join("Downloads");
+        if downloads.is_dir() {
+            return downloads.join(file_name);
+        }
+        return PathBuf::from(home).join("tmp").join(file_name);
+    }
+    PathBuf::from(file_name)
 }

@@ -11,6 +11,16 @@ use crate::{
     ui::{action, surface},
 };
 
+/// Idempotent inline interactive offer card shown inside mobile Bot chat (`P2-T03`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotOfferCardView {
+    pub offer_id: String,
+    pub title: String,
+    pub description: String,
+    pub action_label: String,
+    pub accepted: bool,
+}
+
 /// Compact summary for the active Bot chat banner on mobile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BotChatBannerView {
@@ -24,6 +34,8 @@ pub struct BotChatBannerView {
     pub active_worker_count: usize,
     pub needs_you_count: usize,
     pub first_look_summary: Option<String>,
+    pub quota_resume_caption: Option<String>,
+    pub offers: Vec<BotOfferCardView>,
 }
 
 /// Host callbacks and reactive state for the mobile Bot chat banner.
@@ -35,6 +47,7 @@ pub struct BotChatBannerHost {
     pub on_toggle_pause: Rc<dyn Fn(&str, bool)>,
     pub on_open_activity: Rc<dyn Fn(&str)>,
     pub on_open_needs_you: Rc<dyn Fn()>,
+    pub on_accept_offer: Rc<dyn Fn(&str, &str)>,
 }
 
 pub fn bot_chat_banner(host: BotChatBannerHost) -> impl IntoElement {
@@ -120,6 +133,9 @@ pub fn bot_chat_banner(host: BotChatBannerHost) -> impl IntoElement {
                                             let Some(v) = b.as_ref() else {
                                                 return String::new();
                                             };
+                                            if let Some(caption) = &v.quota_resume_caption {
+                                                return caption.clone();
+                                            }
                                             let host_kind = if v.is_headless_server {
                                                 copy::text(
                                                     "Always-on Home",
@@ -223,6 +239,89 @@ pub fn bot_chat_banner(host: BotChatBannerHost) -> impl IntoElement {
                             },
                         )),
                 )
+                .child(when(
+                    move || banner.with(|b| b.as_ref().is_some_and(|v| !v.offers.is_empty())),
+                    {
+                        let on_accept_offer = host.on_accept_offer.clone();
+                        move || {
+                            let on_accept_offer = on_accept_offer.clone();
+                            view().gap(px(theme::SPACING_XS)).child(each(
+                                move || {
+                                    banner.with(|b| {
+                                        b.as_ref().map(|v| v.offers.clone()).unwrap_or_default()
+                                    })
+                                },
+                                |offer| offer.offer_id.clone(),
+                                move |offer, _| {
+                                    let on_accept = on_accept_offer.clone();
+                                    let oid = offer.with(|o| o.offer_id.clone());
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(theme::SPACING_SM))
+                                        .p(px(theme::SPACING_SM))
+                                        .rounded(px(8.0))
+                                        .bg(theme::background)
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .child(
+                                                    text(move || offer.with(|o| o.title.clone()))
+                                                        .truncate()
+                                                        .text_size(px(theme::font_caption()))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::foreground),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        offer.with(|o| o.description.clone())
+                                                    })
+                                                    .truncate()
+                                                    .text_size(px(theme::font_caption()))
+                                                    .text_color(theme::text_muted),
+                                                ),
+                                        )
+                                        .child(when(
+                                            move || offer.with(|o| o.accepted),
+                                            move || {
+                                                surface::badge(
+                                                    move || {
+                                                        SharedString::from(
+                                                            offer.with(|o| o.action_label.clone()),
+                                                        )
+                                                    },
+                                                    theme::text_secondary,
+                                                )
+                                            },
+                                        ))
+                                        .child(when(move || offer.with(|o| !o.accepted), {
+                                            let oid = oid.clone();
+                                            let on_accept = on_accept.clone();
+                                            move || {
+                                                let oid = oid.clone();
+                                                let on_accept = on_accept.clone();
+                                                let label = offer.with(|o| o.action_label.clone());
+                                                action::solid(
+                                                    SharedString::from(label),
+                                                    move || {
+                                                        if let Some(bot_id) = banner.with(|b| {
+                                                            b.as_ref().map(|v| v.bot_id.clone())
+                                                        }) {
+                                                            on_accept(&bot_id, &oid);
+                                                        }
+                                                    },
+                                                )
+                                                .h(px(theme::SEGMENT_HEIGHT))
+                                                .disabled(move || busy.get())
+                                            }
+                                        }))
+                                },
+                            ))
+                        }
+                    },
+                ))
         },
     )
 }
@@ -232,7 +331,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bot_chat_banner_view_keeps_compact_status() {
+    fn bot_chat_banner_view_keeps_compact_status_and_offers() {
         let view = BotChatBannerView {
             bot_id: "bot-1".to_string(),
             bot_name: "Nova".to_string(),
@@ -244,8 +343,18 @@ mod tests {
             active_worker_count: 2,
             needs_you_count: 1,
             first_look_summary: Some("First Look: 2/3 checks verified".to_string()),
+            quota_resume_caption: Some("Quota paused · Resumes at 14:30".to_string()),
+            offers: vec![BotOfferCardView {
+                offer_id: "authorize_project:proj_1".to_string(),
+                title: "Authorize access to vibex".to_string(),
+                description: "Allow this Bot to delegate worktree workers.".to_string(),
+                action_label: "Authorize project".to_string(),
+                accepted: false,
+            }],
         };
         assert!(view.is_headless_server);
         assert_eq!(view.active_worker_count, 2);
+        assert_eq!(view.offers.len(), 1);
+        assert!(!view.offers[0].accepted);
     }
 }

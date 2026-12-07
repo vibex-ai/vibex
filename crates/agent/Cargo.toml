@@ -19,6 +19,7 @@ tokio.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 zstd = "0.13"
+vibex-bot = { path = "../bot" }
 vibex-config-switch = { path = "../config-switch", default-features = false }
 vibex-core = { path = "../core" }
 vibex-db = { path = "../db" }

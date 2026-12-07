@@ -13,6 +13,7 @@ pub mod bot_chat;
 pub mod bot_create_dialog;
 pub mod bot_right_panel;
 pub mod bot_sidebar;
+pub mod bot_today;
 pub mod browser_surface;
 pub mod browser_transport;
 pub mod code_workbench;

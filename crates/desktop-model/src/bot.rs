@@ -273,12 +273,143 @@ impl BotMemoryProjection {
     }
 }
 
+/// Five-day staleness threshold for auto-collapsing untouched open items (`P2-T01`).
+pub const BOT_MODEL_STALE_THRESHOLD_MS: i64 = 5 * 24 * 60 * 60 * 1000;
+
+/// Filterable Items panel projection with auto-collapsed `Stale (>5d)` bucket
+/// and optional open detail drawer (`P2-T01`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotItemsPanelProjection {
+    pub filter: vibex_core::BotItemFilter,
+    pub active_items: Vec<BotItem>,
+    pub stale_items: Vec<BotItem>,
+    pub stale_collapsed_by_default: bool,
+    pub selected_item: Option<BotItem>,
+    pub total_matching: usize,
+}
+
+impl BotItemsPanelProjection {
+    pub fn build(
+        items: &[BotItem],
+        filter: vibex_core::BotItemFilter,
+        selected_item_id: Option<&vibex_core::BotItemId>,
+        now_ms: i64,
+    ) -> Self {
+        let mut active_items = Vec::new();
+        let mut stale_items = Vec::new();
+        for item in items {
+            if !filter.matches(item.status) {
+                continue;
+            }
+            let is_open = !matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled);
+            let is_stale = is_open
+                && now_ms.saturating_sub(item.updated_at_ms) >= BOT_MODEL_STALE_THRESHOLD_MS;
+            if is_stale {
+                stale_items.push(item.clone());
+            } else {
+                active_items.push(item.clone());
+            }
+        }
+        active_items.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        stale_items.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        let total_matching = active_items.len() + stale_items.len();
+        let selected_item =
+            selected_item_id.and_then(|id| items.iter().find(|item| &item.id == id).cloned());
+        Self {
+            filter,
+            active_items,
+            stale_items,
+            stale_collapsed_by_default: true,
+            selected_item,
+            total_matching,
+        }
+    }
+}
+
+/// Dual-section 24-hour `Today` digest projection (`P2-T02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotTodayProjection {
+    pub delivered_count: usize,
+    pub blocker_count: usize,
+    pub delivered: Vec<vibex_core::BotTodayEntry>,
+    pub blockers: Vec<vibex_core::BotTodayEntry>,
+    pub collapsed_by_default: bool,
+}
+
+impl BotTodayProjection {
+    pub fn from_digest(digest: &vibex_core::BotTodayDigest) -> Self {
+        let delivered_count = digest.delivered.len();
+        let blocker_count = digest.blockers.len();
+        Self {
+            delivered_count,
+            blocker_count,
+            delivered: digest.delivered.clone(),
+            blockers: digest.blockers.clone(),
+            collapsed_by_default: blocker_count == 0,
+        }
+    }
+}
+
+/// Proactive `Up next` suggestions projection (`P2-T08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotUpNextProjection {
+    pub listed: Vec<vibex_core::BotUpNextSuggestion>,
+    pub started_count: usize,
+    pub dismissed_count: usize,
+}
+
+impl BotUpNextProjection {
+    pub fn build(suggestions: &[vibex_core::BotUpNextSuggestion]) -> Self {
+        let mut listed = Vec::new();
+        let mut started_count = 0usize;
+        let mut dismissed_count = 0usize;
+        for suggestion in suggestions {
+            match suggestion.status {
+                vibex_core::BotSuggestionStatus::Listed => listed.push(suggestion.clone()),
+                vibex_core::BotSuggestionStatus::Started => started_count += 1,
+                vibex_core::BotSuggestionStatus::Dismissed => dismissed_count += 1,
+            }
+        }
+        listed.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        Self {
+            listed,
+            started_count,
+            dismissed_count,
+        }
+    }
+}
+
+/// Overnight memory `Tidy-up` summary banner with 1-click whole-run Undo (`P2-T07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotTidyUpBannerProjection {
+    pub journal_id: String,
+    pub summary: String,
+    pub archived_count: usize,
+    pub can_undo: bool,
+}
+
+impl BotTidyUpBannerProjection {
+    pub fn latest_from_journal(entries: &[BotMemoryJournalEntry]) -> Option<Self> {
+        entries
+            .iter()
+            .rev()
+            .find(|entry| entry.action == "tidy_up" && !entry.undone)
+            .map(|entry| Self {
+                journal_id: entry.id.clone(),
+                summary: entry.summary.clone(),
+                archived_count: entry.archived_lines.len(),
+                can_undo: !entry.undone,
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vibex_core::{
-        AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy, BotLookAroundConfig,
-        BotMemoryConfig, BotReplyStyle, SessionToolSettings,
+        AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy, BotItemFilter, BotItemId,
+        BotLookAroundConfig, BotMemoryConfig, BotReplyStyle, BotSuggestionStatus,
+        BotUpNextSuggestion, SessionToolSettings,
     };
 
     fn sample_bot(name: &str, paused: bool) -> BotRecord {
@@ -344,6 +475,7 @@ mod tests {
             first_look: None,
             authority_host_label: "Local Desktop".to_string(),
             is_headless_server: false,
+            quota_resume_at_ms: None,
         }
     }
 
@@ -389,5 +521,85 @@ mod tests {
         let set = HashSet::from([ws.clone()]);
         assert!(should_hide_bot_worktree(&ws, &set, true));
         assert!(!should_hide_bot_worktree(&ws, &set, false));
+    }
+
+    #[test]
+    fn items_panel_projection_separates_stale_and_filters_status() {
+        let bot_id = BotId::new();
+        let now = 20 * 24 * 60 * 60 * 1000i64;
+        let fresh = BotItem {
+            id: BotItemId::new(),
+            bot_id: bot_id.clone(),
+            number: 1,
+            title: "Fresh item".to_string(),
+            summary: None,
+            status: BotItemStatus::Working,
+            origin_session_id: None,
+            linked_delegation_ids: Vec::new(),
+            linked_pr_refs: Vec::new(),
+            question: None,
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            created_at_ms: now - 1000,
+            updated_at_ms: now - 1000,
+        };
+        let stale = BotItem {
+            id: BotItemId::new(),
+            bot_id: bot_id.clone(),
+            number: 2,
+            title: "Stale item".to_string(),
+            summary: None,
+            status: BotItemStatus::Planned,
+            origin_session_id: None,
+            linked_delegation_ids: Vec::new(),
+            linked_pr_refs: Vec::new(),
+            question: None,
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            created_at_ms: now - BOT_MODEL_STALE_THRESHOLD_MS - 10_000,
+            updated_at_ms: now - BOT_MODEL_STALE_THRESHOLD_MS - 10_000,
+        };
+        let proj = BotItemsPanelProjection::build(
+            &[fresh.clone(), stale.clone()],
+            BotItemFilter::All,
+            Some(&fresh.id),
+            now,
+        );
+        assert_eq!(proj.active_items.len(), 1);
+        assert_eq!(proj.stale_items.len(), 1);
+        assert!(proj.stale_collapsed_by_default);
+        assert_eq!(proj.selected_item.as_ref().map(|i| &i.id), Some(&fresh.id));
+    }
+
+    #[test]
+    fn up_next_projection_lists_only_listed_suggestions() {
+        let bot_id = BotId::new();
+        let suggestions = vec![
+            BotUpNextSuggestion {
+                id: "s1".to_string(),
+                bot_id: bot_id.clone(),
+                title: "Listed".to_string(),
+                detail: "d1".to_string(),
+                project_id: None,
+                orphan_workspace_id: None,
+                status: BotSuggestionStatus::Listed,
+                created_at_ms: 10,
+                updated_at_ms: 10,
+            },
+            BotUpNextSuggestion {
+                id: "s2".to_string(),
+                bot_id,
+                title: "Dismissed".to_string(),
+                detail: "d2".to_string(),
+                project_id: None,
+                orphan_workspace_id: None,
+                status: BotSuggestionStatus::Dismissed,
+                created_at_ms: 20,
+                updated_at_ms: 20,
+            },
+        ];
+        let proj = BotUpNextProjection::build(&suggestions);
+        assert_eq!(proj.listed.len(), 1);
+        assert_eq!(proj.dismissed_count, 1);
     }
 }

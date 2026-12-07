@@ -117096,6 +117096,16 @@ impl Render for VibexWorkbench {
                     this.bot_shell.create_draft = None;
                     cx.notify();
                     cx.stop_propagation();
+                } else if this.bot_shell.active_btw.is_some() && event.keystroke.key == "escape" {
+                    this.bot_shell.active_btw = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if this.bot_shell.selected_item_detail_id.is_some()
+                    && event.keystroke.key == "escape"
+                {
+                    this.bot_shell.selected_item_detail_id = None;
+                    cx.notify();
+                    cx.stop_propagation();
                 }
             }))
             .on_drag_move(

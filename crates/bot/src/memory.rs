@@ -235,6 +235,89 @@ impl BotMemoryService {
         Ok(updated)
     }
 
+    /// Saves a memory entry after checking the 14-day `Readd Guard` (`P2-T07`).
+    ///
+    /// When a global memory write matches a line forgotten or archived within
+    /// the past 14 days (`similarity >= 0.8`) and the current user turn does
+    /// not cover at least 50% of its tokens, the write is diverted to
+    /// `memory/archive.md` instead of reviving into active `MEMORY.md`.
+    pub fn save_memory_guarded(
+        &self,
+        bot_id: &BotId,
+        slug: &str,
+        request: MemorySaveRequest,
+        current_user_turn: Option<&str>,
+    ) -> VibexResult<(BotMemoryJournalEntry, bool)> {
+        if request.scope == BotMemoryScope::Global {
+            let paths = self.home_fs.paths_for_slug(slug);
+            let journal = read_journal_entries(&paths.journal_path)?;
+            let now_ms = unix_timestamp_ms();
+            if let crate::readd_guard::ReaddGuardDecision::DivertToArchive {
+                matched_line, ..
+            } = crate::readd_guard::evaluate_readd_guard(
+                &request.content,
+                current_user_turn,
+                &journal,
+                now_ms,
+            ) {
+                let lock = self.bot_lock(bot_id);
+                let _guard = lock.lock().expect("bot memory mutex poisoned");
+                let redacted = redact_secrets(request.content.trim());
+                let line = format!(
+                    "- {}",
+                    redacted.sanitized.trim().trim_start_matches("- ").trim()
+                );
+                append_to_archive(
+                    &paths.memory_archive_path,
+                    "readd_guard_diverted",
+                    &[line.clone()],
+                )?;
+                let previous_content = read_optional_file(&paths.memory_md_path)?;
+                let entry = BotMemoryJournalEntry {
+                    id: format!("mem_{}", uuid::Uuid::new_v4().simple()),
+                    bot_id: bot_id.clone(),
+                    timestamp_ms: now_ms,
+                    action: "readd_guard_divert".to_string(),
+                    scope: BotMemoryScope::Global,
+                    target_file: "memory/MEMORY.md".to_string(),
+                    summary: format!(
+                        "Diverted previously archived fact to archive.md (matched: {})",
+                        truncate_summary(&matched_line, 60)
+                    ),
+                    previous_content: previous_content.clone(),
+                    new_content: previous_content,
+                    archived_lines: vec![line],
+                    undone: false,
+                };
+                append_journal_entry(&paths.journal_path, &entry)?;
+                return Ok((entry, true));
+            }
+        }
+        let entry = self.save_memory(bot_id, slug, request)?;
+        Ok((entry, false))
+    }
+
+    /// Validates and applies a tool-free overnight memory `Tidy-up` proposal,
+    /// recording a whole-run journal entry so `undo_memory_entry` reverts the
+    /// entire pass cleanly (`P2-T07`).
+    pub fn apply_tidy_up(
+        &self,
+        bot_id: &BotId,
+        slug: &str,
+        proposal: &vibex_core::BotTidyUpProposal,
+    ) -> VibexResult<vibex_core::BotTidyUpOutcome> {
+        let lock = self.bot_lock(bot_id);
+        let _guard = lock.lock().expect("bot memory mutex poisoned");
+
+        let paths = self.home_fs.paths_for_slug(slug);
+        let previous_content = read_optional_file(&paths.memory_md_path)?;
+        let plan = crate::tidy_up::validate_tidy_up_proposal(&previous_content, proposal)?;
+        let (outcome, entry) =
+            crate::tidy_up::apply_validated_tidy_up(bot_id, &paths, previous_content, plan)?;
+        append_journal_entry(&paths.journal_path, &entry)?;
+        Ok(outcome)
+    }
+
     /// Captures a baseline snapshot of `MEMORY.md` before a Bot turn executes.
     pub fn capture_turn_baseline(
         &self,

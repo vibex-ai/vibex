@@ -49,6 +49,7 @@ pub mod app;
 pub mod attachment;
 pub mod auth_terminal;
 pub mod auto_continue;
+pub mod bot;
 pub mod children;
 pub mod composer;
 pub mod config_center;

@@ -2078,6 +2078,77 @@ impl crate::BotBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, vibex_core::HandOverWorkspaceResult> {
         disconnected_future!()
     }
+
+    fn update_item_status(
+        &self,
+        _item_id: vibex_core::BotItemId,
+        _status: vibex_core::BotItemStatus,
+        _summary: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotItem> {
+        disconnected_future!()
+    }
+
+    fn get_today_digest(
+        &self,
+        _bot_id: Option<vibex_core::BotId>,
+        _window_hours: Option<u32>,
+    ) -> BackendFuture<'_, vibex_core::BotTodayDigest> {
+        disconnected_future!()
+    }
+
+    fn run_tidy_up(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _proposal: vibex_core::BotTidyUpProposal,
+    ) -> BackendFuture<'_, vibex_core::BotTidyUpOutcome> {
+        disconnected_future!()
+    }
+
+    fn list_suggestions(
+        &self,
+        _bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotUpNextSuggestion>> {
+        disconnected_future!()
+    }
+
+    fn update_suggestion(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _suggestion_id: String,
+        _status: vibex_core::BotSuggestionStatus,
+    ) -> BackendFuture<'_, vibex_core::BotUpNextSuggestion> {
+        disconnected_future!()
+    }
+
+    fn ask_btw(
+        &self,
+        _request: vibex_core::BotBtwRequest,
+    ) -> BackendFuture<'_, vibex_core::BotBtwResponse> {
+        disconnected_future!()
+    }
+
+    fn fork_btw_to_thread(
+        &self,
+        _request: vibex_core::BotBtwForkRequest,
+    ) -> BackendFuture<'_, vibex_core::AgentSession> {
+        disconnected_future!()
+    }
+
+    fn export_bundle(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _include_memory: bool,
+    ) -> BackendFuture<'_, vibex_core::BotExportBundleResult> {
+        disconnected_future!()
+    }
+
+    fn import_bundle(
+        &self,
+        _archive_base64: String,
+        _name_override: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
 }
 
 #[cfg(test)]

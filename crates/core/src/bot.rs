@@ -703,6 +703,8 @@ pub struct BotStatusSnapshot {
     pub first_look: Option<FirstLookSnapshot>,
     pub authority_host_label: String,
     pub is_headless_server: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_resume_at_ms: Option<i64>,
 }
 
 /// Request to create a new Bot.
@@ -883,6 +885,255 @@ pub struct ForgetBotMemoryRequest {
     pub target: String,
 }
 
+/// Filter category for the full `Items` panel (`P2-T01`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotItemFilter {
+    #[default]
+    All,
+    NeedsYou,
+    InProgress,
+    Waiting,
+    Planned,
+    Done,
+    Canceled,
+}
+
+impl BotItemFilter {
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::NeedsYou,
+        Self::InProgress,
+        Self::Waiting,
+        Self::Planned,
+        Self::Done,
+        Self::Canceled,
+    ];
+
+    pub const fn matches(self, status: BotItemStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::NeedsYou => matches!(status, BotItemStatus::NeedsYou),
+            Self::InProgress => matches!(status, BotItemStatus::Working),
+            Self::Waiting => matches!(status, BotItemStatus::Waiting),
+            Self::Planned => matches!(status, BotItemStatus::Planned),
+            Self::Done => matches!(status, BotItemStatus::Done),
+            Self::Canceled => matches!(status, BotItemStatus::Canceled),
+        }
+    }
+}
+
+/// Smart local-timezone snooze option computed on the client and persisted as UTC (`P2-T02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSnoozePreset {
+    pub key: String,
+    pub label: String,
+    pub until_ms: i64,
+}
+
+/// One entry in the 24-hour `Today` digest (`P2-T02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTodayEntry {
+    pub id: String,
+    pub bot_id: BotId,
+    pub bot_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<BotItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_number: Option<u64>,
+    pub title: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<VibexSessionId>,
+    pub timestamp_ms: i64,
+    pub is_blocker: bool,
+}
+
+/// Dual-section 24-hour digest summarizing delivered outputs and human blockers (`P2-T02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTodayDigest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
+    pub window_hours: u32,
+    pub generated_at_ms: i64,
+    pub delivered: Vec<BotTodayEntry>,
+    pub blockers: Vec<BotTodayEntry>,
+}
+
+/// Trigger configuration stored inside `BotWait.trigger` for `watch_pr` waits (`P2-T04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotPrWatchTrigger {
+    pub repo: String,
+    pub pr_number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    pub owner_login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_session_id: Option<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_id: Option<AgentDelegationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+}
+
+/// Event signal delivered to a `watch_pr` wait (`P2-T04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BotPrWatchSignal {
+    CiPassed,
+    CiFailed { summary: String },
+    MergeConflict { summary: String },
+    ReviewComment { author_login: String, body: String },
+    Merged,
+    Closed,
+    TimedOut,
+}
+
+/// Durable metadata describing a quota-induced Bot suspension (`P2-T06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotQuotaSuspension {
+    pub bot_id: BotId,
+    pub agent_id: String,
+    pub reason: String,
+    pub resume_at_ms: i64,
+    pub wait_id: BotWaitId,
+    #[serde(default)]
+    pub suspended_worker_session_ids: Vec<VibexSessionId>,
+}
+
+/// Proposal produced by an overnight tool-free memory `Tidy-up` pass (`P2-T07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTidyUpProposal {
+    pub proposed_global_markdown: String,
+    #[serde(default)]
+    pub archived_lines: Vec<String>,
+    #[serde(default)]
+    pub recategorized_count: usize,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Outcome of validating and applying a memory `Tidy-up` pass (`P2-T07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTidyUpOutcome {
+    pub journal_id: String,
+    pub summary: String,
+    pub archived_count: usize,
+    pub added_count: usize,
+    pub recategorized_count: usize,
+    pub final_line_count: usize,
+    pub can_undo: bool,
+}
+
+/// Lifecycle state of an `Up next` proactive suggestion (`P2-T08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotSuggestionStatus {
+    Listed,
+    Started,
+    Dismissed,
+}
+
+/// Proactive read-only `Look around` suggestion (`P2-T08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotUpNextSuggestion {
+    pub id: String,
+    pub bot_id: BotId,
+    pub title: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphan_workspace_id: Option<WorkspaceId>,
+    pub status: BotSuggestionStatus,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Request for a zero-pollution `/btw` side question anchored on a Bot conversation (`P2-T09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBtwRequest {
+    pub bot_id: BotId,
+    pub session_id: VibexSessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_sequence: Option<u64>,
+    pub question: String,
+}
+
+/// Response to a `/btw` side question, carrying the context summary for 1-click Fork (`P2-T09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBtwResponse {
+    pub bot_id: BotId,
+    pub session_id: VibexSessionId,
+    pub question: String,
+    pub answer: String,
+    pub context_message_count: usize,
+    pub created_at_ms: i64,
+}
+
+/// Request to fork a `/btw` side exchange into a standalone Bot thread (`P2-T09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBtwForkRequest {
+    pub bot_id: BotId,
+    pub source_session_id: VibexSessionId,
+    pub question: String,
+    pub answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Subtle ghost suggestion shown in an empty Bot composer (`P2-T09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSuggestedReply {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+}
+
+/// Manifest embedded inside a portable `.vibex-bot.tar.gz` migration bundle (`P2-T10`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotBundleManifest {
+    pub format_version: u32,
+    pub exported_at_ms: i64,
+    pub name: String,
+    pub slug: String,
+    pub description: String,
+    #[serde(default)]
+    pub template_id: Option<BotTemplateId>,
+    pub avatar: BotAvatar,
+    pub reply_style: BotReplyStyle,
+    pub autonomy_preset: BotAutonomyPreset,
+    pub memory_config: BotMemoryConfig,
+    pub look_around: BotLookAroundConfig,
+    pub includes_memory: bool,
+    pub soul_sha256: String,
+}
+
+/// Result of exporting a Bot migration bundle (`P2-T10`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotExportBundleResult {
+    pub file_name: String,
+    pub manifest: BotBundleManifest,
+    pub archive_base64: String,
+    pub redacted_secret_count: usize,
+}
+
 /// Typed Bot RPC action transported over the shared remote gateway envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "payload", rename_all = "snake_case")]
@@ -952,6 +1203,12 @@ pub enum RemoteBotAction {
         #[serde(default)]
         include_closed: bool,
     },
+    UpdateItemStatus {
+        item_id: BotItemId,
+        status: BotItemStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
     SnoozeItem {
         item_id: BotItemId,
         until_ms: i64,
@@ -972,6 +1229,36 @@ pub enum RemoteBotAction {
         wait_id: BotWaitId,
     },
     HandOverWorkspace(Box<HandOverWorkspaceRequest>),
+    GetTodayDigest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_hours: Option<u32>,
+    },
+    RunTidyUp {
+        bot_id: BotId,
+        proposal: BotTidyUpProposal,
+    },
+    ListSuggestions {
+        bot_id: BotId,
+    },
+    UpdateSuggestion {
+        bot_id: BotId,
+        suggestion_id: String,
+        status: BotSuggestionStatus,
+    },
+    AskBtw(BotBtwRequest),
+    ForkBtwToThread(BotBtwForkRequest),
+    ExportBundle {
+        bot_id: BotId,
+        #[serde(default = "default_true")]
+        include_memory: bool,
+    },
+    ImportBundle {
+        archive_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name_override: Option<String>,
+    },
 }
 
 impl RemoteBotAction {
@@ -987,6 +1274,10 @@ impl RemoteBotAction {
                 | Self::MemorySnapshot { .. }
                 | Self::ListItems { .. }
                 | Self::ListWaits { .. }
+                | Self::GetTodayDigest { .. }
+                | Self::ListSuggestions { .. }
+                | Self::AskBtw(_)
+                | Self::ExportBundle { .. }
         )
     }
 }

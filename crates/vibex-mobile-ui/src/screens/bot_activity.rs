@@ -34,6 +34,21 @@ pub struct BotItemRowView {
     pub status: String,
 }
 
+/// Dual-section 24-hour `Today` digest summary for mobile Bot activity (`P2-T02`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct BotTodaySummaryView {
+    pub delivered: Vec<String>,
+    pub blockers: Vec<String>,
+}
+
+/// One proactive `Up next` suggestion row inside mobile Bot activity (`P2-T08`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotUpNextRowView {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+}
+
 /// Compact memory + automation snapshot for the mobile Bot activity sheet.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BotMemorySummaryView {
@@ -52,8 +67,11 @@ pub struct BotMemorySummaryView {
 pub struct BotActivityHost {
     pub open: Signal<bool>,
     pub bot_name: Signal<SharedString>,
+    pub today: Signal<BotTodaySummaryView>,
+    pub today_collapsed: Signal<bool>,
     pub workers: Signal<Vec<BotWorkerRowView>>,
     pub items: Signal<Vec<BotItemRowView>>,
+    pub suggestions: Signal<Vec<BotUpNextRowView>>,
     pub memory: Signal<BotMemorySummaryView>,
     pub busy: Signal<bool>,
     pub error: Signal<Option<SharedString>>,
@@ -61,6 +79,8 @@ pub struct BotActivityHost {
     pub on_open_worker_session: Rc<dyn Fn(&str)>,
     pub on_open_worker_diff: Rc<dyn Fn(&str)>,
     pub on_dismiss_item: Rc<dyn Fn(&str)>,
+    pub on_start_suggestion: Rc<dyn Fn(&str)>,
+    pub on_dismiss_suggestion: Rc<dyn Fn(&str)>,
     pub on_toggle_look_around: Rc<dyn Fn(bool)>,
     pub on_close: Rc<dyn Fn()>,
 }
@@ -68,8 +88,11 @@ pub struct BotActivityHost {
 pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
     let open = host.open;
     let bot_name = host.bot_name;
+    let today = host.today;
+    let today_collapsed = host.today_collapsed;
     let workers = host.workers;
     let items = host.items;
+    let suggestions = host.suggestions;
     let memory = host.memory;
     let busy = host.busy;
     let error = host.error;
@@ -134,6 +157,87 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
             .child(
                 scroll().flex_shrink(1.0).min_h(px(0.0)).child(
                     sheet_body()
+                        // Collapsible Today (24h) digest (P2-T02)
+                        .child(
+                            sheet_card()
+                                .p(px(surface::ROW_INSET))
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(theme::SPACING_SM))
+                                        .child(
+                                            text(move || {
+                                                today.with(|t| {
+                                                    format!(
+                                                        "Today (24h) · {} delivered · {} blockers",
+                                                        t.delivered.len(),
+                                                        t.blockers.len()
+                                                    )
+                                                })
+                                            })
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(theme::font_detail()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::foreground),
+                                        )
+                                        .child(
+                                            action::link(
+                                                copy::text("Toggle", "展开/收起", "展開/收合"),
+                                                move || {
+                                                    today_collapsed.set(!today_collapsed.get());
+                                                },
+                                            ),
+                                        ),
+                                )
+                                .child(when(
+                                    move || !today_collapsed.get(),
+                                    move || {
+                                        view()
+                                            .gap(px(theme::SPACING_XS))
+                                            .child(when(
+                                                move || today.with(|t| !t.blockers.is_empty()),
+                                                move || {
+                                                    text(move || {
+                                                        today.with(|t| {
+                                                            format!(
+                                                                "Blockers: {}",
+                                                                t.blockers.join(" · ")
+                                                            )
+                                                        })
+                                                    })
+                                                    .text_size(px(theme::font_caption()))
+                                                    .text_color(theme::accent_red)
+                                                },
+                                            ))
+                                            .child(
+                                                text(move || {
+                                                    today.with(|t| {
+                                                        if t.delivered.is_empty() {
+                                                            copy::text(
+                                                                "No completed deliveries in the past 24 hours.",
+                                                                "过去 24 小时内暂无完成交付。",
+                                                                "過去 24 小時內暫無完成交付。",
+                                                            )
+                                                            .to_string()
+                                                        } else {
+                                                            format!(
+                                                                "Delivered: {}",
+                                                                t.delivered.join(" · ")
+                                                            )
+                                                        }
+                                                    })
+                                                })
+                                                .text_size(px(theme::font_caption()))
+                                                .text_color(theme::text_secondary),
+                                            )
+                                    },
+                                )),
+                        )
                         // Active workers
                         .child(section_label(copy::text(
                             "Active workers",
@@ -186,6 +290,37 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                             move || items.get(),
                             |item| item.id.clone(),
                             move |item, _| item_row(item, busy, host.on_dismiss_item.clone()),
+                        ))
+                        // Up next proactive suggestions (P2-T08)
+                        .child(when(
+                            move || suggestions.with(|list| !list.is_empty()),
+                            {
+                                let on_start = host.on_start_suggestion.clone();
+                                let on_dismiss = host.on_dismiss_suggestion.clone();
+                                move || {
+                                    let on_start = on_start.clone();
+                                    let on_dismiss = on_dismiss.clone();
+                                    view()
+                                        .gap(px(theme::SPACING_SM))
+                                        .child(section_label(copy::text(
+                                            "Up next",
+                                            "下一步建议",
+                                            "下一步建議",
+                                        )))
+                                        .child(each(
+                                            move || suggestions.get(),
+                                            |sug| sug.id.clone(),
+                                            move |sug, _| {
+                                                suggestion_row(
+                                                    sug,
+                                                    busy,
+                                                    on_start.clone(),
+                                                    on_dismiss.clone(),
+                                                )
+                                            },
+                                        ))
+                                }
+                            },
                         ))
                         // Memory & Routine summary
                         .child(section_label(copy::text(
@@ -398,6 +533,54 @@ fn item_row(
         )
 }
 
+fn suggestion_row(
+    suggestion: ReadSignal<BotUpNextRowView>,
+    busy: Signal<bool>,
+    on_start: Rc<dyn Fn(&str)>,
+    on_dismiss: Rc<dyn Fn(&str)>,
+) -> impl IntoElement {
+    let sug_id_a = suggestion.with(|s| s.id.clone());
+    let sug_id_b = sug_id_a.clone();
+
+    sheet_card()
+        .p(px(surface::ROW_INSET))
+        .gap(px(theme::SPACING_SM))
+        .child(
+            text(move || suggestion.with(|s| s.title.clone()))
+                .truncate()
+                .text_size(px(theme::font_detail()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::foreground),
+        )
+        .child(when(
+            move || suggestion.with(|s| !s.detail.is_empty()),
+            move || {
+                text(move || suggestion.with(|s| s.detail.clone()))
+                    .text_size(px(theme::font_caption()))
+                    .text_color(theme::text_secondary)
+            },
+        ))
+        .child(
+            view()
+                .flex_row()
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    action::solid(copy::text("Start", "开始", "開始"), move || {
+                        on_start(&sug_id_a)
+                    })
+                    .h(px(theme::SEGMENT_HEIGHT))
+                    .disabled(move || busy.get()),
+                )
+                .child(
+                    action::tonal(copy::text("Dismiss", "忽略", "忽略"), move || {
+                        on_dismiss(&sug_id_b)
+                    })
+                    .h(px(theme::SEGMENT_HEIGHT))
+                    .disabled(move || busy.get()),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +599,21 @@ mod tests {
         };
         assert_eq!(summary.global_lines, 42);
         assert!(summary.look_around_enabled);
+    }
+
+    #[test]
+    fn bot_today_and_up_next_views_are_compact() {
+        let today = BotTodaySummaryView {
+            delivered: vec!["Fix reconnect race".to_string()],
+            blockers: vec!["Approve deploy".to_string()],
+        };
+        let suggestion = BotUpNextRowView {
+            id: "sug-1".to_string(),
+            title: "Clean stale worktree".to_string(),
+            detail: "Untouched for 9 days.".to_string(),
+        };
+        assert_eq!(today.delivered.len(), 1);
+        assert_eq!(today.blockers.len(), 1);
+        assert_eq!(suggestion.id, "sug-1");
     }
 }

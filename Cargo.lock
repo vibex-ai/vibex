@@ -10667,6 +10667,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "vibex-bot",
  "vibex-config-switch",
  "vibex-core",
  "vibex-db",
@@ -10778,10 +10779,14 @@ dependencies = [
 name = "vibex-bot"
 version = "0.1.14"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "flate2",
  "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "uuid",
  "vibex-core",
 ]
@@ -10981,6 +10986,7 @@ dependencies = [
  "vibex-agent-acp",
  "vibex-app-update",
  "vibex-backend",
+ "vibex-bot",
  "vibex-browser",
  "vibex-client",
  "vibex-computer",

@@ -5,12 +5,14 @@
 //! state-driven expression overlay, strictly holding still at rest.
 
 use gpui::{
-    AnyElement, App, Hsla, IntoElement, ParentElement as _, Styled as _, div, img, px, rgb, rgba,
+    AnyElement, App, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    div, img, px, rgb, rgba,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_core::{BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState};
 use vibex_ui::{
-    bot_color_palette, bot_expression_svg_path, bot_outfit_svg_path, bot_species_svg_path,
+    BotAvatarMotionHint, bot_color_palette, bot_expression_svg_path, bot_outfit_svg_path,
+    bot_species_svg_path,
 };
 
 /// Returns the semantic tile background color for a Bot avatar.
@@ -33,7 +35,19 @@ pub fn render_bot_avatar(
     size_px: f32,
     cx: &App,
 ) -> AnyElement {
+    render_bot_avatar_with_motion(avatar, expression, size_px, false, cx)
+}
+
+/// Renders a Bot's layered mascot avatar respecting `reduced_motion` (`P2-T10`).
+pub fn render_bot_avatar_with_motion(
+    avatar: &BotAvatar,
+    expression: BotExpressionState,
+    size_px: f32,
+    reduced_motion: bool,
+    cx: &App,
+) -> AnyElement {
     let palette = bot_color_palette(avatar.tile_color);
+    let motion = BotAvatarMotionHint::for_state(expression, reduced_motion);
     let radius = (size_px * 0.25).clamp(4.0, 12.0);
     let mut tile = div()
         .relative()
@@ -46,8 +60,14 @@ pub fn render_bot_avatar(
         .overflow_hidden()
         .bg(bot_tile_color(avatar.tile_color));
 
+    if motion.allow_hover_blink {
+        tile = tile.hover(|style| style.opacity(0.92));
+    }
+
     if palette.needs_light_stroke && cx.theme().is_dark() {
         tile = tile.border_1().border_color(rgba(0xFFFFFF29));
+    } else if motion.allow_completion_pulse {
+        tile = tile.border_1().border_color(cx.theme().success);
     } else {
         tile = tile.border_1().border_color(rgba(0x00000014));
     }

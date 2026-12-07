@@ -2,11 +2,13 @@
 //! clients.
 
 use vibex_core::{
-    AgentSession, BotEvent, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
-    BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry, BotRecord, BotSessionLink,
-    BotSoulDriftResolution, BotStatusSnapshot, BotWait, BotWaitId, CreateBotRequest,
-    ForgetBotMemoryRequest, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
-    SaveBotMemoryRequest, SendBotMessageRequest, TimelineItem, UpdateBotRequest,
+    AgentSession, BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotEvent,
+    BotExportBundleResult, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
+    BotItemStatus, BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry, BotRecord,
+    BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
+    BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId,
+    CreateBotRequest, ForgetBotMemoryRequest, HandOverWorkspaceRequest, HandOverWorkspaceResult,
+    ProjectId, SaveBotMemoryRequest, SendBotMessageRequest, TimelineItem, UpdateBotRequest,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult};
@@ -90,6 +92,13 @@ pub trait BotBackend: BackendBound {
 
     fn list_items(&self, bot_id: BotId, include_closed: bool) -> BackendFuture<'_, Vec<BotItem>>;
 
+    fn update_item_status(
+        &self,
+        item_id: BotItemId,
+        status: BotItemStatus,
+        summary: Option<String>,
+    ) -> BackendFuture<'_, BotItem>;
+
     fn snooze_item(&self, item_id: BotItemId, until_ms: i64) -> BackendFuture<'_, BotItem>;
 
     fn dismiss_item(&self, item_id: BotItemId) -> BackendFuture<'_, BotItem>;
@@ -109,4 +118,41 @@ pub trait BotBackend: BackendBound {
         &self,
         request: HandOverWorkspaceRequest,
     ) -> BackendFuture<'_, HandOverWorkspaceResult>;
+
+    fn get_today_digest(
+        &self,
+        bot_id: Option<BotId>,
+        window_hours: Option<u32>,
+    ) -> BackendFuture<'_, BotTodayDigest>;
+
+    fn run_tidy_up(
+        &self,
+        bot_id: BotId,
+        proposal: BotTidyUpProposal,
+    ) -> BackendFuture<'_, BotTidyUpOutcome>;
+
+    fn list_suggestions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotUpNextSuggestion>>;
+
+    fn update_suggestion(
+        &self,
+        bot_id: BotId,
+        suggestion_id: String,
+        status: BotSuggestionStatus,
+    ) -> BackendFuture<'_, BotUpNextSuggestion>;
+
+    fn ask_btw(&self, request: BotBtwRequest) -> BackendFuture<'_, BotBtwResponse>;
+
+    fn fork_btw_to_thread(&self, request: BotBtwForkRequest) -> BackendFuture<'_, AgentSession>;
+
+    fn export_bundle(
+        &self,
+        bot_id: BotId,
+        include_memory: bool,
+    ) -> BackendFuture<'_, BotExportBundleResult>;
+
+    fn import_bundle(
+        &self,
+        archive_base64: String,
+        name_override: Option<String>,
+    ) -> BackendFuture<'_, BotRecord>;
 }

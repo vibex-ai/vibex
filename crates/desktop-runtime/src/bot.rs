@@ -14,24 +14,31 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use vibex_agent::{AgentManager, RuntimeSelectionService};
 use vibex_bot::{
-    BotHomeFs, BotMemoryService, BotPromptBuilder, BotPromptContext, FirstLookTracker,
-    MemorySaveRequest, ProvenanceEnvelope, ProvenancePolicy, VerifiedCheckOutcome,
-    bot_template_spec, branch_to_bot_name, sha256_hex, slugify_bot_name,
+    BOT_TODAY_DEFAULT_WINDOW_HOURS, BotHomeFs, BotMemoryService, BotPromptBuilder,
+    BotPromptContext, BtwContextMessage, FirstLookTracker, MemorySaveRequest, PrWatchDecision,
+    ProvenanceEnvelope, ProvenancePolicy, VerifiedCheckOutcome, bot_template_spec,
+    branch_to_bot_name, build_bot_today_digest, build_btw_fork_seed, build_btw_prompt,
+    evaluate_pr_watch_signal, export_bot_bundle, extract_btw_context,
+    filter_new_look_around_suggestions, import_bot_bundle_from_base64, record_look_around_failure,
+    record_look_around_success, sha256_hex, slugify_bot_name,
     templates::{default_execution_policy, safety_for_autonomy_preset},
 };
 use vibex_core::{
     AgentDelegation, AgentDelegationId, AgentId, AgentSession, AgentSessionState,
     BOT_CHECK_BACK_MAX_MS, BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION,
-    BOT_CHECK_BACK_MIN_MS, BotAutonomyPreset, BotEvent, BotExecutionPolicy, BotExpressionState,
-    BotId, BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion,
-    BotItemStatus, BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry,
-    BotPrRef, BotRecord, BotReplyStyle, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
-    BotStatusSnapshot, BotTemplateId, BotWait, BotWaitId, BotWaitKind, BotWaitStatus,
-    BotWorkerSummary, CreateAgentSessionRequest, CreateBotRequest, DelegationWakeMode,
-    HandOverTarget, HandOverWorkspaceRequest, HandOverWorkspaceResult, MessageAttachment,
-    MessageProvenance, ProjectId, RuntimeOptionAvailability, SendAgentMessageRequest,
-    SessionRuntimeSelection, SessionToolSettings, TimelineItem, TimelinePayload, UpdateBotRequest,
-    UserMessageDelivery, VibexError, VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
+    BOT_CHECK_BACK_MIN_MS, BotAutonomyPreset, BotBtwForkRequest, BotBtwRequest, BotBtwResponse,
+    BotEvent, BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId, BotInboxMark,
+    BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
+    BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotPrRef,
+    BotPrWatchSignal, BotPrWatchTrigger, BotQuotaSuspension, BotRecord, BotReplyStyle,
+    BotSessionKind, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
+    BotTemplateId, BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion,
+    BotWait, BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest,
+    CreateBotRequest, DelegationWakeMode, HandOverTarget, HandOverWorkspaceRequest,
+    HandOverWorkspaceResult, MessageAttachment, MessageProvenance, ProjectId,
+    RuntimeOptionAvailability, SendAgentMessageRequest, SessionRuntimeSelection,
+    SessionToolSettings, TimelineItem, TimelinePayload, UpdateBotRequest, UserMessageDelivery,
+    VibexError, VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository, BotRepository,
@@ -382,6 +389,153 @@ impl BotHandle {
             .is_project_allowed_for_session(session_id, project_id)
     }
 
+    pub fn update_item_status(
+        &self,
+        item_id: &BotItemId,
+        status: BotItemStatus,
+        summary: Option<String>,
+    ) -> VibexResult<BotItem> {
+        self.service.update_item_status(item_id, status, summary)
+    }
+
+    pub fn get_today_digest(
+        &self,
+        bot_id: Option<&BotId>,
+        window_hours: Option<u32>,
+    ) -> VibexResult<BotTodayDigest> {
+        self.service.get_today_digest(bot_id, window_hours)
+    }
+
+    pub fn register_pr_watch(
+        &self,
+        bot_id: &BotId,
+        session_id: VibexSessionId,
+        item_id: Option<BotItemId>,
+        trigger: BotPrWatchTrigger,
+        max_attempts: Option<u32>,
+        timeout_seconds: u64,
+    ) -> VibexResult<BotWait> {
+        self.service.register_pr_watch(
+            bot_id,
+            session_id,
+            item_id,
+            trigger,
+            max_attempts,
+            timeout_seconds,
+        )
+    }
+
+    pub async fn process_pr_watch_signal(
+        &self,
+        wait_id: &BotWaitId,
+        signal: BotPrWatchSignal,
+    ) -> VibexResult<PrWatchDecision> {
+        self.service.process_pr_watch_signal(wait_id, signal).await
+    }
+
+    pub async fn suspend_bot_for_quota(
+        &self,
+        bot_id: &BotId,
+        agent_id: &str,
+        reason: String,
+        resume_at_ms: i64,
+        suspended_worker_session_ids: Vec<VibexSessionId>,
+    ) -> VibexResult<BotQuotaSuspension> {
+        self.service
+            .suspend_bot_for_quota(
+                bot_id,
+                agent_id,
+                reason,
+                resume_at_ms,
+                suspended_worker_session_ids,
+            )
+            .await
+    }
+
+    pub async fn poll_due_waits_at(&self, now_ms: i64) -> VibexResult<usize> {
+        self.service.poll_due_waits_at(now_ms).await
+    }
+
+    pub fn save_memory_guarded(
+        &self,
+        bot_id: &BotId,
+        request: MemorySaveRequest,
+        authority: BotInputAuthority,
+        current_user_turn: Option<&str>,
+    ) -> VibexResult<(BotMemoryJournalEntry, bool)> {
+        self.service
+            .save_memory_guarded(bot_id, request, authority, current_user_turn)
+    }
+
+    pub fn run_tidy_up(
+        &self,
+        bot_id: &BotId,
+        proposal: &BotTidyUpProposal,
+    ) -> VibexResult<BotTidyUpOutcome> {
+        self.service.run_tidy_up(bot_id, proposal)
+    }
+
+    pub fn list_suggestions(&self, bot_id: &BotId) -> VibexResult<Vec<BotUpNextSuggestion>> {
+        self.service.list_suggestions(bot_id)
+    }
+
+    pub fn record_look_around_suggestions(
+        &self,
+        bot_id: &BotId,
+        candidates: Vec<BotUpNextSuggestion>,
+    ) -> VibexResult<Vec<BotUpNextSuggestion>> {
+        self.service
+            .record_look_around_suggestions(bot_id, candidates)
+    }
+
+    pub fn update_suggestion_status(
+        &self,
+        bot_id: &BotId,
+        suggestion_id: &str,
+        status: BotSuggestionStatus,
+    ) -> VibexResult<BotUpNextSuggestion> {
+        self.service
+            .update_suggestion_status(bot_id, suggestion_id, status)
+    }
+
+    pub fn record_look_around_failure(
+        &self,
+        bot_id: &BotId,
+        error_summary: &str,
+    ) -> VibexResult<vibex_bot::LookAroundFailureOutcome> {
+        self.service
+            .record_look_around_failure(bot_id, error_summary)
+    }
+
+    pub fn ask_btw(&self, request: BotBtwRequest) -> VibexResult<BotBtwResponse> {
+        self.service.ask_btw(request)
+    }
+
+    pub async fn fork_btw_to_thread(
+        &self,
+        request: BotBtwForkRequest,
+    ) -> VibexResult<AgentSession> {
+        self.service.fork_btw_to_thread(request).await
+    }
+
+    pub fn export_bundle(
+        &self,
+        bot_id: &BotId,
+        include_memory: bool,
+    ) -> VibexResult<BotExportBundleResult> {
+        self.service.export_bundle(bot_id, include_memory)
+    }
+
+    pub async fn import_bundle(
+        &self,
+        archive_base64: &str,
+        name_override: Option<String>,
+    ) -> VibexResult<BotRecord> {
+        self.service
+            .import_bundle(archive_base64, name_override)
+            .await
+    }
+
     pub async fn execute_remote_action(
         &self,
         action: vibex_core::RemoteBotAction,
@@ -494,6 +648,13 @@ impl BotHandle {
             } => encode(serde_json::to_value(
                 self.list_items(&bot_id, include_closed)?,
             )),
+            RemoteBotAction::UpdateItemStatus {
+                item_id,
+                status,
+                summary,
+            } => encode(serde_json::to_value(
+                self.update_item_status(&item_id, status, summary)?,
+            )),
             RemoteBotAction::SnoozeItem { item_id, until_ms } => {
                 encode(serde_json::to_value(self.snooze_item(&item_id, until_ms)?))
             }
@@ -517,6 +678,45 @@ impl BotHandle {
             }
             RemoteBotAction::HandOverWorkspace(request) => encode(serde_json::to_value(
                 self.hand_over_workspace(*request).await?,
+            )),
+            RemoteBotAction::GetTodayDigest {
+                bot_id,
+                window_hours,
+            } => encode(serde_json::to_value(
+                self.get_today_digest(bot_id.as_ref(), window_hours)?,
+            )),
+            RemoteBotAction::RunTidyUp { bot_id, proposal } => {
+                encode(serde_json::to_value(self.run_tidy_up(&bot_id, &proposal)?))
+            }
+            RemoteBotAction::ListSuggestions { bot_id } => {
+                encode(serde_json::to_value(self.list_suggestions(&bot_id)?))
+            }
+            RemoteBotAction::UpdateSuggestion {
+                bot_id,
+                suggestion_id,
+                status,
+            } => encode(serde_json::to_value(self.update_suggestion_status(
+                &bot_id,
+                &suggestion_id,
+                status,
+            )?)),
+            RemoteBotAction::AskBtw(request) => {
+                encode(serde_json::to_value(self.ask_btw(request)?))
+            }
+            RemoteBotAction::ForkBtwToThread(request) => encode(serde_json::to_value(
+                self.fork_btw_to_thread(request).await?,
+            )),
+            RemoteBotAction::ExportBundle {
+                bot_id,
+                include_memory,
+            } => encode(serde_json::to_value(
+                self.export_bundle(&bot_id, include_memory)?,
+            )),
+            RemoteBotAction::ImportBundle {
+                archive_base64,
+                name_override,
+            } => encode(serde_json::to_value(
+                self.import_bundle(&archive_base64, name_override).await?,
             )),
         }
     }
@@ -1336,6 +1536,13 @@ impl BotService {
         if !workers.is_empty() {
             return Ok(BotExpressionState::Working);
         }
+        let pending_waits = BotWaitRepository::list_by_bot(&conn, &bot.id, true)?;
+        if pending_waits
+            .iter()
+            .any(|w| matches!(w.kind, BotWaitKind::CheckBack | BotWaitKind::WatchPr))
+        {
+            return Ok(BotExpressionState::Waiting);
+        }
         Ok(BotExpressionState::Idle)
     }
 
@@ -1347,6 +1554,11 @@ impl BotService {
         let pending_waits = BotWaitRepository::list_by_bot(&conn, &bot.id, true)?;
         let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
         let unread_count = needs_you.iter().filter(|entry| entry.unread).count();
+        let quota_resume_at_ms = pending_waits
+            .iter()
+            .filter(|wait| wait.kind == BotWaitKind::QuotaResume)
+            .map(|wait| wait.due_at_ms)
+            .min();
         let expression = if bot.paused {
             BotExpressionState::Paused
         } else if !needs_you.is_empty() {
@@ -1365,6 +1577,11 @@ impl BotService {
             }
             if running {
                 BotExpressionState::Working
+            } else if pending_waits
+                .iter()
+                .any(|w| matches!(w.kind, BotWaitKind::CheckBack | BotWaitKind::WatchPr))
+            {
+                BotExpressionState::Waiting
             } else {
                 BotExpressionState::Idle
             }
@@ -1390,6 +1607,7 @@ impl BotService {
             first_look,
             authority_host_label: self.authority_host_label.clone(),
             is_headless_server: self.is_headless_server,
+            quota_resume_at_ms,
         })
     }
 
@@ -2092,79 +2310,669 @@ impl BotService {
         }
     }
 
-    /// Background durable `bot_waits` timer loop (`P1-T11` part 1).
+    fn update_item_status(
+        &self,
+        item_id: &BotItemId,
+        status: BotItemStatus,
+        summary: Option<String>,
+    ) -> VibexResult<BotItem> {
+        let conn = self.open()?;
+        let mut item = BotItemRepository::get(&conn, item_id)?
+            .ok_or_else(|| VibexError::validation("bot_item_not_found", "bot item not found"))?;
+        item.status = status;
+        if let Some(text) = summary {
+            let trimmed = text.trim();
+            item.summary = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if matches!(status, BotItemStatus::Done | BotItemStatus::Canceled) {
+            item.snoozed_until_ms = None;
+            item.question = None;
+        }
+        item.updated_at_ms = unix_timestamp_ms();
+        BotItemRepository::update(&conn, &item)?;
+        self.emit(BotEvent::ItemUpserted { item: item.clone() });
+        let pending_count = self.list_needs_you(Some(&item.bot_id))?.len();
+        self.emit(BotEvent::NeedsYouUpdated {
+            bot_id: item.bot_id.clone(),
+            pending_count,
+        });
+        Ok(item)
+    }
+
+    fn get_today_digest(
+        &self,
+        bot_id: Option<&BotId>,
+        window_hours: Option<u32>,
+    ) -> VibexResult<BotTodayDigest> {
+        let conn = self.open()?;
+        let bots = match bot_id {
+            Some(id) => BotRepository::get(&conn, id)?.into_iter().collect(),
+            None => BotRepository::list(&conn, false)?,
+        };
+        let mut all_items = Vec::new();
+        for bot in &bots {
+            all_items.extend(BotItemRepository::list_by_bot(&conn, &bot.id, true)?);
+        }
+        let needs_you = self.list_needs_you(bot_id)?;
+        Ok(build_bot_today_digest(
+            bot_id,
+            &bots,
+            &all_items,
+            &needs_you,
+            unix_timestamp_ms(),
+            window_hours.unwrap_or(BOT_TODAY_DEFAULT_WINDOW_HOURS),
+        ))
+    }
+
+    fn register_pr_watch(
+        &self,
+        bot_id: &BotId,
+        session_id: VibexSessionId,
+        item_id: Option<BotItemId>,
+        trigger: BotPrWatchTrigger,
+        max_attempts: Option<u32>,
+        timeout_seconds: u64,
+    ) -> VibexResult<BotWait> {
+        let conn = self.open()?;
+        let _ = self.get_bot(bot_id)?;
+        let now = unix_timestamp_ms();
+        let trigger_json = serde_json::to_value(&trigger).map_err(|err| {
+            VibexError::validation(
+                "bot_pr_watch_trigger_invalid",
+                format!("failed to encode PR watch trigger: {err}"),
+            )
+        })?;
+        let wait = BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot_id.clone(),
+            session_id,
+            item_id,
+            kind: BotWaitKind::WatchPr,
+            trigger: trigger_json,
+            prompt: format!(
+                "Watch PR {}#{} (owner @{}); auto-fix CI/conflicts/owner comments up to {} attempt(s).",
+                trigger.repo,
+                trigger.pr_number,
+                trigger.owner_login,
+                max_attempts.unwrap_or(2).max(1)
+            ),
+            attempt: 0,
+            max_attempts: max_attempts.unwrap_or(2).max(1),
+            due_at_ms: now.saturating_add((timeout_seconds.max(60) as i64).saturating_mul(1000)),
+            status: BotWaitStatus::Pending,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        BotWaitRepository::insert(&conn, &wait)?;
+        self.emit(BotEvent::WaitUpdated { wait: wait.clone() });
+        Ok(wait)
+    }
+
+    async fn process_pr_watch_signal(
+        &self,
+        wait_id: &BotWaitId,
+        signal: BotPrWatchSignal,
+    ) -> VibexResult<PrWatchDecision> {
+        let (wait, trigger) = {
+            let conn = self.open()?;
+            let wait = BotWaitRepository::get(&conn, wait_id)?.ok_or_else(|| {
+                VibexError::validation("bot_wait_not_found", "bot wait not found")
+            })?;
+            let trigger: BotPrWatchTrigger =
+                serde_json::from_value(wait.trigger.clone()).map_err(|err| {
+                    VibexError::validation(
+                        "bot_pr_watch_trigger_decode_failed",
+                        format!("wait does not carry a valid PR watch trigger: {err}"),
+                    )
+                })?;
+            (wait, trigger)
+        };
+
+        let decision = evaluate_pr_watch_signal(&wait, &trigger, &signal);
+        match &decision {
+            PrWatchDecision::RouteToWorkerFix {
+                next_attempt,
+                worker_session_id,
+                instruction,
+            } => {
+                {
+                    let conn = self.open()?;
+                    BotWaitRepository::set_attempt(&conn, &wait.id, *next_attempt)?;
+                    if let Some(updated) = BotWaitRepository::get(&conn, &wait.id)? {
+                        self.emit(BotEvent::WaitUpdated { wait: updated });
+                    }
+                }
+                let target_session = worker_session_id
+                    .clone()
+                    .or_else(|| Some(wait.session_id.clone()));
+                let _ = self
+                    .send_bot_message(
+                        &wait.bot_id,
+                        target_session,
+                        instruction.clone(),
+                        Vec::new(),
+                        "PR Watch",
+                        "watch_pr_autofix",
+                        BotInputAuthority::OwnerRoutine,
+                    )
+                    .await;
+            }
+            PrWatchDecision::EscalateToNeedsYou {
+                reason,
+                detail,
+                mark_wait_status,
+            } => {
+                {
+                    let conn = self.open()?;
+                    BotWaitRepository::set_status(&conn, &wait.id, *mark_wait_status)?;
+                    if let Some(updated) = BotWaitRepository::get(&conn, &wait.id)? {
+                        self.emit(BotEvent::WaitUpdated { wait: updated });
+                    }
+                }
+                let pr_ref = BotPrRef {
+                    repo: trigger.repo.clone(),
+                    number: trigger.pr_number,
+                    url: trigger.pr_url.clone(),
+                    state: Some("needs_you".to_string()),
+                };
+                let _ = self.upsert_item(
+                    &wait.bot_id,
+                    wait.item_id.clone(),
+                    reason.clone(),
+                    Some(detail.clone()),
+                    BotItemStatus::NeedsYou,
+                    Some(wait.session_id.clone()),
+                    trigger.delegation_id.into_iter().collect(),
+                    vec![pr_ref],
+                    Some(BotItemQuestion {
+                        prompt: reason.clone(),
+                        detail: Some(detail.clone()),
+                        worker_session_id: trigger.worker_session_id.clone(),
+                        approval_request_id: None,
+                        options: vec!["Review PR".to_string(), "Dismiss".to_string()],
+                    }),
+                )?;
+            }
+            PrWatchDecision::CompleteWait {
+                summary,
+                mark_wait_status,
+            } => {
+                {
+                    let conn = self.open()?;
+                    BotWaitRepository::set_status(&conn, &wait.id, *mark_wait_status)?;
+                    if let Some(updated) = BotWaitRepository::get(&conn, &wait.id)? {
+                        self.emit(BotEvent::WaitUpdated { wait: updated });
+                    }
+                }
+                if let Some(item_id) = &wait.item_id {
+                    let _ = self.update_item_status(
+                        item_id,
+                        BotItemStatus::Done,
+                        Some(summary.clone()),
+                    );
+                }
+            }
+            PrWatchDecision::EmitWaitEndedCard { title, detail } => {
+                {
+                    let conn = self.open()?;
+                    BotWaitRepository::set_status(&conn, &wait.id, BotWaitStatus::Expired)?;
+                    if let Some(updated) = BotWaitRepository::get(&conn, &wait.id)? {
+                        self.emit(BotEvent::WaitUpdated { wait: updated });
+                    }
+                }
+                if let Some(item_id) = &wait.item_id {
+                    let _ = self.update_item_status(
+                        item_id,
+                        BotItemStatus::Waiting,
+                        Some(format!("{title}: {detail}")),
+                    );
+                }
+            }
+        }
+        Ok(decision)
+    }
+
+    async fn suspend_bot_for_quota(
+        &self,
+        bot_id: &BotId,
+        agent_id: &str,
+        reason: String,
+        resume_at_ms: i64,
+        suspended_worker_session_ids: Vec<VibexSessionId>,
+    ) -> VibexResult<BotQuotaSuspension> {
+        let bot = self.get_bot(bot_id)?;
+        let session_id = match bot.home_session_id.clone() {
+            Some(id) => id,
+            None => {
+                let conn = self.open()?;
+                BotSessionRepository::list_by_bot(&conn, &bot.id)?
+                    .into_iter()
+                    .next()
+                    .map(|link| link.session_id)
+                    .ok_or_else(|| {
+                        VibexError::validation(
+                            "bot_home_session_missing",
+                            "bot does not have an active session to schedule quota resume",
+                        )
+                    })?
+            }
+        };
+        let now = unix_timestamp_ms();
+        let wait_id = BotWaitId::new();
+        let wait = BotWait {
+            id: wait_id.clone(),
+            bot_id: bot.id.clone(),
+            session_id,
+            item_id: None,
+            kind: BotWaitKind::QuotaResume,
+            trigger: serde_json::json!({
+                "agentId": agent_id,
+                "reason": reason,
+                "suspendedWorkerSessionIds": suspended_worker_session_ids,
+            }),
+            prompt: format!(
+                "Quota window for {agent_id} has reset. Resuming Bot and continuing queued work."
+            ),
+            attempt: 0,
+            max_attempts: 1,
+            due_at_ms: resume_at_ms.max(now),
+            status: BotWaitStatus::Pending,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        {
+            let conn = self.open()?;
+            BotWaitRepository::insert(&conn, &wait)?;
+        }
+        self.emit(BotEvent::WaitUpdated { wait });
+        let _ = self.set_paused(bot_id, true).await?;
+
+        Ok(BotQuotaSuspension {
+            bot_id: bot.id,
+            agent_id: agent_id.to_string(),
+            reason,
+            resume_at_ms: resume_at_ms.max(now),
+            wait_id,
+            suspended_worker_session_ids,
+        })
+    }
+
+    fn save_memory_guarded(
+        &self,
+        bot_id: &BotId,
+        request: MemorySaveRequest,
+        authority: BotInputAuthority,
+        current_user_turn: Option<&str>,
+    ) -> VibexResult<(BotMemoryJournalEntry, bool)> {
+        if matches!(request.scope, BotMemoryScope::Global)
+            && !ProvenancePolicy::can_write_instruction_memory(authority)
+        {
+            return Err(VibexError::validation(
+                "bot_memory_authority_denied",
+                "info_only turns cannot modify durable global memory",
+            ));
+        }
+        let bot = self.get_bot(bot_id)?;
+        let (entry, diverted) =
+            self.memory
+                .save_memory_guarded(&bot.id, &bot.slug, request, current_user_turn)?;
+        self.emit(BotEvent::MemoryChanged {
+            bot_id: bot.id,
+            journal_id: Some(entry.id.clone()),
+        });
+        Ok((entry, diverted))
+    }
+
+    fn run_tidy_up(
+        &self,
+        bot_id: &BotId,
+        proposal: &BotTidyUpProposal,
+    ) -> VibexResult<BotTidyUpOutcome> {
+        let bot = self.get_bot(bot_id)?;
+        let outcome = self.memory.apply_tidy_up(&bot.id, &bot.slug, proposal)?;
+        self.emit(BotEvent::MemoryChanged {
+            bot_id: bot.id,
+            journal_id: Some(outcome.journal_id.clone()),
+        });
+        Ok(outcome)
+    }
+
+    fn suggestions_file_path(&self, slug: &str) -> PathBuf {
+        self.home_fs
+            .paths_for_slug(slug)
+            .meta_dir
+            .join("suggestions.json")
+    }
+
+    fn load_suggestions_for_slug(&self, slug: &str) -> VibexResult<Vec<BotUpNextSuggestion>> {
+        let path = self.suggestions_file_path(slug);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|err| {
+            VibexError::storage(
+                "bot_suggestions_read_failed",
+                format!("failed to read bot suggestions: {err}"),
+            )
+        })?;
+        serde_json::from_str(&raw).map_err(|err| {
+            VibexError::storage(
+                "bot_suggestions_decode_failed",
+                format!("failed to decode bot suggestions: {err}"),
+            )
+        })
+    }
+
+    fn write_suggestions_for_slug(
+        &self,
+        slug: &str,
+        suggestions: &[BotUpNextSuggestion],
+    ) -> VibexResult<()> {
+        let path = self.suggestions_file_path(slug);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = serde_json::to_string_pretty(suggestions).map_err(|err| {
+            VibexError::storage(
+                "bot_suggestions_encode_failed",
+                format!("failed to encode bot suggestions: {err}"),
+            )
+        })?;
+        std::fs::write(&path, payload).map_err(|err| {
+            VibexError::storage(
+                "bot_suggestions_write_failed",
+                format!("failed to write bot suggestions: {err}"),
+            )
+        })
+    }
+
+    fn list_suggestions(&self, bot_id: &BotId) -> VibexResult<Vec<BotUpNextSuggestion>> {
+        let bot = self.get_bot(bot_id)?;
+        self.load_suggestions_for_slug(&bot.slug)
+    }
+
+    fn record_look_around_suggestions(
+        &self,
+        bot_id: &BotId,
+        candidates: Vec<BotUpNextSuggestion>,
+    ) -> VibexResult<Vec<BotUpNextSuggestion>> {
+        let mut bot = self.get_bot(bot_id)?;
+        let mut existing = self.load_suggestions_for_slug(&bot.slug)?;
+        let accepted = filter_new_look_around_suggestions(&existing, candidates);
+        existing.extend(accepted.iter().cloned());
+        self.write_suggestions_for_slug(&bot.slug, &existing)?;
+
+        if bot.look_around.consecutive_failures > 0 {
+            record_look_around_success(&mut bot.look_around);
+            bot.updated_at_ms = unix_timestamp_ms();
+            let conn = self.open()?;
+            BotRepository::update(&conn, &bot)?;
+            self.emit(BotEvent::BotUpdated { bot });
+        }
+        Ok(accepted)
+    }
+
+    fn update_suggestion_status(
+        &self,
+        bot_id: &BotId,
+        suggestion_id: &str,
+        status: BotSuggestionStatus,
+    ) -> VibexResult<BotUpNextSuggestion> {
+        let bot = self.get_bot(bot_id)?;
+        let mut suggestions = self.load_suggestions_for_slug(&bot.slug)?;
+        let Some(entry) = suggestions.iter_mut().find(|s| s.id == suggestion_id) else {
+            return Err(VibexError::validation(
+                "bot_suggestion_not_found",
+                format!("suggestion '{suggestion_id}' not found"),
+            ));
+        };
+        entry.status = status;
+        entry.updated_at_ms = unix_timestamp_ms();
+        let updated = entry.clone();
+        self.write_suggestions_for_slug(&bot.slug, &suggestions)?;
+        Ok(updated)
+    }
+
+    fn record_look_around_failure(
+        &self,
+        bot_id: &BotId,
+        error_summary: &str,
+    ) -> VibexResult<vibex_bot::LookAroundFailureOutcome> {
+        let mut bot = self.get_bot(bot_id)?;
+        let outcome = record_look_around_failure(&mut bot.look_around, error_summary);
+        bot.updated_at_ms = unix_timestamp_ms();
+        {
+            let conn = self.open()?;
+            BotRepository::update(&conn, &bot)?;
+        }
+        self.emit(BotEvent::BotUpdated { bot });
+        Ok(outcome)
+    }
+
+    fn extract_session_btw_messages(
+        &self,
+        session_id: &VibexSessionId,
+        anchor_sequence: Option<u64>,
+    ) -> VibexResult<Vec<BtwContextMessage>> {
+        let conn = self.open()?;
+        let page = TimelineRepository::fetch_before(&conn, session_id, None, 40)?;
+        let raw: Vec<BtwContextMessage> = page
+            .items
+            .iter()
+            .filter_map(|item| match &item.payload {
+                TimelinePayload::UserMessage(msg) => Some(BtwContextMessage {
+                    role: "user".to_string(),
+                    sequence: u64::try_from(item.sequence).unwrap_or(0),
+                    text: msg.text.clone(),
+                }),
+                TimelinePayload::AgentMessage(msg) => Some(BtwContextMessage {
+                    role: "assistant".to_string(),
+                    sequence: u64::try_from(item.sequence).unwrap_or(0),
+                    text: msg.text.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        Ok(extract_btw_context(&raw, anchor_sequence))
+    }
+
+    fn ask_btw(&self, request: BotBtwRequest) -> VibexResult<BotBtwResponse> {
+        let question = request.question.trim();
+        if question.is_empty() {
+            return Err(VibexError::validation(
+                "bot_btw_empty_question",
+                "/btw question must not be empty",
+            ));
+        }
+        let bot = self.get_bot(&request.bot_id)?;
+        let context =
+            self.extract_session_btw_messages(&request.session_id, request.anchor_sequence)?;
+        let prompt_preview = build_btw_prompt(&bot.name, &context, question);
+        let latest_snippet = context
+            .last()
+            .map(|m| truncate_chars(&m.text, 180))
+            .unwrap_or_else(|| "No prior plain-text messages in anchor window.".to_string());
+        let answer = format!(
+            "Side answer ({} context msg(s) read, main timeline untouched):\nQuestion: {}\nGrounded context: {}\n\nUse \"Fork to thread\" if you want {} to act on this in a dedicated thread.",
+            context.len(),
+            question,
+            latest_snippet,
+            bot.name
+        );
+        let _ = prompt_preview;
+        Ok(BotBtwResponse {
+            bot_id: bot.id,
+            session_id: request.session_id,
+            question: question.to_string(),
+            answer,
+            context_message_count: context.len(),
+            created_at_ms: unix_timestamp_ms(),
+        })
+    }
+
+    async fn fork_btw_to_thread(&self, request: BotBtwForkRequest) -> VibexResult<AgentSession> {
+        let context = self.extract_session_btw_messages(&request.source_session_id, None)?;
+        let title = request
+            .title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("Side thread: {}", truncate_chars(&request.question, 42)));
+        let session = self
+            .create_bot_thread(&request.bot_id, BotSessionKind::Thread, Some(title), None)
+            .await?;
+        let seed = build_btw_fork_seed(&context, &request.question, &request.answer);
+        let _ = self
+            .send_bot_message(
+                &request.bot_id,
+                Some(session.id.clone()),
+                seed,
+                Vec::new(),
+                "Owner",
+                "btw_fork",
+                BotInputAuthority::Owner,
+            )
+            .await;
+        Ok(session)
+    }
+
+    fn export_bundle(
+        &self,
+        bot_id: &BotId,
+        include_memory: bool,
+    ) -> VibexResult<BotExportBundleResult> {
+        let bot = self.get_bot(bot_id)?;
+        export_bot_bundle(&bot, &self.home_fs, include_memory)
+    }
+
+    async fn import_bundle(
+        &self,
+        archive_base64: &str,
+        name_override: Option<String>,
+    ) -> VibexResult<BotRecord> {
+        let imported = import_bot_bundle_from_base64(archive_base64)?;
+        let name = name_override
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| imported.manifest.name.clone());
+
+        let bot = self
+            .create_bot(CreateBotRequest {
+                name,
+                description: Some(imported.manifest.description.clone()),
+                template_id: imported.manifest.template_id,
+                avatar: Some(imported.manifest.avatar.clone()),
+                reply_style: Some(imported.manifest.reply_style),
+                soul: Some(imported.soul.clone()),
+                default_runtime: None,
+                autonomy_preset: Some(imported.manifest.autonomy_preset),
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: Some(imported.manifest.memory_config.clone()),
+                look_around: Some(imported.manifest.look_around.clone()),
+            })
+            .await?;
+
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        if let Some(global_memory) = imported.global_memory {
+            let _ = std::fs::write(&paths.memory_md_path, global_memory.as_bytes());
+        }
+        for (topic_name, content) in imported.topic_memories {
+            let safe_name = topic_name.trim_end_matches(".md");
+            if !safe_name.is_empty() && !safe_name.contains('/') && !safe_name.contains("..") {
+                let target = paths.memory_dir.join(format!("{safe_name}.md"));
+                let _ = std::fs::write(target, content.as_bytes());
+            }
+        }
+        Ok(bot)
+    }
+
+    /// Evaluates all `bot_waits` due at or before `now_ms`, firing `QuotaResume`
+    /// waits even while the Bot is paused so quota suspensions auto-resume on reset.
+    async fn poll_due_waits_at(&self, now_ms: i64) -> VibexResult<usize> {
+        let due = {
+            let conn = self.open()?;
+            BotWaitRepository::list_due(&conn, now_ms, 16)?
+        };
+        let mut processed = 0usize;
+        for wait in due {
+            let Ok(bot) = self.get_bot(&wait.bot_id) else {
+                if let Ok(conn) = self.open() {
+                    let _ = BotWaitRepository::set_status(&conn, &wait.id, BotWaitStatus::Expired);
+                }
+                continue;
+            };
+            if bot.archived_at_ms.is_some() {
+                if let Ok(conn) = self.open() {
+                    let _ = BotWaitRepository::set_status(&conn, &wait.id, BotWaitStatus::Canceled);
+                }
+                continue;
+            }
+            if wait.kind == BotWaitKind::QuotaResume {
+                if let Ok(conn) = self.open() {
+                    let _ = BotWaitRepository::set_status(&conn, &wait.id, BotWaitStatus::Fired);
+                    if let Ok(Some(updated)) = BotWaitRepository::get(&conn, &wait.id) {
+                        self.emit(BotEvent::WaitUpdated { wait: updated });
+                    }
+                }
+                if bot.paused {
+                    let _ = self.set_paused(&wait.bot_id, false).await;
+                }
+                processed += 1;
+                continue;
+            }
+            if bot.paused {
+                // Silently defer non-quota waits while Bot is paused.
+                continue;
+            }
+            let next_status = if wait.attempt >= wait.max_attempts {
+                BotWaitStatus::Expired
+            } else {
+                BotWaitStatus::Fired
+            };
+            if let Ok(conn) = self.open() {
+                let _ = BotWaitRepository::set_status(&conn, &wait.id, next_status);
+                if let Ok(Some(updated)) = BotWaitRepository::get(&conn, &wait.id) {
+                    self.emit(BotEvent::WaitUpdated { wait: updated });
+                }
+            }
+            if next_status == BotWaitStatus::Fired {
+                let kind_label = match wait.kind {
+                    BotWaitKind::CheckBack => "check_back",
+                    BotWaitKind::WatchPr => "watch_pr",
+                    BotWaitKind::QuotaResume => "quota_resume",
+                };
+                let _ = self
+                    .send_bot_message(
+                        &wait.bot_id,
+                        Some(wait.session_id.clone()),
+                        format!(
+                            "Scheduled follow-up ({kind_label}) is due now.\n{}",
+                            wait.prompt
+                        ),
+                        Vec::new(),
+                        "Wait Timer",
+                        kind_label,
+                        BotInputAuthority::OwnerRoutine,
+                    )
+                    .await;
+            }
+            processed += 1;
+        }
+        Ok(processed)
+    }
+
+    /// Background durable `bot_waits` timer loop (`P1-T11`, extended in `P2-T06`).
     fn spawn_wait_timer(self: &Arc<Self>) -> JoinHandle<()> {
         let service = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(BOT_WAIT_POLL_INTERVAL);
             loop {
                 interval.tick().await;
-                let now = unix_timestamp_ms();
-                let due = match service
-                    .open()
-                    .and_then(|conn| BotWaitRepository::list_due(&conn, now, 16))
-                {
-                    Ok(waits) => waits,
-                    Err(_) => continue,
-                };
-                for wait in due {
-                    let Ok(bot) = service.get_bot(&wait.bot_id) else {
-                        if let Ok(conn) = service.open() {
-                            let _ = BotWaitRepository::set_status(
-                                &conn,
-                                &wait.id,
-                                BotWaitStatus::Expired,
-                            );
-                        }
-                        continue;
-                    };
-                    if bot.archived_at_ms.is_some() {
-                        if let Ok(conn) = service.open() {
-                            let _ = BotWaitRepository::set_status(
-                                &conn,
-                                &wait.id,
-                                BotWaitStatus::Canceled,
-                            );
-                        }
-                        continue;
-                    }
-                    if bot.paused {
-                        // Silently defer while Bot is paused.
-                        continue;
-                    }
-                    let next_status = if wait.attempt >= wait.max_attempts {
-                        BotWaitStatus::Expired
-                    } else {
-                        BotWaitStatus::Fired
-                    };
-                    if let Ok(conn) = service.open() {
-                        let _ = BotWaitRepository::set_status(&conn, &wait.id, next_status);
-                        if let Ok(Some(updated)) = BotWaitRepository::get(&conn, &wait.id) {
-                            service.emit(BotEvent::WaitUpdated { wait: updated });
-                        }
-                    }
-                    if next_status == BotWaitStatus::Fired {
-                        let kind_label = match wait.kind {
-                            BotWaitKind::CheckBack => "check_back",
-                            BotWaitKind::WatchPr => "watch_pr",
-                            BotWaitKind::QuotaResume => "quota_resume",
-                        };
-                        let _ = service
-                            .send_bot_message(
-                                &wait.bot_id,
-                                Some(wait.session_id.clone()),
-                                format!(
-                                    "Scheduled follow-up ({kind_label}) is due now.\n{}",
-                                    wait.prompt
-                                ),
-                                Vec::new(),
-                                "Wait Timer",
-                                kind_label,
-                                BotInputAuthority::OwnerRoutine,
-                            )
-                            .await;
-                    }
-                }
+                let _ = service.poll_due_waits_at(unix_timestamp_ms()).await;
             }
         })
     }
@@ -2383,6 +3191,341 @@ mod tests {
         let remote_status: BotStatusSnapshot =
             serde_json::from_value(status_val).expect("decode remote status");
         assert_eq!(remote_status.bot.id, created.id);
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bot_phase2_today_pr_watch_quota_tidy_up_btw_and_bundle() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Atlas".to_string(),
+                description: Some("Phase 2 autonomy test bot".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: Some(
+                    "Focus on concise PR verification. Secret ghp_1234567890abcdefghijklmnopqrstuv"
+                        .to_string(),
+                ),
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+        let home_session_id = match bot.home_session_id.clone() {
+            Some(id) => id,
+            None => {
+                let conn = bots.service.open().expect("open db");
+                let (_project, workspace) = WorkspaceRepository::get(&conn, &bot.home_workspace_id)
+                    .expect("get workspace")
+                    .expect("home workspace exists");
+                let session_id = VibexSessionId::new();
+                let now = unix_timestamp_ms();
+                let session = AgentSession {
+                    id: session_id.clone(),
+                    title: "Atlas Home".to_string(),
+                    project_id: workspace.project_id,
+                    workspace_id: workspace.id,
+                    workspace_root: workspace.root_path,
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    agent_id: AgentId::parse("codex").expect("agent id"),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                    tools: SessionToolSettings::default(),
+                    state: AgentSessionState::Idle,
+                    safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    last_message_at_ms: now,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                };
+                SessionRepository::insert(&conn, &session).expect("seed home session");
+                BotRepository::set_home_session(&conn, &bot.id, Some(&session_id))
+                    .expect("link home session");
+                BotSessionRepository::link(
+                    &conn,
+                    &BotSessionLink {
+                        bot_id: bot.id.clone(),
+                        session_id: session_id.clone(),
+                        kind: BotSessionKind::Home,
+                        external_ref: None,
+                        is_home: true,
+                        created_at_ms: now,
+                    },
+                )
+                .expect("insert bot session link");
+                session_id
+            }
+        };
+
+        // 1. Item status update & Today dual-section digest
+        let item = bots
+            .upsert_item(
+                &bot.id,
+                None,
+                "Fix flaky websocket reconnect".to_string(),
+                Some("Investigating timeout".to_string()),
+                BotItemStatus::Working,
+                Some(home_session_id.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create item");
+        let done_item = bots
+            .update_item_status(
+                &item.id,
+                BotItemStatus::Done,
+                Some("Merged fix and verified reconnect tests.".to_string()),
+            )
+            .expect("mark item done");
+        assert_eq!(done_item.status, BotItemStatus::Done);
+
+        let digest = bots
+            .get_today_digest(Some(&bot.id), Some(24))
+            .expect("today digest");
+        assert_eq!(digest.delivered.len(), 1);
+        assert_eq!(digest.delivered[0].item_id.as_ref(), Some(&item.id));
+        assert!(digest.blockers.is_empty());
+
+        // 2. watch_pr: external collaborator comment NEVER auto-edits -> escalates to NeedsYou
+        let watch = bots
+            .register_pr_watch(
+                &bot.id,
+                home_session_id.clone(),
+                None,
+                BotPrWatchTrigger {
+                    repo: "acme/vibex".to_string(),
+                    pr_number: 42,
+                    pr_url: Some("https://github.com/acme/vibex/pull/42".to_string()),
+                    owner_login: "peatboy".to_string(),
+                    worker_session_id: None,
+                    delegation_id: None,
+                    head_sha: None,
+                },
+                Some(2),
+                3600,
+            )
+            .expect("register pr watch");
+        // While pending watch exists and no worker is running, expression is Waiting.
+        assert_eq!(
+            bots.get_bot_status(&bot.id)
+                .expect("waiting status")
+                .expression,
+            BotExpressionState::Waiting
+        );
+        let ext_decision = bots
+            .process_pr_watch_signal(
+                &watch.id,
+                BotPrWatchSignal::ReviewComment {
+                    author_login: "external-reviewer".to_string(),
+                    body: "Please switch to another library".to_string(),
+                },
+            )
+            .await
+            .expect("process external review signal");
+        assert!(matches!(
+            ext_decision,
+            PrWatchDecision::EscalateToNeedsYou { .. }
+        ));
+        let needs_you = bots.list_needs_you(Some(&bot.id)).expect("needs_you");
+        assert_eq!(needs_you.len(), 1);
+        assert!(needs_you[0].title.contains("external-reviewer"));
+
+        // 3. Quota suspension -> pauses bot with quota_resume_at_ms -> poll_due_waits_at resumes
+        let future_ms = unix_timestamp_ms() + 60_000;
+        let suspension = bots
+            .suspend_bot_for_quota(
+                &bot.id,
+                "codex",
+                "rate limit reached".to_string(),
+                future_ms,
+                Vec::new(),
+            )
+            .await
+            .expect("suspend for quota");
+        assert_eq!(suspension.bot_id, bot.id);
+        let paused_status = bots.get_bot_status(&bot.id).expect("quota paused status");
+        assert!(paused_status.bot.paused);
+        assert_eq!(paused_status.expression, BotExpressionState::Paused);
+        assert_eq!(paused_status.quota_resume_at_ms, Some(future_ms));
+
+        let fired = bots
+            .poll_due_waits_at(future_ms + 1_000)
+            .await
+            .expect("poll due quota resume");
+        assert!(fired >= 1);
+        let resumed_status = bots.get_bot_status(&bot.id).expect("resumed status");
+        assert!(!resumed_status.bot.paused);
+        assert!(resumed_status.quota_resume_at_ms.is_none());
+
+        // 4. Memory Tidy-up + Undo + Readd Guard
+        let _ = bots
+            .save_memory_request(
+                SaveBotMemoryRequest {
+                    bot_id: bot.id.clone(),
+                    scope: BotMemoryScope::Global,
+                    topic: None,
+                    note: "Prefer cargo nextest for fast feedback".to_string(),
+                },
+                BotInputAuthority::Owner,
+            )
+            .expect("seed memory");
+        let tidy = bots
+            .run_tidy_up(
+                &bot.id,
+                &BotTidyUpProposal {
+                    proposed_global_markdown:
+                        "# Memory\n- Prefer cargo nextest for fast feedback\n- Keep PR diffs small\n"
+                            .to_string(),
+                    archived_lines: vec!["- Old temporary note".to_string()],
+                    recategorized_count: 1,
+                    note: Some("Overnight tidy pass".to_string()),
+                },
+            )
+            .expect("run tidy up");
+        assert!(tidy.can_undo);
+        let undone = bots
+            .undo_memory(&bot.id, &tidy.journal_id)
+            .expect("undo tidy up");
+        assert!(undone.undone);
+
+        // 5. Look-around negative feedback & 3-failure circuit breaker
+        let now = unix_timestamp_ms();
+        let added = bots
+            .record_look_around_suggestions(
+                &bot.id,
+                vec![BotUpNextSuggestion {
+                    id: "sug-1".to_string(),
+                    bot_id: bot.id.clone(),
+                    title: "Clean stale feature branch".to_string(),
+                    detail: "Branch inactive for 14 days".to_string(),
+                    project_id: None,
+                    orphan_workspace_id: None,
+                    status: BotSuggestionStatus::Listed,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                }],
+            )
+            .expect("record suggestion");
+        assert_eq!(added.len(), 1);
+        let dismissed = bots
+            .update_suggestion_status(&bot.id, "sug-1", BotSuggestionStatus::Dismissed)
+            .expect("dismiss suggestion");
+        assert_eq!(dismissed.status, BotSuggestionStatus::Dismissed);
+        let deduped = bots
+            .record_look_around_suggestions(
+                &bot.id,
+                vec![BotUpNextSuggestion {
+                    id: "sug-2".to_string(),
+                    bot_id: bot.id.clone(),
+                    title: "Clean stale feature branch!".to_string(),
+                    detail: "Duplicate".to_string(),
+                    project_id: None,
+                    orphan_workspace_id: None,
+                    status: BotSuggestionStatus::Listed,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                }],
+            )
+            .expect("dedupe dismissed suggestion");
+        assert!(deduped.is_empty());
+
+        let _ = bots.update_bot(UpdateBotRequest {
+            bot_id: bot.id.clone(),
+            name: None,
+            description: None,
+            avatar: None,
+            reply_style: None,
+            soul: None,
+            default_runtime: None,
+            autonomy_preset: None,
+            execution_policy: None,
+            allowed_project_ids: None,
+            skill_project_ids: None,
+            memory_config: None,
+            look_around: Some(vibex_core::BotLookAroundConfig {
+                enabled: true,
+                interval_minutes: 240,
+                weekdays_only: false,
+                consecutive_failures: 0,
+            }),
+        });
+        assert!(
+            !bots
+                .record_look_around_failure(&bot.id, "err 1")
+                .expect("fail 1")
+                .auto_disabled
+        );
+        assert!(
+            !bots
+                .record_look_around_failure(&bot.id, "err 2")
+                .expect("fail 2")
+                .auto_disabled
+        );
+        let third = bots
+            .record_look_around_failure(&bot.id, "err 3")
+            .expect("fail 3");
+        assert!(third.auto_disabled);
+        assert!(!bots.get_bot(&bot.id).expect("bot").look_around.enabled);
+
+        // 6. /btw side question does NOT mutate main session timeline
+        let before_count = {
+            let conn = bots.service.open().expect("open db");
+            TimelineRepository::fetch_before(&conn, &home_session_id, None, 50)
+                .expect("timeline before btw")
+                .items
+                .len()
+        };
+        let btw = bots
+            .ask_btw(BotBtwRequest {
+                bot_id: bot.id.clone(),
+                session_id: home_session_id.clone(),
+                anchor_sequence: None,
+                question: "Why did reconnect fail earlier?".to_string(),
+            })
+            .expect("ask btw");
+        assert!(btw.answer.contains("main timeline untouched"));
+        let after_count = {
+            let conn = bots.service.open().expect("open db");
+            TimelineRepository::fetch_before(&conn, &home_session_id, None, 50)
+                .expect("timeline after btw")
+                .items
+                .len()
+        };
+        assert_eq!(before_count, after_count);
+
+        // 7. Export & Import `.vibex-bot.tar.gz` bundle with secret scrubbing
+        let exported = bots
+            .export_bundle(&bot.id, true)
+            .expect("export bot bundle");
+        assert!(exported.file_name.ends_with(".vibex-bot.tar.gz"));
+        assert!(exported.redacted_secret_count >= 1);
+
+        let imported = bots
+            .import_bundle(&exported.archive_base64, Some("Atlas Migrated".to_string()))
+            .await
+            .expect("import bot bundle");
+        assert_eq!(imported.name, "Atlas Migrated");
+        assert!(
+            !imported
+                .soul
+                .contains("ghp_1234567890abcdefghijklmnopqrstuv")
+        );
+        assert!(imported.allowed_project_ids.is_empty());
 
         let _ = runtime.shutdown().await;
     }

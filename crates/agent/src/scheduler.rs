@@ -100,7 +100,47 @@ impl<'a> ScheduledTaskRunner<'a> {
         result.checked = due.len() as u32;
         drop(conn);
 
+        let mut bot_routine_seen: usize = 0;
         for task in due {
+            if matches!(
+                task.target,
+                vibex_core::ScheduledTaskTarget::BotRoutine { .. }
+            ) {
+                let due_at_ms = task.next_run_at_ms.unwrap_or(now_ms);
+                // 12-hour offline catch-up cutoff: drop ancient missed runs and jump forward.
+                if now_ms.saturating_sub(due_at_ms) > vibex_bot::BOT_CATCHUP_WINDOW_MS {
+                    let (next_run_at_ms, next_status, _) =
+                        next_task_state_after_run(Some(&task), due_at_ms, now_ms);
+                    let conn = self.manager.open_migrated()?;
+                    ScheduledTaskRepository::mark_task_after_run(
+                        &conn,
+                        &task.id,
+                        next_status,
+                        next_run_at_ms,
+                        now_ms,
+                    )?;
+                    result.skipped += 1;
+                    continue;
+                }
+                // 15-second staggering when multiple Bot routines wake simultaneously.
+                if bot_routine_seen > 0 {
+                    let staggered_at = now_ms.saturating_add(
+                        (bot_routine_seen as i64).saturating_mul(vibex_bot::BOT_ROUTINE_STAGGER_MS),
+                    );
+                    let conn = self.manager.open_migrated()?;
+                    ScheduledTaskRepository::mark_task_after_run(
+                        &conn,
+                        &task.id,
+                        ScheduledTaskStatus::Active,
+                        Some(staggered_at),
+                        now_ms,
+                    )?;
+                    bot_routine_seen += 1;
+                    continue;
+                }
+                bot_routine_seen += 1;
+            }
+
             let mut conn = self.manager.open_migrated()?;
             let Some((claimed_task, run)) =
                 ScheduledTaskRepository::claim_due(&mut conn, &task.id, now_ms)?
@@ -526,7 +566,7 @@ impl<'a> ScheduledTaskRunner<'a> {
         now_ms: i64,
         err: &VibexError,
     ) -> VibexResult<ScheduledTaskRun> {
-        let (next_run_at_ms, task_status, mut diagnostics) =
+        let (mut next_run_at_ms, task_status, mut diagnostics) =
             next_task_state_after_run(Some(task), run.due_at_ms, now_ms);
         diagnostics.push(RedactedDiagnostic {
             key: "errorCategory".to_string(),
@@ -535,6 +575,46 @@ impl<'a> ScheduledTaskRunner<'a> {
         diagnostics.extend(err.diagnostics.clone());
 
         let conn = self.manager.open_migrated()?;
+        if status == ScheduledTaskRunStatus::Failed
+            && matches!(
+                task.target,
+                vibex_core::ScheduledTaskTarget::BotRoutine { .. }
+            )
+            && let Some(scheduled_next) = next_run_at_ms
+        {
+            let recent_runs = ScheduledTaskRepository::list_runs(
+                &conn,
+                vibex_core::ScheduledTaskRunListRequest {
+                    task_id: Some(task.id.clone()),
+                    session_id: None,
+                    status: None,
+                    limit: Some(10),
+                },
+            )
+            .unwrap_or_default();
+            let prior_failures = recent_runs
+                .iter()
+                .filter(|r| r.id != run.id)
+                .take_while(|r| r.status == ScheduledTaskRunStatus::Failed)
+                .count() as u32;
+            let mut backoff = vibex_bot::RoutineBackoffState {
+                consecutive_failures: prior_failures,
+                backoff_until_ms: None,
+                alert_emitted: prior_failures >= vibex_bot::BOT_BACKOFF_ALERT_THRESHOLD,
+            };
+            let outcome = backoff.record_failure(now_ms);
+            next_run_at_ms = Some(scheduled_next.max(outcome.next_allowed_ms));
+            diagnostics.push(RedactedDiagnostic {
+                key: "backoffConsecutiveFailures".to_string(),
+                value: outcome.consecutive_failures.to_string(),
+            });
+            if outcome.emit_single_alert {
+                diagnostics.push(RedactedDiagnostic {
+                    key: "backoffAlertOnce".to_string(),
+                    value: "true".to_string(),
+                });
+            }
+        }
         let run = ScheduledTaskRepository::update_run(
             &conn,
             ScheduledTaskRunUpdateRequest {

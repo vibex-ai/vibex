@@ -1,10 +1,15 @@
 //! Three-tab Bot Inspector rendered in the desktop right rail when a Bot
 //! session is active and the Bot inspector is open:
-//! 1. `Activity` — Active worktree workers, open BotItems, pending BotWaits.
-//! 2. `Memory` — `SOUL.md` drift resolution, 200-line / 24 KiB budget meter,
-//!    global & topic memory preview, journal with one-click Undo, home folder.
-//! 3. `Automation` — `Look around` toggle, persona/autonomy/policy summary,
-//!    IM `/bots` channel commands, and always-on `vibex-server` Home guidance.
+//! 1. `Activity` — Collapsible 24h `Today` digest, active worktree workers,
+//!    filterable `Items` list with auto-collapsed `Stale (>5d)` bucket and
+//!    inline detail drawer (`Snooze` / `Mark done` / `Dismiss`), `Up next`
+//!    proactive suggestions, and pending check-backs.
+//! 2. `Memory` — `SOUL.md` drift resolution, overnight `Tidy-up` summary
+//!    banner with one-click whole-run `Undo`, 200-line / 24 KiB budget meter,
+//!    global & topic memory preview, journal with one-click `Undo`, home folder.
+//! 3. `Automation` — Quota-resume notice, `Look around` toggle,
+//!    persona/autonomy/policy summary, IM `/bots` channel commands, always-on
+//!    `vibex-server` Home guidance, and `.vibex-bot.tar.gz` bundle export.
 
 use std::rc::Rc;
 
@@ -18,15 +23,22 @@ use gpui_component::{
     h_flex, v_flex,
 };
 use vibex_core::{
-    BotId, BotItem, BotItemId, BotItemStatus, BotMemorySnapshot, BotSoulDriftResolution,
-    BotStatusSnapshot, BotWait, BotWaitId, VibexSessionId, WorkspaceId,
+    BotId, BotItem, BotItemFilter, BotItemId, BotItemStatus, BotMemorySnapshot, BotSnoozePreset,
+    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
+    BotUpNextSuggestion, BotWait, BotWaitId, VibexSessionId, WorkspaceId, unix_timestamp_ms,
+};
+use vibex_desktop_model::{
+    BotItemsPanelProjection, BotTidyUpBannerProjection, BotUpNextProjection,
 };
 use vibex_ui::{
     BOT_CARD_ACCENT_STRIPE_PX, bot_autonomy_label, bot_execution_policy_label,
-    bot_reply_style_label,
+    bot_item_filter_label, bot_reply_style_label,
 };
 
 use crate::bot_avatar::bot_accent_color;
+use crate::bot_today::{
+    format_quota_resume_caption, render_bot_today_card, render_smart_snooze_bar,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BotInspectorTab {
@@ -34,6 +46,33 @@ pub enum BotInspectorTab {
     Activity,
     Memory,
     Automation,
+}
+
+/// Phase 2 state passed into the Bot Inspector right panel.
+pub struct BotInspectorExtras<'a> {
+    pub today_digest: Option<&'a BotTodayDigest>,
+    pub today_collapsed: bool,
+    pub items_filter: BotItemFilter,
+    pub show_stale_items: bool,
+    pub selected_item_detail_id: Option<&'a BotItemId>,
+    pub suggestions: &'a [BotUpNextSuggestion],
+    pub snooze_presets: &'a [BotSnoozePreset],
+    pub export_notice: Option<&'a str>,
+}
+
+impl Default for BotInspectorExtras<'_> {
+    fn default() -> Self {
+        Self {
+            today_digest: None,
+            today_collapsed: false,
+            items_filter: BotItemFilter::All,
+            show_stale_items: false,
+            selected_item_detail_id: None,
+            suggestions: &[],
+            snooze_presets: &[],
+            export_notice: None,
+        }
+    }
 }
 
 /// Actions emitted by the Bot Inspector right panel.
@@ -49,14 +88,24 @@ pub struct BotInspectorActions {
     pub on_resolve_soul_drift: Rc<dyn Fn(BotId, BotSoulDriftResolution, &mut Window, &mut App)>,
     pub on_toggle_look_around: Rc<dyn Fn(BotId, bool, &mut Window, &mut App)>,
     pub on_refresh_memory: Rc<dyn Fn(BotId, &mut Window, &mut App)>,
+    pub on_toggle_today: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_select_items_filter: Rc<dyn Fn(BotItemFilter, &mut Window, &mut App)>,
+    pub on_toggle_stale_items: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_select_item_detail: Rc<dyn Fn(Option<BotItemId>, &mut Window, &mut App)>,
+    pub on_update_item_status: Rc<dyn Fn(BotId, BotItemId, BotItemStatus, &mut Window, &mut App)>,
+    pub on_snooze_item_until: Rc<dyn Fn(BotId, BotItemId, i64, &mut Window, &mut App)>,
+    pub on_update_suggestion: Rc<dyn Fn(BotId, String, BotSuggestionStatus, &mut Window, &mut App)>,
+    pub on_export_bundle: Rc<dyn Fn(BotId, &mut Window, &mut App)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_bot_right_panel(
     status: &BotStatusSnapshot,
     memory: Option<&BotMemorySnapshot>,
     items: &[BotItem],
     waits: &[BotWait],
     active_tab: BotInspectorTab,
+    extras: BotInspectorExtras<'_>,
     actions: BotInspectorActions,
     cx: &App,
 ) -> AnyElement {
@@ -108,9 +157,11 @@ pub fn render_bot_right_panel(
         );
 
     let body: AnyElement = match active_tab {
-        BotInspectorTab::Activity => render_activity_tab(status, items, waits, &actions, cx),
+        BotInspectorTab::Activity => {
+            render_activity_tab(status, items, waits, &extras, &actions, cx)
+        }
         BotInspectorTab::Memory => render_memory_tab(status, memory, &actions, cx),
-        BotInspectorTab::Automation => render_automation_tab(status, &actions, cx),
+        BotInspectorTab::Automation => render_automation_tab(status, &extras, &actions, cx),
     };
 
     v_flex()
@@ -188,6 +239,7 @@ fn render_activity_tab(
     status: &BotStatusSnapshot,
     items: &[BotItem],
     waits: &[BotWait],
+    extras: &BotInspectorExtras<'_>,
     actions: &BotInspectorActions,
     cx: &App,
 ) -> AnyElement {
@@ -196,9 +248,28 @@ fn render_activity_tab(
     let border = cx.theme().border;
     let secondary = cx.theme().secondary;
     let warning = cx.theme().warning;
+    let success = cx.theme().success;
     let bot_accent = bot_accent_color(status.bot.avatar.tile_color);
 
-    // Workers section
+    let mut root = v_flex().gap_3();
+
+    // 1. Collapsible 24-hour Today digest
+    if let Some(digest) = extras.today_digest {
+        let on_open_worker = actions.on_open_worker_session.clone();
+        let on_open_session: Rc<dyn Fn(VibexSessionId, &mut Window, &mut App)> =
+            Rc::new(move |sid, window, cx| {
+                (on_open_worker)(sid, None, window, cx);
+            });
+        root = root.child(render_bot_today_card(
+            digest,
+            extras.today_collapsed,
+            actions.on_toggle_today.clone(),
+            on_open_session,
+            cx,
+        ));
+    }
+
+    // 2. Active workers section
     let mut workers_col = v_flex().gap_1p5();
     if status.active_workers.is_empty() {
         workers_col = workers_col.child(
@@ -258,80 +329,193 @@ fn render_activity_tab(
             );
         }
     }
+    root = root.child(inspector_section("Active workers", workers_col, muted));
 
-    // Open Items section
-    let open_items: Vec<&BotItem> = items
-        .iter()
-        .filter(|item| {
-            !matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled)
-                && item.dismissed_at_ms.is_none()
-        })
-        .collect();
-    let mut items_col = v_flex().gap_1p5();
-    if open_items.is_empty() {
+    // 3. Filterable Items section with Stale (>5d) auto-collapse & inline detail drawer
+    let now_ms = unix_timestamp_ms();
+    let projection = BotItemsPanelProjection::build(
+        items,
+        extras.items_filter,
+        extras.selected_item_detail_id,
+        now_ms,
+    );
+
+    let mut filter_bar = h_flex().flex_wrap().items_center().gap_1();
+    for filter in BotItemFilter::ALL {
+        let selected = filter == extras.items_filter;
+        let on_filter = actions.on_select_items_filter.clone();
+        filter_bar = filter_bar.child(
+            Button::new(SharedString::from(format!("bot-item-filter-{filter:?}")))
+                .xsmall()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.ghost())
+                .label(bot_item_filter_label(filter))
+                .on_click(move |_, window, cx| (on_filter)(filter, window, cx)),
+        );
+    }
+
+    let mut items_col = v_flex().gap_1p5().child(filter_bar);
+
+    if let Some(selected_item) = projection.selected_item.as_ref() {
+        items_col = items_col.child(render_item_detail_drawer(
+            selected_item,
+            extras.snooze_presets,
+            actions,
+            bot_accent,
+            cx,
+        ));
+    }
+
+    if projection.active_items.is_empty() && projection.stale_items.is_empty() {
         items_col = items_col.child(
             div()
                 .text_xs()
                 .text_color(muted)
-                .child("No open items right now."),
+                .child("No matching items."),
         );
     } else {
-        for item in open_items.iter().take(12) {
-            let on_dismiss = actions.on_dismiss_item.clone();
-            let bid = item.bot_id.clone();
-            let iid = item.id.clone();
-            let badge_color = match item.status {
-                BotItemStatus::NeedsYou => warning,
-                BotItemStatus::Working => bot_accent,
-                _ => muted,
+        for item in projection.active_items.iter().take(12) {
+            items_col = items_col.child(render_item_row(
+                item,
+                extras.selected_item_detail_id == Some(&item.id),
+                actions,
+                bot_accent,
+                warning,
+                success,
+                cx,
+            ));
+        }
+        if !projection.stale_items.is_empty() {
+            let stale_count = projection.stale_items.len();
+            let on_toggle_stale = actions.on_toggle_stale_items.clone();
+            let stale_label = if extras.show_stale_items {
+                format!("Hide stale ({stale_count})")
+            } else {
+                format!("Show stale ({stale_count})")
             };
             items_col = items_col.child(
                 h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Untouched for more than 5 days"),
+                    )
+                    .child(
+                        Button::new("bot-insp-toggle-stale")
+                            .xsmall()
+                            .ghost()
+                            .label(stale_label)
+                            .on_click(move |_, window, cx| (on_toggle_stale)(window, cx)),
+                    ),
+            );
+            if extras.show_stale_items {
+                for item in projection.stale_items.iter().take(12) {
+                    items_col = items_col.child(render_item_row(
+                        item,
+                        extras.selected_item_detail_id == Some(&item.id),
+                        actions,
+                        bot_accent,
+                        warning,
+                        success,
+                        cx,
+                    ));
+                }
+            }
+        }
+    }
+    root = root.child(inspector_section("Items", items_col, muted));
+
+    // 4. Up next proactive suggestions (P2-T08)
+    let up_next = BotUpNextProjection::build(extras.suggestions);
+    if !up_next.listed.is_empty() {
+        let mut sug_col = v_flex().gap_1p5();
+        for suggestion in up_next.listed.iter().take(6) {
+            let on_start = actions.on_update_suggestion.clone();
+            let on_dismiss = actions.on_update_suggestion.clone();
+            let bid_a = suggestion.bot_id.clone();
+            let bid_b = suggestion.bot_id.clone();
+            let sid_a = suggestion.id.clone();
+            let sid_b = suggestion.id.clone();
+            sug_col = sug_col.child(
+                v_flex()
                     .w_full()
                     .p_2()
                     .rounded(px(6.0))
                     .bg(secondary.opacity(0.4))
                     .border_1()
                     .border_color(border)
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(fg)
+                            .child(suggestion.title.clone()),
+                    )
+                    .when(!suggestion.detail.trim().is_empty(), |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(suggestion.detail.clone()),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .truncate()
-                                    .text_color(fg)
-                                    .child(format!("#{} {}", item.number, item.title)),
+                                Button::new(SharedString::from(format!(
+                                    "bot-upnext-start-{}",
+                                    suggestion.id
+                                )))
+                                .xsmall()
+                                .primary()
+                                .label("Start")
+                                .on_click(
+                                    move |_, window, cx| {
+                                        (on_start)(
+                                            bid_a.clone(),
+                                            sid_a.clone(),
+                                            BotSuggestionStatus::Started,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(badge_color)
-                                    .child(format!("{:?}", item.status)),
+                                Button::new(SharedString::from(format!(
+                                    "bot-upnext-dismiss-{}",
+                                    suggestion.id
+                                )))
+                                .xsmall()
+                                .ghost()
+                                .label("Dismiss")
+                                .on_click(
+                                    move |_, window, cx| {
+                                        (on_dismiss)(
+                                            bid_b.clone(),
+                                            sid_b.clone(),
+                                            BotSuggestionStatus::Dismissed,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
                             ),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "bot-insp-dismiss-{}",
-                            item.id.as_str()
-                        )))
-                        .xsmall()
-                        .ghost()
-                        .label("Dismiss")
-                        .on_click(move |_, window, cx| {
-                            (on_dismiss)(bid.clone(), iid.clone(), window, cx);
-                        }),
                     ),
             );
         }
+        root = root.child(inspector_section("Up next", sug_col, muted));
     }
 
-    // Pending waits section
+    // 5. Pending waits section
     let mut waits_col = v_flex().gap_1p5();
     if waits.is_empty() {
         waits_col = waits_col.child(
@@ -380,13 +564,244 @@ fn render_activity_tab(
             );
         }
     }
+    root = root.child(inspector_section("Pending check-backs", waits_col, muted));
 
-    v_flex()
-        .gap_3()
-        .child(inspector_section("Active workers", workers_col, muted))
-        .child(inspector_section("Open items", items_col, muted))
-        .child(inspector_section("Pending check-backs", waits_col, muted))
+    root.into_any_element()
+}
+
+fn render_item_row(
+    item: &BotItem,
+    selected: bool,
+    actions: &BotInspectorActions,
+    bot_accent: gpui::Hsla,
+    warning: gpui::Hsla,
+    success: gpui::Hsla,
+    cx: &App,
+) -> AnyElement {
+    let fg = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
+    let border = cx.theme().border;
+    let secondary = cx.theme().secondary;
+
+    let on_select = actions.on_select_item_detail.clone();
+    let on_dismiss = actions.on_dismiss_item.clone();
+    let bid = item.bot_id.clone();
+    let iid_detail = item.id.clone();
+    let iid_dismiss = item.id.clone();
+    let badge_color = match item.status {
+        BotItemStatus::NeedsYou => warning,
+        BotItemStatus::Working => bot_accent,
+        BotItemStatus::Done => success,
+        _ => muted,
+    };
+
+    h_flex()
+        .w_full()
+        .p_2()
+        .rounded(px(6.0))
+        .bg(if selected {
+            bot_accent.opacity(0.12)
+        } else {
+            secondary.opacity(0.4)
+        })
+        .border_1()
+        .border_color(if selected {
+            bot_accent.opacity(0.45)
+        } else {
+            border
+        })
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .truncate()
+                        .text_color(fg)
+                        .child(format!("#{} {}", item.number, item.title)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(badge_color)
+                        .child(format!("{:?}", item.status)),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "bot-insp-detail-{}",
+                        item.id.as_str()
+                    )))
+                    .xsmall()
+                    .outline()
+                    .label(if selected { "Hide" } else { "Details" })
+                    .on_click(move |_, window, cx| {
+                        let next = if selected {
+                            None
+                        } else {
+                            Some(iid_detail.clone())
+                        };
+                        (on_select)(next, window, cx);
+                    }),
+                )
+                .when(
+                    !matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled),
+                    |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!(
+                                "bot-insp-dismiss-{}",
+                                item.id.as_str()
+                            )))
+                            .xsmall()
+                            .ghost()
+                            .label("Dismiss")
+                            .on_click(move |_, window, cx| {
+                                (on_dismiss)(bid.clone(), iid_dismiss.clone(), window, cx);
+                            }),
+                        )
+                    },
+                ),
+        )
         .into_any_element()
+}
+
+fn render_item_detail_drawer(
+    item: &BotItem,
+    snooze_presets: &[BotSnoozePreset],
+    actions: &BotInspectorActions,
+    bot_accent: gpui::Hsla,
+    cx: &App,
+) -> AnyElement {
+    let fg = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
+    let secondary = cx.theme().secondary;
+
+    let on_close = actions.on_select_item_detail.clone();
+    let on_done = actions.on_update_item_status.clone();
+    let on_dismiss = actions.on_dismiss_item.clone();
+    let bid_done = item.bot_id.clone();
+    let iid_done = item.id.clone();
+    let bid_dismiss = item.bot_id.clone();
+    let iid_dismiss = item.id.clone();
+
+    let mut drawer = v_flex()
+        .w_full()
+        .p_2p5()
+        .rounded(px(7.0))
+        .bg(secondary.opacity(0.6))
+        .border_1()
+        .border_color(bot_accent.opacity(0.4))
+        .gap_2()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(fg)
+                        .child(format!("#{} {}", item.number, item.title)),
+                )
+                .child(
+                    Button::new("bot-item-drawer-close")
+                        .xsmall()
+                        .ghost()
+                        .label("Close")
+                        .on_click(move |_, window, cx| (on_close)(None, window, cx)),
+                ),
+        );
+
+    if let Some(summary) = item.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        drawer = drawer.child(div().text_xs().text_color(muted).child(summary.to_string()));
+    }
+
+    if !item.linked_pr_refs.is_empty() {
+        let prs = item
+            .linked_pr_refs
+            .iter()
+            .map(|pr| format!("{}#{}", pr.repo, pr.number))
+            .collect::<Vec<_>>()
+            .join(", ");
+        drawer = drawer.child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(format!("Linked PRs: {prs}")),
+        );
+    }
+
+    if !item.linked_delegation_ids.is_empty() {
+        drawer = drawer.child(div().text_xs().text_color(muted).child(format!(
+            "Linked workers: {}",
+            item.linked_delegation_ids.len()
+        )));
+    }
+
+    if !matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled)
+        && !snooze_presets.is_empty()
+    {
+        drawer = drawer.child(render_smart_snooze_bar(
+            item.bot_id.clone(),
+            item.id.clone(),
+            snooze_presets,
+            actions.on_snooze_item_until.clone(),
+            cx,
+        ));
+    }
+
+    let mut action_row = h_flex().items_center().gap_1p5();
+    if item.status != BotItemStatus::Done {
+        action_row = action_row.child(
+            Button::new(SharedString::from(format!(
+                "bot-item-drawer-done-{}",
+                item.id.as_str()
+            )))
+            .xsmall()
+            .primary()
+            .label("Mark done")
+            .on_click(move |_, window, cx| {
+                (on_done)(
+                    bid_done.clone(),
+                    iid_done.clone(),
+                    BotItemStatus::Done,
+                    window,
+                    cx,
+                );
+            }),
+        );
+    }
+    if !matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled) {
+        action_row = action_row.child(
+            Button::new(SharedString::from(format!(
+                "bot-item-drawer-dismiss-{}",
+                item.id.as_str()
+            )))
+            .xsmall()
+            .outline()
+            .label("Dismiss")
+            .on_click(move |_, window, cx| {
+                (on_dismiss)(bid_dismiss.clone(), iid_dismiss.clone(), window, cx);
+            }),
+        );
+    }
+    drawer = drawer.child(action_row);
+
+    drawer.into_any_element()
 }
 
 fn render_memory_tab(
@@ -400,6 +815,7 @@ fn render_memory_tab(
     let border = cx.theme().border;
     let secondary = cx.theme().secondary;
     let warning = cx.theme().warning;
+    let accent = cx.theme().accent;
     let bot_id = status.bot.id.clone();
     let on_refresh = actions.on_refresh_memory.clone();
 
@@ -482,6 +898,53 @@ fn render_memory_tab(
                                 }),
                         ),
                 ),
+        );
+    }
+
+    // Overnight Tidy-up summary banner with 1-click whole-run Undo (P2-T07)
+    if let Some(tidy) = BotTidyUpBannerProjection::latest_from_journal(&mem.recent_journal) {
+        let on_undo = actions.on_undo_memory.clone();
+        let bid_u = bot_id.clone();
+        let jid_u = tidy.journal_id.clone();
+        col = col.child(
+            h_flex()
+                .w_full()
+                .p_2p5()
+                .rounded(px(6.0))
+                .bg(accent.opacity(0.1))
+                .border_1()
+                .border_color(accent.opacity(0.32))
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(fg)
+                                .child("Overnight memory tidy-up"),
+                        )
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "{} ({} archived)",
+                            tidy.summary, tidy.archived_count
+                        ))),
+                )
+                .when(tidy.can_undo, |row| {
+                    row.child(
+                        Button::new("bot-tidyup-undo")
+                            .xsmall()
+                            .outline()
+                            .label("Undo")
+                            .on_click(move |_, window, cx| {
+                                (on_undo)(bid_u.clone(), jid_u.clone(), window, cx);
+                            }),
+                    )
+                }),
         );
     }
 
@@ -637,6 +1100,7 @@ fn render_memory_tab(
 
 fn render_automation_tab(
     status: &BotStatusSnapshot,
+    extras: &BotInspectorExtras<'_>,
     actions: &BotInspectorActions,
     cx: &App,
 ) -> AnyElement {
@@ -644,11 +1108,38 @@ fn render_automation_tab(
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
     let secondary = cx.theme().secondary;
+    let warning = cx.theme().warning;
 
     let bot = &status.bot;
     let look_enabled = bot.look_around.enabled;
-    let bid = bot.id.clone();
+    let bid_look = bot.id.clone();
+    let bid_export = bot.id.clone();
     let on_toggle_look = actions.on_toggle_look_around.clone();
+    let on_export = actions.on_export_bundle.clone();
+
+    let mut root = v_flex().gap_3();
+
+    if let Some(resume_at) = status.quota_resume_at_ms {
+        root = root.child(
+            v_flex()
+                .p_2p5()
+                .rounded(px(6.0))
+                .bg(warning.opacity(0.12))
+                .border_1()
+                .border_color(warning.opacity(0.35))
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(fg)
+                        .child(format_quota_resume_caption(resume_at)),
+                )
+                .child(div().text_xs().text_color(muted).child(
+                    "Bot routines and queued workers are paused until the provider quota window resets.",
+                )),
+        );
+    }
 
     let look_card = h_flex()
         .w_full()
@@ -683,7 +1174,7 @@ fn render_automation_tab(
                 .when(!look_enabled, |b| b.outline())
                 .label(if look_enabled { "Enabled" } else { "Disabled" })
                 .on_click(move |_, window, cx| {
-                    (on_toggle_look)(bid.clone(), !look_enabled, window, cx);
+                    (on_toggle_look)(bid_look.clone(), !look_enabled, window, cx);
                 }),
         );
 
@@ -734,7 +1225,7 @@ fn render_automation_tab(
                 .child("IM channel commands"),
         )
         .child(div().text_xs().text_color(muted).child(
-            "Use /bots, /fresh, or /pause in any bound Telegram, Slack, Discord, or Feishu chat.",
+            "Use /bots, /fresh, /pause, or /btw in any bound Telegram, Slack, Discord, or Feishu chat.",
         ));
 
     let home_card = v_flex()
@@ -765,12 +1256,53 @@ fn render_automation_tab(
                 }),
         );
 
-    v_flex()
-        .gap_3()
-        .child(inspector_section("Proactive routine", look_card, muted))
+    let bundle_card = v_flex()
+        .p_2p5()
+        .rounded(px(6.0))
+        .bg(secondary.opacity(0.35))
+        .border_1()
+        .border_color(border)
+        .gap_1p5()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(fg)
+                                .child("Portable Bot bundle"),
+                        )
+                        .child(div().text_xs().text_color(muted).child(
+                            "Exports persona, scrubbed memory, and avatar to .vibex-bot.tar.gz.",
+                        )),
+                )
+                .child(
+                    Button::new("bot-export-bundle")
+                        .xsmall()
+                        .outline()
+                        .label("Export Bot")
+                        .on_click(move |_, window, cx| {
+                            (on_export)(bid_export.clone(), window, cx);
+                        }),
+                ),
+        )
+        .when_some(extras.export_notice, |card, notice| {
+            card.child(div().text_xs().text_color(muted).child(notice.to_string()))
+        });
+
+    root.child(inspector_section("Proactive routine", look_card, muted))
         .child(inspector_section("Behavior & policy", config_card, muted))
         .child(inspector_section("Channels", channels_card, muted))
         .child(inspector_section("Authority host", home_card, muted))
+        .child(inspector_section("Migration", bundle_card, muted))
         .into_any_element()
 }
 

@@ -9424,6 +9424,94 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             request,
         )))
     }
+
+    fn update_item_status(
+        &self,
+        item_id: vibex_core::BotItemId,
+        status: vibex_core::BotItemStatus,
+        summary: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotItem> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpdateItemStatus {
+            item_id,
+            status,
+            summary,
+        })
+    }
+
+    fn get_today_digest(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        window_hours: Option<u32>,
+    ) -> BackendFuture<'_, vibex_core::BotTodayDigest> {
+        self.bot_rpc(vibex_core::RemoteBotAction::GetTodayDigest {
+            bot_id,
+            window_hours,
+        })
+    }
+
+    fn run_tidy_up(
+        &self,
+        bot_id: vibex_core::BotId,
+        proposal: vibex_core::BotTidyUpProposal,
+    ) -> BackendFuture<'_, vibex_core::BotTidyUpOutcome> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RunTidyUp { bot_id, proposal })
+    }
+
+    fn list_suggestions(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotUpNextSuggestion>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListSuggestions { bot_id })
+    }
+
+    fn update_suggestion(
+        &self,
+        bot_id: vibex_core::BotId,
+        suggestion_id: String,
+        status: vibex_core::BotSuggestionStatus,
+    ) -> BackendFuture<'_, vibex_core::BotUpNextSuggestion> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpdateSuggestion {
+            bot_id,
+            suggestion_id,
+            status,
+        })
+    }
+
+    fn ask_btw(
+        &self,
+        request: vibex_core::BotBtwRequest,
+    ) -> BackendFuture<'_, vibex_core::BotBtwResponse> {
+        self.bot_rpc(vibex_core::RemoteBotAction::AskBtw(request))
+    }
+
+    fn fork_btw_to_thread(
+        &self,
+        request: vibex_core::BotBtwForkRequest,
+    ) -> BackendFuture<'_, vibex_core::AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ForkBtwToThread(request))
+    }
+
+    fn export_bundle(
+        &self,
+        bot_id: vibex_core::BotId,
+        include_memory: bool,
+    ) -> BackendFuture<'_, vibex_core::BotExportBundleResult> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ExportBundle {
+            bot_id,
+            include_memory,
+        })
+    }
+
+    fn import_bundle(
+        &self,
+        archive_base64: String,
+        name_override: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ImportBundle {
+            archive_base64,
+            name_override,
+        })
+    }
 }
 
 #[cfg(test)]

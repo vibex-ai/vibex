@@ -7,9 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
+chrono = "0.4.45"
+flate2 = "1"
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tar = "0.4"
 uuid = { workspace = true }
 vibex-core = { path = "../core" }

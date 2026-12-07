@@ -1089,6 +1089,20 @@ impl BotWaitRepository {
             ))?;
         Ok(updated > 0)
     }
+
+    pub fn set_attempt(conn: &Connection, wait_id: &BotWaitId, attempt: u32) -> VibexResult<bool> {
+        let now = unix_timestamp_ms();
+        let updated = conn
+            .execute(
+                "UPDATE bot_waits SET attempt = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                params![wait_id.as_str(), i64::from(attempt), now],
+            )
+            .map_err(storage_err(
+                "bot_wait_attempt_failed",
+                "failed to update bot wait attempt",
+            ))?;
+        Ok(updated > 0)
+    }
 }
 
 pub struct BotInboxMarkRepository;

@@ -17,6 +17,14 @@ use crate::{
     },
 };
 
+/// One smart local-timezone Snooze preset button (`P2-T02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnoozePresetView {
+    pub key: String,
+    pub label: String,
+    pub until_ms: i64,
+}
+
 /// One attention card surfaced in the mobile `Needs you` inbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NeedsYouCardView {
@@ -30,6 +38,7 @@ pub struct NeedsYouCardView {
     pub can_approve: bool,
     pub can_snooze: bool,
     pub can_dismiss: bool,
+    pub snooze_presets: Vec<SnoozePresetView>,
 }
 
 /// Callbacks and reactive state for the mobile `Needs you` inbox sheet.
@@ -43,6 +52,7 @@ pub struct NeedsYouInboxHost {
     pub on_open: Rc<dyn Fn(&str)>,
     pub on_approve: Rc<dyn Fn(&str)>,
     pub on_snooze: Rc<dyn Fn(&str)>,
+    pub on_snooze_until: Option<Rc<dyn Fn(&str, i64)>>,
     pub on_dismiss: Rc<dyn Fn(&str)>,
     pub on_close: Rc<dyn Fn()>,
 }
@@ -147,6 +157,7 @@ pub fn needs_you_inbox(host: NeedsYouInboxHost) -> impl IntoElement {
                                 host.on_open.clone(),
                                 host.on_approve.clone(),
                                 host.on_snooze.clone(),
+                                host.on_snooze_until.clone(),
                                 host.on_dismiss.clone(),
                             )
                         },
@@ -161,6 +172,7 @@ fn needs_you_row(
     on_open: Rc<dyn Fn(&str)>,
     on_approve: Rc<dyn Fn(&str)>,
     on_snooze: Rc<dyn Fn(&str)>,
+    on_snooze_until: Option<Rc<dyn Fn(&str, i64)>>,
     on_dismiss: Rc<dyn Fn(&str)>,
 ) -> impl IntoElement {
     let card_id = item.with(|i| i.id.clone());
@@ -234,20 +246,23 @@ fn needs_you_row(
                         .disabled(move || busy.get())
                     }
                 }))
-                .child(when(move || item.with(|i| i.can_snooze), {
-                    let cid = card_id.clone();
-                    let on_snooze = on_snooze.clone();
-                    move || {
-                        let cid = cid.clone();
+                .child(when(
+                    move || item.with(|i| i.can_snooze && i.snooze_presets.is_empty()),
+                    {
+                        let cid = card_id.clone();
                         let on_snooze = on_snooze.clone();
-                        action::tonal(
-                            copy::text("Snooze 1h", "稍后 1 小时", "稍後 1 小時"),
-                            move || on_snooze(&cid),
-                        )
-                        .h(px(theme::SEGMENT_HEIGHT))
-                        .disabled(move || busy.get())
-                    }
-                }))
+                        move || {
+                            let cid = cid.clone();
+                            let on_snooze = on_snooze.clone();
+                            action::tonal(
+                                copy::text("Snooze 1h", "稍后 1 小时", "稍後 1 小時"),
+                                move || on_snooze(&cid),
+                            )
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .disabled(move || busy.get())
+                        }
+                    },
+                ))
                 .child(when(move || item.with(|i| i.can_dismiss), {
                     let cid = card_id.clone();
                     let on_dismiss = on_dismiss.clone();
@@ -262,6 +277,43 @@ fn needs_you_row(
                     }
                 })),
         )
+        .child(when(
+            move || item.with(|i| i.can_snooze && !i.snooze_presets.is_empty()),
+            {
+                let cid = card_id.clone();
+                let on_snooze = on_snooze.clone();
+                let on_snooze_until = on_snooze_until.clone();
+                move || {
+                    let cid = cid.clone();
+                    let on_snooze = on_snooze.clone();
+                    let on_snooze_until = on_snooze_until.clone();
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(theme::SPACING_SM))
+                        .child(each(
+                            move || item.with(|i| i.snooze_presets.clone()),
+                            |preset| preset.key.clone(),
+                            move |preset, _| {
+                                let cid = cid.clone();
+                                let on_snooze = on_snooze.clone();
+                                let on_snooze_until = on_snooze_until.clone();
+                                let label = preset.with(|p| p.label.clone());
+                                let until_ms = preset.with(|p| p.until_ms);
+                                action::tonal(SharedString::from(label), move || {
+                                    if let Some(cb) = &on_snooze_until {
+                                        cb(&cid, until_ms);
+                                    } else {
+                                        on_snooze(&cid);
+                                    }
+                                })
+                                .h(px(theme::SEGMENT_HEIGHT))
+                                .disabled(move || busy.get())
+                            },
+                        ))
+                }
+            },
+        ))
 }
 
 #[cfg(test)]
@@ -269,7 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn needs_you_card_view_tracks_session_and_flags() {
+    fn needs_you_card_view_tracks_session_and_smart_snooze_presets() {
         let card = NeedsYouCardView {
             id: "ny-1".to_string(),
             bot_id: "bot-1".to_string(),
@@ -281,8 +333,22 @@ mod tests {
             can_approve: true,
             can_snooze: true,
             can_dismiss: true,
+            snooze_presets: vec![
+                SnoozePresetView {
+                    key: "later_today".to_string(),
+                    label: "Today 18:00".to_string(),
+                    until_ms: 1_800_000_000_000,
+                },
+                SnoozePresetView {
+                    key: "tomorrow_morning".to_string(),
+                    label: "Tomorrow 09:00".to_string(),
+                    until_ms: 1_800_050_000_000,
+                },
+            ],
         };
         assert_eq!(card.bot_name, "Nova");
         assert!(card.can_approve);
+        assert_eq!(card.snooze_presets.len(), 2);
+        assert_eq!(card.snooze_presets[0].label, "Today 18:00");
     }
 }

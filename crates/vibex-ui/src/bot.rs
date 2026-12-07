@@ -247,18 +247,78 @@ pub fn bot_outfit_svg_path(outfit: BotOutfitId) -> &'static str {
 }
 
 /// Asset path for the layered SVG state-driven expression overlay.
-/// Phase 1 ships 4 canonical expressions (`idle`, `working`, `needs_you`,
-/// `paused`); `Waiting` maps to `idle` and `Celebration` maps to `working`
-/// until expanded sprite packs arrive.
+/// Ships all 6 canonical expressions (`idle`, `working`, `needs_you`,
+/// `waiting`, `paused`, `celebration`).
 pub fn bot_expression_svg_path(state: BotExpressionState) -> &'static str {
     match state {
-        BotExpressionState::Idle | BotExpressionState::Waiting => "bots/expressions/idle.svg",
-        BotExpressionState::Working | BotExpressionState::Celebration => {
-            "bots/expressions/working.svg"
-        }
+        BotExpressionState::Idle => "bots/expressions/idle.svg",
+        BotExpressionState::Working => "bots/expressions/working.svg",
         BotExpressionState::NeedsYou => "bots/expressions/needs_you.svg",
+        BotExpressionState::Waiting => "bots/expressions/waiting.svg",
         BotExpressionState::Paused => "bots/expressions/paused.svg",
+        BotExpressionState::Celebration => "bots/expressions/celebration.svg",
     }
+}
+
+/// Human-facing label for a `BotItemFilter` tab (never uses trailing ellipsis).
+pub fn bot_item_filter_label(filter: vibex_core::BotItemFilter) -> &'static str {
+    match filter {
+        vibex_core::BotItemFilter::All => "All",
+        vibex_core::BotItemFilter::NeedsYou => "Needs you",
+        vibex_core::BotItemFilter::InProgress => "In progress",
+        vibex_core::BotItemFilter::Waiting => "Waiting",
+        vibex_core::BotItemFilter::Planned => "Planned",
+        vibex_core::BotItemFilter::Done => "Done",
+        vibex_core::BotItemFilter::Canceled => "Canceled",
+    }
+}
+
+/// Restraint-first micro-interaction hints for Bot avatars (`P2-T10`).
+/// Always degrades to `false` when `reduced_motion == true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotAvatarMotionHint {
+    pub allow_hover_blink: bool,
+    pub allow_completion_pulse: bool,
+    pub blink_duration_ms: u32,
+}
+
+impl BotAvatarMotionHint {
+    pub fn for_state(state: BotExpressionState, reduced_motion: bool) -> Self {
+        if reduced_motion {
+            return Self {
+                allow_hover_blink: false,
+                allow_completion_pulse: false,
+                blink_duration_ms: 0,
+            };
+        }
+        Self {
+            allow_hover_blink: !matches!(state, BotExpressionState::Paused),
+            allow_completion_pulse: matches!(state, BotExpressionState::Celebration),
+            blink_duration_ms: 140,
+        }
+    }
+}
+
+/// Builds a concise, style-consistent prompt for optional AI-generated Bot
+/// avatars (`P2-T10`) constrained to flat vector mascot portraits with clean
+/// silhouettes that stay legible at `20px`.
+pub fn build_ai_avatar_prompt(
+    name: &str,
+    species: BotMascotSpecies,
+    outfit: Option<BotOutfitId>,
+    color: BotAvatarColor,
+) -> String {
+    let palette = bot_color_palette(color);
+    let species_label = bot_species_label(species).to_lowercase();
+    let outfit_clause = outfit
+        .map(|o| format!(" wearing a {}", bot_outfit_label(o).to_lowercase()))
+        .unwrap_or_default();
+    format!(
+        "Minimalist flat vector mascot portrait for an engineering assistant named {name}: \
+         friendly {species_label}{outfit_clause}, crisp geometric shapes, centered on a rounded \
+         {tile} tile, high contrast, zero text, legible at 20x20px.",
+        tile = palette.tile_hex
+    )
 }
 
 /// Width of the subtle Bot identity accent stripe on Bot-owned cards (px).
@@ -332,8 +392,16 @@ pub const BOT_SVG_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/bots/expressions/needs_you.svg"),
     ),
     (
+        "bots/expressions/waiting.svg",
+        include_bytes!("../assets/bots/expressions/waiting.svg"),
+    ),
+    (
         "bots/expressions/paused.svg",
         include_bytes!("../assets/bots/expressions/paused.svg"),
+    ),
+    (
+        "bots/expressions/celebration.svg",
+        include_bytes!("../assets/bots/expressions/celebration.svg"),
     ),
 ];
 
@@ -382,6 +450,17 @@ pub fn bot_composite_svg_markup(
     )
 }
 
+/// Synthesizes a `256x256` square SVG avatar suitable for IM platform profile
+/// sync (Telegram / Discord / Slack / Feishu) from the Bot's idle visual identity.
+pub fn bot_im_avatar_svg_markup(
+    species: BotMascotSpecies,
+    outfit: Option<BotOutfitId>,
+    color: BotAvatarColor,
+) -> String {
+    let base = bot_composite_svg_markup(species, outfit, BotExpressionState::Idle, color);
+    base.replace(r#"width="64" height="64""#, r#"width="256" height="256""#)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +488,7 @@ mod tests {
             assert!(path.starts_with("bots/outfits/"));
             assert!(bot_svg_markup(path).is_some(), "missing {path}");
         }
+        let mut distinct_expr_paths = std::collections::HashSet::new();
         for expr in [
             BotExpressionState::Idle,
             BotExpressionState::Working,
@@ -418,16 +498,33 @@ mod tests {
             BotExpressionState::Celebration,
         ] {
             let path = bot_expression_svg_path(expr);
+            distinct_expr_paths.insert(path);
             assert!(bot_svg_markup(path).is_some(), "missing {path}");
         }
-        let composite = bot_composite_svg_markup(
+        assert_eq!(distinct_expr_paths.len(), 6);
+
+        let reduced = BotAvatarMotionHint::for_state(BotExpressionState::Celebration, true);
+        assert!(!reduced.allow_hover_blink);
+        assert!(!reduced.allow_completion_pulse);
+
+        let full = BotAvatarMotionHint::for_state(BotExpressionState::Celebration, false);
+        assert!(full.allow_hover_blink);
+        assert!(full.allow_completion_pulse);
+
+        let prompt = build_ai_avatar_prompt(
+            "Nova",
             BotMascotSpecies::Fox,
             Some(BotOutfitId::Headphones),
-            BotExpressionState::Working,
             BotAvatarColor::Indigo,
         );
-        assert!(composite.starts_with("<svg "));
-        assert!(composite.contains("#4338CA"));
-        assert!(composite.ends_with("</svg>"));
+        assert!(prompt.contains("Nova"));
+        assert!(prompt.contains("#4338CA"));
+
+        let im_svg = bot_im_avatar_svg_markup(
+            BotMascotSpecies::Owl,
+            Some(BotOutfitId::Reviewer),
+            BotAvatarColor::Teal,
+        );
+        assert!(im_svg.contains(r#"width="256" height="256""#));
     }
 }

@@ -1,0 +1,418 @@
+//! Terminal UI `[Bots]` sidebar section, status-bar `Needs you` badge, and
+//! keyboard-first `Needs you` approval overlay (`P2-T10`).
+//!
+//! Consumes the shared [`BotSidebarProjection`] and [`BotNeedsYouEntry`] types
+//! from `vibex-desktop-model` and `vibex-core` so TUI stays aligned with
+//! Desktop and Mobile without duplicating state logic.
+
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+};
+use vibex_core::{BotExpressionState, BotId, BotNeedsYouEntry, VibexSessionId};
+use vibex_desktop_model::{BotSidebarCollapsedBadge, BotSidebarProjection};
+use vibex_ui::bot_expression_label;
+
+/// One rendered row inside the TUI `[Bots]` sidebar section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiBotSidebarRow {
+    pub bot_id: BotId,
+    pub home_session_id: Option<VibexSessionId>,
+    pub glyph: &'static str,
+    pub name: String,
+    pub status_label: &'static str,
+    pub active_workers: usize,
+    pub needs_you_count: usize,
+    pub selected: bool,
+}
+
+impl TuiBotSidebarRow {
+    /// Formats a single compact terminal line for this Bot row.
+    pub fn format_line(&self) -> String {
+        let mut suffix = String::new();
+        if self.needs_you_count > 0 {
+            suffix.push_str(&format!(" [{}!]", self.needs_you_count));
+        } else if self.active_workers > 0 {
+            suffix.push_str(&format!(" [{}w]", self.active_workers));
+        }
+        format!("{} {}{}", self.glyph, self.name, suffix)
+    }
+}
+
+/// Terminal `[Bots]` sidebar section derived from [`BotSidebarProjection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiBotSidebarSection {
+    pub header: String,
+    pub rows: Vec<TuiBotSidebarRow>,
+    pub total_needs_you: usize,
+}
+
+impl TuiBotSidebarSection {
+    pub fn from_projection(projection: &BotSidebarProjection, ascii_only: bool) -> Self {
+        let header = match projection.collapsed_badge {
+            BotSidebarCollapsedBadge::NeedsYou(n) => format!("[Bots · {n} needs you]"),
+            BotSidebarCollapsedBadge::Working(n) => format!("[Bots · {n} working]"),
+            BotSidebarCollapsedBadge::Quiet => "[Bots]".to_string(),
+        };
+        let rows = projection
+            .entries
+            .iter()
+            .map(|entry| TuiBotSidebarRow {
+                bot_id: entry.bot_id.clone(),
+                home_session_id: entry.home_session_id.clone(),
+                glyph: expression_glyph(entry.expression, ascii_only),
+                name: entry.name.clone(),
+                status_label: bot_expression_label(entry.expression),
+                active_workers: entry.active_workers,
+                needs_you_count: entry.needs_you_count,
+                selected: entry.selected,
+            })
+            .collect();
+        Self {
+            header,
+            rows,
+            total_needs_you: projection.total_needs_you,
+        }
+    }
+}
+
+/// Maps a [`BotExpressionState`] to a calm monochrome-friendly terminal glyph.
+pub fn expression_glyph(state: BotExpressionState, ascii_only: bool) -> &'static str {
+    if ascii_only {
+        match state {
+            BotExpressionState::Idle => "o",
+            BotExpressionState::Working => "*",
+            BotExpressionState::NeedsYou => "!",
+            BotExpressionState::Waiting => "~",
+            BotExpressionState::Paused => "=",
+            BotExpressionState::Celebration => "+",
+        }
+    } else {
+        match state {
+            BotExpressionState::Idle => "○",
+            BotExpressionState::Working => "●",
+            BotExpressionState::NeedsYou => "!",
+            BotExpressionState::Waiting => "◔",
+            BotExpressionState::Paused => "‖",
+            BotExpressionState::Celebration => "✦",
+        }
+    }
+}
+
+/// Formats the calm status-bar `Needs you` badge. Returns `None` when count is 0.
+pub fn format_tui_needs_you_badge(count: usize) -> Option<String> {
+    if count == 0 {
+        None
+    } else {
+        Some(format!("Needs you: {count}"))
+    }
+}
+
+/// Intent emitted by keyboard handling inside [`TuiNeedsYouOverlayState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TuiNeedsYouAction {
+    None,
+    Close,
+    Approve {
+        entry_id: String,
+        bot_id: BotId,
+    },
+    Dismiss {
+        entry_id: String,
+        bot_id: BotId,
+    },
+    Open {
+        bot_id: BotId,
+        session_id: Option<VibexSessionId>,
+    },
+}
+
+/// Keyboard-driven `Needs you` approval overlay state (`P2-T10`).
+#[derive(Debug, Clone, Default)]
+pub struct TuiNeedsYouOverlayState {
+    pub open: bool,
+    pub entries: Vec<BotNeedsYouEntry>,
+    pub selected: usize,
+}
+
+impl TuiNeedsYouOverlayState {
+    pub fn open_with(&mut self, entries: Vec<BotNeedsYouEntry>) {
+        self.entries = entries;
+        self.selected = 0;
+        self.open = true;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn selected_entry(&self) -> Option<&BotNeedsYouEntry> {
+        self.entries.get(self.selected)
+    }
+
+    /// Handles navigation (`j`/`k`/arrows) and actions (`a` approve, `d` dismiss,
+    /// `o`/`Enter` open session, `Esc`/`q` close).
+    pub fn handle_key(&mut self, key: KeyEvent) -> TuiNeedsYouAction {
+        if !self.open {
+            return TuiNeedsYouAction::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.open = false;
+                TuiNeedsYouAction::Close
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !self.entries.is_empty() {
+                    self.selected = (self.selected + 1) % self.entries.len();
+                }
+                TuiNeedsYouAction::None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if !self.entries.is_empty() {
+                    self.selected = if self.selected == 0 {
+                        self.entries.len() - 1
+                    } else {
+                        self.selected - 1
+                    };
+                }
+                TuiNeedsYouAction::None
+            }
+            KeyCode::Char('a') => self
+                .selected_entry()
+                .map(|entry| TuiNeedsYouAction::Approve {
+                    entry_id: entry.id.clone(),
+                    bot_id: entry.bot_id.clone(),
+                })
+                .unwrap_or(TuiNeedsYouAction::None),
+            KeyCode::Char('d') => self
+                .selected_entry()
+                .map(|entry| TuiNeedsYouAction::Dismiss {
+                    entry_id: entry.id.clone(),
+                    bot_id: entry.bot_id.clone(),
+                })
+                .unwrap_or(TuiNeedsYouAction::None),
+            KeyCode::Char('o') | KeyCode::Enter => self
+                .selected_entry()
+                .map(|entry| TuiNeedsYouAction::Open {
+                    bot_id: entry.bot_id.clone(),
+                    session_id: entry
+                        .worker_session_id
+                        .clone()
+                        .or_else(|| Some(entry.session_id.clone())),
+                })
+                .unwrap_or(TuiNeedsYouAction::None),
+            _ => TuiNeedsYouAction::None,
+        }
+    }
+}
+
+/// Renders the `Needs you` approval overlay in a centered modal rectangle.
+pub fn render_tui_needs_you_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiNeedsYouOverlayState,
+) {
+    if !state.open {
+        return;
+    }
+    let width = area.width.saturating_sub(8).clamp(32, 78);
+    let height = area.height.saturating_sub(6).clamp(8, 22);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let modal_area = Rect::new(x, y, width, height);
+
+    frame.render_widget(Clear, modal_area);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if state.entries.is_empty() {
+        lines.push(Line::from("All quiet. No Bots need a decision right now."));
+    } else {
+        for (idx, entry) in state.entries.iter().enumerate() {
+            let is_selected = idx == state.selected;
+            let prefix = if is_selected { "> " } else { "  " };
+            let style = if is_selected {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{prefix}[{}] {}", entry.bot_name, entry.title),
+                style,
+            )));
+            if !entry.detail.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", entry.detail),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Keys: j/k move  a approve  d dismiss  o open  Esc close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" Needs you ({}) ", state.entries.len())),
+    );
+    frame.render_widget(paragraph, modal_area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+    use vibex_core::{
+        AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind,
+        BotExecutionPolicy, BotLookAroundConfig, BotMascotSpecies, BotMemoryConfig, BotRecord,
+        BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+    };
+
+    fn sample_bot(name: &str, paused: bool) -> BotRecord {
+        BotRecord {
+            id: BotId::new(),
+            slug: name.to_lowercase(),
+            name: name.to_string(),
+            description: "TUI test bot".to_string(),
+            template_id: None,
+            avatar: BotAvatar {
+                kind: BotAvatarKind::Mascot {
+                    species: BotMascotSpecies::Fox,
+                },
+                tile_color: BotAvatarColor::Indigo,
+                outfit: None,
+                revision: 1,
+            },
+            reply_style: BotReplyStyle::Concise,
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::Cautious,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: Some(VibexSessionId::new()),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            archived_at_ms: None,
+        }
+    }
+
+    fn sample_needs_you(bot: &BotRecord, id: &str, title: &str) -> BotNeedsYouEntry {
+        BotNeedsYouEntry {
+            id: id.to_string(),
+            bot_id: bot.id.clone(),
+            bot_name: bot.name.clone(),
+            item_id: None,
+            item_number: None,
+            session_id: bot
+                .home_session_id
+                .clone()
+                .unwrap_or_else(VibexSessionId::new),
+            worker_session_id: None,
+            title: title.to_string(),
+            detail: "Waiting on owner decision.".to_string(),
+            approval_request_id: None,
+            unread: true,
+            created_at_ms: 100,
+        }
+    }
+
+    #[test]
+    fn tui_bot_sidebar_section_and_badge_reflect_needs_you() {
+        let bot = sample_bot("Nova", false);
+        let entry = sample_needs_you(&bot, "ny-1", "Approve release");
+        let status = BotStatusSnapshot {
+            bot: bot.clone(),
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            open_items: Vec::new(),
+            needs_you: vec![entry],
+            pending_waits: Vec::new(),
+            first_look: None,
+            unread_count: 1,
+            authority_host_label: "local".to_string(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+        };
+        let proj = BotSidebarProjection::build(&[bot], &[status], None);
+        let section = TuiBotSidebarSection::from_projection(&proj, true);
+
+        assert_eq!(section.header, "[Bots · 1 needs you]");
+        assert_eq!(section.rows.len(), 1);
+        assert_eq!(section.rows[0].format_line(), "! Nova [1!]");
+        assert_eq!(
+            format_tui_needs_you_badge(section.total_needs_you),
+            Some("Needs you: 1".to_string())
+        );
+        assert_eq!(format_tui_needs_you_badge(0), None);
+    }
+
+    #[test]
+    fn tui_needs_you_overlay_handles_navigation_and_actions() {
+        let bot = sample_bot("Atlas", false);
+        let e1 = sample_needs_you(&bot, "ny-1", "Approve deploy");
+        let e2 = sample_needs_you(&bot, "ny-2", "Review PR comment");
+        let mut overlay = TuiNeedsYouOverlayState::default();
+        overlay.open_with(vec![e1.clone(), e2.clone()]);
+
+        // Move down to second entry
+        assert_eq!(
+            overlay.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+            TuiNeedsYouAction::None
+        );
+        assert_eq!(overlay.selected, 1);
+
+        // Approve selected entry
+        assert_eq!(
+            overlay.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            TuiNeedsYouAction::Approve {
+                entry_id: "ny-2".to_string(),
+                bot_id: bot.id.clone(),
+            }
+        );
+
+        // Move back up and dismiss
+        let _ = overlay.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(
+            overlay.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+            TuiNeedsYouAction::Dismiss {
+                entry_id: "ny-1".to_string(),
+                bot_id: bot.id.clone(),
+            }
+        );
+
+        // Open selected session
+        assert_eq!(
+            overlay.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)),
+            TuiNeedsYouAction::Open {
+                bot_id: bot.id.clone(),
+                session_id: bot.home_session_id.clone(),
+            }
+        );
+
+        // Esc closes overlay
+        assert_eq!(
+            overlay.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            TuiNeedsYouAction::Close
+        );
+        assert!(!overlay.open);
+    }
+}

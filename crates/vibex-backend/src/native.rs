@@ -6604,6 +6604,136 @@ impl crate::BotBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn update_item_status(
+        &self,
+        item_id: vibex_core::BotItemId,
+        status: vibex_core::BotItemStatus,
+        summary: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotItem> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .update_item_status(&item_id, status, summary)
+                .map_err(Into::into)
+        })
+    }
+
+    fn get_today_digest(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        window_hours: Option<u32>,
+    ) -> BackendFuture<'_, vibex_core::BotTodayDigest> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .get_today_digest(bot_id.as_ref(), window_hours)
+                .map_err(Into::into)
+        })
+    }
+
+    fn run_tidy_up(
+        &self,
+        bot_id: vibex_core::BotId,
+        proposal: vibex_core::BotTidyUpProposal,
+    ) -> BackendFuture<'_, vibex_core::BotTidyUpOutcome> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .run_tidy_up(&bot_id, &proposal)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_suggestions(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotUpNextSuggestion>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().list_suggestions(&bot_id).map_err(Into::into)
+        })
+    }
+
+    fn update_suggestion(
+        &self,
+        bot_id: vibex_core::BotId,
+        suggestion_id: String,
+        status: vibex_core::BotSuggestionStatus,
+    ) -> BackendFuture<'_, vibex_core::BotUpNextSuggestion> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .update_suggestion_status(&bot_id, &suggestion_id, status)
+                .map_err(Into::into)
+        })
+    }
+
+    fn ask_btw(
+        &self,
+        request: vibex_core::BotBtwRequest,
+    ) -> BackendFuture<'_, vibex_core::BotBtwResponse> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().ask_btw(request).map_err(Into::into)
+        })
+    }
+
+    fn fork_btw_to_thread(
+        &self,
+        request: vibex_core::BotBtwForkRequest,
+    ) -> BackendFuture<'_, vibex_core::AgentSession> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .fork_btw_to_thread(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn export_bundle(
+        &self,
+        bot_id: vibex_core::BotId,
+        include_memory: bool,
+    ) -> BackendFuture<'_, vibex_core::BotExportBundleResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .export_bundle(&bot_id, include_memory)
+                .map_err(Into::into)
+        })
+    }
+
+    fn import_bundle(
+        &self,
+        archive_base64: String,
+        name_override: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .import_bundle(&archive_base64, name_override)
+                .await
+                .map_err(Into::into)
+        })
+    }
 }
 
 #[cfg(test)]
