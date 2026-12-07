@@ -5185,9 +5185,13 @@ impl AgentManager {
         let session_title_context =
             (is_human_turn && self.auto_session_title_enabled() && !session_title_locked)
                 .then_some(VIBEX_USE_SESSION_TITLE_PROMPT);
+        let intelligent_ui_context = is_human_turn
+            .then(|| intelligent_ui_prompt_for_mode(self.intelligent_ui_mode()))
+            .flatten();
         let prompt_context = compose_prompt_context(
             reaction_context,
             session_title_context,
+            intelligent_ui_context,
             team_context.as_deref(),
             request.prompt_context.as_deref(),
         );
@@ -7876,6 +7880,8 @@ impl AgentManager {
         };
         if title_echoes_injected_context(&normalized, VIBEX_USE_SESSION_TITLE_PROMPT)
             || title_echoes_injected_context(&normalized, VIBEX_USE_REACTION_PROMPT)
+            || title_echoes_injected_context(&normalized, VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT)
+            || title_echoes_injected_context(&normalized, VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT)
         {
             return Err(VibexError::validation(
                 "vibex_use_request_invalid",
@@ -8857,16 +8863,50 @@ message introduces or shifts to a new task or topic; skip it on brief confirmati
 the existing title still fits. Never echo runtime instructions in the title, and never let updating the \
 title replace your answer.";
 
-/// Puts the reaction nudge, session title nudge, and team block ahead of the
-/// context the caller already composed.
+/// The per-turn Intelligent UI nudge injected on human turns when Intelligent
+/// UI is in Native-only mode.
+const VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT: &str = "Runtime instruction: Intelligent UI is \
+available in native mode (`vibex_render_ui` and `vibex_update_ui`). You do not need to wait for \
+the user to ask for a UI card — proactively render a native UI card whenever structured visuals \
+or interactive controls genuinely improve the answer, such as multi-field configuration or \
+confirmation forms (with `interaction: \"blocking\"` when you need the user's choices before \
+continuing), KPI/metric summaries, structured tables, native charts, side-by-side comparisons, \
+diffs, progress views, or multi-tab reports. Keep ordinary explanations, code snippets, and \
+short lists in plain Markdown, and never let a UI card replace a concise summary when helpful.";
+
+/// The per-turn Intelligent UI nudge injected on human turns when Intelligent
+/// UI is in Full mode (native cards plus sandboxed HTML canvas).
+const VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT: &str = "Runtime instruction: Intelligent UI is \
+available in full mode (`vibex_render_ui`, `vibex_update_ui`, and `vibex_render_html`). You do \
+not need to wait for the user to ask for a UI card — proactively use `vibex_render_ui` whenever \
+structured visuals or interactive controls genuinely improve the answer, such as multi-field \
+configuration or confirmation forms (with `interaction: \"blocking\"` when you need the user's \
+choices before continuing), KPI/metric summaries, structured tables, native charts, comparisons, \
+diffs, progress views, or multi-tab reports. Use `vibex_render_html` for bespoke interactive \
+visualizations that native components cannot express well, such as architecture diagrams, \
+flowcharts, interactive calculators, or custom SVG/HTML widgets (prefer `vibex_render_ui` \
+whenever native components suffice). Keep ordinary explanations, code snippets, and short lists \
+in plain Markdown, and never let a UI surface replace a concise summary when helpful.";
+
+fn intelligent_ui_prompt_for_mode(mode: vibex_core::IntelligentUiMode) -> Option<&'static str> {
+    match mode {
+        vibex_core::IntelligentUiMode::Off => None,
+        vibex_core::IntelligentUiMode::NativeOnly => Some(VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT),
+        vibex_core::IntelligentUiMode::Full => Some(VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT),
+    }
+}
+
+/// Puts the reaction nudge, session title nudge, Intelligent UI nudge, and team
+/// block ahead of the context the caller already composed.
 fn compose_prompt_context(
     reaction: Option<&str>,
     session_title: Option<&str>,
+    intelligent_ui: Option<&str>,
     team: Option<&str>,
     requested: Option<&str>,
 ) -> Option<String> {
     let mut parts = Vec::new();
-    for value in [reaction, session_title, team, requested]
+    for value in [reaction, session_title, intelligent_ui, team, requested]
         .into_iter()
         .flatten()
     {
@@ -9632,6 +9672,7 @@ mod tests {
         let composed = compose_prompt_context(
             Some(VIBEX_USE_REACTION_PROMPT),
             Some(VIBEX_USE_SESSION_TITLE_PROMPT),
+            Some(VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT),
             Some("team"),
             Some("requested"),
         )
@@ -9640,17 +9681,50 @@ mod tests {
         assert!(composed.contains("vibex_react"));
         assert!(composed.contains("Do not limit reactions to"));
         assert!(composed.contains("vibex_set_session_title"));
+        assert!(composed.contains("vibex_render_ui"));
+        assert!(composed.contains("vibex_render_html"));
         assert!(composed.ends_with("team\n\nrequested"));
 
         assert_eq!(
-            compose_prompt_context(None, None, Some("  "), Some("requested")),
+            compose_prompt_context(None, None, None, Some("  "), Some("requested")),
             Some("requested".to_string())
         );
         assert_eq!(
-            compose_prompt_context(None, None, Some("team"), None),
+            compose_prompt_context(None, None, None, Some("team"), None),
             Some("team".to_string())
         );
-        assert_eq!(compose_prompt_context(None, None, None, None), None);
+        assert_eq!(compose_prompt_context(None, None, None, None, None), None);
+    }
+
+    #[test]
+    fn intelligent_ui_prompt_tracks_mode_and_echo_guard() {
+        assert_eq!(
+            intelligent_ui_prompt_for_mode(vibex_core::IntelligentUiMode::Off),
+            None
+        );
+
+        let native = intelligent_ui_prompt_for_mode(vibex_core::IntelligentUiMode::NativeOnly)
+            .expect("native mode should inject native UI prompt");
+        assert!(native.starts_with("Runtime instruction:"));
+        assert!(native.contains("vibex_render_ui"));
+        assert!(native.contains("vibex_update_ui"));
+        assert!(!native.contains("vibex_render_html"));
+
+        let full = intelligent_ui_prompt_for_mode(vibex_core::IntelligentUiMode::Full)
+            .expect("full mode should inject full UI prompt");
+        assert!(full.starts_with("Runtime instruction:"));
+        assert!(full.contains("vibex_render_ui"));
+        assert!(full.contains("vibex_update_ui"));
+        assert!(full.contains("vibex_render_html"));
+
+        assert!(title_echoes_injected_context(
+            "Runtime instruction: Intelligent UI is available in native mode",
+            VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT,
+        ));
+        assert!(title_echoes_injected_context(
+            "Runtime instruction: Intelligent UI is available in full mode",
+            VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT,
+        ));
     }
 
     #[test]
@@ -9658,6 +9732,7 @@ mod tests {
         let composed = compose_prompt_context(
             Some(VIBEX_USE_REACTION_PROMPT),
             Some(VIBEX_USE_SESSION_TITLE_PROMPT),
+            Some(VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT),
             Some("This session has delegated work running in child Agent sessions."),
             Some("requested"),
         )
@@ -9675,6 +9750,8 @@ mod tests {
              naturally acknowledge what the user said",
             "Runtime instruction: at the start of each turn, keep the current session title",
             "calling vibex_set_session_title with a short",
+            "Runtime instruction: Intelligent UI is available in full mode",
+            "proactively use `vibex_render_ui` whenever structured visuals",
             "This session has delegated work running in child Agent sessions.",
             "never let a reaction replace your answer",
         ] {
