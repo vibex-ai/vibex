@@ -23,9 +23,10 @@ use gpui_component::{
     h_flex, v_flex,
 };
 use vibex_core::{
-    BotId, BotItem, BotItemFilter, BotItemId, BotItemStatus, BotMemorySnapshot, BotSnoozePreset,
-    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
-    BotUpNextSuggestion, BotWait, BotWaitId, VibexSessionId, WorkspaceId, unix_timestamp_ms,
+    BotDreamReport, BotId, BotItem, BotItemFilter, BotItemId, BotItemStatus, BotMemorySnapshot,
+    BotRoomRecord, BotSnoozePreset, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
+    BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, VibexSessionId, WorkspaceId,
+    unix_timestamp_ms,
 };
 use vibex_desktop_model::{
     BotItemsPanelProjection, BotTidyUpBannerProjection, BotUpNextProjection,
@@ -48,7 +49,7 @@ pub enum BotInspectorTab {
     Automation,
 }
 
-/// Phase 2 state passed into the Bot Inspector right panel.
+/// Phase 2 & Phase 3 state passed into the Bot Inspector right panel.
 pub struct BotInspectorExtras<'a> {
     pub today_digest: Option<&'a BotTodayDigest>,
     pub today_collapsed: bool,
@@ -58,6 +59,8 @@ pub struct BotInspectorExtras<'a> {
     pub suggestions: &'a [BotUpNextSuggestion],
     pub snooze_presets: &'a [BotSnoozePreset],
     pub export_notice: Option<&'a str>,
+    pub rooms: &'a [BotRoomRecord],
+    pub dream_report: Option<&'a BotDreamReport>,
 }
 
 impl Default for BotInspectorExtras<'_> {
@@ -71,6 +74,8 @@ impl Default for BotInspectorExtras<'_> {
             suggestions: &[],
             snooze_presets: &[],
             export_notice: None,
+            rooms: &[],
+            dream_report: None,
         }
     }
 }
@@ -96,6 +101,8 @@ pub struct BotInspectorActions {
     pub on_snooze_item_until: Rc<dyn Fn(BotId, BotItemId, i64, &mut Window, &mut App)>,
     pub on_update_suggestion: Rc<dyn Fn(BotId, String, BotSuggestionStatus, &mut Window, &mut App)>,
     pub on_export_bundle: Rc<dyn Fn(BotId, &mut Window, &mut App)>,
+    pub on_run_dream: Rc<dyn Fn(BotId, bool, &mut Window, &mut App)>,
+    pub on_create_room: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -160,7 +167,7 @@ pub fn render_bot_right_panel(
         BotInspectorTab::Activity => {
             render_activity_tab(status, items, waits, &extras, &actions, cx)
         }
-        BotInspectorTab::Memory => render_memory_tab(status, memory, &actions, cx),
+        BotInspectorTab::Memory => render_memory_tab(status, memory, &extras, &actions, cx),
         BotInspectorTab::Automation => render_automation_tab(status, &extras, &actions, cx),
     };
 
@@ -807,6 +814,7 @@ fn render_item_detail_drawer(
 fn render_memory_tab(
     status: &BotStatusSnapshot,
     memory: Option<&BotMemorySnapshot>,
+    extras: &BotInspectorExtras<'_>,
     actions: &BotInspectorActions,
     cx: &App,
 ) -> AnyElement {
@@ -841,6 +849,102 @@ fn render_memory_tab(
     };
 
     let mut col = v_flex().gap_3();
+
+    // Cross-session DREAM distillation card (P3-T02)
+    {
+        let on_scan = actions.on_run_dream.clone();
+        let on_apply = actions.on_run_dream.clone();
+        let bid_scan = bot_id.clone();
+        let bid_apply = bot_id.clone();
+        let mut dream_card = v_flex()
+            .p_2p5()
+            .rounded(px(6.0))
+            .bg(secondary.opacity(0.4))
+            .border_1()
+            .border_color(border)
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(fg)
+                                    .child("Cross-session DREAM"),
+                            )
+                            .child(div().text_xs().text_color(muted).child(
+                                "Distills recurring human preferences across 2–20 sessions.",
+                            )),
+                    )
+                    .child(
+                        Button::new("bot-dream-scan")
+                            .xsmall()
+                            .outline()
+                            .label("Scan DREAM")
+                            .on_click(move |_, window, cx| {
+                                (on_scan)(bid_scan.clone(), false, window, cx);
+                            }),
+                    ),
+            );
+        if let Some(report) = extras.dream_report {
+            dream_card = dream_card.child(div().text_xs().text_color(muted).child(format!(
+                "Scanned {} human sessions (excluded {} routines) · {} candidates · {} applied",
+                report.scanned_session_count,
+                report.excluded_non_human_count,
+                report.candidates.len(),
+                report.applied_count
+            )));
+            for cand in report.candidates.iter().take(4) {
+                let pct = (cand.confidence * 100.0).round() as u32;
+                let topic_label = cand.topic.as_deref().unwrap_or("global");
+                let has_evidence = !cand.evidence_excerpt.trim().is_empty();
+                let evidence = cand.evidence_excerpt.clone();
+                dream_card = dream_card.child(
+                    v_flex()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(secondary.opacity(0.35))
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(fg)
+                                .child(format!("[{topic_label} · {pct}%] {}", cand.fact)),
+                        )
+                        .when(has_evidence, |card| {
+                            card.child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(format!("Evidence: \"{evidence}\"")),
+                            )
+                        }),
+                );
+            }
+            if !report.candidates.is_empty() && report.applied_count == 0 {
+                dream_card = dream_card.child(
+                    Button::new("bot-dream-apply")
+                        .xsmall()
+                        .primary()
+                        .label("Apply to memory")
+                        .on_click(move |_, window, cx| {
+                            (on_apply)(bid_apply.clone(), true, window, cx);
+                        }),
+                );
+            }
+        }
+        col = col.child(dream_card);
+    }
 
     // SOUL.md drift warning banner
     if mem.soul_drift.is_some() {
@@ -1116,6 +1220,7 @@ fn render_automation_tab(
     let bid_export = bot.id.clone();
     let on_toggle_look = actions.on_toggle_look_around.clone();
     let on_export = actions.on_export_bundle.clone();
+    let on_create_room = actions.on_create_room.clone();
 
     let mut root = v_flex().gap_3();
 
@@ -1298,8 +1403,89 @@ fn render_automation_tab(
             card.child(div().text_xs().text_color(muted).child(notice.to_string()))
         });
 
+    let mut rooms_card = v_flex()
+        .p_2p5()
+        .rounded(px(6.0))
+        .bg(secondary.opacity(0.35))
+        .border_1()
+        .border_color(border)
+        .gap_1p5()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(fg)
+                                .child("Multi-Bot rooms"),
+                        )
+                        .child(div().text_xs().text_color(muted).child(
+                            "Sticky routing, mention dedup, and single-entry @everyone funnel.",
+                        )),
+                )
+                .child(
+                    Button::new("bot-room-create")
+                        .xsmall()
+                        .outline()
+                        .label("Create Room")
+                        .on_click(move |_, window, cx| {
+                            (on_create_room)(window, cx);
+                        }),
+                ),
+        );
+
+    if extras.rooms.is_empty() {
+        rooms_card = rooms_card.child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("No collaboration rooms created yet."),
+        );
+    } else {
+        for room in extras.rooms.iter().take(6) {
+            let sticky_label = room
+                .last_addressed_bot_id
+                .as_ref()
+                .map(|id| format!("sticky {}", id.as_str()))
+                .unwrap_or_else(|| "no sticky target".to_string());
+            rooms_card = rooms_card.child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.0))
+                    .bg(secondary.opacity(0.35))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .truncate()
+                            .text_color(fg)
+                            .child(room.title.clone()),
+                    )
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "{} bots · {sticky_label}",
+                        room.member_bot_ids.len()
+                    ))),
+            );
+        }
+    }
+
     root.child(inspector_section("Proactive routine", look_card, muted))
         .child(inspector_section("Behavior & policy", config_card, muted))
+        .child(inspector_section("Bot Rooms", rooms_card, muted))
         .child(inspector_section("Channels", channels_card, muted))
         .child(inspector_section("Authority host", home_card, muted))
         .child(inspector_section("Migration", bundle_card, muted))

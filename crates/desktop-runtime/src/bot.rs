@@ -14,27 +14,32 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use vibex_agent::{AgentManager, RuntimeSelectionService};
 use vibex_bot::{
-    BOT_TODAY_DEFAULT_WINDOW_HOURS, BotHomeFs, BotMemoryService, BotPromptBuilder,
-    BotPromptContext, BtwContextMessage, FirstLookTracker, MemorySaveRequest, PrWatchDecision,
-    ProvenanceEnvelope, ProvenancePolicy, VerifiedCheckOutcome, bot_template_spec,
-    branch_to_bot_name, build_bot_today_digest, build_btw_fork_seed, build_btw_prompt,
-    evaluate_pr_watch_signal, export_bot_bundle, extract_btw_context,
-    filter_new_look_around_suggestions, import_bot_bundle_from_base64, record_look_around_failure,
-    record_look_around_success, sha256_hex, slugify_bot_name,
+    BOT_TODAY_DEFAULT_WINDOW_HOURS, BotHomeFs, BotMemoryService, BotPeerCallerRole,
+    BotPeerPolicyDecision, BotPromptBuilder, BotPromptContext, BotRoomMember, BotStallTracker,
+    BtwContextMessage, DREAM_MAX_SESSIONS, DREAM_MIN_CONFIDENCE, DreamSessionSample,
+    DreamSourceTurn, FirstLookTracker, MemorySaveRequest, PrWatchDecision, ProvenanceEnvelope,
+    ProvenancePolicy, VerifiedCheckOutcome, bot_template_spec, branch_to_bot_name,
+    build_bot_today_digest, build_btw_fork_seed, build_btw_prompt, distill_dream_candidates,
+    evaluate_peer_collaboration, evaluate_pr_watch_signal, export_bot_bundle, extract_btw_context,
+    filter_new_look_around_suggestions, format_stalled_summary, import_bot_bundle_from_base64,
+    record_look_around_failure, record_look_around_success, route_bot_room_message, sha256_hex,
+    slugify_bot_name,
     templates::{default_execution_policy, safety_for_autonomy_preset},
 };
 use vibex_core::{
     AgentDelegation, AgentDelegationId, AgentId, AgentSession, AgentSessionState,
     BOT_CHECK_BACK_MAX_MS, BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION,
     BOT_CHECK_BACK_MIN_MS, BotAutonomyPreset, BotBtwForkRequest, BotBtwRequest, BotBtwResponse,
-    BotEvent, BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId, BotInboxMark,
-    BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
-    BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotPrRef,
+    BotDreamReport, BotEvent, BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId,
+    BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion,
+    BotItemStatus, BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry,
+    BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef,
     BotPrWatchSignal, BotPrWatchTrigger, BotQuotaSuspension, BotRecord, BotReplyStyle,
-    BotSessionKind, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
-    BotTemplateId, BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion,
-    BotWait, BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest,
-    CreateBotRequest, DelegationWakeMode, HandOverTarget, HandOverWorkspaceRequest,
+    BotRoomRecord, BotRoomRouteOutcome, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
+    BotStallReason, BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome,
+    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind,
+    BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest, CreateBotRequest,
+    CreateBotRoomRequest, DelegationWakeMode, HandOverTarget, HandOverWorkspaceRequest,
     HandOverWorkspaceResult, MessageAttachment, MessageProvenance, ProjectId,
     RuntimeOptionAvailability, SendAgentMessageRequest, SessionRuntimeSelection,
     SessionToolSettings, TimelineItem, TimelinePayload, UpdateBotRequest, UserMessageDelivery,
@@ -42,7 +47,7 @@ use vibex_core::{
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository, BotRepository,
-    BotSessionRepository, BotWaitRepository, DbConnection, PermissionRepository,
+    BotRoomRepository, BotSessionRepository, BotWaitRepository, DbConnection, PermissionRepository,
     SessionControllerRepository, SessionRepository, TimelineRepository, WorkspaceRepository,
     open_database,
 };
@@ -536,6 +541,59 @@ impl BotHandle {
             .await
     }
 
+    pub async fn collaborate_between_bots(
+        &self,
+        request: BotPeerCollaborationRequest,
+    ) -> VibexResult<BotPeerCollaborationOutcome> {
+        self.service.collaborate_between_bots(request).await
+    }
+
+    pub fn record_stall_continuation(
+        &self,
+        session_id: &VibexSessionId,
+        productive_tool_calls: usize,
+    ) -> Option<BotStallReason> {
+        self.service
+            .record_stall_continuation(session_id, productive_tool_calls)
+    }
+
+    pub fn record_stall_error(
+        &self,
+        session_id: &VibexSessionId,
+        error_text: &str,
+    ) -> Option<BotStallReason> {
+        self.service.record_stall_error(session_id, error_text)
+    }
+
+    pub fn create_bot_room(&self, request: CreateBotRoomRequest) -> VibexResult<BotRoomRecord> {
+        self.service.create_bot_room(request)
+    }
+
+    pub fn list_bot_rooms(&self) -> VibexResult<Vec<BotRoomRecord>> {
+        self.service.list_bot_rooms()
+    }
+
+    pub async fn route_bot_room_message(
+        &self,
+        room_id: &str,
+        sender_label: &str,
+        text: String,
+        peer_requested_bot_ids: Vec<BotId>,
+    ) -> VibexResult<BotRoomRouteOutcome> {
+        self.service
+            .route_bot_room_message(room_id, sender_label, text, peer_requested_bot_ids)
+            .await
+    }
+
+    pub fn run_dream_distillation(
+        &self,
+        bot_id: &BotId,
+        apply_immediately: bool,
+    ) -> VibexResult<BotDreamReport> {
+        self.service
+            .run_dream_distillation(bot_id, apply_immediately)
+    }
+
     pub async fn execute_remote_action(
         &self,
         action: vibex_core::RemoteBotAction,
@@ -718,6 +776,40 @@ impl BotHandle {
             } => encode(serde_json::to_value(
                 self.import_bundle(&archive_base64, name_override).await?,
             )),
+            RemoteBotAction::CollaborateBetweenBots(request) => encode(serde_json::to_value(
+                self.collaborate_between_bots(request).await?,
+            )),
+            RemoteBotAction::CreateBotRoom(request) => {
+                encode(serde_json::to_value(self.create_bot_room(request)?))
+            }
+            RemoteBotAction::ListBotRooms => encode(serde_json::to_value(self.list_bot_rooms()?)),
+            RemoteBotAction::RouteBotRoomMessage {
+                room_id,
+                sender_label: msg_sender,
+                text,
+                peer_requested_bot_ids,
+            } => {
+                let effective_sender = if msg_sender.trim().is_empty() {
+                    sender_label
+                } else {
+                    msg_sender
+                };
+                encode(serde_json::to_value(
+                    self.route_bot_room_message(
+                        &room_id,
+                        &effective_sender,
+                        text,
+                        peer_requested_bot_ids,
+                    )
+                    .await?,
+                ))
+            }
+            RemoteBotAction::RunDreamDistillation {
+                bot_id,
+                apply_immediately,
+            } => encode(serde_json::to_value(
+                self.run_dream_distillation(&bot_id, apply_immediately)?,
+            )),
         }
     }
 }
@@ -758,6 +850,7 @@ struct BotService {
     last_turn_seen_ms: Mutex<HashMap<VibexSessionId, i64>>,
     pending_paused_wakes: Mutex<HashMap<BotId, Vec<QueuedWorkerWake>>>,
     explicit_forget_sessions: Mutex<HashSet<VibexSessionId>>,
+    stall_trackers: Mutex<HashMap<VibexSessionId, BotStallTracker>>,
 }
 
 impl BotService {
@@ -788,6 +881,7 @@ impl BotService {
             last_turn_seen_ms: Mutex::new(HashMap::new()),
             pending_paused_wakes: Mutex::new(HashMap::new()),
             explicit_forget_sessions: Mutex::new(HashSet::new()),
+            stall_trackers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1255,6 +1349,31 @@ impl BotService {
         source_kind: &str,
         authority: BotInputAuthority,
     ) -> VibexResult<Vec<TimelineItem>> {
+        self.send_bot_message_with_delivery(
+            bot_id,
+            session_id,
+            text,
+            attachments,
+            sender_label,
+            source_kind,
+            authority,
+            UserMessageDelivery::Prompt,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_bot_message_with_delivery(
+        &self,
+        bot_id: &BotId,
+        session_id: Option<VibexSessionId>,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+        sender_label: &str,
+        source_kind: &str,
+        authority: BotInputAuthority,
+        delivery: UserMessageDelivery,
+    ) -> VibexResult<Vec<TimelineItem>> {
         let bot = self.get_bot(bot_id)?;
         if bot.archived_at_ms.is_some() {
             return Err(VibexError::validation(
@@ -1382,7 +1501,7 @@ impl BotService {
             mentions: Vec::new(),
             reasoning_effort: None,
             correlation_id: None,
-            delivery: UserMessageDelivery::Prompt,
+            delivery,
             prompt_context,
             provenance,
         };
@@ -2976,6 +3095,513 @@ impl BotService {
             }
         })
     }
+
+    async fn collaborate_between_bots(
+        &self,
+        request: BotPeerCollaborationRequest,
+    ) -> VibexResult<BotPeerCollaborationOutcome> {
+        let source_bot = self.get_bot(&request.from_bot_id)?;
+        let target_bot = self.get_bot(&request.to_bot_id)?;
+        if target_bot.archived_at_ms.is_some() {
+            return Err(VibexError::validation(
+                "bot_archived",
+                "target Bot is archived and cannot receive peer collaboration messages",
+            ));
+        }
+
+        let (caller_role, target_has_active_turn) = {
+            let conn = self.open()?;
+            let caller_role = self.resolve_peer_caller_role(
+                &conn,
+                &request.from_bot_id,
+                request.from_session_id.as_ref(),
+            )?;
+            let target_active = target_bot
+                .home_session_id
+                .as_ref()
+                .and_then(|sid| SessionRepository::get(&conn, sid).ok().flatten())
+                .is_some_and(|session| session.state == AgentSessionState::Running);
+            (caller_role, target_active)
+        };
+
+        let decision = evaluate_peer_collaboration(
+            &caller_role,
+            &target_bot.id,
+            request.kind,
+            target_has_active_turn,
+            request.prefer_steer,
+        );
+
+        match decision {
+            BotPeerPolicyDecision::Reject { code, reason } => {
+                Err(VibexError::validation(code, reason))
+            }
+            BotPeerPolicyDecision::RecordStatusOnlyNoWake => {
+                let item = self.upsert_item(
+                    &target_bot.id,
+                    request.item_id,
+                    if request.title.trim().is_empty() {
+                        format!("Status from {}", source_bot.name)
+                    } else {
+                        request.title.trim().to_string()
+                    },
+                    Some(format!(
+                        "[status from {}] {}",
+                        source_bot.name,
+                        request.message.trim()
+                    )),
+                    BotItemStatus::Waiting,
+                    target_bot.home_session_id.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )?;
+                Ok(BotPeerCollaborationOutcome {
+                    kind: BotPeerMessageKind::Status,
+                    woke_target: false,
+                    steered_existing: false,
+                    target_session_id: target_bot.home_session_id,
+                    delegation_id: None,
+                    item_id: Some(item.id),
+                    note: "Recorded peer status summary without waking target Bot.".to_string(),
+                })
+            }
+            BotPeerPolicyDecision::AllowConsultReadOnly {
+                prefer_steer,
+                read_only_instruction,
+                ..
+            } => {
+                let delivery = if prefer_steer {
+                    UserMessageDelivery::Steer
+                } else {
+                    UserMessageDelivery::Prompt
+                };
+                let prompt = format!(
+                    "{read_only_instruction}\n\nPeer consult from Bot `{}` ({}):\nSubject: {}\n\n{}",
+                    source_bot.name,
+                    source_bot.slug,
+                    request.title.trim(),
+                    request.message.trim()
+                );
+                if target_bot.paused {
+                    return Ok(BotPeerCollaborationOutcome {
+                        kind: BotPeerMessageKind::Consult,
+                        woke_target: false,
+                        steered_existing: false,
+                        target_session_id: target_bot.home_session_id,
+                        delegation_id: None,
+                        item_id: request.item_id,
+                        note: "Target Bot is paused; read-only consult deferred.".to_string(),
+                    });
+                }
+                let dispatch = self
+                    .send_bot_message_with_delivery(
+                        &target_bot.id,
+                        target_bot.home_session_id.clone(),
+                        prompt,
+                        Vec::new(),
+                        &source_bot.name,
+                        "bot_consult",
+                        BotInputAuthority::InfoOnly,
+                        delivery,
+                    )
+                    .await;
+                let (woke_target, note) = match dispatch {
+                    Ok(_) => (
+                        true,
+                        if prefer_steer {
+                            "Steered active target Bot with read-only consult.".to_string()
+                        } else {
+                            "Woke target Bot for read-only consult.".to_string()
+                        },
+                    ),
+                    Err(err) => (
+                        false,
+                        format!("Read-only consult queued; target wake deferred ({err})."),
+                    ),
+                };
+                Ok(BotPeerCollaborationOutcome {
+                    kind: BotPeerMessageKind::Consult,
+                    woke_target,
+                    steered_existing: prefer_steer && woke_target,
+                    target_session_id: target_bot.home_session_id,
+                    delegation_id: None,
+                    item_id: request.item_id,
+                    note,
+                })
+            }
+            BotPeerPolicyDecision::AllowHandoff { prefer_steer, .. } => {
+                let item = self.upsert_item(
+                    &target_bot.id,
+                    request.item_id,
+                    if request.title.trim().is_empty() {
+                        format!("Handoff from {}", source_bot.name)
+                    } else {
+                        request.title.trim().to_string()
+                    },
+                    Some(format!(
+                        "[handoff from {}] {}",
+                        source_bot.name,
+                        request.message.trim()
+                    )),
+                    BotItemStatus::Working,
+                    target_bot.home_session_id.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )?;
+                if target_bot.paused {
+                    return Ok(BotPeerCollaborationOutcome {
+                        kind: BotPeerMessageKind::Handoff,
+                        woke_target: false,
+                        steered_existing: false,
+                        target_session_id: target_bot.home_session_id,
+                        delegation_id: None,
+                        item_id: Some(item.id),
+                        note: "Recorded handoff item on paused target Bot without waking."
+                            .to_string(),
+                    });
+                }
+                let delivery = if prefer_steer {
+                    UserMessageDelivery::Steer
+                } else {
+                    UserMessageDelivery::Prompt
+                };
+                let prompt = format!(
+                    "Task handoff from peer Bot `{}` ({}) for Item #{}:\nTitle: {}\n\n{}",
+                    source_bot.name,
+                    source_bot.slug,
+                    item.number,
+                    item.title,
+                    request.message.trim()
+                );
+                let dispatch = self
+                    .send_bot_message_with_delivery(
+                        &target_bot.id,
+                        target_bot.home_session_id.clone(),
+                        prompt,
+                        Vec::new(),
+                        &source_bot.name,
+                        "bot_handoff",
+                        BotInputAuthority::InfoOnly,
+                        delivery,
+                    )
+                    .await;
+                let (woke_target, note) = match dispatch {
+                    Ok(_) => (
+                        true,
+                        if prefer_steer {
+                            "Steered active target Bot with handoff item.".to_string()
+                        } else {
+                            "Woke target Bot to execute handoff item.".to_string()
+                        },
+                    ),
+                    Err(err) => (
+                        false,
+                        format!("Recorded handoff item; target wake deferred ({err})."),
+                    ),
+                };
+                Ok(BotPeerCollaborationOutcome {
+                    kind: BotPeerMessageKind::Handoff,
+                    woke_target,
+                    steered_existing: prefer_steer && woke_target,
+                    target_session_id: target_bot.home_session_id,
+                    delegation_id: None,
+                    item_id: Some(item.id),
+                    note,
+                })
+            }
+        }
+    }
+
+    fn resolve_peer_caller_role(
+        &self,
+        conn: &DbConnection,
+        from_bot_id: &BotId,
+        from_session_id: Option<&VibexSessionId>,
+    ) -> VibexResult<BotPeerCallerRole> {
+        if let Some(session_id) = from_session_id {
+            if BotSessionRepository::get_by_session(conn, session_id)?.is_none() {
+                if let Ok(active) = AgentDelegationRepository::list_active(conn) {
+                    if let Some(delegation) = active
+                        .into_iter()
+                        .find(|d| d.child_session_id.as_ref() == Some(session_id))
+                    {
+                        if let Some(parent_link) = BotSessionRepository::get_by_session(
+                            conn,
+                            &delegation.parent_session_id,
+                        )? {
+                            return Ok(BotPeerCallerRole::WorkerSession {
+                                owner_bot_id: parent_link.bot_id,
+                                parent_session_id: delegation.parent_session_id,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(BotPeerCallerRole::ManagerBot {
+            bot_id: from_bot_id.clone(),
+        })
+    }
+
+    fn record_stall_continuation(
+        &self,
+        session_id: &VibexSessionId,
+        productive_tool_calls: usize,
+    ) -> Option<BotStallReason> {
+        let tripped = {
+            let mut trackers = self
+                .stall_trackers
+                .lock()
+                .expect("stall_trackers lock poisoned");
+            trackers
+                .entry(session_id.clone())
+                .or_default()
+                .record_continuation(productive_tool_calls)
+        };
+        if let Some(reason) = tripped {
+            self.mark_session_stalled(session_id, reason, "autonomous_continuation");
+        }
+        tripped
+    }
+
+    fn record_stall_error(
+        &self,
+        session_id: &VibexSessionId,
+        error_text: &str,
+    ) -> Option<BotStallReason> {
+        let tripped = {
+            let mut trackers = self
+                .stall_trackers
+                .lock()
+                .expect("stall_trackers lock poisoned");
+            trackers
+                .entry(session_id.clone())
+                .or_default()
+                .record_error(error_text)
+        };
+        if let Some(reason) = tripped {
+            self.mark_session_stalled(session_id, reason, error_text);
+        }
+        tripped
+    }
+
+    fn mark_session_stalled(
+        &self,
+        session_id: &VibexSessionId,
+        reason: BotStallReason,
+        detail: &str,
+    ) {
+        let Ok(conn) = self.open() else {
+            return;
+        };
+        let Ok(Some(link)) = BotSessionRepository::get_by_session(&conn, session_id) else {
+            return;
+        };
+        let summary = format_stalled_summary(reason, detail);
+        if let Ok(items) = BotItemRepository::list_by_bot(&conn, &link.bot_id, false) {
+            if let Some(active) = items
+                .into_iter()
+                .find(|item| item.status == BotItemStatus::Working)
+            {
+                let _ = self.update_item_status(&active.id, BotItemStatus::NeedsYou, Some(summary));
+            }
+        }
+    }
+
+    fn create_bot_room(&self, request: CreateBotRoomRequest) -> VibexResult<BotRoomRecord> {
+        let title = request.title.trim();
+        if title.is_empty() {
+            return Err(VibexError::validation(
+                "bot_room_title_required",
+                "BotRoom title must not be empty",
+            ));
+        }
+        let mut unique_members = Vec::new();
+        for bot_id in request.member_bot_ids {
+            if !unique_members.contains(&bot_id) {
+                let _ = self.get_bot(&bot_id)?;
+                unique_members.push(bot_id);
+            }
+        }
+        if unique_members.is_empty() {
+            return Err(VibexError::validation(
+                "bot_room_members_required",
+                "BotRoom must contain at least one Bot",
+            ));
+        }
+        let lead_bot_id = request
+            .lead_bot_id
+            .filter(|id| unique_members.contains(id))
+            .unwrap_or_else(|| unique_members[0].clone());
+        let now = unix_timestamp_ms();
+        let room = BotRoomRecord {
+            id: format!("room-{}", BotWaitId::new().as_str()),
+            group_id: request.group_id,
+            title: title.to_string(),
+            member_bot_ids: unique_members,
+            lead_bot_id,
+            last_addressed_bot_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let conn = self.open()?;
+        BotRoomRepository::insert(&conn, &room)?;
+        Ok(room)
+    }
+
+    fn list_bot_rooms(&self) -> VibexResult<Vec<BotRoomRecord>> {
+        let conn = self.open()?;
+        BotRoomRepository::list(&conn)
+    }
+
+    async fn route_bot_room_message(
+        &self,
+        room_id: &str,
+        sender_label: &str,
+        text: String,
+        peer_requested_bot_ids: Vec<BotId>,
+    ) -> VibexResult<BotRoomRouteOutcome> {
+        let (room, members) = {
+            let conn = self.open()?;
+            let room = BotRoomRepository::get(&conn, room_id)?.ok_or_else(|| {
+                VibexError::validation(
+                    "bot_room_not_found",
+                    format!("BotRoom not found: {room_id}"),
+                )
+            })?;
+            let mut members = Vec::new();
+            for bot_id in &room.member_bot_ids {
+                if let Some(bot) = BotRepository::get(&conn, bot_id)? {
+                    members.push(BotRoomMember {
+                        bot_id: bot.id,
+                        slug: bot.slug,
+                        name: bot.name,
+                    });
+                }
+            }
+            (room, members)
+        };
+
+        let outcome = route_bot_room_message(&room, &members, &text, &peer_requested_bot_ids);
+
+        if let Some(primary) = outcome.target_bot_ids.first() {
+            let conn = self.open()?;
+            let _ = BotRoomRepository::update_last_addressed(&conn, &room.id, Some(primary));
+        }
+
+        // Dispatch best-effort ONLY to routed non-deduped target Bots.
+        for target_bot_id in &outcome.target_bot_ids {
+            let Ok(target_bot) = self.get_bot(target_bot_id) else {
+                continue;
+            };
+            if target_bot.paused || target_bot.archived_at_ms.is_some() {
+                continue;
+            }
+            let room_text = format!("[BotRoom: {}]\n{}", room.title, text);
+            let _ = self
+                .send_bot_message(
+                    target_bot_id,
+                    target_bot.home_session_id,
+                    room_text,
+                    Vec::new(),
+                    sender_label,
+                    "bot_room",
+                    BotInputAuthority::Owner,
+                )
+                .await;
+        }
+
+        Ok(outcome)
+    }
+
+    fn run_dream_distillation(
+        &self,
+        bot_id: &BotId,
+        apply_immediately: bool,
+    ) -> VibexResult<BotDreamReport> {
+        let bot = self.get_bot(bot_id)?;
+        let existing_memory = self.memory_snapshot(&bot.id, None)?.global_markdown;
+
+        let samples: Vec<DreamSessionSample> = {
+            let conn = self.open()?;
+            let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
+            let mut out = Vec::new();
+            for link in links {
+                let is_routine_or_webhook = matches!(
+                    link.kind,
+                    BotSessionKind::RoutineRun
+                        | BotSessionKind::LookAroundRun
+                        | BotSessionKind::TidyUpRun
+                );
+                let page = TimelineRepository::fetch_before(&conn, &link.session_id, None, 40)?;
+                let turns: Vec<DreamSourceTurn> = page
+                    .items
+                    .iter()
+                    .filter_map(|item| match &item.payload {
+                        TimelinePayload::UserMessage(msg) => {
+                            let is_human = matches!(
+                                msg.provenance,
+                                MessageProvenance::HumanInput
+                                    | MessageProvenance::OperatorInput { .. }
+                            );
+                            Some(DreamSourceTurn {
+                                session_id: link.session_id.clone(),
+                                authority: if is_human {
+                                    BotInputAuthority::Owner
+                                } else {
+                                    BotInputAuthority::InfoOnly
+                                },
+                                is_human_author: is_human,
+                                text: msg.text.clone(),
+                                timestamp_ms: item.timestamp_ms,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                out.push(DreamSessionSample {
+                    session_id: link.session_id,
+                    is_routine_or_webhook,
+                    turns,
+                });
+            }
+            out
+        };
+
+        let mut report = distill_dream_candidates(
+            &bot.id,
+            &samples,
+            &existing_memory,
+            DREAM_MIN_CONFIDENCE,
+            DREAM_MAX_SESSIONS,
+            unix_timestamp_ms(),
+        );
+
+        if apply_immediately {
+            let mut applied = 0usize;
+            for candidate in &report.candidates {
+                let save_req = MemorySaveRequest {
+                    scope: BotMemoryScope::Global,
+                    session_id: None,
+                    topic: candidate.topic.clone(),
+                    section: None,
+                    content: candidate.fact.clone(),
+                    until: None,
+                };
+                if self
+                    .save_memory(&bot.id, save_req, BotInputAuthority::Owner)
+                    .is_ok()
+                {
+                    applied += 1;
+                }
+            }
+            report.applied_count = applied;
+        }
+
+        Ok(report)
+    }
 }
 
 fn collect_objective_worker_evidence(
@@ -3526,6 +4152,319 @@ mod tests {
                 .contains("ghp_1234567890abcdefghijklmnopqrstuv")
         );
         assert!(imported.allowed_project_ids.is_empty());
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bot_phase3_collaboration_rooms_stall_guard_and_dream() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let lead = bots
+            .create_bot(CreateBotRequest {
+                name: "Lead Bot".to_string(),
+                description: Some("Coordinator".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create lead bot");
+
+        let reviewer = bots
+            .create_bot(CreateBotRequest {
+                name: "Reviewer".to_string(),
+                description: Some("Code reviewer".to_string()),
+                template_id: Some(BotTemplateId::PrReviewer),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create reviewer bot");
+
+        // 1. Peer status message never wakes target Bot
+        let status_outcome = bots
+            .collaborate_between_bots(BotPeerCollaborationRequest {
+                from_bot_id: lead.id.clone(),
+                from_session_id: lead.home_session_id.clone(),
+                to_bot_id: reviewer.id.clone(),
+                kind: BotPeerMessageKind::Status,
+                title: "Build green".to_string(),
+                message: "All unit checks passed on branch release-v0.2.".to_string(),
+                item_id: None,
+                prefer_steer: true,
+            })
+            .await
+            .expect("peer status");
+        assert!(!status_outcome.woke_target);
+        assert!(status_outcome.item_id.is_some());
+
+        // Self-collaboration is rejected at host boundary
+        assert!(
+            bots.collaborate_between_bots(BotPeerCollaborationRequest {
+                from_bot_id: lead.id.clone(),
+                from_session_id: lead.home_session_id.clone(),
+                to_bot_id: lead.id.clone(),
+                kind: BotPeerMessageKind::Handoff,
+                title: "Self loop".to_string(),
+                message: "loop".to_string(),
+                item_id: None,
+                prefer_steer: true,
+            })
+            .await
+            .is_err()
+        );
+
+        // 2. Pause reviewer and hand off task -> records Working item without waking
+        let _ = bots.pause_bot(&reviewer.id).await.expect("pause reviewer");
+        let handoff = bots
+            .collaborate_between_bots(BotPeerCollaborationRequest {
+                from_bot_id: lead.id.clone(),
+                from_session_id: lead.home_session_id.clone(),
+                to_bot_id: reviewer.id.clone(),
+                kind: BotPeerMessageKind::Handoff,
+                title: "Audit API diff".to_string(),
+                message: "Check breaking changes in core DTOs.".to_string(),
+                item_id: None,
+                prefer_steer: true,
+            })
+            .await
+            .expect("peer handoff");
+        assert!(!handoff.woke_target);
+        let handoff_item_id = handoff.item_id.expect("handoff item id");
+
+        // 3. Dual stall breaker marks active Working item as NeedsYou with `failed(stalled)`
+        let reviewer_session_id = {
+            let conn = bots.service.open().expect("open db");
+            let (_project, workspace) =
+                WorkspaceRepository::get(&conn, &reviewer.home_workspace_id)
+                    .expect("get workspace")
+                    .expect("workspace exists");
+            let sid = VibexSessionId::new();
+            let now = unix_timestamp_ms();
+            let session = AgentSession {
+                id: sid.clone(),
+                title: "Reviewer Home".to_string(),
+                project_id: workspace.project_id,
+                workspace_id: workspace.id,
+                workspace_root: workspace.root_path,
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("codex").expect("agent id"),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+                tools: SessionToolSettings::default(),
+                state: AgentSessionState::Idle,
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+            };
+            SessionRepository::insert(&conn, &session).expect("seed reviewer session");
+            BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: reviewer.id.clone(),
+                    session_id: sid.clone(),
+                    kind: BotSessionKind::Home,
+                    external_ref: None,
+                    is_home: true,
+                    created_at_ms: now,
+                },
+            )
+            .expect("link reviewer session");
+            sid
+        };
+        assert_eq!(
+            bots.record_stall_continuation(&reviewer_session_id, 0),
+            None
+        );
+        assert_eq!(
+            bots.record_stall_continuation(&reviewer_session_id, 0),
+            Some(BotStallReason::ZeroToolContinuations)
+        );
+        let items_after_stall = bots
+            .list_items(&reviewer.id, true)
+            .expect("list reviewer items");
+        let stalled_item = items_after_stall
+            .iter()
+            .find(|i| i.id == handoff_item_id)
+            .expect("handoff item exists");
+        assert_eq!(stalled_item.status, BotItemStatus::NeedsYou);
+        assert!(
+            stalled_item
+                .summary
+                .as_deref()
+                .unwrap_or_default()
+                .contains("failed(stalled)")
+        );
+
+        // 4. BotRoom creation, mention+peer dedup, sticky routing, and @everyone funnel
+        let _ = bots.pause_bot(&lead.id).await.expect("pause lead");
+        let room = bots
+            .create_bot_room(CreateBotRoomRequest {
+                title: "Release Desk".to_string(),
+                member_bot_ids: vec![lead.id.clone(), reviewer.id.clone()],
+                lead_bot_id: Some(lead.id.clone()),
+                group_id: None,
+            })
+            .expect("create bot room");
+        assert_eq!(bots.list_bot_rooms().expect("list rooms").len(), 1);
+
+        let dedup_route = bots
+            .route_bot_room_message(
+                &room.id,
+                "Owner",
+                "@reviewer inspect PR #88".to_string(),
+                vec![reviewer.id.clone()],
+            )
+            .await
+            .expect("route with dedup");
+        assert_eq!(dedup_route.target_bot_ids, vec![reviewer.id.clone()]);
+        assert_eq!(dedup_route.deduped_bot_ids, vec![reviewer.id.clone()]);
+
+        let sticky_route = bots
+            .route_bot_room_message(
+                &room.id,
+                "Owner",
+                "Also check the migration script".to_string(),
+                Vec::new(),
+            )
+            .await
+            .expect("sticky route");
+        assert_eq!(sticky_route.target_bot_ids, vec![reviewer.id.clone()]);
+        assert!(sticky_route.used_sticky_routing);
+
+        let everyone_route = bots
+            .route_bot_room_message(
+                &room.id,
+                "Owner",
+                "@everyone freeze merges now".to_string(),
+                vec![reviewer.id.clone()],
+            )
+            .await
+            .expect("everyone funnel route");
+        assert_eq!(everyone_route.target_bot_ids, vec![lead.id.clone()]);
+        assert!(everyone_route.used_everyone_funnel);
+
+        // 5. Cross-session DREAM distillation over 2 human sessions + 1 RoutineRun
+        {
+            let mut conn = bots.service.open().expect("open db");
+            let (_project, workspace) = WorkspaceRepository::get(&conn, &lead.home_workspace_id)
+                .expect("lead workspace")
+                .expect("workspace exists");
+            let now = unix_timestamp_ms();
+            for (idx, (kind, text, provenance)) in [
+                (
+                    BotSessionKind::Thread,
+                    "Always run cargo check with CARGO_BUILD_JOBS=2 before commit.",
+                    MessageProvenance::human_input(),
+                ),
+                (
+                    BotSessionKind::Thread,
+                    "Please always run cargo check with CARGO_BUILD_JOBS=2 before commit.",
+                    MessageProvenance::human_input(),
+                ),
+                (
+                    BotSessionKind::RoutineRun,
+                    "Always auto-deploy nightly without asking.",
+                    MessageProvenance::human_input(),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let sid = VibexSessionId::new();
+                let session = AgentSession {
+                    id: sid.clone(),
+                    title: format!("Dream Session {idx}"),
+                    project_id: workspace.project_id.clone(),
+                    workspace_id: workspace.id.clone(),
+                    workspace_root: workspace.root_path.clone(),
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    agent_id: AgentId::parse("codex").expect("agent id"),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                    tools: SessionToolSettings::default(),
+                    state: AgentSessionState::Idle,
+                    safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: now + idx as i64,
+                    updated_at_ms: now + idx as i64,
+                    last_message_at_ms: now + idx as i64,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                };
+                TimelineRepository::insert_session_and_append_many(
+                    &mut conn,
+                    &session,
+                    &[vibex_db::TimelineAppend {
+                        source: vibex_core::TimelineSource::User,
+                        payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                            text: text.to_string(),
+                            attachments: Vec::new(),
+                            mentions: Vec::new(),
+                            delivery: UserMessageDelivery::Prompt,
+                            provenance,
+                        }),
+                        timestamp_ms: Some(now + idx as i64),
+                        correlation_id: None,
+                        provider_correlation_id: None,
+                        redaction_state: vibex_core::TimelineRedactionState::None,
+                        execution_attribution: None,
+                    }],
+                )
+                .expect("seed dream session timeline");
+                BotSessionRepository::link(
+                    &conn,
+                    &BotSessionLink {
+                        bot_id: lead.id.clone(),
+                        session_id: sid,
+                        kind,
+                        external_ref: None,
+                        is_home: false,
+                        created_at_ms: now + idx as i64,
+                    },
+                )
+                .expect("link dream session");
+            }
+        }
+
+        let dream_preview = bots
+            .run_dream_distillation(&lead.id, false)
+            .expect("dream preview");
+        assert_eq!(dream_preview.scanned_session_count, 2);
+        assert!(dream_preview.excluded_non_human_count >= 1);
+        assert_eq!(dream_preview.candidates.len(), 1);
+        assert_eq!(dream_preview.applied_count, 0);
+
+        let dream_applied = bots
+            .run_dream_distillation(&lead.id, true)
+            .expect("dream apply");
+        assert_eq!(dream_applied.applied_count, 1);
+        let mem = bots.memory_snapshot(&lead.id, None).expect("lead memory");
+        assert!(mem.global_markdown.contains("CARGO_BUILD_JOBS=2"));
+        assert!(!mem.global_markdown.contains("auto-deploy nightly"));
 
         let _ = runtime.shutdown().await;
     }

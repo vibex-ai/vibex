@@ -403,6 +403,54 @@ impl BotTidyUpBannerProjection {
     }
 }
 
+/// Projection for one multi-Bot collaboration room (`P3-T02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotRoomProjection {
+    pub room_id: String,
+    pub title: String,
+    pub member_names: Vec<String>,
+    pub lead_bot_name: String,
+    pub last_addressed_bot_name: Option<String>,
+}
+
+impl BotRoomProjection {
+    pub fn build(room: &vibex_core::BotRoomRecord, bots: &[BotRecord]) -> Self {
+        let name_for = |id: &BotId| {
+            bots.iter()
+                .find(|bot| &bot.id == id)
+                .map(|bot| bot.name.clone())
+                .unwrap_or_else(|| id.as_str().to_string())
+        };
+        Self {
+            room_id: room.id.clone(),
+            title: room.title.clone(),
+            member_names: room.member_bot_ids.iter().map(name_for).collect(),
+            lead_bot_name: name_for(&room.lead_bot_id),
+            last_addressed_bot_name: room.last_addressed_bot_id.as_ref().map(name_for),
+        }
+    }
+}
+
+/// Projection for a cross-session `DREAM` distillation report (`P3-T02`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotDreamProjection {
+    pub scanned_session_count: usize,
+    pub excluded_non_human_count: usize,
+    pub applied_count: usize,
+    pub candidates: Vec<vibex_core::BotDreamCandidate>,
+}
+
+impl BotDreamProjection {
+    pub fn from_report(report: &vibex_core::BotDreamReport) -> Self {
+        Self {
+            scanned_session_count: report.scanned_session_count,
+            excluded_non_human_count: report.excluded_non_human_count,
+            applied_count: report.applied_count,
+            candidates: report.candidates.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,5 +649,47 @@ mod tests {
         let proj = BotUpNextProjection::build(&suggestions);
         assert_eq!(proj.listed.len(), 1);
         assert_eq!(proj.dismissed_count, 1);
+    }
+
+    #[test]
+    fn phase3_room_and_dream_projections_resolve_names_and_counts() {
+        let lead = sample_bot("Nova", false);
+        let peer = sample_bot("Atlas", false);
+        let room = vibex_core::BotRoomRecord {
+            id: "room-1".to_string(),
+            title: "Release War Room".to_string(),
+            group_id: Some(vibex_core::SessionGroupId::new()),
+            member_bot_ids: vec![lead.id.clone(), peer.id.clone()],
+            lead_bot_id: lead.id.clone(),
+            last_addressed_bot_id: Some(peer.id.clone()),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+        };
+        let room_proj = BotRoomProjection::build(&room, &[lead.clone(), peer.clone()]);
+        assert_eq!(room_proj.lead_bot_name, "Nova");
+        assert_eq!(room_proj.last_addressed_bot_name.as_deref(), Some("Atlas"));
+        assert_eq!(room_proj.member_names, vec!["Nova", "Atlas"]);
+
+        let report = vibex_core::BotDreamReport {
+            bot_id: lead.id,
+            scanned_session_count: 4,
+            excluded_non_human_count: 2,
+            candidates: vec![vibex_core::BotDreamCandidate {
+                id: "dream-1".to_string(),
+                topic: Some("workflow".to_string()),
+                fact: "Always run tests before merging".to_string(),
+                confidence: 0.85,
+                source_session_ids: vec![VibexSessionId::new(), VibexSessionId::new()],
+                evidence_excerpt: "Always run tests before merging".to_string(),
+                replaces_hint: None,
+            }],
+            applied_count: 1,
+            generated_at_ms: 300,
+        };
+        let dream_proj = BotDreamProjection::from_report(&report);
+        assert_eq!(dream_proj.scanned_session_count, 4);
+        assert_eq!(dream_proj.excluded_non_human_count, 2);
+        assert_eq!(dream_proj.applied_count, 1);
+        assert_eq!(dream_proj.candidates.len(), 1);
     }
 }

@@ -2,13 +2,15 @@
 //! clients.
 
 use vibex_core::{
-    AgentSession, BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotEvent,
+    AgentSession, BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent,
     BotExportBundleResult, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
-    BotItemStatus, BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry, BotRecord,
-    BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
-    BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId,
-    CreateBotRequest, ForgetBotMemoryRequest, HandOverWorkspaceRequest, HandOverWorkspaceResult,
-    ProjectId, SaveBotMemoryRequest, SendBotMessageRequest, TimelineItem, UpdateBotRequest,
+    BotItemStatus, BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry,
+    BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotRecord, BotRoomRecord,
+    BotRoomRouteOutcome, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot,
+    BotSuggestionStatus, BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion,
+    BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest, ForgetBotMemoryRequest,
+    HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest,
+    SendBotMessageRequest, TimelineItem, UpdateBotRequest,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult};
@@ -155,4 +157,27 @@ pub trait BotBackend: BackendBound {
         archive_base64: String,
         name_override: Option<String>,
     ) -> BackendFuture<'_, BotRecord>;
+
+    fn collaborate_between_bots(
+        &self,
+        request: BotPeerCollaborationRequest,
+    ) -> BackendFuture<'_, BotPeerCollaborationOutcome>;
+
+    fn create_bot_room(&self, request: CreateBotRoomRequest) -> BackendFuture<'_, BotRoomRecord>;
+
+    fn list_bot_rooms(&self) -> BackendFuture<'_, Vec<BotRoomRecord>>;
+
+    fn route_bot_room_message(
+        &self,
+        room_id: String,
+        sender_label: String,
+        text: String,
+        peer_requested_bot_ids: Vec<BotId>,
+    ) -> BackendFuture<'_, BotRoomRouteOutcome>;
+
+    fn run_dream_distillation(
+        &self,
+        bot_id: BotId,
+        apply_immediately: bool,
+    ) -> BackendFuture<'_, BotDreamReport>;
 }

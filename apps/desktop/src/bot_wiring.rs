@@ -14,11 +14,12 @@ use base64::Engine as _;
 use gpui::{AnyElement, Context, Task, Window};
 use vibex_bot::BotOfferSpec;
 use vibex_core::{
-    BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotId, BotItem, BotItemFilter, BotItemId,
-    BotItemStatus, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotRecord,
-    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest,
-    BotUpNextSuggestion, BotWait, BotWaitId, HandOverTarget, HandOverWorkspaceRequest, ProjectId,
-    ProjectRecord, SendBotMessageRequest, UpdateBotRequest, VibexSessionId, WorkspaceId,
+    BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotId, BotItem,
+    BotItemFilter, BotItemId, BotItemStatus, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard,
+    BotRecord, BotRoomRecord, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
+    BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRoomRequest, HandOverTarget,
+    HandOverWorkspaceRequest, ProjectId, ProjectRecord, SendBotMessageRequest, UpdateBotRequest,
+    VibexSessionId, WorkspaceId,
 };
 use vibex_desktop_model::{BotSidebarProjection, should_hide_bot_worktree};
 
@@ -38,8 +39,10 @@ pub(super) struct BotShellState {
     pub bots: Vec<BotRecord>,
     pub statuses: Vec<BotStatusSnapshot>,
     pub needs_you: Vec<BotNeedsYouEntry>,
+    pub bot_rooms: Vec<BotRoomRecord>,
     pub selected_bot_id: Option<BotId>,
     pub selected_memory: Option<BotMemorySnapshot>,
+    pub selected_dream_report: Option<BotDreamReport>,
     pub selected_items: Vec<BotItem>,
     pub selected_waits: Vec<BotWait>,
     pub selected_today: Option<BotTodayDigest>,
@@ -78,14 +81,15 @@ impl VibexWorkbench {
             let bots = backend.bot().list_bots(false).await?;
             let statuses = backend.bot().list_bot_statuses().await?;
             let needs_you = backend.bot().list_needs_you(None).await?;
-            Ok::<_, vibex_backend::BackendError>((bots, statuses, needs_you))
+            let rooms = backend.bot().list_bot_rooms().await.unwrap_or_default();
+            Ok::<_, vibex_backend::BackendError>((bots, statuses, needs_you, rooms))
         });
         self.bot_shell.sync_task = Some(cx.spawn(async move |this, cx| {
-            let Ok(Ok((bots, statuses, needs_you))) = runner.await else {
+            let Ok(Ok((bots, statuses, needs_you, rooms))) = runner.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.apply_bots_snapshot(bots, statuses, needs_you, cx);
+                this.apply_bots_snapshot(bots, statuses, needs_you, rooms, cx);
             });
         }));
     }
@@ -95,6 +99,7 @@ impl VibexWorkbench {
         bots: Vec<BotRecord>,
         statuses: Vec<BotStatusSnapshot>,
         needs_you: Vec<BotNeedsYouEntry>,
+        rooms: Vec<BotRoomRecord>,
         cx: &mut Context<Self>,
     ) {
         let mut owned_workspaces = HashSet::new();
@@ -113,6 +118,7 @@ impl VibexWorkbench {
         self.bot_shell.bots = bots;
         self.bot_shell.statuses = statuses;
         self.bot_shell.needs_you = needs_you;
+        self.bot_shell.bot_rooms = rooms;
         self.bot_shell.bot_owned_workspace_ids = owned_workspaces;
         self.bot_shell.bot_home_workspace_ids = home_workspaces;
         self.sync_selected_bot_from_active_session(cx);
@@ -180,6 +186,7 @@ impl VibexWorkbench {
         if matched != self.bot_shell.selected_bot_id {
             self.bot_shell.selected_bot_id = matched.clone();
             self.bot_shell.selected_item_detail_id = None;
+            self.bot_shell.selected_dream_report = None;
             self.bot_shell.active_btw = None;
             self.bot_shell.export_notice = None;
             if let Some(bot_id) = matched {
@@ -568,7 +575,9 @@ impl VibexWorkbench {
         let w_status = weak.clone();
         let w_snooze = weak.clone();
         let w_sug = weak.clone();
-        let w_export = weak;
+        let w_export = weak.clone();
+        let w_dream = weak.clone();
+        let w_room = weak;
 
         let actions = BotInspectorActions {
             on_select_tab: Rc::new(move |tab, _, cx| {
@@ -665,6 +674,16 @@ impl VibexWorkbench {
                     this.export_bot_bundle_from_ui(bot_id, cx);
                 });
             }),
+            on_run_dream: Rc::new(move |bot_id, apply_immediately, _, cx| {
+                let _ = w_dream.update(cx, |this, cx| {
+                    this.run_bot_dream_from_ui(bot_id, apply_immediately, cx);
+                });
+            }),
+            on_create_room: Rc::new(move |_, cx| {
+                let _ = w_room.update(cx, |this, cx| {
+                    this.create_default_bot_room_from_ui(cx);
+                });
+            }),
         };
 
         let extras = BotInspectorExtras {
@@ -676,6 +695,8 @@ impl VibexWorkbench {
             suggestions: &self.bot_shell.selected_suggestions,
             snooze_presets: &snooze_presets,
             export_notice: self.bot_shell.export_notice.as_deref(),
+            rooms: &self.bot_shell.bot_rooms,
+            dream_report: self.bot_shell.selected_dream_report.as_ref(),
         };
 
         Some(render_bot_right_panel(
@@ -1261,6 +1282,98 @@ impl VibexWorkbench {
                     this.refresh_bot_detail(bot_id, cx);
                 });
             }
+        }));
+    }
+
+    fn run_bot_dream_from_ui(
+        &mut self,
+        bot_id: BotId,
+        apply_immediately: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .run_dream_distillation(bot_id, apply_immediately)
+                .await
+        });
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(report)) => {
+                    this.bot_shell.selected_dream_report = Some(report);
+                    if apply_immediately {
+                        this.refresh_bot_detail(bid, cx);
+                    }
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.agent_error = Some(err.message);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.agent_error = Some(err.to_string());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn create_default_bot_room_from_ui(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let active_bot_ids: Vec<BotId> = self
+            .bot_shell
+            .bots
+            .iter()
+            .filter(|bot| bot.archived_at_ms.is_none())
+            .map(|bot| bot.id.clone())
+            .collect();
+        if active_bot_ids.len() < 2 {
+            self.agent_error = Some(
+                "Create at least two active Bots before starting a multi-Bot room.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let lead_bot_id = self
+            .bot_shell
+            .selected_bot_id
+            .clone()
+            .filter(|id| active_bot_ids.contains(id))
+            .unwrap_or_else(|| active_bot_ids[0].clone());
+        let room_index = self.bot_shell.bot_rooms.len() + 1;
+        let request = CreateBotRoomRequest {
+            title: format!("Bot Room #{room_index}"),
+            member_bot_ids: active_bot_ids,
+            lead_bot_id: Some(lead_bot_id),
+            group_id: None,
+        };
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.bot().create_bot_room(request).await },
+            );
+        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(_room)) => {
+                    this.refresh_bots_snapshot(cx);
+                }
+                Ok(Err(err)) => {
+                    this.agent_error = Some(err.message);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.agent_error = Some(err.to_string());
+                    cx.notify();
+                }
+            });
         }));
     }
 }

@@ -62,6 +62,24 @@ pub struct BotMemorySummaryView {
     pub look_around_interval_minutes: u32,
 }
 
+/// One multi-Bot collaboration room row inside the mobile Bot activity sheet (`P3-T02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotRoomRowView {
+    pub id: String,
+    pub title: String,
+    pub member_count: usize,
+    pub lead_name: String,
+    pub last_addressed_name: Option<String>,
+}
+
+/// Compact summary of the latest cross-session DREAM distillation scan (`P3-T02`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct BotDreamSummaryView {
+    pub scanned_sessions: usize,
+    pub candidate_count: usize,
+    pub applied_count: usize,
+}
+
 /// Callbacks and reactive state for the mobile Bot activity sheet.
 #[derive(Clone)]
 pub struct BotActivityHost {
@@ -72,6 +90,8 @@ pub struct BotActivityHost {
     pub workers: Signal<Vec<BotWorkerRowView>>,
     pub items: Signal<Vec<BotItemRowView>>,
     pub suggestions: Signal<Vec<BotUpNextRowView>>,
+    pub rooms: Signal<Vec<BotRoomRowView>>,
+    pub dream: Signal<BotDreamSummaryView>,
     pub memory: Signal<BotMemorySummaryView>,
     pub busy: Signal<bool>,
     pub error: Signal<Option<SharedString>>,
@@ -93,6 +113,8 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
     let workers = host.workers;
     let items = host.items;
     let suggestions = host.suggestions;
+    let rooms = host.rooms;
+    let dream = host.dream;
     let memory = host.memory;
     let busy = host.busy;
     let error = host.error;
@@ -322,6 +344,24 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                 }
                             },
                         ))
+                        // Multi-Bot collaboration rooms (P3-T02)
+                        .child(when(
+                            move || rooms.with(|list| !list.is_empty()),
+                            move || {
+                                view()
+                                    .gap(px(theme::SPACING_SM))
+                                    .child(section_label(copy::text(
+                                        "Bot rooms",
+                                        "Bot 协作房间",
+                                        "Bot 協作房間",
+                                    )))
+                                    .child(each(
+                                        move || rooms.get(),
+                                        |room| room.id.clone(),
+                                        move |room, _| room_row(room),
+                                    ))
+                            },
+                        ))
                         // Memory & Routine summary
                         .child(section_label(copy::text(
                             "Memory & routine",
@@ -348,6 +388,23 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::foreground),
                                 )
+                                .child(when(
+                                    move || dream.with(|d| d.scanned_sessions > 0),
+                                    move || {
+                                        text(move || {
+                                            dream.with(|d| {
+                                                format!(
+                                                    "DREAM · {} sessions · {} candidates · {} applied",
+                                                    d.scanned_sessions,
+                                                    d.candidate_count,
+                                                    d.applied_count
+                                                )
+                                            })
+                                        })
+                                        .text_size(px(theme::font_caption()))
+                                        .text_color(theme::text_muted)
+                                    },
+                                ))
                                 .child(when(
                                     move || memory.with(|m| m.has_soul_drift),
                                     || {
@@ -421,6 +478,41 @@ fn section_label(label: &'static str) -> impl IntoElement {
         .text_size(px(theme::font_caption()))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text_muted)
+}
+
+fn room_row(room: ReadSignal<BotRoomRowView>) -> impl IntoElement {
+    sheet_card()
+        .p(px(surface::ROW_INSET))
+        .gap(px(theme::SPACING_XS))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(theme::SPACING_SM))
+                .child(
+                    text(move || room.with(|r| r.title.clone()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(theme::font_detail()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground),
+                )
+                .child(surface::badge(
+                    move || SharedString::from(room.with(|r| format!("{} bots", r.member_count))),
+                    theme::text_secondary,
+                )),
+        )
+        .child(
+            text(move || {
+                room.with(|r| match &r.last_addressed_name {
+                    Some(last) => format!("Lead: {} · Sticky: @{last}", r.lead_name),
+                    None => format!("Lead: {}", r.lead_name),
+                })
+            })
+            .text_size(px(theme::font_caption()))
+            .text_color(theme::text_muted),
+        )
 }
 
 fn worker_row(
@@ -615,5 +707,24 @@ mod tests {
         assert_eq!(today.delivered.len(), 1);
         assert_eq!(today.blockers.len(), 1);
         assert_eq!(suggestion.id, "sug-1");
+    }
+
+    #[test]
+    fn bot_room_and_dream_views_capture_phase3_state() {
+        let room = BotRoomRowView {
+            id: "room-1".to_string(),
+            title: "Release Room".to_string(),
+            member_count: 2,
+            lead_name: "Nova".to_string(),
+            last_addressed_name: Some("Atlas".to_string()),
+        };
+        let dream = BotDreamSummaryView {
+            scanned_sessions: 5,
+            candidate_count: 2,
+            applied_count: 1,
+        };
+        assert_eq!(room.member_count, 2);
+        assert_eq!(room.last_addressed_name.as_deref(), Some("Atlas"));
+        assert_eq!(dream.candidate_count, 2);
     }
 }

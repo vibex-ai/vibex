@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{AgentSessionSafety, SessionToolSettings};
 use crate::ids::{
-    AgentDelegationId, BotId, BotItemId, BotWaitId, ProjectId, VibexSessionId, WorkspaceId,
+    AgentDelegationId, BotId, BotItemId, BotWaitId, ProjectId, SessionGroupId, VibexSessionId,
+    WorkspaceId,
 };
 use crate::runtime::SessionRuntimeSelection;
 
@@ -1134,6 +1135,168 @@ pub struct BotExportBundleResult {
     pub redacted_secret_count: usize,
 }
 
+/// Explicit message semantic for Bot-to-Bot collaboration (`P3-T01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotPeerMessageKind {
+    /// Transfer or delegate ownership of a task to another Manager Bot.
+    Handoff,
+    /// Read-only consultation that forbids external side effects or mutations.
+    Consult,
+    /// Summary/status write only — never wakes the receiving Bot.
+    Status,
+}
+
+/// Request for structured Bot-to-Bot collaboration (`P3-T01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotPeerCollaborationRequest {
+    pub from_bot_id: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session_id: Option<VibexSessionId>,
+    pub to_bot_id: BotId,
+    pub kind: BotPeerMessageKind,
+    pub title: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<BotItemId>,
+    #[serde(default = "default_true")]
+    pub prefer_steer: bool,
+}
+
+/// Outcome of a structured Bot-to-Bot collaboration dispatch (`P3-T01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotPeerCollaborationOutcome {
+    pub kind: BotPeerMessageKind,
+    pub woke_target: bool,
+    pub steered_existing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_id: Option<AgentDelegationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<BotItemId>,
+    pub note: String,
+}
+
+/// Reason why the dual anti-loop stall breaker terminated an autonomous run (`P3-T01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotStallReason {
+    /// 2 consecutive continuations without any productive tool call.
+    ZeroToolContinuations,
+    /// 3 consecutive turns producing the exact same error signature.
+    RepeatedIdenticalError,
+}
+
+/// Multi-Bot collaboration room layered over an optional `SessionGroup` (`P3-T02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRoomRecord {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<SessionGroupId>,
+    pub title: String,
+    pub member_bot_ids: Vec<BotId>,
+    pub lead_bot_id: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_addressed_bot_id: Option<BotId>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Request to create a multi-Bot collaboration room (`P3-T02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBotRoomRequest {
+    pub title: String,
+    pub member_bot_ids: Vec<BotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_bot_id: Option<BotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<SessionGroupId>,
+}
+
+/// Result of routing a message inside a `BotRoom` (`P3-T02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRoomRouteOutcome {
+    pub room_id: String,
+    pub target_bot_ids: Vec<BotId>,
+    #[serde(default)]
+    pub deduped_bot_ids: Vec<BotId>,
+    pub used_sticky_routing: bool,
+    pub used_everyone_funnel: bool,
+    pub reason: String,
+}
+
+/// Opt-in configuration for cross-session `DREAM` memory distillation (`P3-T02`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDreamConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_dream_min_sessions")]
+    pub min_sessions: usize,
+    #[serde(default = "default_dream_max_sessions")]
+    pub max_sessions: usize,
+    #[serde(default = "default_dream_min_confidence")]
+    pub min_confidence: f32,
+}
+
+fn default_dream_min_sessions() -> usize {
+    2
+}
+
+fn default_dream_max_sessions() -> usize {
+    20
+}
+
+fn default_dream_min_confidence() -> f32 {
+    0.70
+}
+
+impl Default for BotDreamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_sessions: default_dream_min_sessions(),
+            max_sessions: default_dream_max_sessions(),
+            min_confidence: default_dream_min_confidence(),
+        }
+    }
+}
+
+/// One distilled cross-session memory candidate with verbatim evidence (`P3-T02`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDreamCandidate {
+    pub id: String,
+    pub fact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    pub confidence: f32,
+    pub evidence_excerpt: String,
+    #[serde(default)]
+    pub source_session_ids: Vec<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_hint: Option<String>,
+}
+
+/// Summary report returned by a cross-session `DREAM` memory distillation pass (`P3-T02`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDreamReport {
+    pub bot_id: BotId,
+    pub scanned_session_count: usize,
+    pub excluded_non_human_count: usize,
+    #[serde(default)]
+    pub candidates: Vec<BotDreamCandidate>,
+    pub applied_count: usize,
+    pub generated_at_ms: i64,
+}
+
 /// Typed Bot RPC action transported over the shared remote gateway envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "payload", rename_all = "snake_case")]
@@ -1259,6 +1422,21 @@ pub enum RemoteBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name_override: Option<String>,
     },
+    CollaborateBetweenBots(BotPeerCollaborationRequest),
+    CreateBotRoom(CreateBotRoomRequest),
+    ListBotRooms,
+    RouteBotRoomMessage {
+        room_id: String,
+        sender_label: String,
+        text: String,
+        #[serde(default)]
+        peer_requested_bot_ids: Vec<BotId>,
+    },
+    RunDreamDistillation {
+        bot_id: BotId,
+        #[serde(default)]
+        apply_immediately: bool,
+    },
 }
 
 impl RemoteBotAction {
@@ -1278,6 +1456,11 @@ impl RemoteBotAction {
                 | Self::ListSuggestions { .. }
                 | Self::AskBtw(_)
                 | Self::ExportBundle { .. }
+                | Self::ListBotRooms
+                | Self::RunDreamDistillation {
+                    apply_immediately: false,
+                    ..
+                }
         )
     }
 }
@@ -1339,5 +1522,40 @@ mod tests {
         assert!(BotAvatarColor::Indigo.is_dark());
         assert!(!BotAvatarColor::Amber.is_dark());
         assert!(!BotAvatarColor::Sky.is_dark());
+    }
+
+    #[test]
+    fn phase3_contracts_serde_and_mutation_flags() {
+        let b1 = BotId::new();
+        let b2 = BotId::new();
+        let room = BotRoomRecord {
+            id: "room-1".to_string(),
+            group_id: Some(SessionGroupId::new()),
+            title: "Release Desk".to_string(),
+            member_bot_ids: vec![b1.clone(), b2.clone()],
+            lead_bot_id: b1.clone(),
+            last_addressed_bot_id: Some(b2.clone()),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+        };
+        let decoded_room: BotRoomRecord =
+            serde_json::from_str(&serde_json::to_string(&room).unwrap()).unwrap();
+        assert_eq!(decoded_room, room);
+
+        assert!(!RemoteBotAction::ListBotRooms.is_mutation());
+        assert!(
+            !RemoteBotAction::RunDreamDistillation {
+                bot_id: b1.clone(),
+                apply_immediately: false,
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::RunDreamDistillation {
+                bot_id: b1,
+                apply_immediately: true,
+            }
+            .is_mutation()
+        );
     }
 }

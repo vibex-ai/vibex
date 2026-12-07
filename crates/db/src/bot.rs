@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use vibex_core::{
     AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy, BotId,
     BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
-    BotLookAroundConfig, BotMemoryConfig, BotPrRef, BotRecord, BotSessionLink, BotTemplateId,
-    BotWait, BotWaitId, BotWaitStatus, DelegationCollaborationKind, DelegationWakeMode,
-    ImBindingId, ProjectId, ScheduledTaskId, ScheduledTaskTarget, SessionRuntimeSelection,
-    SessionToolSettings, VibexError, VibexResult, VibexSessionId, WorkspaceId, unix_timestamp_ms,
+    BotLookAroundConfig, BotMemoryConfig, BotPrRef, BotRecord, BotRoomRecord, BotSessionLink,
+    BotTemplateId, BotWait, BotWaitId, BotWaitStatus, DelegationCollaborationKind,
+    DelegationWakeMode, ImBindingId, ProjectId, ScheduledTaskId, ScheduledTaskTarget,
+    SessionGroupId, SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult,
+    VibexSessionId, WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{
@@ -27,6 +28,7 @@ const BOT_TABLES: &[&str] = &[
     "bot_items",
     "bot_waits",
     "bot_inbox_marks",
+    "bot_rooms",
 ];
 
 const BOT_SCHEMA_SQL: &str = r#"
@@ -124,6 +126,20 @@ CREATE TABLE IF NOT EXISTS bot_inbox_marks (
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (target_kind, target_id)
 );
+
+CREATE TABLE IF NOT EXISTS bot_rooms (
+    id TEXT PRIMARY KEY,
+    group_id TEXT,
+    title TEXT NOT NULL,
+    member_bot_ids_json TEXT NOT NULL DEFAULT '[]',
+    lead_bot_id TEXT NOT NULL,
+    last_addressed_bot_id TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_rooms_updated
+    ON bot_rooms(updated_at_ms DESC);
 "#;
 
 fn default_bot_safety() -> AgentSessionSafety {
@@ -1254,6 +1270,126 @@ pub fn get_scheduled_task_target(
     }
 }
 
+/// Persistence for multi-Bot collaboration rooms (`P3-T02`).
+pub struct BotRoomRepository;
+
+impl BotRoomRepository {
+    pub fn insert(conn: &Connection, room: &BotRoomRecord) -> VibexResult<()> {
+        conn.execute(
+            "INSERT INTO bot_rooms (
+                id, group_id, title, member_bot_ids_json, lead_bot_id,
+                last_addressed_bot_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                room.id,
+                room.group_id.as_ref().map(SessionGroupId::as_str),
+                room.title,
+                json_to_db(&room.member_bot_ids)?,
+                room.lead_bot_id.as_str(),
+                room.last_addressed_bot_id.as_ref().map(BotId::as_str),
+                room.created_at_ms,
+                room.updated_at_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_room_insert_failed",
+            "failed to insert bot room",
+        ))?;
+        Ok(())
+    }
+
+    pub fn get(conn: &Connection, room_id: &str) -> VibexResult<Option<BotRoomRecord>> {
+        conn.query_row(
+            "SELECT id, group_id, title, member_bot_ids_json, lead_bot_id,
+                    last_addressed_bot_id, created_at_ms, updated_at_ms
+             FROM bot_rooms WHERE id = ?1",
+            params![room_id],
+            Self::map_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_room_get_failed",
+            "failed to load bot room",
+        ))
+    }
+
+    pub fn list(conn: &Connection) -> VibexResult<Vec<BotRoomRecord>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, group_id, title, member_bot_ids_json, lead_bot_id,
+                        last_addressed_bot_id, created_at_ms, updated_at_ms
+                 FROM bot_rooms ORDER BY updated_at_ms DESC, id ASC",
+            )
+            .map_err(storage_err(
+                "bot_room_list_failed",
+                "failed to prepare bot rooms query",
+            ))?;
+        let rows = stmt.query_map([], Self::map_row).map_err(storage_err(
+            "bot_room_list_failed",
+            "failed to query bot rooms",
+        ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_room_list_failed",
+                "failed to map bot room row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_last_addressed(
+        conn: &Connection,
+        room_id: &str,
+        bot_id: Option<&BotId>,
+    ) -> VibexResult<BotRoomRecord> {
+        let now = unix_timestamp_ms();
+        let changed = conn
+            .execute(
+                "UPDATE bot_rooms SET last_addressed_bot_id = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                params![room_id, bot_id.map(BotId::as_str), now],
+            )
+            .map_err(storage_err(
+                "bot_room_update_failed",
+                "failed to update bot room last_addressed_bot_id",
+            ))?;
+        if changed == 0 {
+            return Err(VibexError::validation(
+                "bot_room_not_found",
+                format!("bot room not found: {room_id}"),
+            ));
+        }
+        Self::get(conn, room_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_room_not_found",
+                format!("bot room not found: {room_id}"),
+            )
+        })
+    }
+
+    pub fn delete(conn: &Connection, room_id: &str) -> VibexResult<()> {
+        conn.execute("DELETE FROM bot_rooms WHERE id = ?1", params![room_id])
+            .map_err(storage_err(
+                "bot_room_delete_failed",
+                "failed to delete bot room",
+            ))?;
+        Ok(())
+    }
+
+    fn map_row(row: &Row<'_>) -> rusqlite::Result<BotRoomRecord> {
+        Ok(BotRoomRecord {
+            id: row.get(0)?,
+            group_id: parse_optional_id_sql(row.get(1)?, SessionGroupId::parse)?,
+            title: row.get(2)?,
+            member_bot_ids: json_from_db_sql(row.get(3)?)?,
+            lead_bot_id: parse_id_sql(row.get(4)?, BotId::parse)?,
+            last_addressed_bot_id: parse_optional_id_sql(row.get(5)?, BotId::parse)?,
+            created_at_ms: row.get(6)?,
+            updated_at_ms: row.get(7)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1348,5 +1484,25 @@ mod tests {
             BotInboxMarkRepository::upsert(&conn, "needs_you", "card-1", BotInboxMarkState::Read)
                 .unwrap();
         assert_eq!(mark.state, BotInboxMarkState::Read);
+
+        let bot2 = sample_bot("partner-two");
+        BotRepository::insert(&conn, &bot2).unwrap();
+        let room = BotRoomRecord {
+            id: "room-alpha".to_string(),
+            group_id: Some(SessionGroupId::new()),
+            title: "Release Desk".to_string(),
+            member_bot_ids: vec![bot.id.clone(), bot2.id.clone()],
+            lead_bot_id: bot.id.clone(),
+            last_addressed_bot_id: None,
+            created_at_ms: unix_timestamp_ms(),
+            updated_at_ms: unix_timestamp_ms(),
+        };
+        BotRoomRepository::insert(&conn, &room).unwrap();
+        let updated =
+            BotRoomRepository::update_last_addressed(&conn, &room.id, Some(&bot2.id)).unwrap();
+        assert_eq!(updated.last_addressed_bot_id, Some(bot2.id.clone()));
+        assert_eq!(BotRoomRepository::list(&conn).unwrap().len(), 1);
+        BotRoomRepository::delete(&conn, &room.id).unwrap();
+        assert!(BotRoomRepository::get(&conn, &room.id).unwrap().is_none());
     }
 }

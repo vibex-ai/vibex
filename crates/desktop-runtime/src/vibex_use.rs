@@ -1673,6 +1673,36 @@ impl VibexUseService {
         };
 
         let started = if let Some(session_id) = existing {
+            if vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?.is_none()
+                && vibex_db::BotSessionRepository::get_by_session(&conn, &session_id)?.is_some()
+            {
+                let caller_is_bot_worker = AgentDelegationRepository::list_active(&conn)
+                    .ok()
+                    .and_then(|active| {
+                        active
+                            .into_iter()
+                            .find(|d| d.child_session_id.as_ref() == Some(&actor.session_id))
+                    })
+                    .and_then(|d| {
+                        vibex_db::BotSessionRepository::get_by_session(&conn, &d.parent_session_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some();
+                if caller_is_bot_worker {
+                    let error = VibexError::validation(
+                        "worker_cannot_handoff_to_bot",
+                        "Delegated Worker sessions cannot hand off work directly to a Bot; report back to the owning Manager Bot instead.",
+                    );
+                    self.settle_operation(
+                        &conn,
+                        &operation,
+                        VibexUseOperationState::Failed,
+                        Some(&error),
+                    )?;
+                    return Err(error);
+                }
+            }
             match self.delegate_into_existing_session(
                 &conn,
                 actor,
@@ -1738,11 +1768,20 @@ impl VibexUseService {
         if let Some(link) =
             vibex_db::BotSessionRepository::get_by_session(&conn, &actor.session_id)?
         {
+            let collaboration_kind = match arguments
+                .get("collaborationKind")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+            {
+                Some("handoff") => vibex_core::DelegationCollaborationKind::Handoff,
+                Some("consult") => vibex_core::DelegationCollaborationKind::Consult,
+                _ => vibex_core::DelegationCollaborationKind::WorkerTask,
+            };
             let _ = vibex_db::set_delegation_wake_policy(
                 &conn,
                 &started.delegation.id,
                 vibex_core::DelegationWakeMode::AutoWakeParent,
-                vibex_core::DelegationCollaborationKind::WorkerTask,
+                collaboration_kind,
             );
             if let Ok(Some(child)) = SessionRepository::get(&conn, &started.child_session_id) {
                 if let Some(bot) = vibex_db::BotRepository::get(&conn, &link.bot_id)? {

@@ -2149,6 +2149,42 @@ impl crate::BotBackend for DisconnectedBackend {
     ) -> BackendFuture<'_, vibex_core::BotRecord> {
         disconnected_future!()
     }
+
+    fn collaborate_between_bots(
+        &self,
+        _request: vibex_core::BotPeerCollaborationRequest,
+    ) -> BackendFuture<'_, vibex_core::BotPeerCollaborationOutcome> {
+        disconnected_future!()
+    }
+
+    fn create_bot_room(
+        &self,
+        _request: vibex_core::CreateBotRoomRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        disconnected_future!()
+    }
+
+    fn list_bot_rooms(&self) -> BackendFuture<'_, Vec<vibex_core::BotRoomRecord>> {
+        disconnected_future!()
+    }
+
+    fn route_bot_room_message(
+        &self,
+        _room_id: String,
+        _sender_label: String,
+        _text: String,
+        _peer_requested_bot_ids: Vec<vibex_core::BotId>,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRouteOutcome> {
+        disconnected_future!()
+    }
+
+    fn run_dream_distillation(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _apply_immediately: bool,
+    ) -> BackendFuture<'_, vibex_core::BotDreamReport> {
+        disconnected_future!()
+    }
 }
 
 #[cfg(test)]

@@ -267,6 +267,65 @@ pub fn render_tui_needs_you_overlay(
     frame.render_widget(paragraph, modal_area);
 }
 
+/// One multi-Bot collaboration room row formatted for the TUI (`P3-T02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiBotRoomRow {
+    pub room_id: String,
+    pub title: String,
+    pub member_count: usize,
+    pub lead_name: String,
+    pub last_addressed_name: Option<String>,
+}
+
+impl TuiBotRoomRow {
+    pub fn format_line(&self) -> String {
+        match &self.last_addressed_name {
+            Some(last) => format!(
+                "# {} ({} bots · lead {} · sticky @{last})",
+                self.title, self.member_count, self.lead_name
+            ),
+            None => format!(
+                "# {} ({} bots · lead {})",
+                self.title, self.member_count, self.lead_name
+            ),
+        }
+    }
+}
+
+/// Multi-Bot collaboration rooms list rendered in the TUI (`P3-T02`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TuiBotRoomsSection {
+    pub header: String,
+    pub rows: Vec<TuiBotRoomRow>,
+}
+
+impl TuiBotRoomsSection {
+    pub fn from_rooms(rooms: &[vibex_core::BotRoomRecord], bots: &[vibex_core::BotRecord]) -> Self {
+        let name_for = |id: &BotId| -> String {
+            bots.iter()
+                .find(|bot| &bot.id == id)
+                .map(|bot| bot.name.clone())
+                .unwrap_or_else(|| id.as_str().to_string())
+        };
+        let rows = rooms
+            .iter()
+            .map(|room| TuiBotRoomRow {
+                room_id: room.id.clone(),
+                title: room.title.clone(),
+                member_count: room.member_bot_ids.len(),
+                lead_name: name_for(&room.lead_bot_id),
+                last_addressed_name: room.last_addressed_bot_id.as_ref().map(name_for),
+            })
+            .collect::<Vec<_>>();
+        let header = if rows.is_empty() {
+            "[Bot Rooms · none]".to_string()
+        } else {
+            format!("[Bot Rooms · {}]", rows.len())
+        };
+        Self { header, rows }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +473,27 @@ mod tests {
             TuiNeedsYouAction::Close
         );
         assert!(!overlay.open);
+    }
+
+    #[test]
+    fn tui_bot_rooms_section_formats_sticky_route() {
+        let lead = sample_bot("Nova", false);
+        let peer = sample_bot("Atlas", false);
+        let room = vibex_core::BotRoomRecord {
+            id: "room-1".to_string(),
+            title: "Release Room".to_string(),
+            group_id: Some(vibex_core::SessionGroupId::new()),
+            member_bot_ids: vec![lead.id.clone(), peer.id.clone()],
+            lead_bot_id: lead.id.clone(),
+            last_addressed_bot_id: Some(peer.id.clone()),
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        let section = TuiBotRoomsSection::from_rooms(&[room], &[lead, peer]);
+        assert_eq!(section.header, "[Bot Rooms · 1]");
+        assert_eq!(
+            section.rows[0].format_line(),
+            "# Release Room (2 bots · lead Nova · sticky @Atlas)"
+        );
     }
 }

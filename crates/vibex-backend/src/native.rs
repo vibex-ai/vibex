@@ -6734,6 +6734,73 @@ impl crate::BotBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn collaborate_between_bots(
+        &self,
+        request: vibex_core::BotPeerCollaborationRequest,
+    ) -> BackendFuture<'_, vibex_core::BotPeerCollaborationOutcome> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .collaborate_between_bots(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn create_bot_room(
+        &self,
+        request: vibex_core::CreateBotRoomRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().create_bot_room(request).map_err(Into::into)
+        })
+    }
+
+    fn list_bot_rooms(&self) -> BackendFuture<'_, Vec<vibex_core::BotRoomRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().list_bot_rooms().map_err(Into::into)
+        })
+    }
+
+    fn route_bot_room_message(
+        &self,
+        room_id: String,
+        sender_label: String,
+        text: String,
+        peer_requested_bot_ids: Vec<vibex_core::BotId>,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRouteOutcome> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .route_bot_room_message(&room_id, &sender_label, text, peer_requested_bot_ids)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn run_dream_distillation(
+        &self,
+        bot_id: vibex_core::BotId,
+        apply_immediately: bool,
+    ) -> BackendFuture<'_, vibex_core::BotDreamReport> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .run_dream_distillation(&bot_id, apply_immediately)
+                .map_err(Into::into)
+        })
+    }
 }
 
 #[cfg(test)]

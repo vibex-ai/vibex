@@ -2,11 +2,15 @@
 //! Markdown memory with redaction, 14-day Readd Guard, overnight Tidy-up &
 //! undo journal, provenance envelopes, prompt assembly, tool-verified First
 //! Look state, Items/Today/Snooze/Offers, PR watch, scheduler guardrails,
-//! read-only Look-around, `/btw` side queries, and `.vibex-bot.tar.gz` bundles.
+//! read-only Look-around, `/btw` side queries, `.vibex-bot.tar.gz` bundles,
+//! Bot-to-Bot three-semantic collaboration & dual stall breaker, `BotRoom`
+//! anti-storm routing, and opt-in cross-session `DREAM` memory distillation.
 
 pub mod awake_clock;
 pub mod btw;
 pub mod bundle;
+pub mod collaboration;
+pub mod dream;
 pub mod first_look;
 pub mod home_fs;
 pub mod items;
@@ -19,6 +23,7 @@ pub mod provenance;
 pub mod read_only_guard;
 pub mod readd_guard;
 pub mod redaction;
+pub mod room;
 pub mod templates;
 pub mod tidy_up;
 pub mod today;
@@ -36,6 +41,15 @@ pub use btw::{
 pub use bundle::{
     BOT_BUNDLE_FORMAT_VERSION, ImportedBotBundle, export_bot_bundle, import_bot_bundle_bytes,
     import_bot_bundle_from_base64,
+};
+pub use collaboration::{
+    BOT_STALL_MAX_IDENTICAL_ERRORS, BOT_STALL_MAX_ZERO_TOOL_CONTINUATIONS, BotPeerCallerRole,
+    BotPeerPolicyDecision, BotStallTracker, evaluate_peer_collaboration, format_stalled_summary,
+    normalize_error_signature,
+};
+pub use dream::{
+    DREAM_MAX_SESSIONS, DREAM_MIN_CONFIDENCE, DREAM_MIN_SESSIONS, DreamSessionSample,
+    DreamSourceTurn, distill_dream_candidates, filter_human_dream_sessions,
 };
 pub use first_look::{FirstLookTracker, VerifiedCheckOutcome};
 pub use home_fs::{BotHomeFs, BotHomePaths, branch_to_bot_name, sha256_hex, slugify_bot_name};
@@ -59,6 +73,7 @@ pub use readd_guard::{
     ReaddGuardDecision, evaluate_readd_guard,
 };
 pub use redaction::{RedactionResult, redact_secrets};
+pub use room::{BotRoomMember, extract_room_mentions, route_bot_room_message};
 pub use templates::{BotTemplateSpec, bot_template_spec, bot_templates};
 pub use tidy_up::{
     TIDY_UP_MAX_NEW_LINES, TIDY_UP_MAX_RECATEGORIZED_LINES, TIDY_UP_MAX_TARGET_LINES,

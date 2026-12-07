@@ -9512,6 +9512,50 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             name_override,
         })
     }
+
+    fn collaborate_between_bots(
+        &self,
+        request: vibex_core::BotPeerCollaborationRequest,
+    ) -> BackendFuture<'_, vibex_core::BotPeerCollaborationOutcome> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CollaborateBetweenBots(request))
+    }
+
+    fn create_bot_room(
+        &self,
+        request: vibex_core::CreateBotRoomRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CreateBotRoom(request))
+    }
+
+    fn list_bot_rooms(&self) -> BackendFuture<'_, Vec<vibex_core::BotRoomRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotRooms)
+    }
+
+    fn route_bot_room_message(
+        &self,
+        room_id: String,
+        sender_label: String,
+        text: String,
+        peer_requested_bot_ids: Vec<vibex_core::BotId>,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRouteOutcome> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RouteBotRoomMessage {
+            room_id,
+            sender_label,
+            text,
+            peer_requested_bot_ids,
+        })
+    }
+
+    fn run_dream_distillation(
+        &self,
+        bot_id: vibex_core::BotId,
+        apply_immediately: bool,
+    ) -> BackendFuture<'_, vibex_core::BotDreamReport> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RunDreamDistillation {
+            bot_id,
+            apply_immediately,
+        })
+    }
 }
 
 #[cfg(test)]
