@@ -101693,7 +101693,16 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
                 "允许 Agent 给你的消息添加表情回应。关闭后不再产生新的 reaction，已有的 reaction 仍会显示。",
                 "允許 Agent 給你的訊息添加表情回應。關閉後不再產生新的 reaction，已有的 reaction 仍會顯示。",
             ),
-            &["reaction", "emoji", "表情", "回应", "回應"],
+            &[
+                "reaction",
+                "emoji",
+                "session extensions",
+                "表情",
+                "回应",
+                "回應",
+                "会话扩展",
+                "會話擴充",
+            ],
         ),
         settings_search_candidate(
             SettingsSection::Session,
@@ -101712,10 +101721,57 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
                 "session title",
                 "rename",
                 "auto title",
+                "session extensions",
                 "会话标题",
                 "會話標題",
                 "标题",
                 "標題",
+                "会话扩展",
+                "會話擴充",
+            ],
+        ),
+        settings_search_candidate(
+            SettingsSection::Session,
+            locale::text("Predict next input", "预测下一步输入", "預測下一步輸入"),
+            locale::text(
+                "Show an Agent-suggested follow-up in the empty composer after each turn. Press Tab to fill it, or Escape to dismiss.",
+                "在每轮对话结束后，在空输入框中显示 Agent 预测的下一步输入提示。按 Tab 填入，按 Escape 隐藏。",
+                "在每輪對話結束後，於空輸入框中顯示 Agent 預測的下一步輸入提示。按 Tab 填入，按 Escape 隱藏。",
+            ),
+            &[
+                "predict",
+                "prediction",
+                "next input",
+                "tab",
+                "placeholder",
+                "session extensions",
+                "预测",
+                "输入预测",
+                "預測",
+                "輸入預測",
+                "会话扩展",
+                "會話擴充",
+            ],
+        ),
+        settings_search_candidate(
+            SettingsSection::Session,
+            locale::text("Intelligent UI", "智能 UI 卡片", "智慧 UI 卡片"),
+            locale::text(
+                "Allow Agents to render interactive declarative UI cards in the timeline.",
+                "允许 Agent 在时间线中渲染交互式声明式 UI 卡片。",
+                "允許 Agent 在時間線中渲染互動式聲明式 UI 卡片。",
+            ),
+            &[
+                "intelligent ui",
+                "smart card",
+                "ui card",
+                "render ui",
+                "session extensions",
+                "智能 ui",
+                "卡片",
+                "智慧 ui",
+                "会话扩展",
+                "會話擴充",
             ],
         ),
         settings_search_candidate(
@@ -108062,6 +108118,59 @@ impl FoundationSettings {
                             cx,
                         ),
                         setting_row(
+                            strings.auto_collapse_tool_calls,
+                            strings.auto_collapse_tool_calls_description,
+                            auto_collapse_tool_calls_switch,
+                            stacked,
+                            cx,
+                        ),
+                    ],
+                ),
+                SettingsGroup::new(
+                    locale::text("Session extensions", "会话扩展功能", "會話擴充功能"),
+                    vec![
+                        setting_row(
+                            locale::text("Message reactions", "消息 Reaction", "訊息 Reaction"),
+                            locale::text(
+                                "Let the Agent add emoji reactions to your messages. Turning this off stops new reactions; existing ones stay visible.",
+                                "允许 Agent 给你的消息添加表情回应。关闭后不再产生新的 reaction，已有的 reaction 仍会显示。",
+                                "允許 Agent 給你的訊息添加表情回應。關閉後不再產生新的 reaction，已有的 reaction 仍會顯示。",
+                            ),
+                            message_reactions_switch,
+                            stacked,
+                            cx,
+                        ),
+                        setting_row(
+                            locale::text(
+                                "Auto-update session title",
+                                "自动更新会话标题",
+                                "自動更新會話標題",
+                            ),
+                            locale::text(
+                                "Let the Agent update the session title at the start of each turn based on your latest message. Manually renamed titles are kept.",
+                                "允许 Agent 在每轮开始时根据你新发的消息更新当前会话标题。手动重命名过的标题不会被覆盖。",
+                                "允許 Agent 在每輪開始時根據你新發的訊息更新目前會話標題。手動重新命名過的標題不會被覆蓋。",
+                            ),
+                            auto_update_session_title_switch,
+                            stacked,
+                            cx,
+                        ),
+                        setting_row(
+                            locale::text(
+                                "Predict next input",
+                                "预测下一步输入",
+                                "預測下一步輸入",
+                            ),
+                            locale::text(
+                                "Show an Agent-suggested follow-up in the empty composer after each turn. Press Tab to fill it, or Escape to dismiss.",
+                                "在每轮对话结束后，在空输入框中显示 Agent 预测的下一步输入提示。按 Tab 填入，按 Escape 隐藏。",
+                                "在每輪對話結束後，於空輸入框中顯示 Agent 預測的下一步輸入提示。按 Tab 填入，按 Escape 隱藏。",
+                            ),
+                            predict_session_input_switch,
+                            stacked,
+                            cx,
+                        ),
+                        setting_row(
                             locale::text("Intelligent UI", "智能 UI 卡片", "智慧 UI 卡片"),
                             locale::text(
                                 "Allow Agents to render interactive declarative UI cards in the timeline.",
@@ -108109,46 +108218,7 @@ impl FoundationSettings {
                             stacked,
                             cx,
                         ),
-                        setting_row(
-                            strings.auto_collapse_tool_calls,
-                            strings.auto_collapse_tool_calls_description,
-                            auto_collapse_tool_calls_switch,
-                            stacked,
-                            cx,
-                        ),
                     ],
-                ),
-                SettingsGroup::new(
-                    locale::text("Reactions", "Reaction", "Reaction"),
-                    vec![setting_row(
-                        locale::text("Message reactions", "消息 Reaction", "訊息 Reaction"),
-                        locale::text(
-                            "Let the Agent add emoji reactions to your messages. Turning this off stops new reactions; existing ones stay visible.",
-                            "允许 Agent 给你的消息添加表情回应。关闭后不再产生新的 reaction，已有的 reaction 仍会显示。",
-                            "允許 Agent 給你的訊息添加表情回應。關閉後不再產生新的 reaction，已有的 reaction 仍會顯示。",
-                        ),
-                        message_reactions_switch,
-                        stacked,
-                        cx,
-                    )],
-                ),
-                SettingsGroup::new(
-                    locale::text("Session title", "会话标题", "會話標題"),
-                    vec![setting_row(
-                        locale::text(
-                            "Auto-update session title",
-                            "自动更新会话标题",
-                            "自動更新會話標題",
-                        ),
-                        locale::text(
-                            "Let the Agent update the session title at the start of each turn based on your latest message. Manually renamed titles are kept.",
-                            "允许 Agent 在每轮开始时根据你新发的消息更新当前会话标题。手动重命名过的标题不会被覆盖。",
-                            "允許 Agent 在每輪開始時根據你新發的訊息更新目前會話標題。手動重新命名過的標題不會被覆蓋。",
-                        ),
-                        auto_update_session_title_switch,
-                        stacked,
-                        cx,
-                    )],
                 ),
                 SettingsGroup::new(
                     locale::text("Composer", "输入与发送", "輸入與傳送"),
@@ -108172,21 +108242,6 @@ impl FoundationSettings {
                                 "選擇 Enter 或 Cmd/Ctrl+Enter 傳送訊息。",
                             ),
                             send_key_control,
-                            stacked,
-                            cx,
-                        ),
-                        setting_row(
-                            locale::text(
-                                "Predict next input",
-                                "预测下一步输入",
-                                "預測下一步輸入",
-                            ),
-                            locale::text(
-                                "Show an Agent-suggested follow-up in the empty composer after each turn. Press Tab to fill it, or Escape to dismiss.",
-                                "在每轮对话结束后，在空输入框中显示 Agent 预测的下一步输入提示。按 Tab 填入，按 Escape 隐藏。",
-                                "在每輪對話結束後，於空輸入框中顯示 Agent 預測的下一步輸入提示。按 Tab 填入，按 Escape 隱藏。",
-                            ),
-                            predict_session_input_switch,
                             stacked,
                             cx,
                         ),
@@ -145275,6 +145330,29 @@ mod tests {
             .expect("session settings should remain inspectable");
         assert!(session.contains("session-predict-input"));
         assert!(session.contains("Press Tab to fill it, or Escape to dismiss"));
+
+        let extensions_group = session
+            .split_once(r#"locale::text("Session extensions", "会话扩展功能", "會話擴充功能")"#)
+            .and_then(|(_, tail)| {
+                tail.split_once(r#"locale::text("Composer", "输入与发送", "輸入與傳送")"#)
+            })
+            .map(|(body, _)| body)
+            .expect("session extensions group should exist before Composer");
+        let reactions_pos = extensions_group
+            .find("message_reactions_switch")
+            .expect("message reactions should live in Session extensions");
+        let title_pos = extensions_group
+            .find("auto_update_session_title_switch")
+            .expect("auto-update session title should live in Session extensions");
+        let predict_pos = extensions_group
+            .find("predict_session_input_switch")
+            .expect("predict next input should live in Session extensions");
+        let intelligent_ui_pos = extensions_group
+            .find("intelligent-ui-mode")
+            .expect("intelligent UI should live in Session extensions");
+        assert!(reactions_pos < title_pos);
+        assert!(title_pos < predict_pos);
+        assert!(predict_pos < intelligent_ui_pos);
     }
 
     #[test]
