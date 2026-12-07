@@ -2582,6 +2582,53 @@ impl WorkspaceRepository {
         ))
     }
 
+    pub fn rename_project(
+        conn: &mut Connection,
+        project_id: &ProjectId,
+        name: &str,
+    ) -> VibexResult<ProjectRecord> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(VibexError::validation(
+                "project_name_empty",
+                "project name cannot be empty",
+            ));
+        }
+
+        let now = unix_timestamp_ms();
+        let tx = conn.transaction().map_err(storage_err(
+            "project_rename_transaction_failed",
+            "failed to start project rename transaction",
+        ))?;
+        let Some(mut project) = Self::get_project(&tx, project_id)? else {
+            return Err(
+                VibexError::validation("project_not_found", "project was not found")
+                    .with_diagnostic("projectId", project_id.as_str()),
+            );
+        };
+
+        tx.execute(
+            "
+            UPDATE projects
+            SET name = ?2, updated_at_ms = ?3
+            WHERE project_id = ?1 AND deleted_at_ms IS NULL
+            ",
+            params![project_id.as_str(), trimmed, now],
+        )
+        .map_err(storage_err(
+            "project_rename_failed",
+            "failed to rename project",
+        ))?;
+        tx.commit().map_err(storage_err(
+            "project_rename_commit_failed",
+            "failed to commit project rename",
+        ))?;
+
+        project.name = trimmed.to_string();
+        project.updated_at_ms = now;
+        Ok(project)
+    }
+
     pub fn delete_project(conn: &mut Connection, project_id: &ProjectId) -> VibexResult<()> {
         let now = unix_timestamp_ms();
         let tx = conn.transaction().map_err(storage_err(
@@ -21223,6 +21270,52 @@ mod tests {
         assert_eq!(WorkspaceRepository::list(&conn).unwrap().len(), 2);
 
         cleanup_db(temp);
+    }
+
+    #[test]
+    fn workspace_rename_project_updates_name_and_validates_inputs() {
+        let temp = temp_db_path("workspace-rename-project");
+        let project_dir = std::env::temp_dir().join(format!(
+            "vibex-project-rename-{}",
+            RequestId::new().as_str()
+        ));
+        fs::create_dir_all(&project_dir).unwrap();
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let (project, _workspace) =
+            WorkspaceRepository::ensure(&conn, &project_dir, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+
+        let empty_err = WorkspaceRepository::rename_project(&mut conn, &project.id, "   ")
+            .expect_err("blank project name must be rejected");
+        assert_eq!(empty_err.code, "project_name_empty");
+
+        let missing_err =
+            WorkspaceRepository::rename_project(&mut conn, &ProjectId::new(), "Missing")
+                .expect_err("unknown project id must be rejected");
+        assert_eq!(missing_err.code, "project_not_found");
+
+        let renamed =
+            WorkspaceRepository::rename_project(&mut conn, &project.id, "  Custom Workspace  ")
+                .unwrap();
+        assert_eq!(renamed.id, project.id);
+        assert_eq!(renamed.name, "Custom Workspace");
+        assert_eq!(
+            WorkspaceRepository::get_project(&conn, &project.id)
+                .unwrap()
+                .unwrap()
+                .name,
+            "Custom Workspace"
+        );
+
+        let (reopened_project, _) =
+            WorkspaceRepository::ensure(&conn, &project_dir, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        assert_eq!(reopened_project.name, "Custom Workspace");
+
+        cleanup_db(temp);
+        let _ = fs::remove_dir_all(&project_dir);
     }
 
     #[test]

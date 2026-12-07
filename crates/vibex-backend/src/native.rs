@@ -57,11 +57,12 @@ use vibex_core::{
     McpServerDiscoverRequest, McpServerDiscoveryResponse, McpServerImportRequest,
     McpServerImportResult, McpServerSetAgentMatrixRequest, McpServerUpdateRequest,
     McpServerValidateRequest, McpServerValidationResult, MessageSubmissionState,
-    ModelCapabilitySuggestionRequest, OpenWorkspaceRequest, ProjectId, Prompt, PromptCreateRequest,
-    PromptDeleteRequest, PromptUpdateRequest, PromptUsage, PromptUsageRecordRequest,
-    PromptValidateRequest, PromptValidationResult, ProviderCapabilitySummary,
-    ProviderConfiguredModel, ProviderHealthSummary, ProviderNativeExportApplyRequest,
-    ProviderNativeExportApplyResult, ProviderNativeExportListRequest, ProviderNativeExportPreview,
+    ModelCapabilitySuggestionRequest, OpenWorkspaceRequest, ProjectId, ProjectRecord, Prompt,
+    PromptCreateRequest, PromptDeleteRequest, PromptUpdateRequest, PromptUsage,
+    PromptUsageRecordRequest, PromptValidateRequest, PromptValidationResult,
+    ProviderCapabilitySummary, ProviderConfiguredModel, ProviderHealthSummary,
+    ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
+    ProviderNativeExportListRequest, ProviderNativeExportPreview,
     ProviderNativeExportPreviewRequest, ProviderNativeExportRecordSummary,
     ProviderNativeExportRollbackRequest, ProviderNativeExportRollbackResult,
     ProviderNativeImportCreateRequest, ProviderNativeImportCreateResult,
@@ -74,21 +75,22 @@ use vibex_core::{
     RemoteCreatePairingCodeResponse, RemoteCreatePairingOfferRequest,
     RemoteCreatePairingOfferResponse, RemoteDeviceDetail, RemoteProviderManagementSnapshot,
     RemoteRenameDeviceRequest, RemoteRevokeDeviceRequest, RemoteSidebarOrganizationMutation,
-    RemoteSidebarOrganizationSnapshot, RenameAgentSessionRequest, ReplaceUserMessagePayload,
-    ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTaskAttentionListRequest,
-    ScheduledTaskAttentionSummary, ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord,
-    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun,
-    ScheduledTaskRunListRequest, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
-    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, SetUiSurfacePinnedRequest,
-    Skill, SkillAgentMatrix, SkillAgentMatrixListRequest, SkillCreateRequest, SkillDeleteRequest,
-    SkillDiscoverRequest, SkillDiscoveryResponse, SkillImportRequest, SkillImportResult,
-    SkillMarketDocument, SkillMarketDocumentRequest, SkillMarketInstallRequest,
-    SkillMarketInstallResult, SkillMarketSearchRequest, SkillMarketSearchResponse,
-    SkillMarketSummaryRequest, SkillMarketSummaryResponse, SkillSetAgentMatrixRequest,
-    SkillUpdateRequest, SkillValidateRequest, SkillValidationResult, SteerAgentMessageRequest,
-    SteerAgentMessageResult, SubmitUiSurfaceRequest, TerminalCreateRequest, TerminalId,
-    TerminalResizeRequest, TerminalSession, TerminalSnapshot, TerminalStatus, TerminalWriteRequest,
-    TimelineItem, TimelinePage, VibexSessionId, WorkspaceId,
+    RemoteSidebarOrganizationSnapshot, RenameAgentSessionRequest, RenameProjectRequest,
+    ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
+    ScheduledTaskAttentionListRequest, ScheduledTaskAttentionSummary,
+    ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord, ScheduledTaskCreateRequest,
+    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
+    ScheduledTaskUpdateRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog,
+    SetDesiredAgentSessionRuntimeRequest, SetUiSurfacePinnedRequest, Skill, SkillAgentMatrix,
+    SkillAgentMatrixListRequest, SkillCreateRequest, SkillDeleteRequest, SkillDiscoverRequest,
+    SkillDiscoveryResponse, SkillImportRequest, SkillImportResult, SkillMarketDocument,
+    SkillMarketDocumentRequest, SkillMarketInstallRequest, SkillMarketInstallResult,
+    SkillMarketSearchRequest, SkillMarketSearchResponse, SkillMarketSummaryRequest,
+    SkillMarketSummaryResponse, SkillSetAgentMatrixRequest, SkillUpdateRequest,
+    SkillValidateRequest, SkillValidationResult, SteerAgentMessageRequest, SteerAgentMessageResult,
+    SubmitUiSurfaceRequest, TerminalCreateRequest, TerminalId, TerminalResizeRequest,
+    TerminalSession, TerminalSnapshot, TerminalStatus, TerminalWriteRequest, TimelineItem,
+    TimelinePage, VibexSessionId, WorkspaceId,
 };
 use vibex_desktop_runtime::{
     AuthoritativeRefetch, DesktopEvent, DesktopEventReceiver, DesktopEventStream, DesktopRuntime,
@@ -1844,6 +1846,21 @@ impl WorkspaceBackend for NativeBackend {
             runtime
                 .workspace()
                 .delete_project(&request.payload)
+                .map_err(Into::into)
+        })
+    }
+
+    fn rename_project(
+        &self,
+        request: MutationRequest<RenameProjectRequest>,
+    ) -> BackendFuture<'_, ProjectRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .workspace()
+                .rename_project(&request.payload.project_id, &request.payload.name)
                 .map_err(Into::into)
         })
     }

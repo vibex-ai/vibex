@@ -1116,6 +1116,11 @@ impl WorkspaceHandle {
         WorkspaceRepository::delete_workspace(&mut connection, workspace_id)
     }
 
+    pub fn rename_project(&self, project_id: &ProjectId, name: &str) -> VibexResult<ProjectRecord> {
+        let mut connection = open_database(&self.db_path)?;
+        WorkspaceRepository::rename_project(&mut connection, project_id, name)
+    }
+
     pub fn delete_project(&self, project_id: &ProjectId) -> VibexResult<()> {
         let mut connection = open_database(&self.db_path)?;
         WorkspaceRepository::delete_project(&mut connection, project_id)

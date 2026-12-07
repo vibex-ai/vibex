@@ -1844,6 +1844,7 @@ pub enum RemoteWorkbenchOperationKind {
     BrowseDirectories,
     DeleteWorkspace,
     DeleteProject,
+    RenameProject,
     FileListTree,
     FileRead,
     FileSearch,
@@ -1982,6 +1983,20 @@ pub struct RemoteWorkbenchDeleteProjectRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteWorkbenchDeleteProjectResponse {
     pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkbenchRenameProjectRequest {
+    pub auth: RemoteAuthProof,
+    pub project_id: crate::ids::ProjectId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkbenchRenameProjectResponse {
+    pub project: crate::workspace::ProjectRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2447,6 +2462,7 @@ pub enum RemoteWorkbenchRequest {
     BrowseDirectories(RemoteWorkbenchBrowseDirectoriesRequest),
     DeleteWorkspace(RemoteWorkbenchDeleteWorkspaceRequest),
     DeleteProject(RemoteWorkbenchDeleteProjectRequest),
+    RenameProject(RemoteWorkbenchRenameProjectRequest),
     FileListTree(RemoteFileTreeRequest),
     FileRead(RemoteFileReadRequest),
     FileSearch(RemoteFileSearchRequest),
@@ -2505,6 +2521,7 @@ impl RemoteWorkbenchRequest {
             Self::BrowseDirectories(_) => RemoteWorkbenchOperationKind::BrowseDirectories,
             Self::DeleteWorkspace(_) => RemoteWorkbenchOperationKind::DeleteWorkspace,
             Self::DeleteProject(_) => RemoteWorkbenchOperationKind::DeleteProject,
+            Self::RenameProject(_) => RemoteWorkbenchOperationKind::RenameProject,
             Self::FileListTree(_) => RemoteWorkbenchOperationKind::FileListTree,
             Self::FileRead(_) => RemoteWorkbenchOperationKind::FileRead,
             Self::FileSearch(_) => RemoteWorkbenchOperationKind::FileSearch,

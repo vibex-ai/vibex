@@ -58,7 +58,7 @@ use vibex_core::{
     GitWorktreeMergePlan, GitWorktreeMergeRequest, GitWorktreeOperationRecord,
     GitWorktreeOperationRequest, GitWorktreeReadinessRecord, GitWorktreeReadinessRequest,
     GitWorktreeRestoreRequest, ManagementSnapshotPayload, McpAppBridgeRequest,
-    McpAppBridgeResponse, MessageSubmissionState, OpenWorkspaceRequest, ProjectId,
+    McpAppBridgeResponse, MessageSubmissionState, OpenWorkspaceRequest, ProjectId, ProjectRecord,
     ProjectWorkspaceSummary, ProviderConfiguredModel, ProviderHealthSummary,
     ProviderNativeExportApplyRequest, ProviderNativeExportApplyResult,
     ProviderNativeExportListRequest, ProviderNativeExportPreview,
@@ -141,17 +141,19 @@ use vibex_core::{
     RemoteWorkbenchDeleteProjectRequest, RemoteWorkbenchDeleteWorkspaceRequest,
     RemoteWorkbenchDeleteWorkspaceResponse, RemoteWorkbenchListWorkspacesRequest,
     RemoteWorkbenchListWorkspacesResponse, RemoteWorkbenchOpenWorkspaceRequest,
-    RemoteWorkbenchOpenWorkspaceResponse, RemoteWorkbenchRequest,
+    RemoteWorkbenchOpenWorkspaceResponse, RemoteWorkbenchRenameProjectRequest,
+    RemoteWorkbenchRenameProjectResponse, RemoteWorkbenchRequest,
     RemoteWorkbenchTemporarySessionRootRequest, RemoteWorkbenchTemporarySessionRootResponse,
-    RemoteWorkspaceDirectoryListing, RenameAgentSessionRequest, ReplaceUserMessagePayload,
-    ResolveElicitationRequest, ResolvePermissionRequest, ScheduledTaskAttentionListRequest,
-    ScheduledTaskAttentionSummary, ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord,
-    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun,
-    ScheduledTaskRunListRequest, ScheduledTaskUpdateRequest, SendAgentMessageRequest,
-    SessionRuntimeOptionCatalog, SetDesiredAgentSessionRuntimeRequest, SetUiSurfacePinnedRequest,
-    SubmitUiSurfaceRequest, TerminalCreateRequest, TerminalId, TerminalResizeRequest,
-    TerminalSession, TerminalSnapshot, TerminalWriteRequest, TimelineItem, TimelineLiveEvent,
-    TimelinePage, VibexSessionId, WorkspaceId,
+    RemoteWorkspaceDirectoryListing, RenameAgentSessionRequest, RenameProjectRequest,
+    ReplaceUserMessagePayload, ResolveElicitationRequest, ResolvePermissionRequest,
+    ScheduledTaskAttentionListRequest, ScheduledTaskAttentionSummary,
+    ScheduledTaskAuditListRequest, ScheduledTaskAuditRecord, ScheduledTaskCreateRequest,
+    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskRun, ScheduledTaskRunListRequest,
+    ScheduledTaskUpdateRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog,
+    SetDesiredAgentSessionRuntimeRequest, SetUiSurfacePinnedRequest, SubmitUiSurfaceRequest,
+    TerminalCreateRequest, TerminalId, TerminalResizeRequest, TerminalSession, TerminalSnapshot,
+    TerminalWriteRequest, TimelineItem, TimelineLiveEvent, TimelinePage, VibexSessionId,
+    WorkspaceId,
 };
 
 use crate::binary::{
@@ -3149,6 +3151,34 @@ impl WorkspaceBackend for WebRemoteBackend {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    fn rename_project(
+        &self,
+        request: MutationRequest<RenameProjectRequest>,
+    ) -> BackendFuture<'_, ProjectRecord> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let payload =
+                RemoteWorkbenchRequest::RenameProject(RemoteWorkbenchRenameProjectRequest {
+                    auth: this.auth(),
+                    project_id: request.payload.project_id,
+                    name: request.payload.name,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            let response = decode::<RemoteWorkbenchRenameProjectResponse>(value)?;
+            Ok(response.project)
         })
     }
 }

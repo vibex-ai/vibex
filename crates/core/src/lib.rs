@@ -621,10 +621,11 @@ pub use remote::{
     RemoteWorkbenchDeleteProjectResponse, RemoteWorkbenchDeleteWorkspaceRequest,
     RemoteWorkbenchDeleteWorkspaceResponse, RemoteWorkbenchListWorkspacesRequest,
     RemoteWorkbenchListWorkspacesResponse, RemoteWorkbenchOpenWorkspaceRequest,
-    RemoteWorkbenchOpenWorkspaceResponse, RemoteWorkbenchOperationKind, RemoteWorkbenchRequest,
-    RemoteWorkbenchTemporarySessionRootRequest, RemoteWorkbenchTemporarySessionRootResponse,
-    RemoteWorkspaceDirectoryEntry, RemoteWorkspaceDirectoryListing, RemoteWorktreeLifecycle,
-    redact_agent_snapshot_for_remote,
+    RemoteWorkbenchOpenWorkspaceResponse, RemoteWorkbenchOperationKind,
+    RemoteWorkbenchRenameProjectRequest, RemoteWorkbenchRenameProjectResponse,
+    RemoteWorkbenchRequest, RemoteWorkbenchTemporarySessionRootRequest,
+    RemoteWorkbenchTemporarySessionRootResponse, RemoteWorkspaceDirectoryEntry,
+    RemoteWorkspaceDirectoryListing, RemoteWorktreeLifecycle, redact_agent_snapshot_for_remote,
 };
 pub use remote_v2::*;
 pub use runtime::{
@@ -746,6 +747,6 @@ pub use vibex_use::{
 };
 pub use workbench::{WorkbenchPanel, WorkbenchTabKind};
 pub use workspace::{
-    OpenWorkspaceRequest, ProjectRecord, ProjectWorkspaceSummary, WorkspaceAggregateStatus,
-    WorkspaceMode, WorkspaceRecord,
+    OpenWorkspaceRequest, ProjectRecord, ProjectWorkspaceSummary, RenameProjectRequest,
+    WorkspaceAggregateStatus, WorkspaceMode, WorkspaceRecord,
 };

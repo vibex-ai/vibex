@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use vibex_core::{
-    OpenWorkspaceRequest, ProjectId, ProjectRecord, RemoteWorkspaceDirectoryListing, WorkspaceId,
-    WorkspaceRecord,
+    OpenWorkspaceRequest, ProjectId, ProjectRecord, RemoteWorkspaceDirectoryListing,
+    RenameProjectRequest, WorkspaceId, WorkspaceRecord,
 };
 
 use crate::{BackendBound, BackendFuture, MutationRequest};
@@ -31,6 +31,18 @@ pub trait WorkspaceBackend: BackendBound {
     fn delete_workspace(&self, request: MutationRequest<WorkspaceId>) -> BackendFuture<'_, ()>;
 
     fn delete_project(&self, request: MutationRequest<ProjectId>) -> BackendFuture<'_, ()>;
+
+    fn rename_project(
+        &self,
+        _request: MutationRequest<RenameProjectRequest>,
+    ) -> BackendFuture<'_, ProjectRecord> {
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "project_rename_unavailable",
+                "project renaming is unavailable on this backend",
+            ))
+        })
+    }
 
     /// Creates and resolves the authority's temporary session root.
     ///

@@ -72,10 +72,11 @@ use vibex_core::{
     RemoteTerminalWriteResponse, RemoteWorkbenchBrowseDirectoriesResponse,
     RemoteWorkbenchDeleteProjectResponse, RemoteWorkbenchDeleteWorkspaceResponse,
     RemoteWorkbenchListWorkspacesResponse, RemoteWorkbenchOpenWorkspaceResponse,
-    RemoteWorkbenchRequest, RemoteWorkbenchTemporarySessionRootResponse, RequestId,
-    ResolveElicitationRequest, ResolvePermissionRequest, RuntimeLeaseRole,
-    SessionRuntimeOptionCatalog, TerminalSession, TerminalStatus, TimelineLiveEvent, VibexError,
-    VibexResult, WorkspaceAggregateStatus, WorkspaceId, WorkspaceMode, unix_timestamp_ms,
+    RemoteWorkbenchRenameProjectResponse, RemoteWorkbenchRequest,
+    RemoteWorkbenchTemporarySessionRootResponse, RequestId, ResolveElicitationRequest,
+    ResolvePermissionRequest, RuntimeLeaseRole, SessionRuntimeOptionCatalog, TerminalSession,
+    TerminalStatus, TimelineLiveEvent, VibexError, VibexResult, WorkspaceAggregateStatus,
+    WorkspaceId, WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_db::{
     DbConnection, GitSnapshotRepository, RecentFileRepository, RemoteAuditRepository,
@@ -7586,6 +7587,31 @@ async fn dispatch_workbench_request(
             )?;
             result?;
             serde_json::to_value(RemoteWorkbenchDeleteProjectResponse { deleted: true })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::RenameProject(request) => {
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateFile,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let mut conn = open_migrated_database(&runtime.db_path)?;
+            let result =
+                WorkspaceRepository::rename_project(&mut conn, &request.project_id, &request.name);
+            audit_workbench_mutation(
+                runtime,
+                &auth,
+                RemoteAuditTargetKind::WorkspaceFile,
+                request.project_id.as_str(),
+                format!("Project rename: {}", request.project_id.as_str()),
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let project = result?;
+            serde_json::to_value(RemoteWorkbenchRenameProjectResponse { project })
                 .map_err(remote_payload_encode_error)
         }
         RemoteWorkbenchRequest::FileListTree(request) => {

@@ -217,6 +217,13 @@ pub struct OpenWorkspaceRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RenameProjectRequest {
+    pub project_id: ProjectId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkspaceAggregateStatus {
     pub agent_running: bool,
     pub terminal_running: bool,
