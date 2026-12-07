@@ -5486,6 +5486,9 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotWatchPr => self.bot_watch_pr(&actor, &arguments),
                 VibexUseTool::BotNoop => self.bot_noop(&actor, &arguments),
                 VibexUseTool::BotOffer => self.bot_offer(&actor, &arguments),
+                VibexUseTool::BotCreate => self.bot_create(&actor, &arguments).await,
+                VibexUseTool::BotMessagePeer => self.bot_message_peer(&actor, &arguments).await,
+                VibexUseTool::BotRoutineCreate => self.bot_routine_create(&actor, &arguments),
             };
             self.record_operation_response(&actor, tool, &arguments, &result)?;
             if matches!(
@@ -5788,6 +5791,302 @@ impl VibexUseService {
             accepted,
         };
         serde_json::to_value(&card).map_err(internal_encode_error)
+    }
+
+    fn resolve_bot_by_ref(
+        bots: &crate::bot::BotHandle,
+        reference: &str,
+    ) -> VibexResult<vibex_core::BotRecord> {
+        let needle = reference.trim().trim_start_matches('@');
+        if needle.is_empty() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "targetBot must not be empty",
+            ));
+        }
+        let all = bots.list_bots(false)?;
+        let lower = needle.to_ascii_lowercase();
+        all.into_iter()
+            .find(|bot| {
+                bot.id.as_str() == needle
+                    || bot.slug.eq_ignore_ascii_case(needle)
+                    || bot.name.eq_ignore_ascii_case(needle)
+                    || bot.name.to_ascii_lowercase().replace(' ', "-") == lower
+            })
+            .ok_or_else(|| {
+                VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!("could not find bot matching '{needle}'"),
+                )
+            })
+    }
+
+    async fn bot_create(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let name = required_string(arguments, "name", 80)?;
+        let description = optional_string(arguments, "description", 512);
+        let soul = optional_string(arguments, "soul", 16 * 1024);
+        let avatar_color = optional_string(arguments, "avatarColor", 32)
+            .and_then(|raw| serde_json::from_value::<vibex_core::BotAvatarColor>(serde_json::Value::String(raw)).ok());
+        let reply_style = optional_string(arguments, "replyStyle", 32)
+            .and_then(|raw| serde_json::from_value::<vibex_core::BotReplyStyle>(serde_json::Value::String(raw)).ok());
+        let initial_message = optional_string(arguments, "initialMessage", 4096);
+
+        let avatar = avatar_color.map(|tile_color| vibex_core::BotAvatar {
+            tile_color,
+            ..vibex_core::BotAvatar::default()
+        });
+
+        let created = bots
+            .create_bot(vibex_core::CreateBotRequest {
+                name: name.clone(),
+                description,
+                template_id: None,
+                avatar,
+                reply_style,
+                soul,
+                default_runtime: caller_bot.default_runtime.clone(),
+                autonomy_preset: Some(caller_bot.autonomy_preset),
+                execution_policy: Some(caller_bot.execution_policy),
+                allowed_project_ids: caller_bot.allowed_project_ids.clone(),
+                skill_project_ids: caller_bot.skill_project_ids.clone(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await?;
+
+        let _ = bots.append_bot_timeline_event(
+            &actor.session_id,
+            vibex_core::BotTimelineEventPayload {
+                kind: vibex_core::BotTimelineEventKind::CreatedBot,
+                bot_id: Some(created.id.clone()),
+                bot_name: Some(created.name.clone()),
+                task_id: None,
+                title: Some(created.name.clone()),
+                detail: (!created.description.is_empty()).then(|| created.description.clone()),
+            },
+        );
+
+        let mut messaged = false;
+        if let Some(msg) = initial_message.filter(|s| !s.trim().is_empty()) {
+            let outcome = bots
+                .collaborate_between_bots(vibex_core::BotPeerCollaborationRequest {
+                    from_bot_id: caller_bot.id.clone(),
+                    from_session_id: Some(actor.session_id.clone()),
+                    to_bot_id: created.id.clone(),
+                    kind: vibex_core::BotPeerMessageKind::Handoff,
+                    title: format!("Intro for {}", created.name),
+                    message: msg.clone(),
+                    item_id: None,
+                    prefer_steer: true,
+                })
+                .await;
+            if outcome.is_ok() {
+                messaged = true;
+                let preview = msg.chars().take(120).collect::<String>();
+                let _ = bots.append_bot_timeline_event(
+                    &actor.session_id,
+                    vibex_core::BotTimelineEventPayload {
+                        kind: vibex_core::BotTimelineEventKind::MessagedBot,
+                        bot_id: Some(created.id.clone()),
+                        bot_name: Some(created.name.clone()),
+                        task_id: None,
+                        title: None,
+                        detail: Some(preview.clone()),
+                    },
+                );
+                if let Some(target_session_id) = &created.home_session_id {
+                    let _ = bots.append_bot_timeline_event(
+                        target_session_id,
+                        vibex_core::BotTimelineEventPayload {
+                            kind: vibex_core::BotTimelineEventKind::MessageFromBot,
+                            bot_id: Some(caller_bot.id.clone()),
+                            bot_name: Some(caller_bot.name.clone()),
+                            task_id: None,
+                            title: None,
+                            detail: Some(preview),
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(serde_json::json!({
+            "botId": created.id.as_str(),
+            "slug": created.slug,
+            "name": created.name,
+            "homeSessionId": created.home_session_id.map(|id| id.to_string()),
+            "messaged": messaged,
+        }))
+    }
+
+    async fn bot_message_peer(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let target_ref = required_string(arguments, "targetBot", 128)?;
+        let message = required_string(arguments, "message", 8192)?;
+        let title = optional_string(arguments, "title", 200)
+            .unwrap_or_else(|| format!("Message from {}", caller_bot.name));
+        let kind = match optional_string(arguments, "kind", 32).as_deref() {
+            Some("consult") => vibex_core::BotPeerMessageKind::Consult,
+            Some("status") => vibex_core::BotPeerMessageKind::Status,
+            _ => vibex_core::BotPeerMessageKind::Handoff,
+        };
+        let target_bot = Self::resolve_bot_by_ref(&bots, &target_ref)?;
+        let outcome = bots
+            .collaborate_between_bots(vibex_core::BotPeerCollaborationRequest {
+                from_bot_id: caller_bot.id.clone(),
+                from_session_id: Some(actor.session_id.clone()),
+                to_bot_id: target_bot.id.clone(),
+                kind,
+                title,
+                message: message.clone(),
+                item_id: None,
+                prefer_steer: true,
+            })
+            .await?;
+
+        let preview = message.chars().take(120).collect::<String>();
+        let _ = bots.append_bot_timeline_event(
+            &actor.session_id,
+            vibex_core::BotTimelineEventPayload {
+                kind: vibex_core::BotTimelineEventKind::MessagedBot,
+                bot_id: Some(target_bot.id.clone()),
+                bot_name: Some(target_bot.name.clone()),
+                task_id: None,
+                title: None,
+                detail: Some(preview.clone()),
+            },
+        );
+        if let Some(target_session_id) = outcome
+            .target_session_id
+            .as_ref()
+            .or(target_bot.home_session_id.as_ref())
+        {
+            let _ = bots.append_bot_timeline_event(
+                target_session_id,
+                vibex_core::BotTimelineEventPayload {
+                    kind: vibex_core::BotTimelineEventKind::MessageFromBot,
+                    bot_id: Some(caller_bot.id.clone()),
+                    bot_name: Some(caller_bot.name.clone()),
+                    task_id: None,
+                    title: None,
+                    detail: Some(preview),
+                },
+            );
+        }
+
+        serde_json::to_value(&outcome).map_err(internal_encode_error)
+    }
+
+    fn bot_routine_create(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let title = required_string(arguments, "title", 160)?;
+        let prompt = required_string(arguments, "prompt", 8192)?;
+        let target_bot = match optional_string(arguments, "targetBot", 128) {
+            Some(target_ref) => Self::resolve_bot_by_ref(&bots, &target_ref)?,
+            None => caller_bot.clone(),
+        };
+        let now_ms = unix_timestamp_ms();
+        let schedule_kind = optional_string(arguments, "scheduleKind", 32)
+            .unwrap_or_else(|| "daily".to_string());
+        let schedule = match schedule_kind.as_str() {
+            "interval" => {
+                let mins = arguments
+                    .get("intervalMinutes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(60)
+                    .clamp(5, 10_080) as u32;
+                vibex_core::ScheduledTaskSchedule::Interval(
+                    vibex_core::ScheduledTaskIntervalSchedule {
+                        every_seconds: mins * 60,
+                        start_at_ms: now_ms,
+                        end_at_ms: None,
+                    },
+                )
+            }
+            "once" => {
+                let delay_mins = arguments
+                    .get("delayMinutes")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(30)
+                    .clamp(1, 129_600) as i64;
+                vibex_core::ScheduledTaskSchedule::OneShot(
+                    vibex_core::ScheduledTaskOneShotSchedule {
+                        run_at_ms: now_ms.saturating_add(delay_mins * 60_000),
+                    },
+                )
+            }
+            _ => {
+                let hour = arguments
+                    .get("hour")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(9)
+                    .min(23) as u16;
+                let minute = arguments
+                    .get("minute")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    .min(59) as u16;
+                let timezone = optional_string(arguments, "timezone", 64)
+                    .unwrap_or_else(|| "UTC".to_string());
+                vibex_core::ScheduledTaskSchedule::Daily(vibex_core::ScheduledTaskDailySchedule {
+                    local_time_minutes: hour * 60 + minute,
+                    timezone,
+                    start_at_ms: now_ms,
+                    end_at_ms: None,
+                })
+            }
+        };
+
+        let task = bots.create_bot_routine(vibex_core::CreateBotRoutineRequest {
+            bot_id: target_bot.id.clone(),
+            title,
+            prompt,
+            schedule,
+            mode: vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+            precheck: vibex_core::ScheduledTaskPrecheckKind::None,
+        })?;
+
+        // If the caller created a routine on a different Bot (or non-home thread),
+        // also emit the inline notice in the caller's active conversation.
+        let already_in_caller_session = target_bot
+            .home_session_id
+            .as_ref()
+            .is_some_and(|id| id == &actor.session_id);
+        if !already_in_caller_session {
+            let _ = bots.append_bot_timeline_event(
+                &actor.session_id,
+                vibex_core::BotTimelineEventPayload {
+                    kind: vibex_core::BotTimelineEventKind::CreatedRoutine,
+                    bot_id: Some(target_bot.id.clone()),
+                    bot_name: Some(target_bot.name.clone()),
+                    task_id: Some(task.id.clone()),
+                    title: Some(task.title.clone()),
+                    detail: Some(crate::bot::describe_routine_schedule(&task.schedule)),
+                },
+            );
+        }
+
+        Ok(serde_json::json!({
+            "taskId": task.id.as_str(),
+            "botId": target_bot.id.as_str(),
+            "botName": target_bot.name,
+            "title": task.title,
+            "schedule": crate::bot::describe_routine_schedule(&task.schedule),
+            "nextRunAtMs": task.next_run_at_ms,
+        }))
     }
 }
 

@@ -29,27 +29,33 @@ use vibex_bot::{
 use vibex_core::{
     AgentDelegation, AgentDelegationId, AgentId, AgentSession, AgentSessionState,
     BOT_CHECK_BACK_MAX_MS, BOT_CHECK_BACK_MAX_PER_BOT, BOT_CHECK_BACK_MAX_PER_SESSION,
-    BOT_CHECK_BACK_MIN_MS, BotAutonomyPreset, BotBtwForkRequest, BotBtwRequest, BotBtwResponse,
-    BotDreamReport, BotEvent, BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId,
-    BotInboxMark, BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion,
-    BotItemStatus, BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry,
+    BOT_CHECK_BACK_MIN_MS, BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotAutonomyPreset,
+    BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent,
+    BotExecutionPolicy, BotExportBundleResult, BotExpressionState, BotId, BotInboxMark,
+    BotInboxMarkState, BotInputAuthority, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
+    BotMemoryJournalEntry, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry,
     BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotPeerMessageKind, BotPrRef,
     BotPrWatchSignal, BotPrWatchTrigger, BotQuotaSuspension, BotRecord, BotReplyStyle,
-    BotRoomRecord, BotRoomRouteOutcome, BotSessionKind, BotSessionLink, BotSoulDriftResolution,
-    BotStallReason, BotStatusSnapshot, BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome,
-    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, BotWaitKind,
-    BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest, CreateBotRequest,
-    CreateBotRoomRequest, DelegationWakeMode, HandOverTarget, HandOverWorkspaceRequest,
-    HandOverWorkspaceResult, MessageAttachment, MessageProvenance, ProjectId,
-    RuntimeOptionAvailability, SendAgentMessageRequest, SessionRuntimeSelection,
-    SessionToolSettings, TimelineItem, TimelinePayload, UpdateBotRequest, UserMessageDelivery,
-    VibexError, VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
+    BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotRoomSenderKind, BotSessionKind,
+    BotSessionLink, BotSoulDriftResolution, BotStallReason, BotStatusSnapshot,
+    BotSuggestionStatus, BotTemplateId, BotTidyUpOutcome, BotTidyUpProposal,
+    BotTimelineEventKind, BotTimelineEventPayload, BotTodayDigest, BotUpNextSuggestion, BotWait,
+    BotWaitId, BotWaitKind, BotWaitStatus, BotWorkerSummary, CreateAgentSessionRequest,
+    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, DelegationWakeMode,
+    HandOverTarget, HandOverWorkspaceRequest, HandOverWorkspaceResult, MessageAttachment,
+    MessageProvenance, ProjectId, ProviderKind, RuntimeOptionAvailability, ScheduledTask,
+    ScheduledTaskCreateRequest, ScheduledTaskId, ScheduledTaskSchedule, ScheduledTaskTarget,
+    SendAgentMessageRequest, SendBotMessageRequest, SessionRuntimeSelection, SessionToolSettings,
+    SystemNoticeLevel, SystemNoticePayload, TimelineItem, TimelinePayload, TimelineRedactionState,
+    TimelineSource, UpdateBotRequest, UpdateBotRoomRequest, UserMessageDelivery, VibexError,
+    VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository, BotRepository,
-    BotRoomRepository, BotSessionRepository, BotWaitRepository, DbConnection, PermissionRepository,
-    SessionControllerRepository, SessionRepository, TimelineRepository, WorkspaceRepository,
-    open_database,
+    BotRoomMessageRepository, BotRoomRepository, BotSessionRepository, BotWaitRepository,
+    DbConnection, PermissionRepository, ScheduledTaskRepository, SessionControllerRepository,
+    SessionRepository, TimelineRepository, WorkspaceRepository, list_scheduled_tasks_for_bot,
+    open_database, set_scheduled_task_target,
 };
 
 use crate::catalog::RuntimeOptionCatalogService;
@@ -147,6 +153,10 @@ impl BotHandle {
         self.service.pause_all_bots()
     }
 
+    pub fn resume_all_bots(&self) -> VibexResult<usize> {
+        self.service.resume_all_bots()
+    }
+
     pub async fn start_fresh_home_chat(&self, bot_id: &BotId) -> VibexResult<AgentSession> {
         self.service.start_fresh_home_chat(bot_id).await
     }
@@ -188,6 +198,36 @@ impl BotHandle {
                 authority,
             )
             .await
+    }
+
+    pub async fn send_bot_message_request(
+        &self,
+        request: SendBotMessageRequest,
+        sender_label: &str,
+        source_kind: &str,
+        authority: BotInputAuthority,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        self.service
+            .send_bot_message_with_options(
+                &request.bot_id,
+                request.session_id,
+                request.text,
+                request.attachments,
+                request.desired_runtime,
+                request.sender_label.as_deref().unwrap_or(sender_label),
+                source_kind,
+                authority,
+                UserMessageDelivery::Prompt,
+            )
+            .await
+    }
+
+    pub fn append_bot_timeline_event(
+        &self,
+        session_id: &VibexSessionId,
+        payload: BotTimelineEventPayload,
+    ) -> VibexResult<TimelineItem> {
+        self.service.append_bot_timeline_event(session_id, payload)
     }
 
     pub fn get_bot_status(&self, bot_id: &BotId) -> VibexResult<BotStatusSnapshot> {
@@ -569,8 +609,24 @@ impl BotHandle {
         self.service.create_bot_room(request)
     }
 
+    pub fn update_bot_room(&self, request: UpdateBotRoomRequest) -> VibexResult<BotRoomRecord> {
+        self.service.update_bot_room(request)
+    }
+
+    pub fn delete_bot_room(&self, room_id: &str) -> VibexResult<()> {
+        self.service.delete_bot_room(room_id)
+    }
+
     pub fn list_bot_rooms(&self) -> VibexResult<Vec<BotRoomRecord>> {
         self.service.list_bot_rooms()
+    }
+
+    pub fn list_bot_room_messages(
+        &self,
+        room_id: &str,
+        limit: Option<usize>,
+    ) -> VibexResult<Vec<BotRoomMessage>> {
+        self.service.list_bot_room_messages(room_id, limit)
     }
 
     pub async fn route_bot_room_message(
@@ -583,6 +639,29 @@ impl BotHandle {
         self.service
             .route_bot_room_message(room_id, sender_label, text, peer_requested_bot_ids)
             .await
+    }
+
+    pub fn list_bot_routines(&self, bot_id: &BotId) -> VibexResult<Vec<ScheduledTask>> {
+        self.service.list_bot_routines(bot_id)
+    }
+
+    pub fn create_bot_routine(
+        &self,
+        request: CreateBotRoutineRequest,
+    ) -> VibexResult<ScheduledTask> {
+        self.service.create_bot_routine(request)
+    }
+
+    pub fn set_bot_routine_paused(
+        &self,
+        task_id: &ScheduledTaskId,
+        paused: bool,
+    ) -> VibexResult<ScheduledTask> {
+        self.service.set_bot_routine_paused(task_id, paused)
+    }
+
+    pub fn delete_bot_routine(&self, task_id: &ScheduledTaskId) -> VibexResult<ScheduledTask> {
+        self.service.delete_bot_routine(task_id)
     }
 
     pub fn run_dream_distillation(
@@ -635,6 +714,7 @@ impl BotHandle {
                 encode(serde_json::to_value(self.resume_bot(&bot_id).await?))
             }
             RemoteBotAction::PauseAllBots => encode(serde_json::to_value(self.pause_all_bots()?)),
+            RemoteBotAction::ResumeAllBots => encode(serde_json::to_value(self.resume_all_bots()?)),
             RemoteBotAction::StartFreshHomeChat { bot_id } => encode(serde_json::to_value(
                 self.start_fresh_home_chat(&bot_id).await?,
             )),
@@ -645,22 +725,15 @@ impl BotHandle {
             RemoteBotAction::ListBotSessions { bot_id } => {
                 encode(serde_json::to_value(self.list_bot_sessions(&bot_id)?))
             }
-            RemoteBotAction::SendBotMessage(request) => {
-                let req = *request;
-                let sender = req.sender_label.unwrap_or(sender_label);
-                encode(serde_json::to_value(
-                    self.send_bot_message(
-                        &req.bot_id,
-                        req.session_id,
-                        req.text,
-                        req.attachments,
-                        &sender,
-                        "remote_chat",
-                        BotInputAuthority::Owner,
-                    )
-                    .await?,
-                ))
-            }
+            RemoteBotAction::SendBotMessage(request) => encode(serde_json::to_value(
+                self.send_bot_message_request(
+                    *request,
+                    &sender_label,
+                    "remote_chat",
+                    BotInputAuthority::Owner,
+                )
+                .await?,
+            )),
             RemoteBotAction::GetBotStatus { bot_id } => {
                 encode(serde_json::to_value(self.get_bot_status(&bot_id)?))
             }
@@ -782,7 +855,16 @@ impl BotHandle {
             RemoteBotAction::CreateBotRoom(request) => {
                 encode(serde_json::to_value(self.create_bot_room(request)?))
             }
+            RemoteBotAction::UpdateBotRoom(request) => {
+                encode(serde_json::to_value(self.update_bot_room(request)?))
+            }
+            RemoteBotAction::DeleteBotRoom { room_id } => {
+                encode(serde_json::to_value(self.delete_bot_room(&room_id)?))
+            }
             RemoteBotAction::ListBotRooms => encode(serde_json::to_value(self.list_bot_rooms()?)),
+            RemoteBotAction::ListBotRoomMessages { room_id, limit } => encode(
+                serde_json::to_value(self.list_bot_room_messages(&room_id, limit)?),
+            ),
             RemoteBotAction::RouteBotRoomMessage {
                 room_id,
                 sender_label: msg_sender,
@@ -803,6 +885,18 @@ impl BotHandle {
                     )
                     .await?,
                 ))
+            }
+            RemoteBotAction::ListBotRoutines { bot_id } => {
+                encode(serde_json::to_value(self.list_bot_routines(&bot_id)?))
+            }
+            RemoteBotAction::CreateBotRoutine(request) => {
+                encode(serde_json::to_value(self.create_bot_routine(request)?))
+            }
+            RemoteBotAction::SetBotRoutinePaused { task_id, paused } => encode(
+                serde_json::to_value(self.set_bot_routine_paused(&task_id, paused)?),
+            ),
+            RemoteBotAction::DeleteBotRoutine { task_id } => {
+                encode(serde_json::to_value(self.delete_bot_routine(&task_id)?))
             }
             RemoteBotAction::RunDreamDistillation {
                 bot_id,
@@ -1255,6 +1349,21 @@ impl BotService {
         Ok(count)
     }
 
+    fn resume_all_bots(&self) -> VibexResult<usize> {
+        let conn = self.open()?;
+        let count = BotRepository::set_all_paused(&conn, false)?;
+        if let Ok(bots) = BotRepository::list(&conn, false) {
+            for bot in bots {
+                self.emit(BotEvent::BotUpdated { bot: bot.clone() });
+                self.emit(BotEvent::BotExpressionChanged {
+                    bot_id: bot.id,
+                    expression: BotExpressionState::Idle,
+                });
+            }
+        }
+        Ok(count)
+    }
+
     async fn start_fresh_home_chat(&self, bot_id: &BotId) -> VibexResult<AgentSession> {
         let bot = self.get_bot(bot_id)?;
         let paths = self.home_fs.paths_for_slug(&bot.slug);
@@ -1374,6 +1483,72 @@ impl BotService {
         authority: BotInputAuthority,
         delivery: UserMessageDelivery,
     ) -> VibexResult<Vec<TimelineItem>> {
+        self.send_bot_message_with_options(
+            bot_id,
+            session_id,
+            text,
+            attachments,
+            None,
+            sender_label,
+            source_kind,
+            authority,
+            delivery,
+        )
+        .await
+    }
+
+    fn append_bot_timeline_event(
+        &self,
+        session_id: &VibexSessionId,
+        payload: BotTimelineEventPayload,
+    ) -> VibexResult<TimelineItem> {
+        let mut conn = self.open()?;
+        let kind_slug = match payload.kind {
+            BotTimelineEventKind::CreatedBot => "created_bot",
+            BotTimelineEventKind::MessagedBot => "messaged_bot",
+            BotTimelineEventKind::MessageFromBot => "message_from_bot",
+            BotTimelineEventKind::CreatedRoutine => "created_routine",
+            BotTimelineEventKind::RunningRoutine => "running_routine",
+        };
+        let correlation = format!(
+            "{BOT_TIMELINE_EVENT_CORRELATION_PREFIX}{kind_slug}:{}",
+            BotWaitId::new().as_str()
+        );
+        let message = serde_json::to_string(&payload).map_err(|err| {
+            VibexError::storage(
+                "bot_timeline_event_encode_failed",
+                format!("failed to encode bot timeline event payload: {err}"),
+            )
+        })?;
+        let notice = TimelineRepository::append(
+            &mut conn,
+            session_id,
+            TimelineSource::System,
+            TimelinePayload::SystemNotice(SystemNoticePayload {
+                level: SystemNoticeLevel::Info,
+                message,
+            }),
+            None,
+            Some(&correlation),
+            TimelineRedactionState::None,
+        )?;
+        self.manager.publish_external_timeline_item(notice.clone())?;
+        Ok(notice)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_bot_message_with_options(
+        &self,
+        bot_id: &BotId,
+        session_id: Option<VibexSessionId>,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+        desired_runtime_override: Option<SessionRuntimeSelection>,
+        sender_label: &str,
+        source_kind: &str,
+        authority: BotInputAuthority,
+        delivery: UserMessageDelivery,
+    ) -> VibexResult<Vec<TimelineItem>> {
         let bot = self.get_bot(bot_id)?;
         if bot.archived_at_ms.is_some() {
             return Err(VibexError::validation(
@@ -1396,12 +1571,12 @@ impl BotService {
         let paths = self.home_fs.paths_for_slug(&bot.slug);
         let baseline = self.memory.capture_turn_baseline(&bot.id, &bot.slug)?;
 
-        let (open_items, active_workers, allowed_project_labels, desired_runtime) = {
+        let (open_items, active_workers, allowed_project_labels, session_desired_runtime) = {
             let conn = self.open()?;
             let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
             let active_workers = self.collect_active_workers(&conn, &bot)?;
             let allowed_project_labels = self.resolve_allowed_project_labels(&conn, &bot)?;
-            let desired_runtime = self
+            let session_desired_runtime = self
                 .runtime_selection
                 .get_selection_state(&target_session_id)
                 .map(|state| state.desired)
@@ -1410,10 +1585,10 @@ impl BotService {
                 open_items,
                 active_workers,
                 allowed_project_labels,
-                desired_runtime,
+                session_desired_runtime,
             )
         };
-        let desired_runtime = match desired_runtime {
+        let desired_runtime = match desired_runtime_override.or(session_desired_runtime) {
             Some(rt) => rt,
             None => {
                 self.resolve_runtime_selection(bot.default_runtime.clone())
@@ -3451,9 +3626,40 @@ impl BotService {
         Ok(room)
     }
 
+    fn update_bot_room(&self, request: UpdateBotRoomRequest) -> VibexResult<BotRoomRecord> {
+        if let Some(members) = &request.member_bot_ids {
+            for bot_id in members {
+                let _ = self.get_bot(bot_id)?;
+            }
+        }
+        let conn = self.open()?;
+        let room = BotRoomRepository::update(
+            &conn,
+            &request.room_id,
+            request.title.as_deref(),
+            request.member_bot_ids.as_deref(),
+            request.lead_bot_id.as_ref(),
+        )?;
+        Ok(room)
+    }
+
+    fn delete_bot_room(&self, room_id: &str) -> VibexResult<()> {
+        let conn = self.open()?;
+        BotRoomRepository::delete(&conn, room_id)
+    }
+
     fn list_bot_rooms(&self) -> VibexResult<Vec<BotRoomRecord>> {
         let conn = self.open()?;
         BotRoomRepository::list(&conn)
+    }
+
+    fn list_bot_room_messages(
+        &self,
+        room_id: &str,
+        limit: Option<usize>,
+    ) -> VibexResult<Vec<BotRoomMessage>> {
+        let conn = self.open()?;
+        BotRoomMessageRepository::list_by_room(&conn, room_id, limit)
     }
 
     async fn route_bot_room_message(
@@ -3486,12 +3692,35 @@ impl BotService {
 
         let outcome = route_bot_room_message(&room, &members, &text, &peer_requested_bot_ids);
 
-        if let Some(primary) = outcome.target_bot_ids.first() {
+        {
             let conn = self.open()?;
-            let _ = BotRoomRepository::update_last_addressed(&conn, &room.id, Some(primary));
+            if let Some(primary) = outcome.target_bot_ids.first() {
+                let _ = BotRoomRepository::update_last_addressed(&conn, &room.id, Some(primary));
+            }
+            let user_msg = BotRoomMessage {
+                id: format!("rmsg-{}", BotWaitId::new().as_str()),
+                room_id: room.id.clone(),
+                sender_kind: BotRoomSenderKind::User,
+                sender_bot_id: None,
+                sender_label: if sender_label.trim().is_empty() {
+                    "You".to_string()
+                } else {
+                    sender_label.to_string()
+                },
+                text: text.clone(),
+                routed_bot_ids: outcome.target_bot_ids.clone(),
+                created_at_ms: unix_timestamp_ms(),
+            };
+            let _ = BotRoomMessageRepository::insert(&conn, &user_msg);
         }
 
-        // Dispatch best-effort ONLY to routed non-deduped target Bots.
+        let member_names = members
+            .iter()
+            .map(|m| format!("@{}", m.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        // Dispatch best-effort ONLY to routed non-deduped target Bots and capture replies back into the room.
         for target_bot_id in &outcome.target_bot_ids {
             let Ok(target_bot) = self.get_bot(target_bot_id) else {
                 continue;
@@ -3499,11 +3728,31 @@ impl BotService {
             if target_bot.paused || target_bot.archived_at_ms.is_some() {
                 continue;
             }
-            let room_text = format!("[BotRoom: {}]\n{}", room.title, text);
-            let _ = self
+            let target_session_id = match target_bot.home_session_id.clone() {
+                Some(id) => id,
+                None => match self.start_fresh_home_chat(target_bot_id).await {
+                    Ok(session) => session.id,
+                    Err(_) => continue,
+                },
+            };
+            let seq_before = self
+                .open()
+                .ok()
+                .and_then(|conn| {
+                    TimelineRepository::fetch_before(&conn, &target_session_id, None, 1)
+                        .ok()
+                        .and_then(|page| page.items.last().map(|item| item.sequence))
+                })
+                .unwrap_or(0);
+
+            let room_text = format!(
+                "[Group Chat: {} · Members: {}]\n{}",
+                room.title, member_names, text
+            );
+            let dispatch_result = self
                 .send_bot_message(
                     target_bot_id,
-                    target_bot.home_session_id,
+                    Some(target_session_id.clone()),
                     room_text,
                     Vec::new(),
                     sender_label,
@@ -3511,9 +3760,229 @@ impl BotService {
                     BotInputAuthority::Owner,
                 )
                 .await;
+
+            if let Ok(items) = dispatch_result {
+                let immediate_reply = items
+                    .iter()
+                    .rev()
+                    .find_map(|item| match &item.payload {
+                        TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                            Some(msg.text.clone())
+                        }
+                        _ => None,
+                    });
+                if let Some(reply_text) = immediate_reply {
+                    if let Ok(conn) = self.open() {
+                        let _ = BotRoomMessageRepository::insert(
+                            &conn,
+                            &BotRoomMessage {
+                                id: format!("rmsg-{}", BotWaitId::new().as_str()),
+                                room_id: room.id.clone(),
+                                sender_kind: BotRoomSenderKind::Bot,
+                                sender_bot_id: Some(target_bot.id.clone()),
+                                sender_label: target_bot.name.clone(),
+                                text: reply_text,
+                                routed_bot_ids: Vec::new(),
+                                created_at_ms: unix_timestamp_ms(),
+                            },
+                        );
+                    }
+                    self.emit(BotEvent::BotUpdated {
+                        bot: target_bot.clone(),
+                    });
+                } else {
+                    // Capture the streaming assistant reply once the turn settles.
+                    let manager = self.manager.clone();
+                    let db_path = self.db_path.clone();
+                    let events = self.events.clone();
+                    let room_id_owned = room.id.clone();
+                    let target_bot_clone = target_bot.clone();
+                    tokio::spawn(async move {
+                        let mut rx = manager.subscribe_session_updates();
+                        let deadline =
+                            tokio::time::Instant::now() + Duration::from_secs(180);
+                        loop {
+                            let wait = tokio::time::timeout_at(deadline, rx.recv()).await;
+                            match wait {
+                                Ok(Ok(session)) if session.id == target_session_id => {
+                                    if matches!(
+                                        session.state,
+                                        AgentSessionState::Idle
+                                            | AgentSessionState::Error
+                                            | AgentSessionState::Closed
+                                    ) {
+                                        if let Ok(conn) = open_database(&db_path)
+                                            && let Ok(page) = TimelineRepository::fetch_before(
+                                                &conn,
+                                                &target_session_id,
+                                                None,
+                                                30,
+                                            )
+                                        {
+                                            let reply = page
+                                                .items
+                                                .iter()
+                                                .rev()
+                                                .filter(|item| item.sequence > seq_before)
+                                                .find_map(|item| match &item.payload {
+                                                    TimelinePayload::AgentMessage(msg)
+                                                        if !msg.text.trim().is_empty() =>
+                                                    {
+                                                        Some(msg.text.clone())
+                                                    }
+                                                    _ => None,
+                                                });
+                                            if let Some(reply_text) = reply {
+                                                let _ = BotRoomMessageRepository::insert(
+                                                    &conn,
+                                                    &BotRoomMessage {
+                                                        id: format!(
+                                                            "rmsg-{}",
+                                                            BotWaitId::new().as_str()
+                                                        ),
+                                                        room_id: room_id_owned.clone(),
+                                                        sender_kind: BotRoomSenderKind::Bot,
+                                                        sender_bot_id: Some(
+                                                            target_bot_clone.id.clone(),
+                                                        ),
+                                                        sender_label: target_bot_clone
+                                                            .name
+                                                            .clone(),
+                                                        text: reply_text,
+                                                        routed_bot_ids: Vec::new(),
+                                                        created_at_ms: unix_timestamp_ms(),
+                                                    },
+                                                );
+                                                let _ = events.send(BotEvent::BotUpdated {
+                                                    bot: target_bot_clone.clone(),
+                                                });
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                Ok(Ok(_)) => continue,
+                                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+                            }
+                        }
+                    });
+                }
+            }
         }
 
         Ok(outcome)
+    }
+
+    fn list_bot_routines(&self, bot_id: &BotId) -> VibexResult<Vec<ScheduledTask>> {
+        let conn = self.open()?;
+        list_scheduled_tasks_for_bot(&conn, bot_id)
+    }
+
+    fn create_bot_routine(&self, request: CreateBotRoutineRequest) -> VibexResult<ScheduledTask> {
+        let bot = self.get_bot(&request.bot_id)?;
+        let title = request.title.trim();
+        let prompt = request.prompt.trim();
+        if title.is_empty() {
+            return Err(VibexError::validation(
+                "bot_routine_title_required",
+                "Routine title must not be empty",
+            ));
+        }
+        if prompt.is_empty() {
+            return Err(VibexError::validation(
+                "bot_routine_prompt_required",
+                "Routine prompt must not be empty",
+            ));
+        }
+        let now_ms = unix_timestamp_ms();
+        let next_run_at_ms = compute_initial_routine_next_run(&request.schedule, now_ms);
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let provider_kind = bot
+            .default_runtime
+            .as_ref()
+            .map(|rt| {
+                let id = rt.agent_id.as_str().to_ascii_lowercase();
+                if id.contains("codex") {
+                    ProviderKind::Codex
+                } else if id.contains("claude") {
+                    ProviderKind::Claude
+                } else {
+                    ProviderKind::Acp
+                }
+            })
+            .unwrap_or(ProviderKind::Claude);
+
+        let conn = self.open()?;
+        let mut task = ScheduledTaskRepository::create(
+            &conn,
+            ScheduledTaskCreateRequest {
+                title: title.to_string(),
+                prompt: prompt.to_string(),
+                project_id: None,
+                workspace_id: Some(bot.home_workspace_id.clone()),
+                workspace_root: paths.home_dir.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                provider_kind,
+                provider_profile_id: None,
+                schedule: request.schedule,
+                safety: Some(bot.safety.clone()),
+                next_run_at_ms,
+            },
+        )?;
+        let target = ScheduledTaskTarget::BotRoutine {
+            bot_id: bot.id.clone(),
+            mode: request.mode,
+            precheck: request.precheck,
+        };
+        set_scheduled_task_target(&conn, &task.id, &target)?;
+        task.target = target;
+
+        if let Some(home_session_id) = &bot.home_session_id {
+            let _ = self.append_bot_timeline_event(
+                home_session_id,
+                BotTimelineEventPayload {
+                    kind: BotTimelineEventKind::CreatedRoutine,
+                    bot_id: Some(bot.id.clone()),
+                    bot_name: Some(bot.name.clone()),
+                    task_id: Some(task.id.clone()),
+                    title: Some(task.title.clone()),
+                    detail: Some(describe_routine_schedule(&task.schedule)),
+                },
+            );
+        }
+        self.emit(BotEvent::BotUpdated { bot });
+        Ok(task)
+    }
+
+    fn set_bot_routine_paused(
+        &self,
+        task_id: &ScheduledTaskId,
+        paused: bool,
+    ) -> VibexResult<ScheduledTask> {
+        let conn = self.open()?;
+        let task = if paused {
+            ScheduledTaskRepository::pause(&conn, task_id)?
+        } else {
+            ScheduledTaskRepository::resume(&conn, task_id)?
+        };
+        if let ScheduledTaskTarget::BotRoutine { bot_id, .. } = &task.target
+            && let Ok(Some(bot)) = BotRepository::get(&conn, bot_id)
+        {
+            self.emit(BotEvent::BotUpdated { bot });
+        }
+        Ok(task)
+    }
+
+    fn delete_bot_routine(&self, task_id: &ScheduledTaskId) -> VibexResult<ScheduledTask> {
+        let conn = self.open()?;
+        let task = ScheduledTaskRepository::soft_delete(&conn, task_id)?;
+        if let ScheduledTaskTarget::BotRoutine { bot_id, .. } = &task.target
+            && let Ok(Some(bot)) = BotRepository::get(&conn, bot_id)
+        {
+            self.emit(BotEvent::BotUpdated { bot });
+        }
+        Ok(task)
     }
 
     fn run_dream_distillation(
@@ -3601,6 +4070,52 @@ impl BotService {
         }
 
         Ok(report)
+    }
+}
+
+fn compute_initial_routine_next_run(schedule: &ScheduledTaskSchedule, now_ms: i64) -> Option<i64> {
+    match schedule {
+        ScheduledTaskSchedule::OneShot(one_shot) => Some(one_shot.run_at_ms.max(now_ms)),
+        ScheduledTaskSchedule::Interval(interval) => {
+            let step_ms = i64::from(interval.every_seconds.max(60)) * 1_000;
+            let base = interval.start_at_ms.max(now_ms);
+            Some(base.saturating_add(step_ms))
+        }
+        ScheduledTaskSchedule::Daily(daily) => {
+            let day_ms: i64 = 86_400_000;
+            let target_ms = i64::from(daily.local_time_minutes % 1440) * 60_000;
+            let today_start = (now_ms / day_ms) * day_ms;
+            let candidate = today_start + target_ms;
+            if candidate > now_ms {
+                Some(candidate)
+            } else {
+                Some(candidate + day_ms)
+            }
+        }
+    }
+}
+
+pub(crate) fn describe_routine_schedule(schedule: &ScheduledTaskSchedule) -> String {
+    match schedule {
+        ScheduledTaskSchedule::Daily(daily) => {
+            let hour = (daily.local_time_minutes / 60) % 24;
+            let minute = daily.local_time_minutes % 60;
+            format!("Daily at {:02}:{:02}", hour, minute)
+        }
+        ScheduledTaskSchedule::Interval(interval) => {
+            let mins = (interval.every_seconds / 60).max(1);
+            if mins >= 60 && mins % 60 == 0 {
+                let hrs = mins / 60;
+                if hrs == 1 {
+                    "Every hour".to_string()
+                } else {
+                    format!("Every {} hours", hrs)
+                }
+            } else {
+                format!("Every {} min", mins)
+            }
+        }
+        ScheduledTaskSchedule::OneShot(_) => "One-shot".to_string(),
     }
 }
 

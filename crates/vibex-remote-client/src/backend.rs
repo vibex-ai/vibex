@@ -9303,6 +9303,10 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::PauseAllBots)
     }
 
+    fn resume_all_bots(&self) -> BackendFuture<'_, usize> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ResumeAllBots)
+    }
+
     fn start_fresh_home_chat(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, AgentSession> {
         self.bot_rpc(vibex_core::RemoteBotAction::StartFreshHomeChat { bot_id })
     }
@@ -9557,8 +9561,27 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::CreateBotRoom(request))
     }
 
+    fn update_bot_room(
+        &self,
+        request: vibex_core::UpdateBotRoomRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpdateBotRoom(request))
+    }
+
+    fn delete_bot_room(&self, room_id: String) -> BackendFuture<'_, ()> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DeleteBotRoom { room_id })
+    }
+
     fn list_bot_rooms(&self) -> BackendFuture<'_, Vec<vibex_core::BotRoomRecord>> {
         self.bot_rpc(vibex_core::RemoteBotAction::ListBotRooms)
+    }
+
+    fn list_bot_room_messages(
+        &self,
+        room_id: String,
+        limit: Option<usize>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRoomMessage>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotRoomMessages { room_id, limit })
     }
 
     fn route_bot_room_message(
@@ -9574,6 +9597,35 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             text,
             peer_requested_bot_ids,
         })
+    }
+
+    fn list_bot_routines(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::ScheduledTask>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotRoutines { bot_id })
+    }
+
+    fn create_bot_routine(
+        &self,
+        request: vibex_core::CreateBotRoutineRequest,
+    ) -> BackendFuture<'_, vibex_core::ScheduledTask> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CreateBotRoutine(request))
+    }
+
+    fn set_bot_routine_paused(
+        &self,
+        task_id: vibex_core::ScheduledTaskId,
+        paused: bool,
+    ) -> BackendFuture<'_, vibex_core::ScheduledTask> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SetBotRoutinePaused { task_id, paused })
+    }
+
+    fn delete_bot_routine(
+        &self,
+        task_id: vibex_core::ScheduledTaskId,
+    ) -> BackendFuture<'_, vibex_core::ScheduledTask> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DeleteBotRoutine { task_id })
     }
 
     fn run_dream_distillation(

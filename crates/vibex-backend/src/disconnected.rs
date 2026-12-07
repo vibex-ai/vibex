@@ -1939,6 +1939,10 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn resume_all_bots(&self) -> BackendFuture<'_, usize> {
+        disconnected_future!()
+    }
+
     fn start_fresh_home_chat(&self, _bot_id: vibex_core::BotId) -> BackendFuture<'_, AgentSession> {
         disconnected_future!()
     }
@@ -2164,7 +2168,26 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn update_bot_room(
+        &self,
+        _request: vibex_core::UpdateBotRoomRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        disconnected_future!()
+    }
+
+    fn delete_bot_room(&self, _room_id: String) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+
     fn list_bot_rooms(&self) -> BackendFuture<'_, Vec<vibex_core::BotRoomRecord>> {
+        disconnected_future!()
+    }
+
+    fn list_bot_room_messages(
+        &self,
+        _room_id: String,
+        _limit: Option<usize>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRoomMessage>> {
         disconnected_future!()
     }
 
@@ -2175,6 +2198,35 @@ impl crate::BotBackend for DisconnectedBackend {
         _text: String,
         _peer_requested_bot_ids: Vec<vibex_core::BotId>,
     ) -> BackendFuture<'_, vibex_core::BotRoomRouteOutcome> {
+        disconnected_future!()
+    }
+
+    fn list_bot_routines(
+        &self,
+        _bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::ScheduledTask>> {
+        disconnected_future!()
+    }
+
+    fn create_bot_routine(
+        &self,
+        _request: vibex_core::CreateBotRoutineRequest,
+    ) -> BackendFuture<'_, vibex_core::ScheduledTask> {
+        disconnected_future!()
+    }
+
+    fn set_bot_routine_paused(
+        &self,
+        _task_id: vibex_core::ScheduledTaskId,
+        _paused: bool,
+    ) -> BackendFuture<'_, vibex_core::ScheduledTask> {
+        disconnected_future!()
+    }
+
+    fn delete_bot_routine(
+        &self,
+        _task_id: vibex_core::ScheduledTaskId,
+    ) -> BackendFuture<'_, vibex_core::ScheduledTask> {
         disconnected_future!()
     }
 

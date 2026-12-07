@@ -1231,6 +1231,104 @@ pub struct BotRoomRouteOutcome {
     pub reason: String,
 }
 
+/// Request to update a multi-Bot room's title, members, or lead Bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateBotRoomRequest {
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_bot_ids: Option<Vec<BotId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_bot_id: Option<BotId>,
+}
+
+/// Author role for a message stored in a multi-Bot room conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotRoomSenderKind {
+    User,
+    Bot,
+    System,
+}
+
+/// One persisted message inside a multi-Bot collaboration room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRoomMessage {
+    pub id: String,
+    pub room_id: String,
+    pub sender_kind: BotRoomSenderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_bot_id: Option<BotId>,
+    pub sender_label: String,
+    pub text: String,
+    #[serde(default)]
+    pub routed_bot_ids: Vec<BotId>,
+    pub created_at_ms: i64,
+}
+
+/// Request to create a recurring or one-shot Bot Routine backed by `ScheduledTask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBotRoutineRequest {
+    pub bot_id: BotId,
+    pub title: String,
+    pub prompt: String,
+    pub schedule: crate::ScheduledTaskSchedule,
+    #[serde(default)]
+    pub mode: crate::ScheduledTaskBotRoutineMode,
+    #[serde(default)]
+    pub precheck: crate::ScheduledTaskPrecheckKind,
+}
+
+/// Correlation prefix used for structured inline Bot timeline events stored as
+/// `SystemNotice` timeline items.
+pub const BOT_TIMELINE_EVENT_CORRELATION_PREFIX: &str = "vibex:bot_event:";
+
+/// Kind of structured inline Bot timeline notice rendered in Bot conversations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotTimelineEventKind {
+    CreatedBot,
+    MessagedBot,
+    MessageFromBot,
+    CreatedRoutine,
+    RunningRoutine,
+}
+
+/// Structured JSON payload carried by `SystemNoticePayload.message` when the
+/// timeline item's correlation starts with `BOT_TIMELINE_EVENT_CORRELATION_PREFIX`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTimelineEventPayload {
+    pub kind: BotTimelineEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<crate::ScheduledTaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl BotTimelineEventPayload {
+    pub fn try_parse_from_notice(
+        correlation: Option<&str>,
+        message: &str,
+    ) -> Option<Self> {
+        let corr = correlation?;
+        if !corr.starts_with(BOT_TIMELINE_EVENT_CORRELATION_PREFIX) {
+            return None;
+        }
+        serde_json::from_str(message).ok()
+    }
+}
+
 /// Opt-in configuration for cross-session `DREAM` memory distillation (`P3-T02`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1323,6 +1421,7 @@ pub enum RemoteBotAction {
         bot_id: BotId,
     },
     PauseAllBots,
+    ResumeAllBots,
     StartFreshHomeChat {
         bot_id: BotId,
     },
@@ -1424,13 +1523,33 @@ pub enum RemoteBotAction {
     },
     CollaborateBetweenBots(BotPeerCollaborationRequest),
     CreateBotRoom(CreateBotRoomRequest),
+    UpdateBotRoom(UpdateBotRoomRequest),
+    DeleteBotRoom {
+        room_id: String,
+    },
     ListBotRooms,
+    ListBotRoomMessages {
+        room_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     RouteBotRoomMessage {
         room_id: String,
         sender_label: String,
         text: String,
         #[serde(default)]
         peer_requested_bot_ids: Vec<BotId>,
+    },
+    ListBotRoutines {
+        bot_id: BotId,
+    },
+    CreateBotRoutine(CreateBotRoutineRequest),
+    SetBotRoutinePaused {
+        task_id: crate::ScheduledTaskId,
+        paused: bool,
+    },
+    DeleteBotRoutine {
+        task_id: crate::ScheduledTaskId,
     },
     RunDreamDistillation {
         bot_id: BotId,
@@ -1457,6 +1576,8 @@ impl RemoteBotAction {
                 | Self::AskBtw(_)
                 | Self::ExportBundle { .. }
                 | Self::ListBotRooms
+                | Self::ListBotRoomMessages { .. }
+                | Self::ListBotRoutines { .. }
                 | Self::RunDreamDistillation {
                     apply_immediately: false,
                     ..

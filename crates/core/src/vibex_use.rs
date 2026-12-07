@@ -942,10 +942,13 @@ pub enum VibexUseTool {
     BotWatchPr,
     BotNoop,
     BotOffer,
+    BotCreate,
+    BotMessagePeer,
+    BotRoutineCreate,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 38] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -981,6 +984,9 @@ impl VibexUseTool {
         Self::BotWatchPr,
         Self::BotNoop,
         Self::BotOffer,
+        Self::BotCreate,
+        Self::BotMessagePeer,
+        Self::BotRoutineCreate,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1020,6 +1026,9 @@ impl VibexUseTool {
             Self::BotWatchPr => "vibex_bot_watch_pr",
             Self::BotNoop => "vibex_bot_noop",
             Self::BotOffer => "vibex_bot_offer",
+            Self::BotCreate => "vibex_bot_create",
+            Self::BotMessagePeer => "vibex_bot_message_peer",
+            Self::BotRoutineCreate => "vibex_bot_routine_create",
         }
     }
 
@@ -1038,6 +1047,9 @@ impl VibexUseTool {
                 | Self::BotWatchPr
                 | Self::BotNoop
                 | Self::BotOffer
+                | Self::BotCreate
+                | Self::BotMessagePeer
+                | Self::BotRoutineCreate
         )
     }
 
@@ -1355,6 +1367,22 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
         VibexUseTool::BotOffer => {
             "Present an idempotent inline action card inside the chat (such as requesting \
              repository allow-list access or connecting an IM channel)."
+        }
+        VibexUseTool::BotCreate => {
+            "Create a new specialist Bot on this machine with its own name, persona/SOUL, \
+             avatar color, and optional initial message. Use this when the user asks you to \
+             spin up a dedicated companion or specialist Bot, then record the inline event in \
+             the conversation."
+        }
+        VibexUseTool::BotMessagePeer => {
+            "Send a direct message, handoff, or consultation to another existing Bot by ID, \
+             slug, or display name, recording a visible inline peer-message notice in both \
+             conversations."
+        }
+        VibexUseTool::BotRoutineCreate => {
+            "Create a recurring or one-shot scheduled Routine for this Bot (or another named \
+             Bot) such as a daily digest, periodic check, or reminder, and emit an inline \
+             routine-created notice in the conversation."
         }
     }
 }
@@ -1915,6 +1943,57 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "payload": { "type": "object" }
             },
             "required": ["offerId", "kind", "title", "description", "actionLabel"]
+        }),
+        VibexUseTool::BotCreate => json!({
+            "type": "object",
+            "properties": {
+                "name": string("Display name for the new specialist Bot (for example 'Mail Manager' or 'Travel Planner')."),
+                "description": string("Short one-line description of what this Bot handles."),
+                "soul": string("Optional Markdown persona and operating rules for the new Bot's SOUL.md."),
+                "avatarColor": {
+                    "type": "string",
+                    "enum": ["obsidian", "indigo", "cobalt", "teal", "emerald", "amber", "coral", "plum", "slate", "sky"]
+                },
+                "replyStyle": {
+                    "type": "string",
+                    "enum": ["concise", "direct", "warm", "structured"]
+                },
+                "initialMessage": string("Optional first message or brief to send to the new Bot immediately after creating it.")
+            },
+            "required": ["name"]
+        }),
+        VibexUseTool::BotMessagePeer => json!({
+            "type": "object",
+            "properties": {
+                "targetBot": string("Target Bot ID, slug, or display name."),
+                "message": string("Message or instructions to deliver to the target Bot."),
+                "title": string("Optional short subject line for the collaboration."),
+                "kind": {
+                    "type": "string",
+                    "enum": ["handoff", "consult", "status"],
+                    "description": "Message intent: handoff (delegate work), consult (read-only question), or status (log without waking). Defaults to handoff."
+                }
+            },
+            "required": ["targetBot", "message"]
+        }),
+        VibexUseTool::BotRoutineCreate => json!({
+            "type": "object",
+            "properties": {
+                "title": string("Short routine title shown in the Details panel and timeline notice."),
+                "prompt": string("Instructions executed whenever the routine runs."),
+                "targetBot": string("Optional Bot ID, slug, or display name. Defaults to the current Bot."),
+                "scheduleKind": {
+                    "type": "string",
+                    "enum": ["daily", "interval", "once"],
+                    "description": "Schedule type. Defaults to 'daily'."
+                },
+                "hour": { "type": "integer", "minimum": 0, "maximum": 23, "description": "Hour of day (0-23) for daily schedules." },
+                "minute": { "type": "integer", "minimum": 0, "maximum": 59, "description": "Minute of hour (0-59) for daily schedules." },
+                "intervalMinutes": { "type": "integer", "minimum": 5, "maximum": 10080, "description": "Interval in minutes for interval schedules." },
+                "delayMinutes": { "type": "integer", "minimum": 1, "maximum": 129600, "description": "Minutes from now for one-shot schedules." },
+                "timezone": string("Optional IANA timezone name (defaults to local/UTC).")
+            },
+            "required": ["title", "prompt"]
         }),
     }
 }

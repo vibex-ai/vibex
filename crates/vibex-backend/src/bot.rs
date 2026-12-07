@@ -5,12 +5,13 @@ use vibex_core::{
     AgentSession, BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent,
     BotExportBundleResult, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
     BotItemStatus, BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry,
-    BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotRecord, BotRoomRecord,
-    BotRoomRouteOutcome, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot,
+    BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotRecord, BotRoomMessage,
+    BotRoomRecord, BotRoomRouteOutcome, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot,
     BotSuggestionStatus, BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion,
-    BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest, ForgetBotMemoryRequest,
-    HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest,
-    SendBotMessageRequest, TimelineItem, UpdateBotRequest,
+    BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
+    ForgetBotMemoryRequest, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
+    SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem,
+    UpdateBotRequest, UpdateBotRoomRequest,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult};
@@ -39,6 +40,8 @@ pub trait BotBackend: BackendBound {
     fn resume_bot(&self, bot_id: BotId) -> BackendFuture<'_, BotRecord>;
 
     fn pause_all_bots(&self) -> BackendFuture<'_, usize>;
+
+    fn resume_all_bots(&self) -> BackendFuture<'_, usize>;
 
     fn start_fresh_home_chat(&self, bot_id: BotId) -> BackendFuture<'_, AgentSession>;
 
@@ -165,7 +168,17 @@ pub trait BotBackend: BackendBound {
 
     fn create_bot_room(&self, request: CreateBotRoomRequest) -> BackendFuture<'_, BotRoomRecord>;
 
+    fn update_bot_room(&self, request: UpdateBotRoomRequest) -> BackendFuture<'_, BotRoomRecord>;
+
+    fn delete_bot_room(&self, room_id: String) -> BackendFuture<'_, ()>;
+
     fn list_bot_rooms(&self) -> BackendFuture<'_, Vec<BotRoomRecord>>;
+
+    fn list_bot_room_messages(
+        &self,
+        room_id: String,
+        limit: Option<usize>,
+    ) -> BackendFuture<'_, Vec<BotRoomMessage>>;
 
     fn route_bot_room_message(
         &self,
@@ -174,6 +187,21 @@ pub trait BotBackend: BackendBound {
         text: String,
         peer_requested_bot_ids: Vec<BotId>,
     ) -> BackendFuture<'_, BotRoomRouteOutcome>;
+
+    fn list_bot_routines(&self, bot_id: BotId) -> BackendFuture<'_, Vec<ScheduledTask>>;
+
+    fn create_bot_routine(
+        &self,
+        request: CreateBotRoutineRequest,
+    ) -> BackendFuture<'_, ScheduledTask>;
+
+    fn set_bot_routine_paused(
+        &self,
+        task_id: ScheduledTaskId,
+        paused: bool,
+    ) -> BackendFuture<'_, ScheduledTask>;
+
+    fn delete_bot_routine(&self, task_id: ScheduledTaskId) -> BackendFuture<'_, ScheduledTask>;
 
     fn run_dream_distillation(
         &self,

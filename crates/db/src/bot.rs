@@ -10,16 +10,17 @@ use serde::{Deserialize, Serialize};
 use vibex_core::{
     AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy, BotId,
     BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemQuestion, BotItemStatus,
-    BotLookAroundConfig, BotMemoryConfig, BotPrRef, BotRecord, BotRoomRecord, BotSessionLink,
-    BotTemplateId, BotWait, BotWaitId, BotWaitStatus, DelegationCollaborationKind,
-    DelegationWakeMode, ImBindingId, ProjectId, ScheduledTaskId, ScheduledTaskTarget,
-    SessionGroupId, SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult,
-    VibexSessionId, WorkspaceId, unix_timestamp_ms,
+    BotLookAroundConfig, BotMemoryConfig, BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord,
+    BotRoomSenderKind, BotSessionLink, BotTemplateId, BotWait, BotWaitId, BotWaitStatus,
+    DelegationCollaborationKind, DelegationWakeMode, ImBindingId, ProjectId, ScheduledTask,
+    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId,
+    SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult, VibexSessionId,
+    WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{
-    enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db, migration_applied,
-    optional_json_from_db_sql, parse_id_sql, parse_optional_id_sql, storage_err,
+    ScheduledTaskRepository, enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db,
+    migration_applied, optional_json_from_db_sql, parse_id_sql, parse_optional_id_sql, storage_err,
 };
 
 const BOT_TABLES: &[&str] = &[
@@ -29,6 +30,7 @@ const BOT_TABLES: &[&str] = &[
     "bot_waits",
     "bot_inbox_marks",
     "bot_rooms",
+    "bot_room_messages",
 ];
 
 const BOT_SCHEMA_SQL: &str = r#"
@@ -140,6 +142,20 @@ CREATE TABLE IF NOT EXISTS bot_rooms (
 
 CREATE INDEX IF NOT EXISTS idx_bot_rooms_updated
     ON bot_rooms(updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS bot_room_messages (
+    id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL REFERENCES bot_rooms(id) ON DELETE CASCADE,
+    sender_kind TEXT NOT NULL,
+    sender_bot_id TEXT,
+    sender_label TEXT NOT NULL,
+    text TEXT NOT NULL,
+    routed_bot_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_room_messages_room_created
+    ON bot_room_messages(room_id, created_at_ms ASC, id ASC);
 "#;
 
 fn default_bot_safety() -> AgentSessionSafety {
@@ -1270,6 +1286,32 @@ pub fn get_scheduled_task_target(
     }
 }
 
+/// Load all active/paused scheduled tasks targeting a specific Bot as a Routine.
+pub fn list_scheduled_tasks_for_bot(
+    conn: &Connection,
+    bot_id: &BotId,
+) -> VibexResult<Vec<ScheduledTask>> {
+    let all = ScheduledTaskRepository::list(
+        conn,
+        ScheduledTaskListRequest {
+            workspace_id: None,
+            status: None,
+            include_deleted: false,
+            limit: Some(500),
+        },
+    )?;
+    Ok(all
+        .into_iter()
+        .filter(|task| {
+            matches!(
+                &task.target,
+                ScheduledTaskTarget::BotRoutine { bot_id: target_bot_id, .. }
+                    if target_bot_id == bot_id
+            )
+        })
+        .collect())
+}
+
 /// Persistence for multi-Bot collaboration rooms (`P3-T02`).
 pub struct BotRoomRepository;
 
@@ -1338,6 +1380,69 @@ impl BotRoomRepository {
         Ok(out)
     }
 
+    pub fn update(
+        conn: &Connection,
+        room_id: &str,
+        title: Option<&str>,
+        member_bot_ids: Option<&[BotId]>,
+        lead_bot_id: Option<&BotId>,
+    ) -> VibexResult<BotRoomRecord> {
+        let mut current = Self::get(conn, room_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_room_not_found",
+                format!("bot room not found: {room_id}"),
+            )
+        })?;
+        if let Some(next_title) = title {
+            let trimmed = next_title.trim();
+            if !trimmed.is_empty() {
+                current.title = trimmed.to_string();
+            }
+        }
+        if let Some(next_members) = member_bot_ids {
+            if next_members.is_empty() {
+                return Err(VibexError::validation(
+                    "bot_room_empty_members",
+                    "bot room must contain at least one member bot",
+                ));
+            }
+            current.member_bot_ids = next_members.to_vec();
+            if !current.member_bot_ids.contains(&current.lead_bot_id) {
+                current.lead_bot_id = current.member_bot_ids[0].clone();
+            }
+            if let Some(last) = &current.last_addressed_bot_id
+                && !current.member_bot_ids.contains(last)
+            {
+                current.last_addressed_bot_id = None;
+            }
+        }
+        if let Some(next_lead) = lead_bot_id {
+            if current.member_bot_ids.contains(next_lead) {
+                current.lead_bot_id = next_lead.clone();
+            }
+        }
+        current.updated_at_ms = unix_timestamp_ms();
+        conn.execute(
+            "UPDATE bot_rooms
+             SET title = ?2, member_bot_ids_json = ?3, lead_bot_id = ?4,
+                 last_addressed_bot_id = ?5, updated_at_ms = ?6
+             WHERE id = ?1",
+            params![
+                room_id,
+                current.title,
+                json_to_db(&current.member_bot_ids)?,
+                current.lead_bot_id.as_str(),
+                current.last_addressed_bot_id.as_ref().map(BotId::as_str),
+                current.updated_at_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_room_update_failed",
+            "failed to update bot room",
+        ))?;
+        Ok(current)
+    }
+
     pub fn update_last_addressed(
         conn: &Connection,
         room_id: &str,
@@ -1386,6 +1491,93 @@ impl BotRoomRepository {
             last_addressed_bot_id: parse_optional_id_sql(row.get(5)?, BotId::parse)?,
             created_at_ms: row.get(6)?,
             updated_at_ms: row.get(7)?,
+        })
+    }
+}
+
+/// Persistence for messages exchanged inside a multi-Bot room.
+pub struct BotRoomMessageRepository;
+
+impl BotRoomMessageRepository {
+    pub fn insert(conn: &Connection, message: &BotRoomMessage) -> VibexResult<()> {
+        conn.execute(
+            "INSERT INTO bot_room_messages (
+                id, room_id, sender_kind, sender_bot_id, sender_label,
+                text, routed_bot_ids_json, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                message.id,
+                message.room_id,
+                enum_to_db(&message.sender_kind)?,
+                message.sender_bot_id.as_ref().map(BotId::as_str),
+                message.sender_label,
+                message.text,
+                json_to_db(&message.routed_bot_ids)?,
+                message.created_at_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "bot_room_message_insert_failed",
+            "failed to insert bot room message",
+        ))?;
+        let _ = conn.execute(
+            "UPDATE bot_rooms SET updated_at_ms = MAX(updated_at_ms, ?2) WHERE id = ?1",
+            params![message.room_id, message.created_at_ms],
+        );
+        Ok(())
+    }
+
+    pub fn list_by_room(
+        conn: &Connection,
+        room_id: &str,
+        limit: Option<usize>,
+    ) -> VibexResult<Vec<BotRoomMessage>> {
+        let cap = limit.unwrap_or(200).clamp(1, 1000) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, room_id, sender_kind, sender_bot_id, sender_label,
+                        text, routed_bot_ids_json, created_at_ms
+                 FROM (
+                     SELECT id, room_id, sender_kind, sender_bot_id, sender_label,
+                            text, routed_bot_ids_json, created_at_ms
+                     FROM bot_room_messages
+                     WHERE room_id = ?1
+                     ORDER BY created_at_ms DESC, id DESC
+                     LIMIT ?2
+                 )
+                 ORDER BY created_at_ms ASC, id ASC",
+            )
+            .map_err(storage_err(
+                "bot_room_message_list_failed",
+                "failed to prepare bot room messages query",
+            ))?;
+        let rows = stmt
+            .query_map(params![room_id, cap], Self::map_row)
+            .map_err(storage_err(
+                "bot_room_message_list_failed",
+                "failed to query bot room messages",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_room_message_list_failed",
+                "failed to map bot room message row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    fn map_row(row: &Row<'_>) -> rusqlite::Result<BotRoomMessage> {
+        let sender_kind: BotRoomSenderKind = enum_from_db_sql(row.get(2)?)?;
+        Ok(BotRoomMessage {
+            id: row.get(0)?,
+            room_id: row.get(1)?,
+            sender_kind,
+            sender_bot_id: parse_optional_id_sql(row.get(3)?, BotId::parse)?,
+            sender_label: row.get(4)?,
+            text: row.get(5)?,
+            routed_bot_ids: json_from_db_sql(row.get(6)?)?,
+            created_at_ms: row.get(7)?,
         })
     }
 }

@@ -6344,6 +6344,14 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn resume_all_bots(&self) -> BackendFuture<'_, usize> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().resume_all_bots().map_err(Into::into)
+        })
+    }
+
     fn start_fresh_home_chat(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, AgentSession> {
         let runtime = self.runtime.clone();
         Box::pin(async move {
@@ -6393,15 +6401,11 @@ impl crate::BotBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            let sender = request.sender_label.as_deref().unwrap_or("You");
             runtime
                 .bots()
-                .send_bot_message(
-                    &request.bot_id,
-                    request.session_id,
-                    request.text,
-                    request.attachments,
-                    sender,
+                .send_bot_message_request(
+                    request,
+                    "You",
                     "desktop_chat",
                     vibex_core::BotInputAuthority::Owner,
                 )
@@ -6781,11 +6785,45 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn update_bot_room(
+        &self,
+        request: vibex_core::UpdateBotRoomRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().update_bot_room(request).map_err(Into::into)
+        })
+    }
+
+    fn delete_bot_room(&self, room_id: String) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bots().delete_bot_room(&room_id).map_err(Into::into)
+        })
+    }
+
     fn list_bot_rooms(&self) -> BackendFuture<'_, Vec<vibex_core::BotRoomRecord>> {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
             runtime.bots().list_bot_rooms().map_err(Into::into)
+        })
+    }
+
+    fn list_bot_room_messages(
+        &self,
+        room_id: String,
+        limit: Option<usize>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRoomMessage>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_bot_room_messages(&room_id, limit)
+                .map_err(Into::into)
         })
     }
 
@@ -6803,6 +6841,63 @@ impl crate::BotBackend for NativeBackend {
                 .bots()
                 .route_bot_room_message(&room_id, &sender_label, text, peer_requested_bot_ids)
                 .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_bot_routines(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::ScheduledTask>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .list_bot_routines(&bot_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn create_bot_routine(
+        &self,
+        request: vibex_core::CreateBotRoutineRequest,
+    ) -> BackendFuture<'_, vibex_core::ScheduledTask> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .create_bot_routine(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_bot_routine_paused(
+        &self,
+        task_id: vibex_core::ScheduledTaskId,
+        paused: bool,
+    ) -> BackendFuture<'_, vibex_core::ScheduledTask> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .set_bot_routine_paused(&task_id, paused)
+                .map_err(Into::into)
+        })
+    }
+
+    fn delete_bot_routine(
+        &self,
+        task_id: vibex_core::ScheduledTaskId,
+    ) -> BackendFuture<'_, vibex_core::ScheduledTask> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .delete_bot_routine(&task_id)
                 .map_err(Into::into)
         })
     }

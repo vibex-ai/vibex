@@ -27,6 +27,8 @@ use crate::locale::{text, text_filled};
 pub enum BotMemoryDocTarget {
     /// Direct full-document edit of `home/memory/MEMORY.md`.
     GlobalMemory,
+    /// Direct full-document edit of `meta/SOUL.md`.
+    Soul,
     /// Direct full-document edit of `home/memory/<slug>.md`.
     Topic { slug: String, title: String },
     /// Quick creation of a new durable memory note (works locally & remotely).
@@ -37,6 +39,7 @@ impl BotMemoryDocTarget {
     pub fn display_title(&self) -> String {
         match self {
             Self::GlobalMemory => "MEMORY.md".to_string(),
+            Self::Soul => "SOUL.md".to_string(),
             Self::Topic { title, .. } => title.clone(),
             Self::NewNote => text("New memory note", "新建记忆笔记", "新增記憶筆記").to_string(),
         }
@@ -45,6 +48,7 @@ impl BotMemoryDocTarget {
     pub fn relative_path(&self) -> String {
         match self {
             Self::GlobalMemory => "memory/MEMORY.md".to_string(),
+            Self::Soul => "meta/SOUL.md".to_string(),
             Self::Topic { slug, .. } => format!("memory/{slug}.md"),
             Self::NewNote => "memory/MEMORY.md".to_string(),
         }
@@ -95,6 +99,40 @@ impl BotMemoryDocDraft {
             original_content: initial,
             max_lines: snapshot.global_max_lines,
             max_bytes: snapshot.global_max_bytes,
+            saving: false,
+            error: None,
+            notice: None,
+        }
+    }
+
+    pub fn open_soul(
+        bot_id: BotId,
+        home_dir: String,
+        initial_soul: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let placeholder = text(
+            "Define this Bot's persona, tone, boundaries, and standing instructions in Markdown",
+            "使用 Markdown 定义该 Bot 的人设、语气、边界与长期工作原则",
+            "使用 Markdown 定義該 Bot 的人設、語氣、邊界與長期工作原則",
+        );
+        let content_input = cx.new(|cx| {
+            let mut input = TextareaState::new(window, cx)
+                .auto_grow(16, 36)
+                .placeholder(placeholder);
+            input.set_value(initial_soul.clone(), window, cx);
+            input
+        });
+        Self {
+            bot_id,
+            target: BotMemoryDocTarget::Soul,
+            home_dir,
+            topic_input: None,
+            content_input,
+            original_content: initial_soul,
+            max_lines: 400,
+            max_bytes: 32 * 1024,
             saving: false,
             error: None,
             notice: None,
@@ -166,8 +204,12 @@ impl BotMemoryDocDraft {
             topic_input: Some(topic_input),
             content_input,
             original_content: String::new(),
-            max_lines: snapshot.map(|m| m.global_max_lines).unwrap_or(200),
-            max_bytes: snapshot.map(|m| m.global_max_bytes).unwrap_or(16 * 1024),
+            max_lines: snapshot
+                .map(|m| m.global_max_lines)
+                .unwrap_or(vibex_core::BOT_MEMORY_MAX_LINES),
+            max_bytes: snapshot
+                .map(|m| m.global_max_bytes)
+                .unwrap_or(vibex_core::BOT_MEMORY_MAX_BYTES),
             saving: false,
             error: None,
             notice: None,
@@ -185,9 +227,11 @@ pub fn resolve_bot_memory_doc_path(home_dir: &str, target: &BotMemoryDocTarget) 
     if home_dir.trim().is_empty() {
         return None;
     }
-    let memory_dir = Path::new(home_dir).join("memory");
+    let home = Path::new(home_dir);
+    let memory_dir = home.join("memory");
     match target {
         BotMemoryDocTarget::GlobalMemory => Some(memory_dir.join("MEMORY.md")),
+        BotMemoryDocTarget::Soul => home.parent().map(|root| root.join("meta").join("SOUL.md")),
         BotMemoryDocTarget::Topic { slug, .. } => {
             let trimmed = slug.trim();
             if trimmed.is_empty()
