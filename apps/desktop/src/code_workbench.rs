@@ -15631,6 +15631,9 @@ impl CodeWorkbench {
                 .editors
                 .buffers
                 .get(&path)
+                .filter(|b| {
+                    b.dirty || (md_mode == MarkdownViewMode::Split && !b.content.is_empty())
+                })
                 .map(|b| Arc::<str>::from(b.content.as_str()))
                 .unwrap_or(source);
             let workspace_links = links.iter().take(32).cloned().collect::<Vec<_>>();
@@ -15677,8 +15680,12 @@ impl CodeWorkbench {
             if let Some(style) = text_view_style(MarkdownPresentation::Document, cx) {
                 markdown_view = markdown_view.style(style);
             }
-            let preview_pane = h_flex()
+            let preview_pane = div()
+                .flex()
+                .flex_row()
+                .items_stretch()
                 .flex_1()
+                .size_full()
                 .min_h_0()
                 .min_w_0()
                 .when(toc_open, |this| {
@@ -15759,7 +15766,15 @@ impl CodeWorkbench {
                             })),
                     )
                 })
-                .child(div().flex_1().min_h_0().min_w_0().p_4().child(markdown_view));
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .p_4()
+                        .child(markdown_view),
+                );
 
             let body = if md_mode == MarkdownViewMode::Split
                 && let Some(binding) = self.editor_bindings.get(&path).cloned()
@@ -15777,24 +15792,26 @@ impl CodeWorkbench {
                     .child(
                         h_resizable(format!("markdown-split:{path}"))
                             .child(
-                                resizable_panel().size_range(px(220.0)..px(4000.0)).child(
-                                    div()
-                                        .size_full()
-                                        .min_h_0()
-                                        .font_family(self.code_font_family.clone())
-                                        .text_size(px(f32::from(self.code_font_size)))
-                                        .font_weight(code_font_weight(cx))
-                                        .child(
-                                            Editor::new(&binding.input)
-                                                .appearance(false)
-                                                .h_full()
-                                                .disabled(!editable),
-                                        ),
-                                ),
+                                resizable_panel()
+                                    .size_range(px(220.0)..gpui::Pixels::MAX)
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .min_h_0()
+                                            .font_family(self.code_font_family.clone())
+                                            .text_size(px(f32::from(self.code_font_size)))
+                                            .font_weight(code_font_weight(cx))
+                                            .child(
+                                                Editor::new(&binding.input)
+                                                    .appearance(false)
+                                                    .h_full()
+                                                    .disabled(!editable),
+                                            ),
+                                    ),
                             )
                             .child(
                                 resizable_panel()
-                                    .size_range(px(220.0)..px(4000.0))
+                                    .size_range(px(220.0)..gpui::Pixels::MAX)
                                     .child(preview_pane),
                             ),
                     )
@@ -31494,6 +31511,12 @@ mod tests {
         assert!(
             blocks > 1,
             "the document must render through the virtualized list, got {blocks} blocks"
+        );
+        let viewport = state.read_with(cx, |state, _| state.list_state().viewport_bounds());
+        assert!(
+            viewport.size.height > px(0.) && viewport.size.width > px(0.),
+            "markdown preview viewport must have non-zero size, got {:?}",
+            viewport.size
         );
 
         state.update(cx, |state, _| {
