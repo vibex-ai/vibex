@@ -35,11 +35,42 @@ pub(crate) const BACKGROUND_IMAGE_DIRECTORY: &str = "backgrounds";
 /// file is read and decoded on the way in.
 const BACKGROUND_IMAGE_MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 
-/// The largest source image the importer accepts, before any decode.
+/// The largest static image stored without resizing.
 ///
-/// Bounded separately from the byte size: a small file can name a huge canvas,
-/// and a canvas is what the renderer has to upload.
-const BACKGROUND_IMAGE_MAX_SOURCE_PIXELS: u64 = 40_000_000;
+/// Covers full 8K (`7680×4320` ≈ 33.2 MP) untouched so normal wallpapers suffer
+/// no generation loss. Larger static photos (such as 50–200 MP camera photos or
+/// oversized illustrations) are automatically downscaled on import rather than
+/// rejected.
+const BACKGROUND_IMAGE_MAX_STORED_PIXELS: u64 = 40_000_000;
+
+/// The largest width or height stored without resizing.
+///
+/// GPUI's wgpu sprite atlas refuses tiles exceeding the GPU's
+/// `max_texture_dimension_2d` (commonly 8192 on downlevel/WebGL2-class GPUs).
+/// Keeping stored wallpapers at or below 8192 pixels per edge prevents an
+/// ultra-wide or tall image from importing cleanly and then failing to paint.
+const BACKGROUND_IMAGE_MAX_STORED_EDGE: u32 = 8192;
+
+/// Target maximum edge when downscaling an oversized static wallpaper.
+///
+/// 5120 pixels preserves crispness up to 5K displays while guaranteeing the
+/// stored result stays well inside both the 40 MP pixel ceiling (at most 26.2 MP
+/// for a 1:1 canvas) and the 8192-pixel GPU texture limit.
+const BACKGROUND_IMAGE_DOWNSCALE_MAX_EDGE: u32 = 5120;
+
+/// Hard decompression-bomb ceiling checked from image headers before decoding.
+///
+/// Accepts up to 250 MP (e.g. 200 MP smartphone photos or 16K artwork) for
+/// downscaling, while rejecting pathological headers before any pixel buffer is
+/// allocated.
+const BACKGROUND_IMAGE_MAX_DECODE_PIXELS: u64 = 250_000_000;
+
+/// Allocation limit passed to `image::ImageReader` when decoding an oversized
+/// static image for downscaling (250 MP × 4 bytes/pixel ≈ 1 GiB).
+const BACKGROUND_IMAGE_MAX_DECODE_ALLOC_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// JPEG quality used when encoding a downscaled opaque wallpaper.
+const BACKGROUND_IMAGE_DOWNSCALE_JPEG_QUALITY: u8 = 90;
 
 /// The largest animation the importer accepts, as pixels across every frame.
 ///
@@ -98,17 +129,37 @@ pub(crate) fn resolve(home: Option<&Path>, state: &BackgroundImageUiState) -> Op
 /// Imports `source` into the managed background directory and returns the file
 /// name it is stored under.
 ///
-/// The stored file keeps its original bytes and format: a wallpaper is not
-/// resized or re-encoded on the way in, so no generation loss and no large PNG
-/// standing in for a JPEG. Equal content reuses one file, and the copy lands
+/// Normal-sized wallpapers keep their original bytes and format: no generation
+/// loss and no large PNG standing in for a JPEG. Oversized static images (over
+/// 40 MP or wider/taller than 8192 px, up to 250 MP) are automatically scaled
+/// down to fit within 5120 px so they upload cleanly to the GPU instead of
+/// failing import. Equal stored content reuses one file, and writes land
 /// through a temporary name so a failed import never leaves a half-written
 /// image behind.
 ///
-/// An animation — GIF or animated WebP — is stored the same way and loops as the
+/// An animation — GIF or animated WebP — is stored untouched and loops as the
 /// wallpaper, which is why its frames are counted here: the renderer decodes
 /// every frame of the file and keeps them, so the budget has to be checked
 /// before the file is accepted rather than when it is painted.
 pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
+    import_with_limits(
+        source,
+        home,
+        BACKGROUND_IMAGE_MAX_STORED_PIXELS,
+        BACKGROUND_IMAGE_MAX_STORED_EDGE,
+        BACKGROUND_IMAGE_DOWNSCALE_MAX_EDGE,
+        BACKGROUND_IMAGE_MAX_DECODE_PIXELS,
+    )
+}
+
+fn import_with_limits(
+    source: &Path,
+    home: &Path,
+    max_stored_pixels: u64,
+    max_stored_edge: u32,
+    downscale_max_edge: u32,
+    max_decode_pixels: u64,
+) -> Result<String, String> {
     let metadata = std::fs::metadata(source)
         .map_err(|error| format!("could not read the selected file: {error}"))?;
     if !metadata.is_file() {
@@ -119,9 +170,10 @@ pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
     }
     let file = std::fs::File::open(source)
         .map_err(|error| format!("could not read the selected file: {error}"))?;
-    let reader = image::ImageReader::new(std::io::BufReader::new(file))
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
         .with_guessed_format()
         .map_err(|error| format!("could not read the selected file: {error}"))?;
+    reader.limits(decode_limits());
     let Some(format) = reader.format() else {
         return Err("choose a PNG, JPEG, WebP, GIF, BMP, or TIFF image".to_string());
     };
@@ -131,19 +183,20 @@ pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
     let (width, height) = reader
         .into_dimensions()
         .map_err(|error| format!("unsupported or invalid image: {error}"))?;
-    if width == 0
-        || height == 0
-        || u64::from(width)
-            .checked_mul(u64::from(height))
-            .is_none_or(|pixels| pixels > BACKGROUND_IMAGE_MAX_SOURCE_PIXELS)
-    {
+    let Some(pixels) = u64::from(width).checked_mul(u64::from(height)) else {
+        return Err("the selected image dimensions are too large".to_string());
+    };
+    if width == 0 || height == 0 || pixels > max_decode_pixels {
         return Err("the selected image dimensions are too large".to_string());
     }
-    if let Some(frames) = animation_frames(source, format) {
-        let total = u64::from(width)
-            .checked_mul(u64::from(height))
-            .and_then(|pixels| pixels.checked_mul(u64::from(frames)));
-        if total.is_none_or(|pixels| pixels > BACKGROUND_IMAGE_MAX_ANIMATION_PIXELS) {
+
+    let animated_frames = animation_frames(source, format);
+    if let Some(frames) = animated_frames {
+        let total = pixels.checked_mul(u64::from(frames));
+        if width > max_stored_edge
+            || height > max_stored_edge
+            || total.is_none_or(|pixels| pixels > BACKGROUND_IMAGE_MAX_ANIMATION_PIXELS)
+        {
             return Err(
                 "the animation is too large to loop as a wallpaper: shorten it, or scale it to \
                  about 720p"
@@ -152,7 +205,30 @@ pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
         }
     }
 
+    let needs_downscale = animated_frames.is_none()
+        && (pixels > max_stored_pixels || width > max_stored_edge || height > max_stored_edge);
+    if needs_downscale {
+        let (encoded, stored_extension) = decode_and_downscale(source, format, downscale_max_edge)?;
+        let digest = format!("{:x}", Sha256::digest(&encoded));
+        return install_bytes(home, &digest, stored_extension, &encoded);
+    }
+
     let digest = file_digest(source)?;
+    install_copy(home, &digest, extension, source)
+}
+
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(BACKGROUND_IMAGE_MAX_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn install_copy(
+    home: &Path,
+    digest: &str,
+    extension: &str,
+    source: &Path,
+) -> Result<String, String> {
     let file_name = format!("{digest}.{extension}");
     let directory = home.join(BACKGROUND_IMAGE_DIRECTORY);
     std::fs::create_dir_all(&directory)
@@ -172,12 +248,104 @@ pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
     Ok(file_name)
 }
 
+fn install_bytes(
+    home: &Path,
+    digest: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let file_name = format!("{digest}.{extension}");
+    let directory = home.join(BACKGROUND_IMAGE_DIRECTORY);
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("could not create background image storage: {error}"))?;
+    let destination = directory.join(&file_name);
+    if !destination.exists() {
+        let temporary = directory.join(format!(".{digest}.tmp"));
+        if let Err(error) = std::fs::write(&temporary, bytes) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("could not store the background image: {error}"));
+        }
+        if let Err(error) = std::fs::rename(&temporary, &destination) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("could not install the background image: {error}"));
+        }
+    }
+    Ok(file_name)
+}
+
+fn decode_and_downscale(
+    source: &Path,
+    format: image::ImageFormat,
+    max_edge: u32,
+) -> Result<(Vec<u8>, &'static str), String> {
+    use image::ImageDecoder as _;
+
+    let file = std::fs::File::open(source)
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    let mut reader = image::ImageReader::with_format(std::io::BufReader::new(file), format);
+    reader.limits(decode_limits());
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|error| format!("unsupported or invalid image: {error}"))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder)
+        .map_err(|error| format!("could not decode the selected image: {error}"))?;
+    decoded.apply_orientation(orientation);
+
+    let resized = decoded.resize(max_edge, max_edge, image::imageops::FilterType::Triangle);
+    encode_downscaled(&resized)
+}
+
+fn has_transparency(image: &image::DynamicImage) -> bool {
+    if !image.color().has_alpha() {
+        return false;
+    }
+    if let Some(rgba) = image.as_rgba8() {
+        rgba.pixels().any(|pixel| pixel[3] < u8::MAX)
+    } else {
+        image.to_rgba8().pixels().any(|pixel| pixel[3] < u8::MAX)
+    }
+}
+
+fn encode_downscaled(image: &image::DynamicImage) -> Result<(Vec<u8>, &'static str), String> {
+    let mut bytes = Vec::new();
+    if has_transparency(image) {
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .map_err(|error| format!("could not encode the resized background image: {error}"))?;
+        Ok((bytes, "png"))
+    } else {
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut bytes,
+            BACKGROUND_IMAGE_DOWNSCALE_JPEG_QUALITY,
+        );
+        if let Some(rgb) = image.as_rgb8() {
+            encoder.encode_image(rgb).map_err(|error| {
+                format!("could not encode the resized background image: {error}")
+            })?;
+        } else {
+            let rgb = image.to_rgb8();
+            encoder.encode_image(&rgb).map_err(|error| {
+                format!("could not encode the resized background image: {error}")
+            })?;
+        }
+        Ok((bytes, "jpg"))
+    }
+}
+
 /// How many frames `source` holds, when it holds an animation at all.
 ///
 /// GIF and WebP are the two formats the image element loops; every other
-/// accepted format is a single still and reports `None`. The frames are decoded
-/// to count them, on the import's own task rather than the UI thread, and each
-/// one is dropped as it is counted.
+/// accepted format (and a single-frame GIF or static WebP) is a single still
+/// and reports `None`. The frames are decoded to count them, on the import's
+/// own task rather than the UI thread, and each one is dropped as it is
+/// counted.
 fn animation_frames(source: &Path, format: image::ImageFormat) -> Option<u32> {
     use image::AnimationDecoder as _;
 
@@ -196,7 +364,7 @@ fn animation_frames(source: &Path, format: image::ImageFormat) -> Option<u32> {
         }
         _ => return None,
     };
-    u32::try_from(frames).ok()
+    (frames > 1).then(|| u32::try_from(frames).ok()).flatten()
 }
 
 /// The SHA-256 of a file's bytes, read in chunks so a large wallpaper never has
@@ -631,6 +799,119 @@ mod tests {
         }
         assert_eq!(canonical_extension(image::ImageFormat::Ico), None);
         assert_eq!(canonical_extension(image::ImageFormat::Avif), None);
+    }
+
+    /// Writes a minimal valid PNG IHDR + empty IDAT header declaring
+    /// `width × height` without allocating or encoding pixel data, for
+    /// header-guard tests.
+    fn write_png_header_only(directory: &Path, name: &str, width: u32, height: u32) -> PathBuf {
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &byte in kind.iter().chain(data.iter()) {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            crc ^= 0xFFFF_FFFF;
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+
+        let mut bytes = Vec::with_capacity(45);
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        push_chunk(&mut bytes, b"IHDR", &ihdr);
+        push_chunk(&mut bytes, b"IDAT", &[]);
+
+        let path = directory.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Static images wider/taller than the GPU-safe edge limit (8192 px) are
+    /// automatically downscaled to fit within 5120 px rather than rejected,
+    /// encoding opaque images as JPEG and preserving PNG alpha when present.
+    #[test]
+    fn an_oversized_static_image_is_downscaled_instead_of_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+
+        let opaque_wide = write_png(source_dir.path(), "wide-opaque.png", 9000, 16);
+        let opaque_name = import(&opaque_wide, home.path()).unwrap();
+        assert!(background_image_file_name_is_valid(&opaque_name));
+        assert!(
+            opaque_name.ends_with(".jpg"),
+            "opaque downscaled image should be stored as .jpg, got {opaque_name}"
+        );
+        let stored_opaque = path(home.path(), &opaque_name);
+        let (w, h) = image::image_dimensions(&stored_opaque).unwrap();
+        assert_eq!(w, BACKGROUND_IMAGE_DOWNSCALE_MAX_EDGE);
+        assert!(h > 0 && h <= 16);
+        // Re-importing the same oversized image produces the same digest/file.
+        assert_eq!(import(&opaque_wide, home.path()).unwrap(), opaque_name);
+
+        let transparent_wide = write_png_in_color(
+            source_dir.path(),
+            "wide-alpha.png",
+            9000,
+            16,
+            [10, 20, 30, 128],
+        );
+        let transparent_name = import(&transparent_wide, home.path()).unwrap();
+        assert!(background_image_file_name_is_valid(&transparent_name));
+        assert!(
+            transparent_name.ends_with(".png"),
+            "transparent downscaled image should preserve .png, got {transparent_name}"
+        );
+        let stored_transparent = path(home.path(), &transparent_name);
+        let (tw, th) = image::image_dimensions(&stored_transparent).unwrap();
+        assert_eq!(tw, BACKGROUND_IMAGE_DOWNSCALE_MAX_EDGE);
+        assert!(th > 0 && th <= 16);
+    }
+
+    /// Static images whose total pixel count exceeds the direct-store ceiling
+    /// (even when both edges are inside the GPU edge limit) are also downscaled
+    /// cleanly instead of failing with "dimensions are too large".
+    #[test]
+    fn a_static_image_over_the_stored_pixel_budget_is_downscaled() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+
+        let source = write_png(source_dir.path(), "dense.png", 400, 300);
+        // 400×300 = 120,000 pixels > 100,000 max_stored_pixels, while edges <= 8192.
+        let file_name =
+            import_with_limits(&source, home.path(), 100_000, 8192, 200, 1_000_000).unwrap();
+        assert!(background_image_file_name_is_valid(&file_name));
+        assert!(file_name.ends_with(".jpg"));
+        let (w, h) = image::image_dimensions(path(home.path(), &file_name)).unwrap();
+        assert_eq!((w, h), (200, 150));
+    }
+
+    /// Extreme decompression-bomb headers past the 250 MP decode ceiling are
+    /// rejected immediately from the image header without allocating.
+    #[test]
+    fn an_extreme_canvas_past_the_decode_guard_is_still_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+
+        let bomb = write_png_header_only(source_dir.path(), "bomb.png", 20_000, 20_000);
+        let error = import(&bomb, home.path()).unwrap_err();
+        assert!(
+            error.contains("dimensions are too large"),
+            "unexpected rejection: {error}"
+        );
+        assert!(!home.path().join(BACKGROUND_IMAGE_DIRECTORY).exists());
     }
 
     /// An animated wallpaper loops only if its image element declares an id: the
