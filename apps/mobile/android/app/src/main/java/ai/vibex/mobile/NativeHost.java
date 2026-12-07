@@ -155,9 +155,12 @@ public final class NativeHost {
     /** Requests immediate voice input activation when returning from the capsule. */
     public static native void nativeCapsuleRequestVoice();
 
+    /** Requests opening the capsule's target session when returning to Vibex. */
+    public static native void nativeCapsuleOpenSession(String sessionId);
+
     /** Invoked by Rust via JNI whenever the agent/session capsule status changes. */
-    public static void updateCapsuleStatus(String state, String summary) {
-        ai.vibex.mobile.capsule.CapsuleOverlayController.updateStatus(state, summary);
+    public static void updateCapsuleStatus(String state, String summary, String sessionId) {
+        ai.vibex.mobile.capsule.CapsuleOverlayController.updateStatus(state, summary, sessionId);
     }
 
     // -------------------------------------------------------------------------

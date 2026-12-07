@@ -171,6 +171,8 @@ static CAPSULE_QUICK_ASKS: OnceLock<Mutex<VecDeque<CapsuleQuickAsk>>> = OnceLock
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 static CAPSULE_VOICE_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+static CAPSULE_OPEN_SESSION_REQUEST: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
 
 /// The name the platform reports for this phone, once the host sets it.
 static DEVICE_NAME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -1014,6 +1016,32 @@ pub fn take_capsule_voice_request() -> bool {
     CAPSULE_VOICE_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// Signals that the user requested opening the target session from the Android
+/// floating capsule (via long-press, urgent tap, or the Progress action).
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(dead_code, reason = "called by the Android capsule overlay")
+)]
+pub fn request_capsule_open_session(session_id: Option<&str>) {
+    let normalized = session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    *CAPSULE_OPEN_SESSION_REQUEST
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(normalized);
+}
+
+/// Returns the pending session-open request from the floating capsule, if any.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+pub fn take_capsule_open_session_request() -> Option<Option<String>> {
+    CAPSULE_OPEN_SESSION_REQUEST
+        .get()
+        .and_then(|slot| slot.lock().ok().and_then(|mut pending| pending.take()))
+}
+
 /// Requests the host has not taken yet. The shells poll them: a request is a
 /// button press, not a stream, so polling on their existing timer is enough
 /// and needs no callback object across JNI.
@@ -1388,6 +1416,28 @@ mod shared_text_tests {
         request_capsule_voice();
         assert!(take_capsule_voice_request());
         assert!(!take_capsule_voice_request());
+    }
+
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    #[test]
+    fn capsule_open_session_request_normalizes_and_drains_once() {
+        let _ = take_capsule_open_session_request();
+        assert_eq!(take_capsule_open_session_request(), None);
+
+        request_capsule_open_session(Some("  sess_123  "));
+        assert_eq!(
+            take_capsule_open_session_request(),
+            Some(Some("sess_123".to_owned()))
+        );
+        assert_eq!(take_capsule_open_session_request(), None);
+
+        request_capsule_open_session(Some("   "));
+        assert_eq!(take_capsule_open_session_request(), Some(None));
+        assert_eq!(take_capsule_open_session_request(), None);
+
+        request_capsule_open_session(None);
+        assert_eq!(take_capsule_open_session_request(), Some(None));
+        assert_eq!(take_capsule_open_session_request(), None);
     }
 }
 

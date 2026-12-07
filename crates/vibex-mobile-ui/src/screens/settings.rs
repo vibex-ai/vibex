@@ -113,8 +113,6 @@ pub struct PhoneControlUiState {
     pub capsule_auto_dock: bool,
     /// Whether the capsule hides automatically during immersive fullscreen apps.
     pub capsule_hide_fullscreen: bool,
-    /// Whether long-pressing the capsule triggers voice input directly.
-    pub capsule_long_press_voice: bool,
     /// Whether the Android Quick Settings tile is enabled.
     pub capsule_tile_enabled: bool,
 }
@@ -937,7 +935,6 @@ fn conversation_page(host: SettingsHost) -> impl IntoElement {
         let capsule_enabled_sig = signal(state.with_untracked(|s| s.capsule_enabled));
         let capsule_auto_dock_sig = signal(state.with_untracked(|s| s.capsule_auto_dock));
         let capsule_hide_fs_sig = signal(state.with_untracked(|s| s.capsule_hide_fullscreen));
-        let capsule_lp_voice_sig = signal(state.with_untracked(|s| s.capsule_long_press_voice));
         let capsule_tile_sig = signal(state.with_untracked(|s| s.capsule_tile_enabled));
         effect(move || {
             let snap = state.get();
@@ -950,9 +947,6 @@ fn conversation_page(host: SettingsHost) -> impl IntoElement {
             if capsule_hide_fs_sig.get_untracked() != snap.capsule_hide_fullscreen {
                 capsule_hide_fs_sig.set(snap.capsule_hide_fullscreen);
             }
-            if capsule_lp_voice_sig.get_untracked() != snap.capsule_long_press_voice {
-                capsule_lp_voice_sig.set(snap.capsule_long_press_voice);
-            }
             if capsule_tile_sig.get_untracked() != snap.capsule_tile_enabled {
                 capsule_tile_sig.set(snap.capsule_tile_enabled);
             }
@@ -963,9 +957,9 @@ fn conversation_page(host: SettingsHost) -> impl IntoElement {
             toggle_row(
                 copy::text("Floating status capsule", "全局悬浮状态胶囊", "全域懸浮狀態膠囊"),
                 copy::text(
-                    "Shows Agent status over other apps with a fan menu for screen capture, voice, and quick ask",
-                    "跨应用展示 Agent 运行状态，点按展开扇形菜单进行问这一屏、语音或快捷提问",
-                    "跨應用顯示 Agent 執行狀態，點按展開扇形選單進行問這一屏、語音或快速提問",
+                    "Shows Agent status over other apps; tap for the fan menu or long-press to open the session",
+                    "跨应用展示 Agent 运行状态，点按展开扇形菜单，长按直接打开对应会话",
+                    "跨應用顯示 Agent 執行狀態，點按展開扇形選單，長按直接開啟對應工作階段",
                 ),
                 capsule_enabled_sig,
                 {
@@ -1009,27 +1003,6 @@ fn conversation_page(host: SettingsHost) -> impl IntoElement {
                     Rc::new(move |enabled| {
                         act(
                             "set_capsule_hide_fullscreen",
-                            if enabled { "true" } else { "false" },
-                        );
-                    })
-                },
-                None,
-            )
-            .into_element(),
-            divider().into_element(),
-            toggle_row(
-                copy::text("Long-press for voice", "长按胶囊语音提问", "長按膠囊語音提問"),
-                copy::text(
-                    "Long-press the floating capsule to jump straight into voice input",
-                    "长按悬浮胶囊直接返回 Vibex 并开始语音输入",
-                    "長按懸浮膠囊直接返回 Vibex 並開始語音輸入",
-                ),
-                capsule_lp_voice_sig,
-                {
-                    let act = capsule_action.clone();
-                    Rc::new(move |enabled| {
-                        act(
-                            "set_capsule_long_press_voice",
                             if enabled { "true" } else { "false" },
                         );
                     })

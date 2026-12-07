@@ -459,11 +459,6 @@ object PhoneRpcDispatcher {
                 ai.vibex.mobile.capsule.CapsuleOverlayController.syncVisibility(ctx)
             }
 
-            "set_capsule_long_press_voice" -> {
-                val enabled = arg == "true" || arg == "1"
-                ai.vibex.mobile.capsule.CapsulePrefs.setLongPressVoice(ctx, enabled)
-            }
-
             "set_capsule_quick_tile" -> {
                 val enabled = arg == "true" || arg == "1"
                 ai.vibex.mobile.capsule.CapsulePrefs.setQuickTileEnabled(ctx, enabled)

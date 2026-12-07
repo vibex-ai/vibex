@@ -14,7 +14,6 @@ object CapsulePrefs {
     private const val KEY_ENABLED = "enabled"
     private const val KEY_AUTO_DOCK = "auto_dock_edge"
     private const val KEY_HIDE_FULLSCREEN = "hide_in_fullscreen"
-    private const val KEY_LONG_PRESS_VOICE = "long_press_voice"
     private const val KEY_QUICK_TILE = "quick_tile_enabled"
     private const val KEY_DOCK_SIDE = "dock_side"
     private const val KEY_Y_FRACTION = "y_fraction"
@@ -39,13 +38,6 @@ object CapsulePrefs {
 
     fun setHideInFullscreen(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_HIDE_FULLSCREEN, enabled).apply()
-    }
-
-    fun isLongPressVoice(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_LONG_PRESS_VOICE, true)
-
-    fun setLongPressVoice(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_LONG_PRESS_VOICE, enabled).apply()
     }
 
     fun isQuickTileEnabled(context: Context): Boolean =
@@ -91,7 +83,6 @@ object CapsulePrefs {
         target.put("capsule_enabled", isEnabled(context))
         target.put("capsule_auto_dock", isAutoDockEdge(context))
         target.put("capsule_hide_fullscreen", isHideInFullscreen(context))
-        target.put("capsule_long_press_voice", isLongPressVoice(context))
         target.put("capsule_tile_enabled", isQuickTileEnabled(context))
     }
 }

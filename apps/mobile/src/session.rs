@@ -258,6 +258,27 @@ enum TimelineFetchOutcome {
     },
 }
 
+/// Summary of the current Agent/session state mirrored onto the Android
+/// floating status capsule.
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapsuleStatusSnapshot {
+    pub state: &'static str,
+    pub summary: String,
+    pub session_id: Option<String>,
+}
+
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+impl CapsuleStatusSnapshot {
+    pub fn idle() -> Self {
+        Self {
+            state: "idle",
+            summary: String::new(),
+            session_id: None,
+        }
+    }
+}
+
 /// The wait before the first reconnect attempt, and its ceiling.
 const RECONNECT_MIN_MS: u64 = 500;
 const RECONNECT_MAX_MS: u64 = 15_000;
@@ -4027,10 +4048,39 @@ impl SessionService {
         }
     }
 
-    /// Summarizes the current Agent/session state and active session title for
-    /// the floating status capsule.
+    /// Opens the session associated with the floating status capsule and
+    /// dismisses transient session overlays so the conversation is immediately visible.
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
-    pub fn capsule_status(&self) -> (&'static str, String) {
+    pub fn open_capsule_session(&self, requested_id: Option<&str>) {
+        self.new_session_open.set(false);
+        self.team_open.set(false);
+        self.schedule_open.set(false);
+        self.history_open.set(false);
+        self.find_open.set(false);
+
+        let sessions = self.sessions.get_untracked();
+        let active_id = self.active.get_untracked();
+        let requested_valid = requested_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .filter(|id| active_id.as_deref() == Some(*id) || sessions.iter().any(|s| s.id == *id))
+            .map(str::to_owned);
+
+        let target_id = requested_valid
+            .or_else(|| self.capsule_status().session_id)
+            .or(active_id.clone());
+
+        if let Some(target_id) = target_id
+            && active_id.as_deref() != Some(target_id.as_str())
+        {
+            self.open(&target_id);
+        }
+    }
+
+    /// Summarizes the current Agent/session state, title, and target session id
+    /// for the floating status capsule.
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    pub fn capsule_status(&self) -> CapsuleStatusSnapshot {
         let active_id = self.active.get_untracked();
         let sessions = self.sessions.get_untracked();
         let active = active_id
@@ -4043,7 +4093,11 @@ impl SessionService {
 
         if let Some(pending) = self.pending.get_untracked() {
             let summary = active_title.unwrap_or(pending.title);
-            return ("approval_needed", summary);
+            return CapsuleStatusSnapshot {
+                state: "approval_needed",
+                summary,
+                session_id: active_id,
+            };
         }
         if let Some(question) = self.question.get_untracked() {
             let summary = active_title.unwrap_or_else(|| {
@@ -4053,42 +4107,92 @@ impl SessionService {
                     question.title
                 }
             });
-            return ("question_needed", summary);
+            return CapsuleStatusSnapshot {
+                state: "question_needed",
+                summary,
+                session_id: active_id,
+            };
         }
         if let Some(active) = active {
             let title = active.title.clone();
             match active.state {
-                SessionState::Running => return ("running", title),
-                SessionState::Waiting => return ("approval_needed", title),
-                SessionState::Failed => return ("failed", title),
+                SessionState::Running => {
+                    return CapsuleStatusSnapshot {
+                        state: "running",
+                        summary: title,
+                        session_id: Some(active.id.clone()),
+                    };
+                }
+                SessionState::Waiting => {
+                    return CapsuleStatusSnapshot {
+                        state: "approval_needed",
+                        summary: title,
+                        session_id: Some(active.id.clone()),
+                    };
+                }
+                SessionState::Failed => {
+                    return CapsuleStatusSnapshot {
+                        state: "failed",
+                        summary: title,
+                        session_id: Some(active.id.clone()),
+                    };
+                }
                 SessionState::Idle => {
                     if let Some(running) =
                         sessions.iter().find(|s| s.state == SessionState::Running)
                     {
-                        return (
-                            "running",
-                            active_title.unwrap_or_else(|| running.title.clone()),
-                        );
+                        let summary = if running.title.trim().is_empty() {
+                            active_title.unwrap_or_default()
+                        } else {
+                            running.title.clone()
+                        };
+                        return CapsuleStatusSnapshot {
+                            state: "running",
+                            summary,
+                            session_id: Some(running.id.clone()),
+                        };
                     }
                     if let Some(waiting) =
                         sessions.iter().find(|s| s.state == SessionState::Waiting)
                     {
-                        return (
-                            "approval_needed",
-                            active_title.unwrap_or_else(|| waiting.title.clone()),
-                        );
+                        let summary = if waiting.title.trim().is_empty() {
+                            active_title.unwrap_or_default()
+                        } else {
+                            waiting.title.clone()
+                        };
+                        return CapsuleStatusSnapshot {
+                            state: "approval_needed",
+                            summary,
+                            session_id: Some(waiting.id.clone()),
+                        };
                     }
-                    return ("idle", title);
+                    return CapsuleStatusSnapshot {
+                        state: "idle",
+                        summary: title,
+                        session_id: Some(active.id.clone()),
+                    };
                 }
             }
         }
         if let Some(running) = sessions.iter().find(|s| s.state == SessionState::Running) {
-            return ("running", running.title.clone());
+            return CapsuleStatusSnapshot {
+                state: "running",
+                summary: running.title.clone(),
+                session_id: Some(running.id.clone()),
+            };
         }
         if let Some(waiting) = sessions.iter().find(|s| s.state == SessionState::Waiting) {
-            return ("approval_needed", waiting.title.clone());
+            return CapsuleStatusSnapshot {
+                state: "approval_needed",
+                summary: waiting.title.clone(),
+                session_id: Some(waiting.id.clone()),
+            };
         }
-        ("idle", String::new())
+        CapsuleStatusSnapshot {
+            state: "idle",
+            summary: String::new(),
+            session_id: active_id,
+        }
     }
 
     pub fn set_show_token_usage(&self, enabled: bool) {
@@ -20388,5 +20492,82 @@ mod terminal_lifecycle_tests {
         let mut app =
             Headless::start(EngineConfig::new(Root::of::<ResumeAndRetryWakeView>())).unwrap();
         app.wait_for("resume-retry-wake-ok").unwrap();
+    }
+
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    #[component]
+    fn CapsuleOpenSessionView() -> impl IntoElement {
+        let (service, _, _) =
+            build_native_terminal_session_service(AgentSessionState::Idle, false, false);
+        let idle_id = VibexSessionId::new().as_str().to_owned();
+        let running_id = VibexSessionId::new().as_str().to_owned();
+        service.sessions.set(vec![
+            super::SessionSummary {
+                id: idle_id.clone(),
+                title: "Idle Session".to_owned(),
+                agent: "Claude".to_owned(),
+                meta: "1m".to_owned(),
+                state: super::SessionState::Idle,
+                terminal: false,
+                project_id: "proj_1".to_owned(),
+                project_name: "Vibex".to_owned(),
+                workspace_id: "ws_1".to_owned(),
+                workspace_label: "main".to_owned(),
+            },
+            super::SessionSummary {
+                id: running_id.clone(),
+                title: "Running Session".to_owned(),
+                agent: "Codex".to_owned(),
+                meta: "now".to_owned(),
+                state: super::SessionState::Running,
+                terminal: false,
+                project_id: "proj_1".to_owned(),
+                project_name: "Vibex".to_owned(),
+                workspace_id: "ws_1".to_owned(),
+                workspace_label: "main".to_owned(),
+            },
+        ]);
+        service.active.set(Some(idle_id.clone()));
+
+        let snap = service.capsule_status();
+        let status_ok = snap
+            == super::CapsuleStatusSnapshot {
+                state: "running",
+                summary: "Running Session".to_owned(),
+                session_id: Some(running_id.clone()),
+            };
+
+        service.new_session_open.set(true);
+        service.team_open.set(true);
+        service.open_capsule_session(snap.session_id.as_deref());
+        let explicit_open_ok = service.active.get_untracked().as_deref()
+            == Some(running_id.as_str())
+            && !service.new_session_open.get_untracked()
+            && !service.team_open.get_untracked();
+
+        // Falling back to capsule_status() when no explicit id is passed opens
+        // the running session instead of staying on an idle one.
+        service.active.set(Some(idle_id));
+        service.new_session_open.set(true);
+        service.open_capsule_session(None);
+        let fallback_open_ok = service.active.get_untracked().as_deref()
+            == Some(running_id.as_str())
+            && !service.new_session_open.get_untracked();
+
+        service.shutdown();
+        let status = if status_ok && explicit_open_ok && fallback_open_ok {
+            "capsule-open-session-ok"
+        } else {
+            "capsule-open-session-failed"
+        };
+        view().size_full().child(text(status))
+    }
+
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    #[test]
+    fn capsule_status_and_open_capsule_session_target_running_session() {
+        let mut app =
+            Headless::start(EngineConfig::new(Root::of::<CapsuleOpenSessionView>())).unwrap();
+        app.wait_for("capsule-open-session-ok").unwrap();
     }
 }

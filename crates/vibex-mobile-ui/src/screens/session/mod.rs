@@ -1437,6 +1437,15 @@ pub fn handle_back() -> bool {
     pager::current().is_some_and(Pager::back)
 }
 
+/// Returns the session workspace pager to the conversation page when on a side page.
+pub fn show_conversation() {
+    if let Some(pager) = pager::current()
+        && pager.page_untracked() != pager::ShellPage::Home
+    {
+        pager.close();
+    }
+}
+
 /// The conversation page: header, transcript, cards and composer. A session
 /// being written takes the transcript's place under the same header.
 fn shell(

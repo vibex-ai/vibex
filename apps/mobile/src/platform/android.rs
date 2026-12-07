@@ -505,6 +505,25 @@ pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeCapsuleRequestVoice
     host::request_capsule_voice();
 }
 
+/// Signals that the user requested opening the target session from the Android floating capsule.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeCapsuleOpenSession(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    session_id: JString<'_>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        let id = if session_id.is_null() {
+            None
+        } else {
+            Some(session_id.to_string())
+        };
+        host::request_capsule_open_session(id.as_deref());
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
 /// Returns the pending sandboxed HTML sheet payload JSON, or null.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_vibex_mobile_NativeHost_nativeTakeHtmlSheetJson(

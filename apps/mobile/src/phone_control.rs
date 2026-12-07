@@ -98,14 +98,14 @@ pub fn perform_action(action: &str, arg: &str) -> PhoneControlUiState {
 
 /// Pushes the latest Agent/session status into the Android floating capsule
 /// and Quick Settings tile. No-op on non-Android platforms.
-pub fn update_capsule_status(state: &str, summary: &str) {
+pub fn update_capsule_status(state: &str, summary: &str, session_id: &str) {
     #[cfg(target_os = "android")]
     {
-        android_jni::update_capsule_status(state, summary);
+        android_jni::update_capsule_status(state, summary, session_id);
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (state, summary);
+        let _ = (state, summary, session_id);
     }
 }
 
@@ -997,10 +997,6 @@ fn update_cached_from_value(v: &Value) {
                 .get("capsule_hide_fullscreen")
                 .and_then(Value::as_bool)
                 .unwrap_or(guard.capsule_hide_fullscreen),
-            capsule_long_press_voice: v
-                .get("capsule_long_press_voice")
-                .and_then(Value::as_bool)
-                .unwrap_or(guard.capsule_long_press_voice),
             capsule_tile_enabled: v
                 .get("capsule_tile_enabled")
                 .and_then(Value::as_bool)
@@ -1125,7 +1121,7 @@ pub(crate) mod android_jni {
         result.ok().flatten()
     }
 
-    pub fn update_capsule_status(state: &str, summary: &str) {
+    pub fn update_capsule_status(state: &str, summary: &str, session_id: &str) {
         let Ok(guard) = slot().lock() else {
             return;
         };
@@ -1135,11 +1131,16 @@ pub(crate) mod android_jni {
         let result: jni::errors::Result<()> = handle.vm.attach_current_thread(|env| {
             let j_state = env.new_string(state)?;
             let j_summary = env.new_string(summary)?;
+            let j_session_id = env.new_string(session_id)?;
             env.call_static_method(
                 &handle.native_host_class,
                 jni_str!("updateCapsuleStatus"),
-                jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
-                &[JValue::Object(&j_state), JValue::Object(&j_summary)],
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+                &[
+                    JValue::Object(&j_state),
+                    JValue::Object(&j_summary),
+                    JValue::Object(&j_session_id),
+                ],
             )?;
             Ok(())
         });

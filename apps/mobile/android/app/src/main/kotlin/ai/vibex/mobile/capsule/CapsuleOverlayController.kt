@@ -26,6 +26,7 @@ import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -104,7 +105,7 @@ object CapsuleOverlayController {
     private val completedResetRunnable = Runnable {
         val snap = CapsuleStatus.snapshot()
         if (snap.state == CapsuleStatus.State.COMPLETED) {
-            CapsuleStatus.update("idle", snap.summary)
+            CapsuleStatus.update("idle", snap.summary, snap.sessionId)
             refreshPillVisuals()
             scheduleAutoDock()
             appContext?.let { CapsuleTileService.requestTileUpdate(it) }
@@ -190,8 +191,9 @@ object CapsuleOverlayController {
     }
 
     @JvmStatic
-    fun updateStatus(stateWire: String?, summary: String?) {
-        val snap = CapsuleStatus.update(stateWire, summary)
+    @JvmOverloads
+    fun updateStatus(stateWire: String?, summary: String?, sessionId: String? = null) {
+        val snap = CapsuleStatus.update(stateWire, summary, sessionId)
         mainHandler.post {
             mainHandler.removeCallbacks(completedResetRunnable)
             if (snap.state == CapsuleStatus.State.COMPLETED) {
@@ -477,10 +479,12 @@ object CapsuleOverlayController {
         var longPressed = false
 
         val longPressRunnable = Runnable {
-            if (!dragging && CapsulePrefs.isLongPressVoice(app)) {
+            if (!dragging) {
                 longPressed = true
+                pill.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                pill.animate().scaleX(1f).scaleY(1f).setDuration(100L).start()
                 dismissArcMenu(animated = false)
-                triggerVoiceFromCapsule(app)
+                openSessionFromCapsule(app)
             }
         }
 
@@ -548,7 +552,7 @@ object CapsuleOverlayController {
         }
         if (CapsuleStatus.snapshot().state.isUrgent) {
             dismissArcMenu(animated = false)
-            bringVibexToFront(app)
+            openSessionFromCapsule(app)
             return
         }
         if (arcMenuView != null) {
@@ -855,7 +859,7 @@ object CapsuleOverlayController {
                     label = label,
                     onClick = {
                         dismissArcMenu(animated = true) {
-                            bringVibexToFront(app)
+                            openSessionFromCapsule(app)
                         }
                     },
                 ),
@@ -1362,6 +1366,16 @@ object CapsuleOverlayController {
     // -------------------------------------------------------------------------
     // Ask this screen / Crop & annotate / Voice triggers
     // -------------------------------------------------------------------------
+
+    private fun openSessionFromCapsule(app: Context) {
+        val sessionId = CapsuleStatus.snapshot().sessionId
+        try {
+            NativeHost.nativeCapsuleOpenSession(sessionId)
+        } catch (err: Throwable) {
+            Log.w(TAG, "nativeCapsuleOpenSession failed: ${err.message}")
+        }
+        bringVibexToFront(app)
+    }
 
     private fun triggerVoiceFromCapsule(app: Context) {
         NativeHost.nativeCapsuleRequestVoice()

@@ -30,6 +30,7 @@ object CapsuleStatus {
     data class Snapshot(
         val state: State = State.IDLE,
         val summary: String = "",
+        val sessionId: String = "",
         val updatedAtMs: Long = 0L,
     )
 
@@ -38,10 +39,11 @@ object CapsuleStatus {
 
     fun snapshot(): Snapshot = current
 
-    fun update(stateWire: String?, summary: String?): Snapshot {
+    fun update(stateWire: String?, summary: String?, sessionId: String? = null): Snapshot {
         val next = Snapshot(
             state = State.parse(stateWire),
             summary = summary?.trim().orEmpty().take(48),
+            sessionId = sessionId?.trim().orEmpty(),
             updatedAtMs = System.currentTimeMillis(),
         )
         current = next

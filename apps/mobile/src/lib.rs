@@ -167,6 +167,10 @@ pub fn App() -> impl IntoElement {
     start_host_poller(
         services,
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+        pairing.clone(),
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+        settings_open,
+        #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control_state,
     );
     on_back_press({
@@ -602,6 +606,8 @@ fn settings_host(
 
 fn start_host_poller(
     services: Signal<Option<Rc<SessionService>>>,
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))] pairing: PairingService,
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))] settings_open: Signal<bool>,
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))] phone_control_state: Signal<
         PhoneControlUiState,
     >,
@@ -610,7 +616,7 @@ fn start_host_poller(
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         let mut last_phone_rev = 0u64;
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
-        let mut last_capsule_status: (&'static str, String) = ("idle", String::new());
+        let mut last_capsule_status = session::CapsuleStatusSnapshot::idle();
         loop {
             timer(Duration::from_millis(100)).await;
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
@@ -642,6 +648,19 @@ fn start_host_poller(
                         service.receive_capsule_quick_ask(ask.text, ask.new_session);
                     }
                 }
+                if let Some(target_session_id) = host::take_capsule_open_session_request() {
+                    settings_open.set(false);
+                    if pairing.overlay_open() {
+                        pairing.close_overlay();
+                    }
+                    if pairing.switcher().get_untracked() {
+                        pairing.close_switcher();
+                    }
+                    if let Some(service) = services.get_untracked() {
+                        service.open_capsule_session(target_session_id.as_deref());
+                    }
+                    session_screen::show_conversation();
+                }
                 if host::take_capsule_voice_request()
                     && let Some(service) = services.get_untracked()
                 {
@@ -659,26 +678,44 @@ fn start_host_poller(
                     if next_status != last_capsule_status {
                         // When transitioning from running -> idle, briefly report
                         // "completed" so the capsule pulses green before auto-idling.
-                        let (wire_state, summary) =
-                            if last_capsule_status.0 == "running" && next_status.0 == "idle" {
-                                let title = if next_status.1.trim().is_empty() {
-                                    last_capsule_status.1.clone()
-                                } else {
-                                    next_status.1.clone()
-                                };
-                                ("completed", title)
+                        let (wire_state, summary, session_id) = if last_capsule_status.state
+                            == "running"
+                            && next_status.state == "idle"
+                        {
+                            let completed_session_id = last_capsule_status
+                                .session_id
+                                .clone()
+                                .or_else(|| next_status.session_id.clone());
+                            let title = if last_capsule_status.session_id == next_status.session_id
+                                && !next_status.summary.trim().is_empty()
+                            {
+                                next_status.summary.clone()
+                            } else if !last_capsule_status.summary.trim().is_empty() {
+                                last_capsule_status.summary.clone()
                             } else {
-                                (next_status.0, next_status.1.clone())
+                                next_status.summary.clone()
                             };
-                        phone_control::update_capsule_status(wire_state, &summary);
+                            ("completed", title, completed_session_id)
+                        } else {
+                            (
+                                next_status.state,
+                                next_status.summary.clone(),
+                                next_status.session_id.clone(),
+                            )
+                        };
+                        phone_control::update_capsule_status(
+                            wire_state,
+                            &summary,
+                            session_id.as_deref().unwrap_or(""),
+                        );
                         last_capsule_status = next_status;
                     }
                 }
             } else {
                 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
-                if last_capsule_status.0 != "idle" || !last_capsule_status.1.is_empty() {
-                    last_capsule_status = ("idle", String::new());
-                    phone_control::update_capsule_status("idle", "");
+                if last_capsule_status != session::CapsuleStatusSnapshot::idle() {
+                    last_capsule_status = session::CapsuleStatusSnapshot::idle();
+                    phone_control::update_capsule_status("idle", "", "");
                 }
             }
             if let Some(path) = host::take_camera_photo()
