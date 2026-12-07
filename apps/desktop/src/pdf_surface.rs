@@ -865,9 +865,11 @@ impl PdfSurface {
                             })),
                     )
                     .child(
-                        div()
-                            .w(px(52.0))
-                            .child(Input::new(&self.page_jump_input).xsmall().disabled(page_count == 0)),
+                        div().w(px(52.0)).child(
+                            Input::new(&self.page_jump_input)
+                                .xsmall()
+                                .disabled(page_count == 0),
+                        ),
                     )
                     .child(
                         div()
@@ -982,7 +984,11 @@ impl PdfSurface {
                                     .w_full()
                                     .justify_start()
                                     .selected(page_index == selected)
-                                    .label(format!("{} {}", locale::text("Page", "第", "第"), page_index + 1))
+                                    .label(format!(
+                                        "{} {}",
+                                        locale::text("Page", "第", "第"),
+                                        page_index + 1
+                                    ))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.request_page(page_index, cx)
                                     }))

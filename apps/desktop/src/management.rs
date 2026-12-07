@@ -47220,7 +47220,10 @@ fn save(cx: &mut Context<Self>) {
         assert!(management_uses_wide_layout(1_024.0));
         assert!(management_uses_wide_layout(1_270.0));
 
-        assert_eq!(management_sidebar_width(720.0), MANAGEMENT_SIDEBAR_MIN_WIDTH);
+        assert_eq!(
+            management_sidebar_width(720.0),
+            MANAGEMENT_SIDEBAR_MIN_WIDTH
+        );
         assert_eq!(management_sidebar_width(800.0), 288.0);
         assert_eq!(management_sidebar_width(900.0), 324.0);
         assert_eq!(management_sidebar_width(1_024.0), MANAGEMENT_SIDEBAR_WIDTH);

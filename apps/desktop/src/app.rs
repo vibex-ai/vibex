@@ -156,8 +156,7 @@ use vibex_core::{
     PermissionResponseKind, PlanStepStatus, PresentationActivationPolicy, PresentationState,
     ProjectId, ProjectRecord, PromptId, PromptUsageRecordRequest, ProviderProfileSummary,
     RcImportPayload, RenameAgentSessionRequest, RenameProjectRequest, ReplaceUserMessagePayload,
-    RequestId,
-    ResolvePermissionRequest, RuntimeAuthSource, RuntimeAuthSourceAvailability,
+    RequestId, ResolvePermissionRequest, RuntimeAuthSource, RuntimeAuthSourceAvailability,
     RuntimeAuthSourceKind, RuntimeAuthSourceSummary, RuntimeClientId, RuntimeLeaseRole,
     RuntimeModelSelection, RuntimeSelectionInteraction, SendAgentMessageRequest,
     SessionRuntimeFeature, SessionRuntimeFeatureKind, SessionRuntimeOption,
@@ -40415,7 +40414,10 @@ impl VibexWorkbench {
             return None;
         }
         let prediction = predicted_session_input_from_items(&self.timeline.items)?;
-        if self.dismissed_predicted_inputs.contains(&prediction.item_id) {
+        if self
+            .dismissed_predicted_inputs
+            .contains(&prediction.item_id)
+        {
             return None;
         }
         Some(prediction)
@@ -52231,12 +52233,7 @@ impl VibexWorkbench {
         }
     }
 
-    fn rename_project(
-        &mut self,
-        project_id: ProjectId,
-        name: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn rename_project(&mut self, project_id: ProjectId, name: String, cx: &mut Context<Self>) {
         if self.project_rename_pending {
             return;
         }
@@ -65813,26 +65810,27 @@ impl VibexWorkbench {
         //
         // The row ends at the list's right edge, so the inset that keeps a
         // session row's metadata off that edge is the same inset here.
-        let project_running_session_mark = (!renaming && project_running_session_count > 0).then(|| {
-            div()
-                .id(format!("sidebar-project-running-{project_id_string}"))
-                .absolute()
-                .right_2()
-                .top_0()
-                .h(px(32.0))
-                .flex()
-                .items_center()
-                .text_xs()
-                .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-                .when(!self.sidebar_batch_mode, |this| {
-                    this.group_hover(&hover_group, |style| style.invisible())
-                })
-                .child(format!(
-                    "{} {}",
-                    project_running_session_count,
-                    locale::text("running", "运行中", "執行中")
-                ))
-        });
+        let project_running_session_mark =
+            (!renaming && project_running_session_count > 0).then(|| {
+                div()
+                    .id(format!("sidebar-project-running-{project_id_string}"))
+                    .absolute()
+                    .right_2()
+                    .top_0()
+                    .h(px(32.0))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+                    .when(!self.sidebar_batch_mode, |this| {
+                        this.group_hover(&hover_group, |style| style.invisible())
+                    })
+                    .child(format!(
+                        "{} {}",
+                        project_running_session_count,
+                        locale::text("running", "运行中", "執行中")
+                    ))
+            });
         // While this row's context menu is open the row keeps the hover wash,
         // even after the pointer travels onto the menu: the highlight is what
         // tells the reader which row the menu's commands act on.
@@ -88451,29 +88449,29 @@ impl VibexWorkbench {
             self.composer_expanded,
         );
         let composer_is_slim = composer_density == ComposerDensity::Slim;
-        let (desired_placeholder, placeholder_rows) =
-            if let Some(formatted) = predicted_placeholder_formatted.as_deref() {
-                if composer_is_slim {
-                    let text = predicted_placeholder_slim_text
-                        .unwrap_or_else(|| formatted.to_string());
-                    (SharedString::from(text), 1)
-                } else {
-                    let composer_full_width = composer_full_input_width(
-                        composer_surface_width,
-                        self.composer_geometry.full_input_width,
-                    );
-                    let (wrapped, rows) = composer_wrap_plain_text(
-                        formatted,
-                        composer_full_width,
-                        &composer_probe_font,
-                        composer_probe_font_size,
-                        cx,
-                    );
-                    (SharedString::from(wrapped), rows)
-                }
+        let (desired_placeholder, placeholder_rows) = if let Some(formatted) =
+            predicted_placeholder_formatted.as_deref()
+        {
+            if composer_is_slim {
+                let text = predicted_placeholder_slim_text.unwrap_or_else(|| formatted.to_string());
+                (SharedString::from(text), 1)
             } else {
-                (SharedString::from(self.strings().message_agent), 1)
-            };
+                let composer_full_width = composer_full_input_width(
+                    composer_surface_width,
+                    self.composer_geometry.full_input_width,
+                );
+                let (wrapped, rows) = composer_wrap_plain_text(
+                    formatted,
+                    composer_full_width,
+                    &composer_probe_font,
+                    composer_probe_font_size,
+                    cx,
+                );
+                (SharedString::from(wrapped), rows)
+            }
+        } else {
+            (SharedString::from(self.strings().message_agent), 1)
+        };
         if self.composer_applied_placeholder != desired_placeholder {
             let placeholder = desired_placeholder.clone();
             composer_input.update(cx, |input, cx| {
@@ -101049,32 +101047,42 @@ fn shortcut_action_label(action: &str, strings: &'static Strings) -> &'static st
         "focus_workspace_search" => {
             locale::text_for(locale, "Search in files", "在文件中搜索", "在檔案中搜尋")
         }
-        "open_document_outline" => {
-            locale::text_for(locale, "Go to symbol in file", "跳转到文件符号", "跳轉到檔案符號")
-        }
+        "open_document_outline" => locale::text_for(
+            locale,
+            "Go to symbol in file",
+            "跳转到文件符号",
+            "跳轉到檔案符號",
+        ),
         "toggle_line_comment" => {
             locale::text_for(locale, "Toggle line comment", "切换行注释", "切換行註解")
         }
-        "format_active_file" => {
-            locale::text_for(locale, "Format active file", "格式化当前文件", "格式化目前檔案")
-        }
+        "format_active_file" => locale::text_for(
+            locale,
+            "Format active file",
+            "格式化当前文件",
+            "格式化目前檔案",
+        ),
         "zoom_editor_in" => {
             locale::text_for(locale, "Zoom editor in", "放大编辑器字号", "放大編輯器字型")
         }
-        "zoom_editor_out" => {
-            locale::text_for(locale, "Zoom editor out", "缩小编辑器字号", "縮小編輯器字型")
-        }
-        "zoom_editor_reset" => {
-            locale::text_for(locale, "Reset editor zoom", "重置编辑器字号", "重設編輯器字型")
-        }
-        "send_selection_to_chat" => {
-            locale::text_for(
-                locale,
-                "Send selection to chat",
-                "发送选中内容到对话",
-                "傳送選取內容到對話",
-            )
-        }
+        "zoom_editor_out" => locale::text_for(
+            locale,
+            "Zoom editor out",
+            "缩小编辑器字号",
+            "縮小編輯器字型",
+        ),
+        "zoom_editor_reset" => locale::text_for(
+            locale,
+            "Reset editor zoom",
+            "重置编辑器字号",
+            "重設編輯器字型",
+        ),
+        "send_selection_to_chat" => locale::text_for(
+            locale,
+            "Send selection to chat",
+            "发送选中内容到对话",
+            "傳送選取內容到對話",
+        ),
         _ => locale::text_for(locale, "Shortcut", "快捷键", "快速鍵"),
     }
 }
@@ -101105,9 +101113,7 @@ fn shortcut_action_group(action: &str, strings: &'static Strings) -> &'static st
         | "zoom_editor_in"
         | "zoom_editor_out"
         | "zoom_editor_reset"
-        | "send_selection_to_chat" => {
-            locale::text_for(locale, "Editor", "编辑器", "編輯器")
-        }
+        | "send_selection_to_chat" => locale::text_for(locale, "Editor", "编辑器", "編輯器"),
         "navigate_back" | "navigate_forward" => navigation(),
         "undo_image_edit" | "redo_image_edit" => {
             locale::text_for(locale, "Image editor", "图片编辑器", "圖片編輯器")
@@ -107976,18 +107982,17 @@ impl FoundationSettings {
                 .on_click(cx.listener(|this, enabled, _, cx| {
                     this.set_auto_update_session_title(*enabled, cx)
                 }));
-        let predict_session_input_switch =
-            Switch::new("session-predict-input")
-                .small()
-                .checked(session.predict_session_input)
-                .tooltip(locale::text(
-                    "Predict next input",
-                    "预测下一步输入",
-                    "預測下一步輸入",
-                ))
-                .on_click(cx.listener(|this, enabled, _, cx| {
-                    this.set_predict_session_input(*enabled, cx)
-                }));
+        let predict_session_input_switch = Switch::new("session-predict-input")
+            .small()
+            .checked(session.predict_session_input)
+            .tooltip(locale::text(
+                "Predict next input",
+                "预测下一步输入",
+                "預測下一步輸入",
+            ))
+            .on_click(
+                cx.listener(|this, enabled, _, cx| this.set_predict_session_input(*enabled, cx)),
+            );
         let turn_preview_rail_switch =
             Switch::new("session-turn-preview-rail")
                 .small()
@@ -108273,11 +108278,7 @@ impl FoundationSettings {
                             cx,
                         ),
                         setting_row(
-                            locale::text(
-                                "Predict next input",
-                                "预测下一步输入",
-                                "預測下一步輸入",
-                            ),
+                            locale::text("Predict next input", "预测下一步输入", "預測下一步輸入"),
                             locale::text(
                                 "Show an Agent-suggested follow-up in the empty composer after each turn. Press Tab to fill it, or Escape to dismiss.",
                                 "在每轮对话结束后，在空输入框中显示 Agent 预测的下一步输入提示。按 Tab 填入，按 Escape 隐藏。",
