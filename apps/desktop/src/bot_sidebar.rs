@@ -16,9 +16,10 @@ use gpui_component::{
 };
 use vibex_core::{BotExpressionState, BotId};
 use vibex_desktop_model::{BotSidebarCollapsedBadge, BotSidebarEntry, BotSidebarProjection};
-use vibex_ui::{BOT_CARD_ACCENT_STRIPE_PX, bot_expression_label};
+use vibex_ui::{BOT_CARD_ACCENT_STRIPE_PX, bot_expression_label_for_locale};
 
 use crate::bot_avatar::{bot_accent_color, render_bot_avatar};
+use crate::locale::{shared_locale, text, text_filled};
 
 /// Callbacks supplied by the root desktop shell for the `Bots` sidebar section.
 #[derive(Clone)]
@@ -81,7 +82,7 @@ pub fn render_bot_sidebar_section(
                         .text_xs()
                         .font_semibold()
                         .text_color(muted_fg)
-                        .child("Bots"),
+                        .child(text("Bots", "机器人", "機器人")),
                 )
                 .when(collapsed, |row| match projection.collapsed_badge {
                     BotSidebarCollapsedBadge::NeedsYou(count) => row.child(
@@ -93,19 +94,24 @@ pub fn render_bot_sidebar_section(
                             .text_color(warning)
                             .text_xs()
                             .font_semibold()
-                            .child(format!("{count} needs you")),
+                            .child(text_filled(
+                                "{count} needs you",
+                                "{count} 项待你处理",
+                                "{count} 項待你處理",
+                                &[("count", count.to_string())],
+                            )),
                     ),
                     BotSidebarCollapsedBadge::Working(count) => row.child(
                         h_flex()
                             .items_center()
                             .gap_1()
                             .child(div().size(px(6.0)).rounded_full().bg(accent))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(format!("{count} active")),
-                            ),
+                            .child(div().text_xs().text_color(muted_fg).child(text_filled(
+                                "{count} active",
+                                "{count} 个运行中",
+                                "{count} 個執行中",
+                                &[("count", count.to_string())],
+                            ))),
                     ),
                     BotSidebarCollapsedBadge::Quiet => row,
                 }),
@@ -114,9 +120,9 @@ pub fn render_bot_sidebar_section(
     let mut header_actions = h_flex().flex_none().items_center().gap_1();
     if !projection.entries.is_empty() {
         let pause_label = if projection.all_paused {
-            "All paused"
+            text("All paused", "已全部暂停", "已全部暫停")
         } else {
-            "Pause All"
+            text("Pause All", "全部暂停", "全部暫停")
         };
         header_actions = header_actions.child(
             Button::new("bot-sidebar-pause-all")
@@ -133,7 +139,7 @@ pub fn render_bot_sidebar_section(
             .xsmall()
             .ghost()
             .icon(IconName::Plus)
-            .tooltip("New Bot")
+            .tooltip(text("New Bot", "新建 Bot", "新建 Bot"))
             .on_click(move |_, window, cx| {
                 (open_create)(window, cx);
             }),
@@ -172,13 +178,11 @@ pub fn render_bot_sidebar_section(
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         (open_needs_you)(window, cx);
                     })
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(fg)
-                            .child("Needs you"),
-                    )
+                    .child(div().text_xs().font_medium().text_color(fg).child(text(
+                        "Needs you",
+                        "待你处理",
+                        "待你處理",
+                    )))
                     .child(
                         div()
                             .px_1p5()
@@ -203,7 +207,7 @@ pub fn render_bot_sidebar_section(
                     .w_full()
                     .justify_start()
                     .icon(IconName::Bot)
-                    .label("New Bot")
+                    .label(text("New Bot", "新建 Bot", "新建 Bot"))
                     .on_click(move |_, window, cx| {
                         (open_create_empty)(window, cx);
                     }),
@@ -222,9 +226,17 @@ pub fn render_bot_sidebar_section(
 
         // Quiet worktree fold control at the bottom of the Bots section.
         let filter_label = if hide_bot_worktrees {
-            "Bot worktrees hidden"
+            text(
+                "Bot worktrees hidden",
+                "已隐藏 Bot 工作树",
+                "已隱藏 Bot 工作樹",
+            )
         } else {
-            "Showing bot worktrees"
+            text(
+                "Showing bot worktrees",
+                "显示 Bot 工作树",
+                "顯示 Bot 工作樹",
+            )
         };
         section = section.child(
             h_flex().w_full().px_3().pt_1().justify_end().child(
@@ -247,6 +259,7 @@ fn render_bot_sidebar_row(
     on_select: Rc<dyn Fn(BotId, &mut Window, &mut App)>,
     cx: &App,
 ) -> AnyElement {
+    let locale = shared_locale();
     let bot_id = entry.bot_id.clone();
     let accent = bot_accent_color(entry.avatar.tile_color);
     let warning = cx.theme().warning;
@@ -256,14 +269,30 @@ fn render_bot_sidebar_row(
     let selected_bg = cx.theme().sidebar_accent;
 
     let subtitle: Option<String> = if entry.needs_you_count > 0 {
-        Some(format!("Needs you · {}", entry.needs_you_count))
+        Some(text_filled(
+            "Needs you · {count}",
+            "待你处理 · {count}",
+            "待你處理 · {count}",
+            &[("count", entry.needs_you_count.to_string())],
+        ))
     } else if entry.paused {
-        Some("Paused".to_string())
-    } else if entry.active_workers > 0 {
-        let plural = if entry.active_workers == 1 { "" } else { "s" };
-        Some(format!("Working · {} worker{plural}", entry.active_workers))
+        Some(text("Paused", "已暂停", "已暫停").to_string())
+    } else if entry.active_workers == 1 {
+        Some(text_filled(
+            "Working · {count} worker",
+            "工作中 · {count} 个工作代理",
+            "工作中 · {count} 個工作代理",
+            &[("count", "1".to_string())],
+        ))
+    } else if entry.active_workers > 1 {
+        Some(text_filled(
+            "Working · {count} workers",
+            "工作中 · {count} 个工作代理",
+            "工作中 · {count} 個工作代理",
+            &[("count", entry.active_workers.to_string())],
+        ))
     } else if entry.expression == BotExpressionState::Working {
-        Some(bot_expression_label(entry.expression).to_string())
+        Some(bot_expression_label_for_locale(entry.expression, locale).to_string())
     } else {
         None
     };

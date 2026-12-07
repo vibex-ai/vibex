@@ -34,6 +34,22 @@ impl Locale {
         }
     }
 
+    /// Selects `en`/`zh_cn`/`zh_tw` (or the shared catalogue row for other
+    /// locales) and replaces `{name}` placeholders from `args`.
+    pub fn text_filled(
+        self,
+        en: &'static str,
+        zh_cn: &'static str,
+        zh_tw: &'static str,
+        args: &[(&str, String)],
+    ) -> String {
+        let mut value = self.text(en, zh_cn, zh_tw).to_string();
+        for (name, replacement) in args {
+            value = value.replace(&format!("{{{name}}}"), replacement);
+        }
+        value
+    }
+
     /// `en` in this locale, or English when the copy table has no row for it.
     pub fn localized(self, en: &'static str) -> &'static str {
         match self {
@@ -309,6 +325,117 @@ mod tests {
                     "{key:?} must be translated for {locale:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bot_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let bot_keys = [
+            "New Bot",
+            "Create Bot",
+            "Pause All",
+            "All paused",
+            "Needs you",
+            "Needs you · {count}",
+            "Today (24h)",
+            "Today (24h) · {delivered} delivered · {blockers} blockers",
+            "Working · {count} worker",
+            "Working · {count} workers",
+            "Start fresh",
+            "Quota paused · Auto-resume scheduled",
+            "Quota paused · Resumes at {time}",
+            "Authorize access to {project}",
+            "Connect {channel}",
+            "Create specialist Bot: {name}",
+            "Active workers",
+            "Open items",
+            "Memory & routine",
+            "MEMORY.md budget",
+            "Cross-session DREAM",
+            "Scan DREAM",
+            "Overnight memory tidy-up",
+            "SOUL.md changed on disk",
+            "Accept disk",
+            "Restore DB",
+            "Multi-Bot rooms",
+            "Create Room",
+            "IM channel commands",
+            "Authority host",
+            "Always-on Home",
+            "Local Home",
+            "Portable Bot bundle",
+            "Export Bot",
+            "Engineering Partner",
+            "PR Reviewer",
+            "Repo Health Watcher",
+            "Bug Detective",
+            "Release Assistant",
+            "Custom Bot",
+            "Warm & detailed",
+            "Structured bullets",
+            "Standard engineering (worktree edits + ask on push)",
+            "High autonomy (worktree + tests + draft PR)",
+            "Manager + Worktree Workers",
+            "Direct in Workspace",
+            "In 3 hours",
+            "Today 18:00",
+            "Tomorrow 09:00",
+            "Next Monday 09:00",
+            "Snooze · {label}",
+            "Bot activity",
+            "All quiet. No Bots need a decision right now.",
+            "SOUL.md changed on disk — review on Desktop.",
+            "[Bots · {count} needs you]",
+            "[Bot Rooms · {count}]",
+            " Needs you ({count}) ",
+            "Keys: j/k move  a approve  d dismiss  o open  Esc close",
+        ];
+
+        for key in bot_keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for Bot key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+            }
+        }
+
+        // Verify Locale::text_filled across all 10 shipped languages.
+        for locale in [
+            Locale::En,
+            Locale::ZhCn,
+            Locale::ZhTw,
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ] {
+            let rendered = locale.text_filled(
+                "Needs you · {count}",
+                "待你处理 · {count}",
+                "待你處理 · {count}",
+                &[("count", "3".to_string())],
+            );
+            assert!(
+                rendered.contains('3') && !rendered.contains("{count}"),
+                "placeholder not substituted for {locale:?}: {rendered:?}"
+            );
         }
     }
 }

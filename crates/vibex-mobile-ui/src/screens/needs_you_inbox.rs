@@ -298,7 +298,26 @@ fn needs_you_row(
                                 let cid = cid.clone();
                                 let on_snooze = on_snooze.clone();
                                 let on_snooze_until = on_snooze_until.clone();
-                                let label = preset.with(|p| p.label.clone());
+                                let label = preset.with(|p| match p.key.as_str() {
+                                    "today_18" | "later_today" => {
+                                        copy::text("Today 18:00", "今天 18:00", "今天 18:00")
+                                            .to_string()
+                                    }
+                                    "in_3h" => {
+                                        copy::text("In 3 hours", "3 小时后", "3 小時後").to_string()
+                                    }
+                                    "tomorrow_9" | "tomorrow_morning" => {
+                                        copy::text("Tomorrow 09:00", "明天 09:00", "明天 09:00")
+                                            .to_string()
+                                    }
+                                    "next_monday_9" => copy::text(
+                                        "Next Monday 09:00",
+                                        "下周一 09:00",
+                                        "下週一 09:00",
+                                    )
+                                    .to_string(),
+                                    _ => p.label.clone(),
+                                });
                                 let until_ms = preset.with(|p| p.until_ms);
                                 action::tonal(SharedString::from(label), move || {
                                     if let Some(cb) = &on_snooze_until {

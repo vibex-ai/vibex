@@ -14,15 +14,28 @@ use gpui_component::{
     h_flex, v_flex,
 };
 use vibex_core::{BotId, BotItemId, BotSnoozePreset, BotTodayDigest, VibexSessionId};
+use vibex_ui::bot_snooze_preset_label_for_locale;
+
+use crate::locale::{shared_locale, text, text_filled};
 
 /// Formats a UTC millisecond timestamp into a calm local-time `Resumes at HH:MM`
 /// caption for quota-paused Bots (`P2-T06`).
 pub fn format_quota_resume_caption(resume_at_ms: i64) -> String {
     if let Some(utc) = DateTime::from_timestamp_millis(resume_at_ms) {
         let local = utc.with_timezone(&Local);
-        return format!("Quota paused · Resumes at {}", local.format("%H:%M"));
+        return text_filled(
+            "Quota paused · Resumes at {time}",
+            "配额已暂停 · {time} 恢复",
+            "配額已暫停 · {time} 恢復",
+            &[("time", local.format("%H:%M").to_string())],
+        );
     }
-    "Quota paused · Auto-resume scheduled".to_string()
+    text(
+        "Quota paused · Auto-resume scheduled",
+        "配额已暂停 · 已安排自动恢复",
+        "配額已暫停 · 已排程自動恢復",
+    )
+    .to_string()
 }
 
 /// Computes the 3 smart local-timezone Snooze presets for the current local
@@ -40,12 +53,14 @@ pub fn render_smart_snooze_bar(
     on_snooze_until: Rc<dyn Fn(BotId, BotItemId, i64, &mut Window, &mut App)>,
     cx: &App,
 ) -> AnyElement {
+    let locale = shared_locale();
     let muted = cx.theme().muted_foreground;
-    let mut row = h_flex()
-        .flex_wrap()
-        .items_center()
-        .gap_1()
-        .child(div().text_xs().text_color(muted).child("Snooze:"));
+    let mut row = h_flex().flex_wrap().items_center().gap_1().child(
+        div()
+            .text_xs()
+            .text_color(muted)
+            .child(text("Snooze:", "延后：", "延後：")),
+    );
 
     for preset in presets {
         let bid = bot_id.clone();
@@ -53,11 +68,12 @@ pub fn render_smart_snooze_bar(
         let until_ms = preset.until_ms;
         let on_snooze = on_snooze_until.clone();
         let btn_id = SharedString::from(format!("bot-snooze-{}-{}", item_id.as_str(), preset.key));
+        let label = bot_snooze_preset_label_for_locale(&preset.key, &preset.label, locale);
         row = row.child(
             Button::new(btn_id)
                 .xsmall()
                 .outline()
-                .label(preset.label.clone())
+                .label(label)
                 .on_click(move |_, window, cx| {
                     (on_snooze)(bid.clone(), iid.clone(), until_ms, window, cx);
                 }),
@@ -95,13 +111,11 @@ pub fn render_bot_today_card(
             h_flex()
                 .items_center()
                 .gap_1p5()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(fg)
-                        .child("Today (24h)"),
-                )
+                .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                    "Today (24h)",
+                    "今日（24 小时）",
+                    "今日（24 小時）",
+                )))
                 .child(
                     div()
                         .px_1p5()
@@ -110,7 +124,12 @@ pub fn render_bot_today_card(
                         .bg(success.opacity(0.14))
                         .text_color(success)
                         .text_xs()
-                        .child(format!("{delivered_count} delivered")),
+                        .child(text_filled(
+                            "{count} delivered",
+                            "已交付 {count} 项",
+                            "已交付 {count} 項",
+                            &[("count", delivered_count.to_string())],
+                        )),
                 )
                 .when(blocker_count > 0, |row| {
                     row.child(
@@ -121,7 +140,12 @@ pub fn render_bot_today_card(
                             .bg(warning.opacity(0.16))
                             .text_color(warning)
                             .text_xs()
-                            .child(format!("{blocker_count} needs you")),
+                            .child(text_filled(
+                                "{count} needs you",
+                                "{count} 项待你处理",
+                                "{count} 項待你處理",
+                                &[("count", blocker_count.to_string())],
+                            )),
                     )
                 }),
         )
@@ -129,7 +153,11 @@ pub fn render_bot_today_card(
             Button::new("bot-today-toggle")
                 .xsmall()
                 .ghost()
-                .label(if collapsed { "Show" } else { "Hide" })
+                .label(if collapsed {
+                    text("Show", "展开", "展開")
+                } else {
+                    text("Hide", "收起", "收合")
+                })
                 .on_click(move |_, window, cx| (on_toggle)(window, cx)),
         );
 
@@ -151,7 +179,7 @@ pub fn render_bot_today_card(
                     .text_xs()
                     .font_semibold()
                     .text_color(warning)
-                    .child("Blockers"),
+                    .child(text("Blockers", "阻塞项", "阻塞項")),
             );
             for entry in digest.blockers.iter().take(5) {
                 let on_open = on_open_session.clone();
@@ -179,7 +207,7 @@ pub fn render_bot_today_card(
                                 )))
                                 .xsmall()
                                 .outline()
-                                .label("Open")
+                                .label(text("Open", "打开", "開啟"))
                                 .on_click(
                                     move |_, window, cx| {
                                         (on_open)(session_id.clone(), window, cx);
@@ -198,15 +226,14 @@ pub fn render_bot_today_card(
                 .text_xs()
                 .font_semibold()
                 .text_color(success)
-                .child("Delivered"),
+                .child(text("Delivered", "已交付", "已交付")),
         );
         if digest.delivered.is_empty() {
-            delivered_col = delivered_col.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("No completed deliveries in the past 24 hours."),
-            );
+            delivered_col = delivered_col.child(div().text_xs().text_color(muted).child(text(
+                "No completed deliveries in the past 24 hours.",
+                "过去 24 小时内暂无已完成的交付。",
+                "過去 24 小時內暫無已完成的交付。",
+            )));
         } else {
             for entry in digest.delivered.iter().take(6) {
                 let ts_label = Local

@@ -18,11 +18,13 @@ use vibex_core::{
     BotSuggestedReply, FirstLookStepStatus, ProjectId, VibexSessionId, WorkspaceId,
 };
 use vibex_ui::{
-    BOT_CARD_ACCENT_STRIPE_PX, BotExpressionTone, bot_expression_label, bot_expression_tone,
+    BOT_CARD_ACCENT_STRIPE_PX, BotExpressionTone, bot_expression_label_for_locale,
+    bot_expression_tone, bot_snooze_preset_label_for_locale,
 };
 
 use crate::bot_avatar::{bot_accent_color, render_bot_avatar};
 use crate::bot_today::format_quota_resume_caption;
+use crate::locale::{shared_locale, text, text_filled};
 
 /// Optional Phase 2 ephemeral & interactive overlays rendered inside Bot chat chrome.
 #[derive(Default)]
@@ -49,6 +51,105 @@ pub struct BotChatActions {
     pub on_apply_suggested_reply: Rc<dyn Fn(String, &mut Window, &mut App)>,
 }
 
+fn localize_offer_card(offer: &BotOfferCard) -> (String, String, String) {
+    match offer.kind.as_str() {
+        "authorize_project" => {
+            let project_name = offer
+                .payload
+                .get("projectName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title = if project_name.is_empty() {
+                offer.title.clone()
+            } else {
+                text_filled(
+                    "Authorize access to {project}",
+                    "授权访问 {project}",
+                    "授權存取 {project}",
+                    &[("project", project_name.to_string())],
+                )
+            };
+            let description = if project_name.is_empty() {
+                offer.description.clone()
+            } else {
+                text_filled(
+                    "Allow this Bot to delegate worktree workers inside {project}.",
+                    "允许此 Bot 在 {project} 中委派工作树工作代理。",
+                    "允許此 Bot 在 {project} 中委派工作樹工作代理。",
+                    &[("project", project_name.to_string())],
+                )
+            };
+            let action = if offer.accepted {
+                text("Authorized", "已授权", "已授權").to_string()
+            } else {
+                text("Authorize project", "授权项目", "授權專案").to_string()
+            };
+            (title, description, action)
+        }
+        "bind_im_channel" => {
+            let channel_label = offer
+                .payload
+                .get("channelLabel")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title = if channel_label.is_empty() {
+                offer.title.clone()
+            } else {
+                text_filled(
+                    "Connect {channel}",
+                    "连接 {channel}",
+                    "連接 {channel}",
+                    &[("channel", channel_label.to_string())],
+                )
+            };
+            let description = if channel_label.is_empty() {
+                offer.description.clone()
+            } else {
+                text_filled(
+                    "Route chats and blocking approvals for this Bot through {channel}.",
+                    "通过 {channel} 路由此 Bot 的对话和阻塞审批。",
+                    "透過 {channel} 路由此 Bot 的對話與阻塞審批。",
+                    &[("channel", channel_label.to_string())],
+                )
+            };
+            let action = if offer.accepted {
+                text("Connected", "已连接", "已連接").to_string()
+            } else {
+                text("Connect channel", "连接通道", "連接通道").to_string()
+            };
+            (title, description, action)
+        }
+        "split_specialist_bot" => {
+            let suggested_name = offer
+                .payload
+                .get("suggestedName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title = if suggested_name.is_empty() {
+                offer.title.clone()
+            } else {
+                text_filled(
+                    "Create specialist Bot: {name}",
+                    "创建专职 Bot：{name}",
+                    "建立專職 Bot：{name}",
+                    &[("name", suggested_name.to_string())],
+                )
+            };
+            let action = if offer.accepted {
+                text("Created", "已创建", "已建立").to_string()
+            } else {
+                text("Create Bot", "创建 Bot", "建立 Bot").to_string()
+            };
+            (title, offer.description.clone(), action)
+        }
+        _ => (
+            offer.title.clone(),
+            offer.description.clone(),
+            offer.action_label.clone(),
+        ),
+    }
+}
+
 pub fn render_bot_chat_chrome(
     status: &BotStatusSnapshot,
     inspector_open: bool,
@@ -56,6 +157,7 @@ pub fn render_bot_chat_chrome(
     actions: BotChatActions,
     cx: &App,
 ) -> AnyElement {
+    let locale = shared_locale();
     let bg = cx.theme().background;
     let secondary = cx.theme().secondary;
     let border = cx.theme().border;
@@ -86,9 +188,19 @@ pub fn render_bot_chat_chrome(
     let host_chip = if let Some(resume_at) = status.quota_resume_at_ms {
         format_quota_resume_caption(resume_at)
     } else if status.is_headless_server {
-        format!("Always-on Home · {}", status.authority_host_label)
+        text_filled(
+            "Always-on Home · {host}",
+            "常驻主机 · {host}",
+            "常駐主機 · {host}",
+            &[("host", status.authority_host_label.clone())],
+        )
     } else {
-        format!("Local Home · {}", status.authority_host_label)
+        text_filled(
+            "Local Home · {host}",
+            "本地主机 · {host}",
+            "本機主機 · {host}",
+            &[("host", status.authority_host_label.clone())],
+        )
     };
 
     // 1. Calm Bot Header bar
@@ -136,7 +248,10 @@ pub fn render_bot_chat_chrome(
                                         .text_color(expr_color)
                                         .text_xs()
                                         .font_medium()
-                                        .child(bot_expression_label(status.expression)),
+                                        .child(bot_expression_label_for_locale(
+                                            status.expression,
+                                            locale,
+                                        )),
                                 ),
                         )
                         .child(
@@ -161,7 +276,7 @@ pub fn render_bot_chat_chrome(
                     Button::new("bot-chat-start-fresh")
                         .xsmall()
                         .outline()
-                        .label("Start fresh")
+                        .label(text("Start fresh", "新开对话", "新開對話"))
                         .on_click(move |_, window, cx| {
                             (on_fresh)(bot_id_fresh.clone(), window, cx);
                         }),
@@ -171,7 +286,11 @@ pub fn render_bot_chat_chrome(
                         .xsmall()
                         .when(is_paused, |b| b.primary())
                         .when(!is_paused, |b| b.outline())
-                        .label(if is_paused { "Resume" } else { "Pause" })
+                        .label(if is_paused {
+                            text("Resume", "继续", "繼續")
+                        } else {
+                            text("Pause", "暂停", "暫停")
+                        })
                         .on_click(move |_, window, cx| {
                             (on_pause)(bot_id_pause.clone(), !is_paused, window, cx);
                         }),
@@ -181,7 +300,7 @@ pub fn render_bot_chat_chrome(
                         .xsmall()
                         .when(inspector_open, |b| b.primary())
                         .when(!inspector_open, |b| b.ghost())
-                        .label("Inspector")
+                        .label(text("Inspector", "检查器", "檢查器"))
                         .on_click(move |_, window, cx| {
                             (on_inspector)(window, cx);
                         }),
@@ -232,13 +351,11 @@ pub fn render_bot_chat_chrome(
                             .flex_1()
                             .p_2p5()
                             .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(fg)
-                                    .child("First Look checklist"),
-                            )
+                            .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                                "First Look checklist",
+                                "首次巡检清单",
+                                "首次巡檢清單",
+                            )))
                             .child(steps_col),
                     ),
             ),
@@ -255,7 +372,7 @@ pub fn render_bot_chat_chrome(
             let worker_id =
                 SharedString::from(format!("bot-worker-open-{}", worker.delegation_id.as_str()));
             let badge_label = if worker.human_controlled {
-                "Human controlled".to_string()
+                text("Human controlled", "已人工接管", "已人工接管").to_string()
             } else {
                 worker.status.clone()
             };
@@ -295,19 +412,19 @@ pub fn render_bot_chat_chrome(
                                             .text_color(fg)
                                             .child(worker.title.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("Worktree worker · {badge_label}")),
-                                    ),
+                                    .child(div().text_xs().text_color(muted).child(text_filled(
+                                        "Worktree worker · {status}",
+                                        "工作树工作代理 · {status}",
+                                        "工作樹工作代理 · {status}",
+                                        &[("status", badge_label)],
+                                    ))),
                             )
                             .when_some(child_session_id, |row, sid| {
                                 row.child(
                                     Button::new(worker_id)
                                         .xsmall()
                                         .outline()
-                                        .label("Open workspace")
+                                        .label(text("Open workspace", "打开工作区", "開啟工作區"))
                                         .on_click(move |_, window, cx| {
                                             (open_worker)(
                                                 sid.clone(),
@@ -340,8 +457,16 @@ pub fn render_bot_chat_chrome(
                 .unwrap_or_else(|| entry.session_id.clone());
             let snooze_label = first_snooze
                 .as_ref()
-                .map(|p| format!("Snooze · {}", p.label))
-                .unwrap_or_else(|| "Snooze 1h".to_string());
+                .map(|p| {
+                    let preset_label = bot_snooze_preset_label_for_locale(&p.key, &p.label, locale);
+                    text_filled(
+                        "Snooze · {label}",
+                        "延后 · {label}",
+                        "延後 · {label}",
+                        &[("label", preset_label)],
+                    )
+                })
+                .unwrap_or_else(|| text("Snooze 1h", "延后 1 小时", "延後 1 小時").to_string());
             let snooze_until_ms = first_snooze
                 .as_ref()
                 .map(|p| p.until_ms)
@@ -404,7 +529,7 @@ pub fn render_bot_chat_chrome(
                                         )))
                                         .xsmall()
                                         .primary()
-                                        .label("Open")
+                                        .label(text("Open", "打开", "開啟"))
                                         .on_click(
                                             move |_, window, cx| {
                                                 (on_open)(target_session.clone(), None, window, cx);
@@ -442,7 +567,7 @@ pub fn render_bot_chat_chrome(
                                             )))
                                             .xsmall()
                                             .ghost()
-                                            .label("Dismiss")
+                                            .label(text("Dismiss", "忽略", "忽略"))
                                             .on_click(move |_, window, cx| {
                                                 (on_dismiss)(bid.clone(), iid.clone(), window, cx);
                                             }),
@@ -468,6 +593,7 @@ pub fn render_bot_chat_chrome(
                 .and_then(|v| v.as_str())
                 .and_then(|s| ProjectId::parse(s).ok());
             let btn_id = SharedString::from(format!("bot-offer-accept-{}", offer.offer_id));
+            let (offer_title, offer_desc, offer_action) = localize_offer_card(offer);
             offers_col = offers_col.child(
                 h_flex()
                     .w_full()
@@ -501,14 +627,14 @@ pub fn render_bot_chat_chrome(
                                             .font_semibold()
                                             .truncate()
                                             .text_color(fg)
-                                            .child(offer.title.clone()),
+                                            .child(offer_title),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .truncate()
                                             .text_color(muted)
-                                            .child(offer.description.clone()),
+                                            .child(offer_desc),
                                     ),
                             )
                             .child(if offer.accepted {
@@ -520,13 +646,13 @@ pub fn render_bot_chat_chrome(
                                     .text_color(success)
                                     .text_xs()
                                     .font_medium()
-                                    .child(offer.action_label.clone())
+                                    .child(offer_action)
                                     .into_any_element()
                             } else {
                                 Button::new(btn_id)
                                     .xsmall()
                                     .primary()
-                                    .label(offer.action_label.clone())
+                                    .label(offer_action)
                                     .on_click(move |_, window, cx| {
                                         (on_accept)(
                                             bid.clone(),
@@ -570,9 +696,11 @@ pub fn render_bot_chat_chrome(
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(bot_accent)
-                                    .child(format!(
-                                        "/btw side question · {} msg context (not saved to main chat)",
-                                        btw.context_message_count
+                                    .child(text_filled(
+                                        "/btw side question · {count} msg context (not saved to main chat)",
+                                        "/btw 旁白提问 · {count} 条上下文（不写入主对话）",
+                                        "/btw 旁白提問 · {count} 條上下文（不寫入主對話）",
+                                        &[("count", btw.context_message_count.to_string())],
                                     )),
                             )
                             .child(
@@ -583,7 +711,11 @@ pub fn render_bot_chat_chrome(
                                         Button::new("bot-btw-fork-thread")
                                             .xsmall()
                                             .primary()
-                                            .label("Fork to thread")
+                                            .label(text(
+                                                "Fork to thread",
+                                                "转为独立线程",
+                                                "轉為獨立執行緒",
+                                            ))
                                             .on_click(move |_, window, cx| {
                                                 (on_fork)(btw_clone.clone(), window, cx);
                                             }),
@@ -592,7 +724,7 @@ pub fn render_bot_chat_chrome(
                                         Button::new("bot-btw-close")
                                             .xsmall()
                                             .ghost()
-                                            .label("Close")
+                                            .label(text("Close", "关闭", "關閉"))
                                             .on_click(move |_, window, cx| {
                                                 (on_close)(window, cx);
                                             }),
@@ -619,21 +751,25 @@ pub fn render_bot_chat_chrome(
     // 7. Restrained empty-composer `SuggestedReply` pill (P2-T09)
     if let Some(reply) = extras.suggested_reply {
         let on_apply = actions.on_apply_suggested_reply.clone();
-        let text = reply.text.clone();
+        let reply_text = reply.text.clone();
         wrapper = wrapper.child(
             h_flex()
                 .px_4()
                 .pt_1p5()
                 .items_center()
                 .gap_2()
-                .child(div().text_xs().text_color(muted).child("Suggested:"))
+                .child(div().text_xs().text_color(muted).child(text(
+                    "Suggested:",
+                    "建议回复：",
+                    "建議回覆：",
+                )))
                 .child(
                     Button::new("bot-suggested-reply-pill")
                         .xsmall()
                         .outline()
                         .label(reply.text.clone())
                         .on_click(move |_, window, cx| {
-                            (on_apply)(text.clone(), window, cx);
+                            (on_apply)(reply_text.clone(), window, cx);
                         }),
                 ),
         );

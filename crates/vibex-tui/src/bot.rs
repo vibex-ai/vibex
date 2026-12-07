@@ -15,7 +15,7 @@ use ratatui::{
 };
 use vibex_core::{BotExpressionState, BotId, BotNeedsYouEntry, VibexSessionId};
 use vibex_desktop_model::{BotSidebarCollapsedBadge, BotSidebarProjection};
-use vibex_ui::bot_expression_label;
+use vibex_ui::{bot_expression_label_for_locale, locale::Locale};
 
 /// One rendered row inside the TUI `[Bots]` sidebar section.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,10 +53,30 @@ pub struct TuiBotSidebarSection {
 
 impl TuiBotSidebarSection {
     pub fn from_projection(projection: &BotSidebarProjection, ascii_only: bool) -> Self {
+        Self::from_projection_for_locale(projection, ascii_only, Locale::En)
+    }
+
+    pub fn from_projection_for_locale(
+        projection: &BotSidebarProjection,
+        ascii_only: bool,
+        locale: Locale,
+    ) -> Self {
         let header = match projection.collapsed_badge {
-            BotSidebarCollapsedBadge::NeedsYou(n) => format!("[Bots · {n} needs you]"),
-            BotSidebarCollapsedBadge::Working(n) => format!("[Bots · {n} working]"),
-            BotSidebarCollapsedBadge::Quiet => "[Bots]".to_string(),
+            BotSidebarCollapsedBadge::NeedsYou(n) => locale.text_filled(
+                "[Bots · {count} needs you]",
+                "[机器人 · {count} 项待你处理]",
+                "[機器人 · {count} 項待你處理]",
+                &[("count", n.to_string())],
+            ),
+            BotSidebarCollapsedBadge::Working(n) => locale.text_filled(
+                "[Bots · {count} working]",
+                "[机器人 · {count} 个运行中]",
+                "[機器人 · {count} 個執行中]",
+                &[("count", n.to_string())],
+            ),
+            BotSidebarCollapsedBadge::Quiet => {
+                locale.text("[Bots]", "[机器人]", "[機器人]").to_string()
+            }
         };
         let rows = projection
             .entries
@@ -66,7 +86,7 @@ impl TuiBotSidebarSection {
                 home_session_id: entry.home_session_id.clone(),
                 glyph: expression_glyph(entry.expression, ascii_only),
                 name: entry.name.clone(),
-                status_label: bot_expression_label(entry.expression),
+                status_label: bot_expression_label_for_locale(entry.expression, locale),
                 active_workers: entry.active_workers,
                 needs_you_count: entry.needs_you_count,
                 selected: entry.selected,
@@ -105,10 +125,20 @@ pub fn expression_glyph(state: BotExpressionState, ascii_only: bool) -> &'static
 
 /// Formats the calm status-bar `Needs you` badge. Returns `None` when count is 0.
 pub fn format_tui_needs_you_badge(count: usize) -> Option<String> {
+    format_tui_needs_you_badge_for_locale(count, Locale::En)
+}
+
+/// Formats the calm status-bar `Needs you` badge in `locale`.
+pub fn format_tui_needs_you_badge_for_locale(count: usize, locale: Locale) -> Option<String> {
     if count == 0 {
         None
     } else {
-        Some(format!("Needs you: {count}"))
+        Some(locale.text_filled(
+            "Needs you: {count}",
+            "待你处理：{count}",
+            "待你處理：{count}",
+            &[("count", count.to_string())],
+        ))
     }
 }
 
@@ -216,6 +246,16 @@ pub fn render_tui_needs_you_overlay(
     area: Rect,
     state: &TuiNeedsYouOverlayState,
 ) {
+    render_tui_needs_you_overlay_for_locale(frame, area, state, Locale::En);
+}
+
+/// Renders the `Needs you` approval overlay in `locale`.
+pub fn render_tui_needs_you_overlay_for_locale(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiNeedsYouOverlayState,
+    locale: Locale,
+) {
     if !state.open {
         return;
     }
@@ -229,7 +269,11 @@ pub fn render_tui_needs_you_overlay(
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if state.entries.is_empty() {
-        lines.push(Line::from("All quiet. No Bots need a decision right now."));
+        lines.push(Line::from(locale.text(
+            "All quiet. No Bots need a decision right now.",
+            "目前一切顺利，没有需要确认的事项。",
+            "目前一切順利，沒有需要確認的事項。",
+        )));
     } else {
         for (idx, entry) in state.entries.iter().enumerate() {
             let is_selected = idx == state.selected;
@@ -255,15 +299,23 @@ pub fn render_tui_needs_you_overlay(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Keys: j/k move  a approve  d dismiss  o open  Esc close",
+        locale.text(
+            "Keys: j/k move  a approve  d dismiss  o open  Esc close",
+            "快捷键：j/k 移动  a 批准  d 忽略  o 打开  Esc 关闭",
+            "快捷鍵：j/k 移動  a 批准  d 忽略  o 開啟  Esc 關閉",
+        ),
         Style::default().fg(Color::DarkGray),
     )));
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" Needs you ({}) ", state.entries.len())),
+    let title = locale.text_filled(
+        " Needs you ({count}) ",
+        " 待你处理（{count}） ",
+        " 待你處理（{count}） ",
+        &[("count", state.entries.len().to_string())],
     );
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: true })
+        .block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(paragraph, modal_area);
 }
 
@@ -279,14 +331,31 @@ pub struct TuiBotRoomRow {
 
 impl TuiBotRoomRow {
     pub fn format_line(&self) -> String {
+        self.format_line_for_locale(Locale::En)
+    }
+
+    pub fn format_line_for_locale(&self, locale: Locale) -> String {
         match &self.last_addressed_name {
-            Some(last) => format!(
-                "# {} ({} bots · lead {} · sticky @{last})",
-                self.title, self.member_count, self.lead_name
+            Some(last) => locale.text_filled(
+                "# {title} ({count} bots · lead {lead} · sticky @{last})",
+                "# {title}（{count} 个 Bot · 主控 {lead} · 粘性 @{last}）",
+                "# {title}（{count} 個 Bot · 主控 {lead} · 黏性 @{last}）",
+                &[
+                    ("title", self.title.clone()),
+                    ("count", self.member_count.to_string()),
+                    ("lead", self.lead_name.clone()),
+                    ("last", last.clone()),
+                ],
             ),
-            None => format!(
-                "# {} ({} bots · lead {})",
-                self.title, self.member_count, self.lead_name
+            None => locale.text_filled(
+                "# {title} ({count} bots · lead {lead})",
+                "# {title}（{count} 个 Bot · 主控 {lead}）",
+                "# {title}（{count} 個 Bot · 主控 {lead}）",
+                &[
+                    ("title", self.title.clone()),
+                    ("count", self.member_count.to_string()),
+                    ("lead", self.lead_name.clone()),
+                ],
             ),
         }
     }
@@ -301,6 +370,14 @@ pub struct TuiBotRoomsSection {
 
 impl TuiBotRoomsSection {
     pub fn from_rooms(rooms: &[vibex_core::BotRoomRecord], bots: &[vibex_core::BotRecord]) -> Self {
+        Self::from_rooms_for_locale(rooms, bots, Locale::En)
+    }
+
+    pub fn from_rooms_for_locale(
+        rooms: &[vibex_core::BotRoomRecord],
+        bots: &[vibex_core::BotRecord],
+        locale: Locale,
+    ) -> Self {
         let name_for = |id: &BotId| -> String {
             bots.iter()
                 .find(|bot| &bot.id == id)
@@ -318,9 +395,20 @@ impl TuiBotRoomsSection {
             })
             .collect::<Vec<_>>();
         let header = if rows.is_empty() {
-            "[Bot Rooms · none]".to_string()
+            locale
+                .text(
+                    "[Bot Rooms · none]",
+                    "[Bot 房间 · 暂无]",
+                    "[Bot 房間 · 暫無]",
+                )
+                .to_string()
         } else {
-            format!("[Bot Rooms · {}]", rows.len())
+            locale.text_filled(
+                "[Bot Rooms · {count}]",
+                "[Bot 房间 · {count}]",
+                "[Bot 房間 · {count}]",
+                &[("count", rows.len().to_string())],
+            )
         };
         Self { header, rows }
     }
@@ -495,5 +583,72 @@ mod tests {
             section.rows[0].format_line(),
             "# Release Room (2 bots · lead Nova · sticky @Atlas)"
         );
+    }
+
+    #[test]
+    fn tui_bot_views_support_all_shipped_locales() {
+        let lead = sample_bot("Nova", false);
+        let peer = sample_bot("Atlas", false);
+        let entry = sample_needs_you(&lead, "ny-1", "Approve release");
+        let status = BotStatusSnapshot {
+            bot: lead.clone(),
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            open_items: Vec::new(),
+            needs_you: vec![entry],
+            pending_waits: Vec::new(),
+            first_look: None,
+            unread_count: 1,
+            authority_host_label: "local".to_string(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+        };
+        let proj = BotSidebarProjection::build(&[lead.clone()], &[status], None);
+        let room = vibex_core::BotRoomRecord {
+            id: "room-1".to_string(),
+            title: "Release Room".to_string(),
+            group_id: Some(vibex_core::SessionGroupId::new()),
+            member_bot_ids: vec![lead.id.clone(), peer.id.clone()],
+            lead_bot_id: lead.id.clone(),
+            last_addressed_bot_id: Some(peer.id.clone()),
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+
+        for locale in [
+            Locale::ZhCn,
+            Locale::ZhTw,
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ] {
+            let sidebar = TuiBotSidebarSection::from_projection_for_locale(&proj, true, locale);
+            assert_ne!(sidebar.header, "[Bots · 1 needs you]", "{locale:?}");
+            assert!(sidebar.header.contains('1'));
+
+            let badge = format_tui_needs_you_badge_for_locale(3, locale)
+                .expect("badge present when count > 0");
+            assert_ne!(badge, "Needs you: 3", "{locale:?}");
+            assert!(badge.contains('3'));
+
+            let rooms = TuiBotRoomsSection::from_rooms_for_locale(
+                std::slice::from_ref(&room),
+                &[lead.clone(), peer.clone()],
+                locale,
+            );
+            assert_ne!(rooms.header, "[Bot Rooms · 1]", "{locale:?}");
+            let line = rooms.rows[0].format_line_for_locale(locale);
+            assert_ne!(
+                line, "# Release Room (2 bots · lead Nova · sticky @Atlas)",
+                "{locale:?}"
+            );
+            assert!(
+                line.contains("Release Room") && line.contains("Nova") && line.contains("Atlas")
+            );
+        }
     }
 }

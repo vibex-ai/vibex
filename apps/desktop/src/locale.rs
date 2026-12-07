@@ -2630,6 +2630,15 @@ pub fn text(en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'sta
     text_for(current_locale(), en, zh_cn, zh_tw)
 }
 
+pub fn text_filled(
+    en: &'static str,
+    zh_cn: &'static str,
+    zh_tw: &'static str,
+    args: &[(&str, String)],
+) -> String {
+    shared_locale().text_filled(en, zh_cn, zh_tw, args)
+}
+
 /// The runtime's own name for an Agent account, said in the reader's language.
 ///
 /// The runtime writes one account label for every client, and writes it in

@@ -2,9 +2,10 @@
 //! paths for Vibex Bots across desktop, mobile, and TUI clients.
 
 use vibex_core::{
-    BotAutonomyPreset, BotAvatarColor, BotExecutionPolicy, BotExpressionState, BotMascotSpecies,
-    BotOutfitId, BotReplyStyle, BotTemplateId,
+    BotAutonomyPreset, BotAvatarColor, BotExecutionPolicy, BotExpressionState, BotItemFilter,
+    BotItemStatus, BotMascotSpecies, BotOutfitId, BotReplyStyle, BotTemplateId,
 };
+use vibex_locale::locale::Locale;
 
 /// RGB color triplet + hex string for a semantic Bot identity tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,13 +142,17 @@ pub enum BotExpressionTone {
 }
 
 pub fn bot_expression_label(state: BotExpressionState) -> &'static str {
+    bot_expression_label_for_locale(state, Locale::En)
+}
+
+pub fn bot_expression_label_for_locale(state: BotExpressionState, locale: Locale) -> &'static str {
     match state {
-        BotExpressionState::Idle => "Idle",
-        BotExpressionState::Working => "Working",
-        BotExpressionState::NeedsYou => "Needs you",
-        BotExpressionState::Waiting => "Waiting",
-        BotExpressionState::Paused => "Paused",
-        BotExpressionState::Celebration => "Done",
+        BotExpressionState::Idle => locale.text("Idle", "空闲", "閒置"),
+        BotExpressionState::Working => locale.text("Working", "工作中", "工作中"),
+        BotExpressionState::NeedsYou => locale.text("Needs you", "待你确认", "待你確認"),
+        BotExpressionState::Waiting => locale.text("Waiting", "等待中", "等待中"),
+        BotExpressionState::Paused => locale.text("Paused", "已暂停", "已暫停"),
+        BotExpressionState::Celebration => locale.text("Done", "已完成", "已完成"),
     }
 }
 
@@ -163,61 +168,112 @@ pub fn bot_expression_tone(state: BotExpressionState) -> BotExpressionTone {
 }
 
 pub fn bot_species_label(species: BotMascotSpecies) -> &'static str {
+    bot_species_label_for_locale(species, Locale::En)
+}
+
+pub fn bot_species_label_for_locale(species: BotMascotSpecies, locale: Locale) -> &'static str {
     match species {
-        BotMascotSpecies::Fox => "Fox",
-        BotMascotSpecies::Owl => "Owl",
-        BotMascotSpecies::Otter => "Otter",
-        BotMascotSpecies::Cat => "Cat",
-        BotMascotSpecies::Bear => "Bear",
-        BotMascotSpecies::Robot => "Robot",
+        BotMascotSpecies::Fox => locale.text("Fox", "狐狸", "狐狸"),
+        BotMascotSpecies::Owl => locale.text("Owl", "猫头鹰", "貓頭鷹"),
+        BotMascotSpecies::Otter => locale.text("Otter", "水獭", "水獺"),
+        BotMascotSpecies::Cat => locale.text("Cat", "猫咪", "貓咪"),
+        BotMascotSpecies::Bear => locale.text("Bear", "小熊", "小熊"),
+        BotMascotSpecies::Robot => locale.text("Robot", "机器人", "機器人"),
     }
 }
 
 pub fn bot_outfit_label(outfit: BotOutfitId) -> &'static str {
+    bot_outfit_label_for_locale(outfit, Locale::En)
+}
+
+pub fn bot_outfit_label_for_locale(outfit: BotOutfitId, locale: Locale) -> &'static str {
     match outfit {
-        BotOutfitId::Headphones => "Headphones",
-        BotOutfitId::Reviewer => "Reviewer",
-        BotOutfitId::Detective => "Detective",
-        BotOutfitId::HardHat => "Hard Hat",
-        BotOutfitId::Release => "Release",
-        BotOutfitId::NightShift => "Night Shift",
-        BotOutfitId::Security => "Security",
+        BotOutfitId::Headphones => locale.text("Headphones", "耳机", "耳機"),
+        BotOutfitId::Reviewer => locale.text("Reviewer", "评审官", "評審官"),
+        BotOutfitId::Detective => locale.text("Detective", "侦探", "偵探"),
+        BotOutfitId::HardHat => locale.text("Hard Hat", "安全帽", "安全帽"),
+        BotOutfitId::Release => locale.text("Release", "发布官", "發布官"),
+        BotOutfitId::NightShift => locale.text("Night Shift", "夜班", "夜班"),
+        BotOutfitId::Security => locale.text("Security", "安全", "安全"),
     }
 }
 
 pub fn bot_template_label(template: BotTemplateId) -> &'static str {
+    bot_template_label_for_locale(template, Locale::En)
+}
+
+pub fn bot_template_label_for_locale(template: BotTemplateId, locale: Locale) -> &'static str {
     match template {
-        BotTemplateId::EngineeringPartner => "Engineering Partner",
-        BotTemplateId::PrReviewer => "PR Reviewer",
-        BotTemplateId::BugDetective => "Bug Detective",
-        BotTemplateId::RepoHealthWatcher => "Repo Health Watcher",
-        BotTemplateId::ReleaseAssistant => "Release Assistant",
-        BotTemplateId::Custom => "Custom Bot",
+        BotTemplateId::EngineeringPartner => {
+            locale.text("Engineering Partner", "工程搭档", "工程搭檔")
+        }
+        BotTemplateId::PrReviewer => locale.text("PR Reviewer", "PR 评审", "PR 評審"),
+        BotTemplateId::BugDetective => locale.text("Bug Detective", "Bug 侦探", "Bug 偵探"),
+        BotTemplateId::RepoHealthWatcher => {
+            locale.text("Repo Health Watcher", "仓库健康巡检", "倉庫健康巡檢")
+        }
+        BotTemplateId::ReleaseAssistant => locale.text("Release Assistant", "发布助手", "發布助手"),
+        BotTemplateId::Custom => locale.text("Custom Bot", "自定义 Bot", "自訂 Bot"),
     }
 }
 
 pub fn bot_reply_style_label(style: BotReplyStyle) -> &'static str {
+    bot_reply_style_label_for_locale(style, Locale::En)
+}
+
+pub fn bot_reply_style_label_for_locale(style: BotReplyStyle, locale: Locale) -> &'static str {
     match style {
-        BotReplyStyle::Concise => "Concise",
-        BotReplyStyle::WarmDetailed => "Warm & detailed",
-        BotReplyStyle::BulletPoints => "Structured bullets",
+        BotReplyStyle::Concise => locale.text("Concise", "简洁直接", "簡潔直接"),
+        BotReplyStyle::WarmDetailed => locale.text("Warm & detailed", "温和详细", "溫和詳細"),
+        BotReplyStyle::BulletPoints => {
+            locale.text("Structured bullets", "结构化要点", "結構化要點")
+        }
     }
 }
 
 pub fn bot_autonomy_label(preset: BotAutonomyPreset) -> &'static str {
+    bot_autonomy_label_for_locale(preset, Locale::En)
+}
+
+pub fn bot_autonomy_label_for_locale(preset: BotAutonomyPreset, locale: Locale) -> &'static str {
     match preset {
-        BotAutonomyPreset::Cautious => "Cautious (ask before risky actions)",
-        BotAutonomyPreset::StandardEngineering => {
-            "Standard engineering (worktree edits + ask on push)"
-        }
-        BotAutonomyPreset::HighAutonomy => "High autonomy (worktree + tests + draft PR)",
+        BotAutonomyPreset::Cautious => locale.text(
+            "Cautious (ask before risky actions)",
+            "谨慎模式（高风险操作前先询问）",
+            "謹慎模式（高風險操作前先詢問）",
+        ),
+        BotAutonomyPreset::StandardEngineering => locale.text(
+            "Standard engineering (worktree edits + ask on push)",
+            "标准工程模式（工作树修改 + 推送前确认）",
+            "標準工程模式（工作樹修改 + 推送前確認）",
+        ),
+        BotAutonomyPreset::HighAutonomy => locale.text(
+            "High autonomy (worktree + tests + draft PR)",
+            "高自主模式（工作树 + 测试 + 草稿 PR）",
+            "高自主模式（工作樹 + 測試 + 草稿 PR）",
+        ),
     }
 }
 
 pub fn bot_execution_policy_label(policy: BotExecutionPolicy) -> &'static str {
+    bot_execution_policy_label_for_locale(policy, Locale::En)
+}
+
+pub fn bot_execution_policy_label_for_locale(
+    policy: BotExecutionPolicy,
+    locale: Locale,
+) -> &'static str {
     match policy {
-        BotExecutionPolicy::DelegateCodeWork => "Brain-hands separation (worktree workers)",
-        BotExecutionPolicy::DirectInWorkspace { .. } => "Direct in workspace",
+        BotExecutionPolicy::DelegateCodeWork => locale.text(
+            "Brain-hands separation (worktree workers)",
+            "脑手分离（工作树 Worker 委派）",
+            "腦手分離（工作樹 Worker 委派）",
+        ),
+        BotExecutionPolicy::DirectInWorkspace { .. } => locale.text(
+            "Direct in workspace",
+            "直接在工作区执行",
+            "直接在工作區執行",
+        ),
     }
 }
 
@@ -261,15 +317,49 @@ pub fn bot_expression_svg_path(state: BotExpressionState) -> &'static str {
 }
 
 /// Human-facing label for a `BotItemFilter` tab (never uses trailing ellipsis).
-pub fn bot_item_filter_label(filter: vibex_core::BotItemFilter) -> &'static str {
+pub fn bot_item_filter_label(filter: BotItemFilter) -> &'static str {
+    bot_item_filter_label_for_locale(filter, Locale::En)
+}
+
+pub fn bot_item_filter_label_for_locale(filter: BotItemFilter, locale: Locale) -> &'static str {
     match filter {
-        vibex_core::BotItemFilter::All => "All",
-        vibex_core::BotItemFilter::NeedsYou => "Needs you",
-        vibex_core::BotItemFilter::InProgress => "In progress",
-        vibex_core::BotItemFilter::Waiting => "Waiting",
-        vibex_core::BotItemFilter::Planned => "Planned",
-        vibex_core::BotItemFilter::Done => "Done",
-        vibex_core::BotItemFilter::Canceled => "Canceled",
+        BotItemFilter::All => locale.text("All", "全部", "全部"),
+        BotItemFilter::NeedsYou => locale.text("Needs you", "待你确认", "待你確認"),
+        BotItemFilter::InProgress => locale.text("In progress", "进行中", "進行中"),
+        BotItemFilter::Waiting => locale.text("Waiting", "等待中", "等待中"),
+        BotItemFilter::Planned => locale.text("Planned", "已计划", "已計劃"),
+        BotItemFilter::Done => locale.text("Done", "已完成", "已完成"),
+        BotItemFilter::Canceled => locale.text("Canceled", "已取消", "已取消"),
+    }
+}
+
+pub fn bot_item_status_label_for_locale(status: BotItemStatus, locale: Locale) -> &'static str {
+    match status {
+        BotItemStatus::Planned => locale.text("Planned", "已计划", "已計劃"),
+        BotItemStatus::Working => locale.text("Working", "工作中", "工作中"),
+        BotItemStatus::Waiting => locale.text("Waiting", "等待中", "等待中"),
+        BotItemStatus::NeedsYou => locale.text("Needs you", "待你确认", "待你確認"),
+        BotItemStatus::Done => locale.text("Done", "已完成", "已完成"),
+        BotItemStatus::Canceled => locale.text("Canceled", "已取消", "已取消"),
+    }
+}
+
+/// Localized label for a smart local-timezone Snooze preset key.
+pub fn bot_snooze_preset_label_for_locale(key: &str, fallback: &str, locale: Locale) -> String {
+    match key {
+        "today_18" => locale
+            .text("Today 18:00", "今天 18:00", "今天 18:00")
+            .to_string(),
+        "in_3h" => locale
+            .text("In 3 hours", "3 小时后", "3 小時後")
+            .to_string(),
+        "tomorrow_9" => locale
+            .text("Tomorrow 09:00", "明天 09:00", "明天 09:00")
+            .to_string(),
+        "next_monday_9" => locale
+            .text("Next Monday 09:00", "下周一 09:00", "下週一 09:00")
+            .to_string(),
+        _ => fallback.to_string(),
     }
 }
 
@@ -526,5 +616,96 @@ mod tests {
             BotAvatarColor::Teal,
         );
         assert!(im_svg.contains(r#"width="256" height="256""#));
+    }
+
+    #[test]
+    fn localized_bot_labels_cover_all_shipped_locales() {
+        let locales = [
+            Locale::En,
+            Locale::ZhCn,
+            Locale::ZhTw,
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        for locale in locales {
+            for expr in [
+                BotExpressionState::Idle,
+                BotExpressionState::Working,
+                BotExpressionState::NeedsYou,
+                BotExpressionState::Waiting,
+                BotExpressionState::Paused,
+                BotExpressionState::Celebration,
+            ] {
+                let label = bot_expression_label_for_locale(expr, locale);
+                assert!(!label.is_empty());
+                assert!(!label.ends_with('…') && !label.ends_with("..."));
+            }
+            for template in BotTemplateId::ALL {
+                let label = bot_template_label_for_locale(template, locale);
+                assert!(!label.is_empty());
+                if locale != Locale::En {
+                    assert_ne!(
+                        label,
+                        bot_template_label(template),
+                        "{locale:?} {template:?}"
+                    );
+                }
+            }
+            for style in [
+                BotReplyStyle::Concise,
+                BotReplyStyle::WarmDetailed,
+                BotReplyStyle::BulletPoints,
+            ] {
+                let label = bot_reply_style_label_for_locale(style, locale);
+                assert!(!label.is_empty());
+                if locale != Locale::En {
+                    assert_ne!(label, bot_reply_style_label(style), "{locale:?} {style:?}");
+                }
+            }
+            for preset in [
+                BotAutonomyPreset::Cautious,
+                BotAutonomyPreset::StandardEngineering,
+                BotAutonomyPreset::HighAutonomy,
+            ] {
+                let label = bot_autonomy_label_for_locale(preset, locale);
+                assert!(!label.is_empty());
+                if locale != Locale::En {
+                    assert_ne!(label, bot_autonomy_label(preset), "{locale:?} {preset:?}");
+                }
+            }
+            for policy in [
+                BotExecutionPolicy::DelegateCodeWork,
+                BotExecutionPolicy::DirectInWorkspace {
+                    project_id: vibex_core::ProjectId::new(),
+                },
+            ] {
+                let label = bot_execution_policy_label_for_locale(policy.clone(), locale);
+                assert!(!label.is_empty());
+                if locale != Locale::En {
+                    assert_ne!(
+                        label,
+                        bot_execution_policy_label(policy.clone()),
+                        "{locale:?} {policy:?}"
+                    );
+                }
+            }
+            for (key, english) in [
+                ("today_18", "Today 18:00"),
+                ("in_3h", "In 3 hours"),
+                ("tomorrow_9", "Tomorrow 09:00"),
+                ("next_monday_9", "Next Monday 09:00"),
+            ] {
+                let label = bot_snooze_preset_label_for_locale(key, english, locale);
+                assert!(!label.is_empty());
+                if locale != Locale::En {
+                    assert_ne!(label, english, "{locale:?} {key}");
+                }
+            }
+        }
     }
 }

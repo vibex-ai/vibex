@@ -149,11 +149,15 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                             if let Some(err) = error.get() {
                                 err
                             } else {
-                                SharedString::from(format!(
-                                    "{} · {} workers · {} items",
-                                    bot_name.get(),
-                                    workers.with(Vec::len),
-                                    items.with(Vec::len)
+                                SharedString::from(copy::fill(
+                                    "{name} · {workers} workers · {items} items",
+                                    "{name} · {workers} 个工作代理 · {items} 个事项",
+                                    "{name} · {workers} 個工作代理 · {items} 個事項",
+                                    &[
+                                        ("name", bot_name.get().to_string()),
+                                        ("workers", workers.with(Vec::len).to_string()),
+                                        ("items", items.with(Vec::len).to_string()),
+                                    ],
                                 ))
                             }
                         })
@@ -193,10 +197,20 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                         .child(
                                             text(move || {
                                                 today.with(|t| {
-                                                    format!(
-                                                        "Today (24h) · {} delivered · {} blockers",
-                                                        t.delivered.len(),
-                                                        t.blockers.len()
+                                                    copy::fill(
+                                                        "Today (24h) · {delivered} delivered · {blockers} blockers",
+                                                        "今日（24 小时）· 已交付 {delivered} · 阻塞 {blockers}",
+                                                        "今日（24 小時）· 已交付 {delivered} · 阻塞 {blockers}",
+                                                        &[
+                                                            (
+                                                                "delivered",
+                                                                t.delivered.len().to_string(),
+                                                            ),
+                                                            (
+                                                                "blockers",
+                                                                t.blockers.len().to_string(),
+                                                            ),
+                                                        ],
                                                     )
                                                 })
                                             })
@@ -226,9 +240,11 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                                 move || {
                                                     text(move || {
                                                         today.with(|t| {
-                                                            format!(
-                                                                "Blockers: {}",
-                                                                t.blockers.join(" · ")
+                                                            copy::fill(
+                                                                "Blockers: {list}",
+                                                                "阻塞项：{list}",
+                                                                "阻塞項：{list}",
+                                                                &[("list", t.blockers.join(" · "))],
                                                             )
                                                         })
                                                     })
@@ -247,9 +263,14 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                                             )
                                                             .to_string()
                                                         } else {
-                                                            format!(
-                                                                "Delivered: {}",
-                                                                t.delivered.join(" · ")
+                                                            copy::fill(
+                                                                "Delivered: {list}",
+                                                                "已交付：{list}",
+                                                                "已交付：{list}",
+                                                                &[(
+                                                                    "list",
+                                                                    t.delivered.join(" · "),
+                                                                )],
                                                             )
                                                         }
                                                     })
@@ -375,12 +396,16 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                 .child(
                                     text(move || {
                                         memory.with(|m| {
-                                            format!(
-                                                "MEMORY.md · {}/{} lines · {}/{} KiB",
-                                                m.global_lines,
-                                                m.global_max_lines,
-                                                m.global_kib,
-                                                m.global_max_kib
+                                            copy::fill(
+                                                "MEMORY.md · {lines}/{max_lines} lines · {kib}/{max_kib} KiB",
+                                                "MEMORY.md · {lines}/{max_lines} 行 · {kib}/{max_kib} KiB",
+                                                "MEMORY.md · {lines}/{max_lines} 行 · {kib}/{max_kib} KiB",
+                                                &[
+                                                    ("lines", m.global_lines.to_string()),
+                                                    ("max_lines", m.global_max_lines.to_string()),
+                                                    ("kib", m.global_kib.to_string()),
+                                                    ("max_kib", m.global_max_kib.to_string()),
+                                                ],
                                             )
                                         })
                                     })
@@ -393,11 +418,15 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                     move || {
                                         text(move || {
                                             dream.with(|d| {
-                                                format!(
-                                                    "DREAM · {} sessions · {} candidates · {} applied",
-                                                    d.scanned_sessions,
-                                                    d.candidate_count,
-                                                    d.applied_count
+                                                copy::fill(
+                                                    "DREAM · {sessions} sessions · {candidates} candidates · {applied} applied",
+                                                    "DREAM · {sessions} 个会话 · {candidates} 条候选 · 已应用 {applied} 条",
+                                                    "DREAM · {sessions} 個工作階段 · {candidates} 條候選 · 已套用 {applied} 條",
+                                                    &[
+                                                        ("sessions", d.scanned_sessions.to_string()),
+                                                        ("candidates", d.candidate_count.to_string()),
+                                                        ("applied", d.applied_count.to_string()),
+                                                    ],
                                                 )
                                             })
                                         })
@@ -438,12 +467,23 @@ pub fn bot_activity(host: BotActivityHost) -> impl IntoElement {
                                             text(move || {
                                                 memory.with(|m| {
                                                     if m.look_around_enabled {
-                                                        format!(
-                                                            "Look around: every {}m",
-                                                            m.look_around_interval_minutes
+                                                        copy::fill(
+                                                            "Look around: every {minutes}m",
+                                                            "定时巡检：每 {minutes} 分钟",
+                                                            "定時巡檢：每 {minutes} 分鐘",
+                                                            &[(
+                                                                "minutes",
+                                                                m.look_around_interval_minutes
+                                                                    .to_string(),
+                                                            )],
                                                         )
                                                     } else {
-                                                        "Look around: off".to_string()
+                                                        copy::text(
+                                                            "Look around: off",
+                                                            "定时巡检：已关闭",
+                                                            "定時巡檢：已關閉",
+                                                        )
+                                                        .to_string()
                                                     }
                                                 })
                                             })
@@ -499,15 +539,34 @@ fn room_row(room: ReadSignal<BotRoomRowView>) -> impl IntoElement {
                         .text_color(theme::foreground),
                 )
                 .child(surface::badge(
-                    move || SharedString::from(room.with(|r| format!("{} bots", r.member_count))),
+                    move || {
+                        SharedString::from(room.with(|r| {
+                            copy::fill(
+                                "{count} bots",
+                                "{count} 个 Bot",
+                                "{count} 個 Bot",
+                                &[("count", r.member_count.to_string())],
+                            )
+                        }))
+                    },
                     theme::text_secondary,
                 )),
         )
         .child(
             text(move || {
                 room.with(|r| match &r.last_addressed_name {
-                    Some(last) => format!("Lead: {} · Sticky: @{last}", r.lead_name),
-                    None => format!("Lead: {}", r.lead_name),
+                    Some(last) => copy::fill(
+                        "Lead: {lead} · Sticky: @{last}",
+                        "主控：{lead} · 粘性：@{last}",
+                        "主控：{lead} · 黏性：@{last}",
+                        &[("lead", r.lead_name.clone()), ("last", last.clone())],
+                    ),
+                    None => copy::fill(
+                        "Lead: {lead}",
+                        "主控：{lead}",
+                        "主控：{lead}",
+                        &[("lead", r.lead_name.clone())],
+                    ),
                 })
             })
             .text_size(px(theme::font_caption()))
@@ -544,7 +603,7 @@ fn worker_row(
                     move || {
                         SharedString::from(worker.with(|w| {
                             if w.human_controlled {
-                                "Human".to_string()
+                                copy::text("Human", "人工接管", "人工接管").to_string()
                             } else {
                                 w.status.clone()
                             }

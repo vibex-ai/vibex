@@ -30,6 +30,7 @@ use crate::bot_right_panel::{
 };
 use crate::bot_sidebar::{BotSidebarActions, render_bot_sidebar_section};
 use crate::bot_today::current_local_snooze_presets;
+use crate::locale::{text, text_filled};
 
 use super::{VibexWorkbench, unix_timestamp_ms};
 
@@ -846,7 +847,14 @@ impl VibexWorkbench {
             }
         };
         let Some(backend) = self.backend.clone() else {
-            draft.error = Some("Runtime backend is not ready.".to_string());
+            draft.error = Some(
+                text(
+                    "Runtime backend is not ready.",
+                    "运行时后端尚未就绪。",
+                    "執行階段後端尚未就緒。",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -1117,21 +1125,33 @@ impl VibexWorkbench {
                             }
                             match std::fs::write(&dest, raw) {
                                 Ok(()) => {
-                                    this.bot_shell.export_notice = Some(format!(
-                                        "Exported to {} ({} secret(s) scrubbed).",
-                                        dest.display(),
-                                        exported.redacted_secret_count
+                                    this.bot_shell.export_notice = Some(text_filled(
+                                        "Exported to {path} ({count} secret(s) scrubbed).",
+                                        "已导出至 {path}（已脱敏 {count} 处密钥）。",
+                                        "已匯出至 {path}（已脫敏 {count} 處金鑰）。",
+                                        &[
+                                            ("path", dest.display().to_string()),
+                                            ("count", exported.redacted_secret_count.to_string()),
+                                        ],
                                     ));
                                 }
                                 Err(err) => {
-                                    this.bot_shell.export_notice =
-                                        Some(format!("Export write failed: {err}"));
+                                    this.bot_shell.export_notice = Some(text_filled(
+                                        "Export write failed: {err}",
+                                        "导出写入失败：{err}",
+                                        "匯出寫入失敗：{err}",
+                                        &[("err", err.to_string())],
+                                    ));
                                 }
                             }
                         }
                         Err(err) => {
-                            this.bot_shell.export_notice =
-                                Some(format!("Bundle decode failed: {err}"));
+                            this.bot_shell.export_notice = Some(text_filled(
+                                "Bundle decode failed: {err}",
+                                "迁移包解码失败：{err}",
+                                "遷移包解碼失敗：{err}",
+                                &[("err", err.to_string())],
+                            ));
                         }
                     }
                     cx.notify();
@@ -1336,7 +1356,12 @@ impl VibexWorkbench {
             .collect();
         if active_bot_ids.len() < 2 {
             self.agent_error = Some(
-                "Create at least two active Bots before starting a multi-Bot room.".to_string(),
+                text(
+                    "Create at least two active Bots before starting a multi-Bot room.",
+                    "请先创建至少两个活跃 Bot，再开启多 Bot 协作房间。",
+                    "請先建立至少兩個活躍 Bot，再開啟多 Bot 協作房間。",
+                )
+                .to_string(),
             );
             cx.notify();
             return;
@@ -1349,7 +1374,12 @@ impl VibexWorkbench {
             .unwrap_or_else(|| active_bot_ids[0].clone());
         let room_index = self.bot_shell.bot_rooms.len() + 1;
         let request = CreateBotRoomRequest {
-            title: format!("Bot Room #{room_index}"),
+            title: text_filled(
+                "Bot Room #{index}",
+                "Bot 房间 #{index}",
+                "Bot 房間 #{index}",
+                &[("index", room_index.to_string())],
+            ),
             member_bot_ids: active_bot_ids,
             lead_bot_id: Some(lead_bot_id),
             group_id: None,

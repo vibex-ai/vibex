@@ -237,6 +237,19 @@ pub fn text(
     }
 }
 
+/// Formats `english`/`simplified_chinese`/`traditional_chinese` (or the shared
+/// catalogue row for other languages) replacing `{name}` placeholders.
+pub fn fill(
+    english: &'static str,
+    simplified_chinese: &'static str,
+    traditional_chinese: &'static str,
+    args: &[(&str, String)],
+) -> String {
+    language()
+        .locale()
+        .text_filled(english, simplified_chinese, traditional_chinese, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -25,11 +25,13 @@ use vibex_core::{
     CreateBotRequest, ProjectId, ProjectRecord,
 };
 use vibex_ui::{
-    BOT_COLOR_PALETTES, bot_autonomy_label, bot_execution_policy_label, bot_outfit_label,
-    bot_reply_style_label, bot_species_label, bot_template_label,
+    BOT_COLOR_PALETTES, bot_autonomy_label_for_locale, bot_execution_policy_label_for_locale,
+    bot_outfit_label_for_locale, bot_reply_style_label_for_locale, bot_species_label_for_locale,
+    bot_template_label_for_locale,
 };
 
 use crate::bot_avatar::{bot_tile_color, render_bot_avatar};
+use crate::locale::{shared_locale, text, text_filled};
 
 /// Editable draft state for the New Bot dialog.
 pub struct BotCreateDraft {
@@ -51,8 +53,9 @@ impl BotCreateDraft {
         let template_id = BotTemplateId::EngineeringPartner;
         let (default_name, species, outfit, tile_color, reply_style, autonomy_preset) =
             template_defaults(template_id);
+        let placeholder = text("Bot name", "Bot 名称", "Bot 名稱");
         let name_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Bot name");
+            let mut input = InputState::new(window, cx).placeholder(placeholder);
             input.set_value(default_name, window, cx);
             input
         });
@@ -100,14 +103,24 @@ impl BotCreateDraft {
     pub fn to_request(&self, cx: &App) -> Result<CreateBotRequest, String> {
         let name = self.name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            return Err("Bot name cannot be empty.".to_string());
+            return Err(text(
+                "Bot name cannot be empty.",
+                "Bot 名称不能为空。",
+                "Bot 名稱不能為空。",
+            )
+            .to_string());
         }
         let execution_policy = if self.delegate_code_work {
             BotExecutionPolicy::DelegateCodeWork
         } else if let Some(project_id) = self.allowed_project_ids.first().cloned() {
             BotExecutionPolicy::DirectInWorkspace { project_id }
         } else {
-            return Err("Select at least one project for direct workspace mode.".to_string());
+            return Err(text(
+                "Select at least one project for direct workspace mode.",
+                "直接工作区模式至少需要选择一个项目。",
+                "直接工作區模式至少需要選擇一個專案。",
+            )
+            .to_string());
         };
         Ok(CreateBotRequest {
             name,
@@ -210,6 +223,7 @@ pub fn render_bot_create_dialog(
     actions: BotCreateDialogActions,
     cx: &App,
 ) -> AnyElement {
+    let locale = shared_locale();
     let bg = cx.theme().popover;
     let border = cx.theme().border;
     let fg = cx.theme().foreground;
@@ -223,15 +237,18 @@ pub fn render_bot_create_dialog(
 
     let preview_avatar = draft.avatar();
     let policy_label = if draft.delegate_code_work {
-        bot_execution_policy_label(BotExecutionPolicy::DelegateCodeWork)
+        bot_execution_policy_label_for_locale(BotExecutionPolicy::DelegateCodeWork, locale)
     } else {
-        bot_execution_policy_label(BotExecutionPolicy::DirectInWorkspace {
-            project_id: draft
-                .allowed_project_ids
-                .first()
-                .cloned()
-                .unwrap_or_else(ProjectId::new),
-        })
+        bot_execution_policy_label_for_locale(
+            BotExecutionPolicy::DirectInWorkspace {
+                project_id: draft
+                    .allowed_project_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(ProjectId::new),
+            },
+            locale,
+        )
     };
 
     // Template chips
@@ -244,7 +261,7 @@ pub fn render_bot_create_dialog(
                 .xsmall()
                 .when(selected, |b| b.primary())
                 .when(!selected, |b| b.outline())
-                .label(bot_template_label(template))
+                .label(bot_template_label_for_locale(template, locale))
                 .on_click(move |_, window, cx| (on_pick)(template, window, cx)),
         );
     }
@@ -259,7 +276,7 @@ pub fn render_bot_create_dialog(
                 .xsmall()
                 .when(selected, |b| b.primary())
                 .when(!selected, |b| b.ghost())
-                .label(bot_species_label(species))
+                .label(bot_species_label_for_locale(species, locale))
                 .on_click(move |_, window, cx| (on_pick)(species, window, cx)),
         );
     }
@@ -273,7 +290,7 @@ pub fn render_bot_create_dialog(
             .xsmall()
             .when(none_selected, |b| b.primary())
             .when(!none_selected, |b| b.ghost())
-            .label("None")
+            .label(text("None", "无", "無"))
             .on_click(move |_, window, cx| (on_pick_none)(None, window, cx)),
     );
     for outfit in BotOutfitId::ALL {
@@ -284,7 +301,7 @@ pub fn render_bot_create_dialog(
                 .xsmall()
                 .when(selected, |b| b.primary())
                 .when(!selected, |b| b.ghost())
-                .label(bot_outfit_label(outfit))
+                .label(bot_outfit_label_for_locale(outfit, locale))
                 .on_click(move |_, window, cx| (on_pick)(Some(outfit), window, cx)),
         );
     }
@@ -328,7 +345,7 @@ pub fn render_bot_create_dialog(
                 .xsmall()
                 .when(selected, |b| b.primary())
                 .when(!selected, |b| b.outline())
-                .label(bot_reply_style_label(style))
+                .label(bot_reply_style_label_for_locale(style, locale))
                 .on_click(move |_, window, cx| (on_pick)(style, window, cx)),
         );
     }
@@ -349,7 +366,7 @@ pub fn render_bot_create_dialog(
                 .justify_start()
                 .when(selected, |b| b.primary())
                 .when(!selected, |b| b.outline())
-                .label(bot_autonomy_label(preset))
+                .label(bot_autonomy_label_for_locale(preset, locale))
                 .on_click(move |_, window, cx| (on_pick)(preset, window, cx)),
         );
     }
@@ -364,7 +381,11 @@ pub fn render_bot_create_dialog(
                 .xsmall()
                 .when(draft.delegate_code_work, |b| b.primary())
                 .when(!draft.delegate_code_work, |b| b.outline())
-                .label("Manager + Worktree Workers")
+                .label(text(
+                    "Manager + Worktree Workers",
+                    "协调者 + 工作树代理",
+                    "協調者 + 工作樹代理",
+                ))
                 .on_click(move |_, window, cx| (on_delegate)(true, window, cx)),
         )
         .child(
@@ -372,19 +393,22 @@ pub fn render_bot_create_dialog(
                 .xsmall()
                 .when(!draft.delegate_code_work, |b| b.primary())
                 .when(draft.delegate_code_work, |b| b.outline())
-                .label("Direct in Workspace")
+                .label(text(
+                    "Direct in Workspace",
+                    "工作区直接执行",
+                    "工作區直接執行",
+                ))
                 .on_click(move |_, window, cx| (on_direct)(false, window, cx)),
         );
 
     // Allowed projects
     let mut projects_row = h_flex().flex_wrap().gap_1();
     if projects.is_empty() {
-        projects_row = projects_row.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No projects yet. You can grant project access later."),
-        );
+        projects_row = projects_row.child(div().text_xs().text_color(muted).child(text(
+            "No projects yet. You can grant project access later.",
+            "暂无项目。你可以稍后再授予项目权限。",
+            "暫無專案。你可以稍後再授予專案權限。",
+        )));
     } else {
         for project in projects.iter().take(12) {
             let selected = draft.allowed_project_ids.contains(&project.id);
@@ -435,19 +459,17 @@ pub fn render_bot_create_dialog(
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
-                        .child(
-                            div()
-                                .text_base()
-                                .font_semibold()
-                                .text_color(fg)
-                                .child("Create Bot"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("Policy: {policy_label}")),
-                        ),
+                        .child(div().text_base().font_semibold().text_color(fg).child(text(
+                            "Create Bot",
+                            "创建 Bot",
+                            "建立 Bot",
+                        )))
+                        .child(div().text_xs().text_color(muted).child(text_filled(
+                            "Policy: {policy}",
+                            "策略：{policy}",
+                            "策略：{policy}",
+                            &[("policy", policy_label.to_string())],
+                        ))),
                 ),
         )
         // Scrollable form body
@@ -458,19 +480,51 @@ pub fn render_bot_create_dialog(
                 .min_h_0()
                 .overflow_y_scroll()
                 .gap_3()
-                .child(section_block("Template", template_row, muted))
                 .child(section_block(
-                    "Name",
+                    text("Template", "模板", "範本"),
+                    template_row,
+                    muted,
+                ))
+                .child(section_block(
+                    text("Name", "名称", "名稱"),
                     Input::new(&draft.name_input).small(),
                     muted,
                 ))
-                .child(section_block("Mascot", species_row, muted))
-                .child(section_block("Outfit", outfit_row, muted))
-                .child(section_block("Tile color", swatch_row, muted))
-                .child(section_block("Reply style", style_row, muted))
-                .child(section_block("Execution policy", policy_row, muted))
-                .child(section_block("Autonomy preset", autonomy_col, muted))
-                .child(section_block("Allowed projects", projects_row, muted)),
+                .child(section_block(
+                    text("Mascot", "形象", "形象"),
+                    species_row,
+                    muted,
+                ))
+                .child(section_block(
+                    text("Outfit", "装扮", "裝扮"),
+                    outfit_row,
+                    muted,
+                ))
+                .child(section_block(
+                    text("Tile color", "底色", "底色"),
+                    swatch_row,
+                    muted,
+                ))
+                .child(section_block(
+                    text("Reply style", "回复风格", "回覆風格"),
+                    style_row,
+                    muted,
+                ))
+                .child(section_block(
+                    text("Execution policy", "执行策略", "執行策略"),
+                    policy_row,
+                    muted,
+                ))
+                .child(section_block(
+                    text("Autonomy preset", "自主度预设", "自主度預設"),
+                    autonomy_col,
+                    muted,
+                ))
+                .child(section_block(
+                    text("Allowed projects", "授权项目", "授權專案"),
+                    projects_row,
+                    muted,
+                )),
         )
         .when_some(draft.error.clone(), |col, err| {
             col.child(
@@ -495,12 +549,11 @@ pub fn render_bot_create_dialog(
                 .border_color(border)
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(accent)
-                        .child("Persistent home, memory, and worktree workers"),
-                )
+                .child(div().text_xs().text_color(accent).child(text(
+                    "Persistent home, memory, and worktree workers",
+                    "常驻主机、长期记忆与工作树工作代理",
+                    "常駐主機、長期記憶與工作樹工作代理",
+                )))
                 .child(
                     h_flex()
                         .gap_2()
@@ -508,7 +561,7 @@ pub fn render_bot_create_dialog(
                             Button::new("bot-create-cancel")
                                 .small()
                                 .ghost()
-                                .label("Cancel")
+                                .label(text("Cancel", "取消", "取消"))
                                 .on_click(move |_, window, cx| (cancel_btn)(window, cx)),
                         )
                         .child(
@@ -517,9 +570,9 @@ pub fn render_bot_create_dialog(
                                 .primary()
                                 .disabled(draft.submitting)
                                 .label(if draft.submitting {
-                                    "Creating"
+                                    text("Creating", "创建中", "建立中")
                                 } else {
-                                    "Create Bot"
+                                    text("Create Bot", "创建 Bot", "建立 Bot")
                                 })
                                 .on_click(move |_, window, cx| (submit_btn)(window, cx)),
                         ),

@@ -32,14 +32,16 @@ use vibex_desktop_model::{
     BotItemsPanelProjection, BotTidyUpBannerProjection, BotUpNextProjection,
 };
 use vibex_ui::{
-    BOT_CARD_ACCENT_STRIPE_PX, bot_autonomy_label, bot_execution_policy_label,
-    bot_item_filter_label, bot_reply_style_label,
+    BOT_CARD_ACCENT_STRIPE_PX, bot_autonomy_label_for_locale,
+    bot_execution_policy_label_for_locale, bot_item_filter_label_for_locale,
+    bot_item_status_label_for_locale, bot_reply_style_label_for_locale,
 };
 
 use crate::bot_avatar::bot_accent_color;
 use crate::bot_today::{
     format_quota_resume_caption, render_bot_today_card, render_smart_snooze_bar,
 };
+use crate::locale::{shared_locale, text, text_filled};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BotInspectorTab {
@@ -137,19 +139,19 @@ pub fn render_bot_right_panel(
                 .items_center()
                 .gap_1()
                 .child(tab_button(
-                    "Activity",
+                    text("Activity", "动态", "動態"),
                     BotInspectorTab::Activity,
                     active_tab,
                     actions.on_select_tab.clone(),
                 ))
                 .child(tab_button(
-                    "Memory",
+                    text("Memory", "记忆", "記憶"),
                     BotInspectorTab::Memory,
                     active_tab,
                     actions.on_select_tab.clone(),
                 ))
                 .child(tab_button(
-                    "Automation",
+                    text("Automation", "自动化", "自動化"),
                     BotInspectorTab::Automation,
                     active_tab,
                     actions.on_select_tab.clone(),
@@ -159,7 +161,7 @@ pub fn render_bot_right_panel(
             Button::new("bot-inspector-close")
                 .xsmall()
                 .ghost()
-                .label("Close")
+                .label(text("Close", "关闭", "關閉"))
                 .on_click(move |_, window, cx| (on_close)(window, cx)),
         );
 
@@ -199,16 +201,21 @@ pub fn render_bot_right_panel(
                         .font_semibold()
                         .truncate()
                         .text_color(fg)
-                        .child(format!("{} Inspector", status.bot.name)),
+                        .child(text_filled(
+                            "{name} Inspector",
+                            "{name} 检查器",
+                            "{name} 檢查器",
+                            &[("name", status.bot.name.clone())],
+                        )),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(muted)
                         .child(if status.is_headless_server {
-                            "Remote Home"
+                            text("Remote Home", "远程主机", "遠端主機")
                         } else {
-                            "Local Home"
+                            text("Local Home", "本地主机", "本機主機")
                         }),
                 ),
         )
@@ -233,7 +240,7 @@ fn tab_button(
     on_select: Rc<dyn Fn(BotInspectorTab, &mut Window, &mut App)>,
 ) -> AnyElement {
     let selected = tab == active;
-    Button::new(SharedString::from(format!("bot-inspector-tab-{label}")))
+    Button::new(SharedString::from(format!("bot-inspector-tab-{tab:?}")))
         .xsmall()
         .when(selected, |b| b.primary())
         .when(!selected, |b| b.ghost())
@@ -250,6 +257,7 @@ fn render_activity_tab(
     actions: &BotInspectorActions,
     cx: &App,
 ) -> AnyElement {
+    let locale = shared_locale();
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
@@ -279,12 +287,11 @@ fn render_activity_tab(
     // 2. Active workers section
     let mut workers_col = v_flex().gap_1p5();
     if status.active_workers.is_empty() {
-        workers_col = workers_col.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No active worktree workers."),
-        );
+        workers_col = workers_col.child(div().text_xs().text_color(muted).child(text(
+            "No active worktree workers.",
+            "暂无运行中的工作树代理。",
+            "暫無執行中的工作樹代理。",
+        )));
     } else {
         for worker in &status.active_workers {
             let open_worker = actions.on_open_worker_session.clone();
@@ -327,7 +334,7 @@ fn render_activity_tab(
                             Button::new(btn_id)
                                 .xsmall()
                                 .outline()
-                                .label("Open")
+                                .label(text("Open", "打开", "開啟"))
                                 .on_click(move |_, window, cx| {
                                     (open_worker)(child_sid.clone(), wid.clone(), window, cx);
                                 }),
@@ -336,7 +343,11 @@ fn render_activity_tab(
             );
         }
     }
-    root = root.child(inspector_section("Active workers", workers_col, muted));
+    root = root.child(inspector_section(
+        text("Active workers", "活跃工作代理", "活躍工作代理"),
+        workers_col,
+        muted,
+    ));
 
     // 3. Filterable Items section with Stale (>5d) auto-collapse & inline detail drawer
     let now_ms = unix_timestamp_ms();
@@ -356,7 +367,7 @@ fn render_activity_tab(
                 .xsmall()
                 .when(selected, |b| b.primary())
                 .when(!selected, |b| b.ghost())
-                .label(bot_item_filter_label(filter))
+                .label(bot_item_filter_label_for_locale(filter, locale))
                 .on_click(move |_, window, cx| (on_filter)(filter, window, cx)),
         );
     }
@@ -374,12 +385,11 @@ fn render_activity_tab(
     }
 
     if projection.active_items.is_empty() && projection.stale_items.is_empty() {
-        items_col = items_col.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No matching items."),
-        );
+        items_col = items_col.child(div().text_xs().text_color(muted).child(text(
+            "No matching items.",
+            "没有匹配事项。",
+            "沒有符合的事項。",
+        )));
     } else {
         for item in projection.active_items.iter().take(12) {
             items_col = items_col.child(render_item_row(
@@ -396,9 +406,19 @@ fn render_activity_tab(
             let stale_count = projection.stale_items.len();
             let on_toggle_stale = actions.on_toggle_stale_items.clone();
             let stale_label = if extras.show_stale_items {
-                format!("Hide stale ({stale_count})")
+                text_filled(
+                    "Hide stale ({count})",
+                    "隐藏陈旧项（{count}）",
+                    "隱藏陳舊項（{count}）",
+                    &[("count", stale_count.to_string())],
+                )
             } else {
-                format!("Show stale ({stale_count})")
+                text_filled(
+                    "Show stale ({count})",
+                    "显示陈旧项（{count}）",
+                    "顯示陳舊項（{count}）",
+                    &[("count", stale_count.to_string())],
+                )
             };
             items_col = items_col.child(
                 h_flex()
@@ -406,12 +426,11 @@ fn render_activity_tab(
                     .items_center()
                     .justify_between()
                     .pt_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Untouched for more than 5 days"),
-                    )
+                    .child(div().text_xs().text_color(muted).child(text(
+                        "Untouched for more than 5 days",
+                        "超过 5 天未更新",
+                        "超過 5 天未更新",
+                    )))
                     .child(
                         Button::new("bot-insp-toggle-stale")
                             .xsmall()
@@ -435,7 +454,11 @@ fn render_activity_tab(
             }
         }
     }
-    root = root.child(inspector_section("Items", items_col, muted));
+    root = root.child(inspector_section(
+        text("Items", "事项", "事項"),
+        items_col,
+        muted,
+    ));
 
     // 4. Up next proactive suggestions (P2-T08)
     let up_next = BotUpNextProjection::build(extras.suggestions);
@@ -483,7 +506,7 @@ fn render_activity_tab(
                                 )))
                                 .xsmall()
                                 .primary()
-                                .label("Start")
+                                .label(text("Start", "开始", "開始"))
                                 .on_click(
                                     move |_, window, cx| {
                                         (on_start)(
@@ -503,7 +526,7 @@ fn render_activity_tab(
                                 )))
                                 .xsmall()
                                 .ghost()
-                                .label("Dismiss")
+                                .label(text("Dismiss", "忽略", "忽略"))
                                 .on_click(
                                     move |_, window, cx| {
                                         (on_dismiss)(
@@ -519,18 +542,21 @@ fn render_activity_tab(
                     ),
             );
         }
-        root = root.child(inspector_section("Up next", sug_col, muted));
+        root = root.child(inspector_section(
+            text("Up next", "下一步建议", "下一步建議"),
+            sug_col,
+            muted,
+        ));
     }
 
     // 5. Pending waits section
     let mut waits_col = v_flex().gap_1p5();
     if waits.is_empty() {
-        waits_col = waits_col.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No scheduled check-backs."),
-        );
+        waits_col = waits_col.child(div().text_xs().text_color(muted).child(text(
+            "No scheduled check-backs.",
+            "暂无定时回访。",
+            "暫無定時回訪。",
+        )));
     } else {
         for wait in waits.iter().take(8) {
             let on_cancel = actions.on_cancel_wait.clone();
@@ -563,7 +589,7 @@ fn render_activity_tab(
                         )))
                         .xsmall()
                         .ghost()
-                        .label("Cancel")
+                        .label(text("Cancel", "取消", "取消"))
                         .on_click(move |_, window, cx| {
                             (on_cancel)(bid.clone(), wid.clone(), window, cx);
                         }),
@@ -571,7 +597,15 @@ fn render_activity_tab(
             );
         }
     }
-    root = root.child(inspector_section("Pending check-backs", waits_col, muted));
+    root = root.child(inspector_section(
+        text(
+            "Pending check-backs",
+            "待执行的定时回访",
+            "待執行的定時回訪",
+        ),
+        waits_col,
+        muted,
+    ));
 
     root.into_any_element()
 }
@@ -585,6 +619,7 @@ fn render_item_row(
     success: gpui::Hsla,
     cx: &App,
 ) -> AnyElement {
+    let locale = shared_locale();
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
@@ -636,7 +671,7 @@ fn render_item_row(
                     div()
                         .text_xs()
                         .text_color(badge_color)
-                        .child(format!("{:?}", item.status)),
+                        .child(bot_item_status_label_for_locale(item.status, locale)),
                 ),
         )
         .child(
@@ -651,7 +686,11 @@ fn render_item_row(
                     )))
                     .xsmall()
                     .outline()
-                    .label(if selected { "Hide" } else { "Details" })
+                    .label(if selected {
+                        text("Hide", "收起", "收合")
+                    } else {
+                        text("Details", "详情", "詳情")
+                    })
                     .on_click(move |_, window, cx| {
                         let next = if selected {
                             None
@@ -671,7 +710,7 @@ fn render_item_row(
                             )))
                             .xsmall()
                             .ghost()
-                            .label("Dismiss")
+                            .label(text("Dismiss", "忽略", "忽略"))
                             .on_click(move |_, window, cx| {
                                 (on_dismiss)(bid.clone(), iid_dismiss.clone(), window, cx);
                             }),
@@ -728,7 +767,7 @@ fn render_item_detail_drawer(
                     Button::new("bot-item-drawer-close")
                         .xsmall()
                         .ghost()
-                        .label("Close")
+                        .label(text("Close", "关闭", "關閉"))
                         .on_click(move |_, window, cx| (on_close)(None, window, cx)),
                 ),
         );
@@ -744,18 +783,20 @@ fn render_item_detail_drawer(
             .map(|pr| format!("{}#{}", pr.repo, pr.number))
             .collect::<Vec<_>>()
             .join(", ");
-        drawer = drawer.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(format!("Linked PRs: {prs}")),
-        );
+        drawer = drawer.child(div().text_xs().text_color(muted).child(text_filled(
+            "Linked PRs: {prs}",
+            "关联 PR：{prs}",
+            "關聯 PR：{prs}",
+            &[("prs", prs)],
+        )));
     }
 
     if !item.linked_delegation_ids.is_empty() {
-        drawer = drawer.child(div().text_xs().text_color(muted).child(format!(
-            "Linked workers: {}",
-            item.linked_delegation_ids.len()
+        drawer = drawer.child(div().text_xs().text_color(muted).child(text_filled(
+            "Linked workers: {count}",
+            "关联工作代理：{count}",
+            "關聯工作代理：{count}",
+            &[("count", item.linked_delegation_ids.len().to_string())],
         )));
     }
 
@@ -780,7 +821,7 @@ fn render_item_detail_drawer(
             )))
             .xsmall()
             .primary()
-            .label("Mark done")
+            .label(text("Mark done", "标记完成", "標記完成"))
             .on_click(move |_, window, cx| {
                 (on_done)(
                     bid_done.clone(),
@@ -800,7 +841,7 @@ fn render_item_detail_drawer(
             )))
             .xsmall()
             .outline()
-            .label("Dismiss")
+            .label(text("Dismiss", "忽略", "忽略"))
             .on_click(move |_, window, cx| {
                 (on_dismiss)(bid_dismiss.clone(), iid_dismiss.clone(), window, cx);
             }),
@@ -830,17 +871,16 @@ fn render_memory_tab(
     let Some(mem) = memory else {
         return v_flex()
             .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Memory snapshot not loaded yet."),
-            )
+            .child(div().text_xs().text_color(muted).child(text(
+                "Memory snapshot not loaded yet.",
+                "尚未加载记忆快照。",
+                "尚未載入記憶快照。",
+            )))
             .child(
                 Button::new("bot-mem-load")
                     .xsmall()
                     .outline()
-                    .label("Load memory")
+                    .label(text("Load memory", "加载记忆", "載入記憶"))
                     .on_click(move |_, window, cx| {
                         (on_refresh)(bot_id.clone(), window, cx);
                     }),
@@ -873,38 +913,45 @@ fn render_memory_tab(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(fg)
-                                    .child("Cross-session DREAM"),
-                            )
-                            .child(div().text_xs().text_color(muted).child(
+                            .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                                "Cross-session DREAM",
+                                "跨会话 DREAM 提炼",
+                                "跨工作階段 DREAM 提煉",
+                            )))
+                            .child(div().text_xs().text_color(muted).child(text(
                                 "Distills recurring human preferences across 2–20 sessions.",
-                            )),
+                                "从最近 2–20 次人工会话中提炼反复出现的偏好。",
+                                "從最近 2–20 次人工工作階段中提煉反覆出現的偏好。",
+                            ))),
                     )
                     .child(
                         Button::new("bot-dream-scan")
                             .xsmall()
                             .outline()
-                            .label("Scan DREAM")
+                            .label(text("Scan DREAM", "扫描 DREAM", "掃描 DREAM"))
                             .on_click(move |_, window, cx| {
                                 (on_scan)(bid_scan.clone(), false, window, cx);
                             }),
                     ),
             );
         if let Some(report) = extras.dream_report {
-            dream_card = dream_card.child(div().text_xs().text_color(muted).child(format!(
-                "Scanned {} human sessions (excluded {} routines) · {} candidates · {} applied",
-                report.scanned_session_count,
-                report.excluded_non_human_count,
-                report.candidates.len(),
-                report.applied_count
+            dream_card = dream_card.child(div().text_xs().text_color(muted).child(text_filled(
+                "Scanned {scanned} human sessions (excluded {excluded} routines) · {candidates} candidates · {applied} applied",
+                "已扫描 {scanned} 个人工会话（已排除 {excluded} 个例行任务）· {candidates} 条候选 · 已应用 {applied} 条",
+                "已掃描 {scanned} 個人工工作階段（已排除 {excluded} 個例行任務）· {candidates} 條候選 · 已套用 {applied} 條",
+                &[
+                    ("scanned", report.scanned_session_count.to_string()),
+                    ("excluded", report.excluded_non_human_count.to_string()),
+                    ("candidates", report.candidates.len().to_string()),
+                    ("applied", report.applied_count.to_string()),
+                ],
             )));
             for cand in report.candidates.iter().take(4) {
                 let pct = (cand.confidence * 100.0).round() as u32;
-                let topic_label = cand.topic.as_deref().unwrap_or("global");
+                let topic_label = cand
+                    .topic
+                    .as_deref()
+                    .unwrap_or(text("global", "全局", "全域"));
                 let has_evidence = !cand.evidence_excerpt.trim().is_empty();
                 let evidence = cand.evidence_excerpt.clone();
                 dream_card = dream_card.child(
@@ -921,13 +968,14 @@ fn render_memory_tab(
                                 .child(format!("[{topic_label} · {pct}%] {}", cand.fact)),
                         )
                         .when(has_evidence, |card| {
-                            card.child(
-                                div()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(muted)
-                                    .child(format!("Evidence: \"{evidence}\"")),
-                            )
+                            card.child(div().text_xs().truncate().text_color(muted).child(
+                                text_filled(
+                                    "Evidence: \"{excerpt}\"",
+                                    "依据：“{excerpt}”",
+                                    "依據：「{excerpt}」",
+                                    &[("excerpt", evidence)],
+                                ),
+                            ))
                         }),
                 );
             }
@@ -936,7 +984,7 @@ fn render_memory_tab(
                     Button::new("bot-dream-apply")
                         .xsmall()
                         .primary()
-                        .label("Apply to memory")
+                        .label(text("Apply to memory", "写入记忆", "寫入記憶"))
                         .on_click(move |_, window, cx| {
                             (on_apply)(bid_apply.clone(), true, window, cx);
                         }),
@@ -960,16 +1008,16 @@ fn render_memory_tab(
                 .border_1()
                 .border_color(warning.opacity(0.35))
                 .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(fg)
-                        .child("SOUL.md changed on disk"),
-                )
-                .child(div().text_xs().text_color(muted).child(
+                .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                    "SOUL.md changed on disk",
+                    "磁盘上的 SOUL.md 已变更",
+                    "磁碟上的 SOUL.md 已變更",
+                )))
+                .child(div().text_xs().text_color(muted).child(text(
                     "Choose whether to accept the external file edit or restore the saved persona.",
-                ))
+                    "选择接受外部文件编辑，或恢复已保存的人格设定。",
+                    "選擇接受外部檔案編輯，或還原已儲存的人格設定。",
+                )))
                 .child(
                     h_flex()
                         .gap_1p5()
@@ -977,7 +1025,7 @@ fn render_memory_tab(
                             Button::new("bot-soul-accept-disk")
                                 .xsmall()
                                 .primary()
-                                .label("Accept disk")
+                                .label(text("Accept disk", "采用磁盘版本", "採用磁碟版本"))
                                 .on_click(move |_, window, cx| {
                                     (on_accept)(
                                         bid_a.clone(),
@@ -991,7 +1039,7 @@ fn render_memory_tab(
                             Button::new("bot-soul-restore-db")
                                 .xsmall()
                                 .outline()
-                                .label("Restore DB")
+                                .label(text("Restore DB", "恢复数据库版本", "還原資料庫版本"))
                                 .on_click(move |_, window, cx| {
                                     (on_restore)(
                                         bid_b.clone(),
@@ -1026,16 +1074,19 @@ fn render_memory_tab(
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(fg)
-                                .child("Overnight memory tidy-up"),
-                        )
-                        .child(div().text_xs().text_color(muted).child(format!(
-                            "{} ({} archived)",
-                            tidy.summary, tidy.archived_count
+                        .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                            "Overnight memory tidy-up",
+                            "夜间记忆整理",
+                            "夜間記憶整理",
+                        )))
+                        .child(div().text_xs().text_color(muted).child(text_filled(
+                            "{summary} ({count} archived)",
+                            "{summary}（已归档 {count} 条）",
+                            "{summary}（已歸檔 {count} 條）",
+                            &[
+                                ("summary", tidy.summary.clone()),
+                                ("count", tidy.archived_count.to_string()),
+                            ],
                         ))),
                 )
                 .when(tidy.can_undo, |row| {
@@ -1043,7 +1094,7 @@ fn render_memory_tab(
                         Button::new("bot-tidyup-undo")
                             .xsmall()
                             .outline()
-                            .label("Undo")
+                            .label(text("Undo", "撤销", "復原"))
                             .on_click(move |_, window, cx| {
                                 (on_undo)(bid_u.clone(), jid_u.clone(), window, cx);
                             }),
@@ -1065,19 +1116,21 @@ fn render_memory_tab(
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(fg)
-                            .child("MEMORY.md budget"),
-                    )
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "{}/{} lines · {}/{} KiB",
-                        mem.global_lines,
-                        mem.global_max_lines,
-                        mem.global_bytes / 1024,
-                        mem.global_max_bytes / 1024
+                    .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                        "MEMORY.md budget",
+                        "MEMORY.md 预算",
+                        "MEMORY.md 預算",
+                    )))
+                    .child(div().text_xs().text_color(muted).child(text_filled(
+                        "{lines}/{max_lines} lines · {kib}/{max_kib} KiB",
+                        "{lines}/{max_lines} 行 · {kib}/{max_kib} KiB",
+                        "{lines}/{max_lines} 行 · {kib}/{max_kib} KiB",
+                        &[
+                            ("lines", mem.global_lines.to_string()),
+                            ("max_lines", mem.global_max_lines.to_string()),
+                            ("kib", (mem.global_bytes / 1024).to_string()),
+                            ("max_kib", (mem.global_max_bytes / 1024).to_string()),
+                        ],
                     ))),
             )
             .child(
@@ -1085,13 +1138,23 @@ fn render_memory_tab(
                     .text_xs()
                     .truncate()
                     .text_color(muted)
-                    .child(format!("Home: {}", mem.home_dir)),
+                    .child(text_filled(
+                        "Home: {path}",
+                        "主目录：{path}",
+                        "主目錄：{path}",
+                        &[("path", mem.home_dir.clone())],
+                    )),
             ),
     );
 
     // Global MEMORY.md excerpt
     let excerpt = if mem.global_markdown.trim().is_empty() {
-        "No durable memories recorded yet.".to_string()
+        text(
+            "No durable memories recorded yet.",
+            "尚未记录长期记忆。",
+            "尚未記錄長期記憶。",
+        )
+        .to_string()
     } else {
         mem.global_markdown
             .lines()
@@ -1125,26 +1188,29 @@ fn render_memory_tab(
                     .rounded(px(5.0))
                     .bg(secondary.opacity(0.35))
                     .child(div().text_xs().text_color(fg).child(topic.title.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{} lines", topic.lines)),
-                    ),
+                    .child(div().text_xs().text_color(muted).child(text_filled(
+                        "{lines} lines",
+                        "{lines} 行",
+                        "{lines} 行",
+                        &[("lines", topic.lines.to_string())],
+                    ))),
             );
         }
-        col = col.child(inspector_section("Topic notes", topics, muted));
+        col = col.child(inspector_section(
+            text("Topic notes", "主题笔记", "主題筆記"),
+            topics,
+            muted,
+        ));
     }
 
     // Recent journal with Undo
     let mut journal_col = v_flex().gap_1p5();
     if mem.recent_journal.is_empty() {
-        journal_col = journal_col.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No memory updates yet."),
-        );
+        journal_col = journal_col.child(div().text_xs().text_color(muted).child(text(
+            "No memory updates yet.",
+            "暂无记忆更新记录。",
+            "暫無記憶更新記錄。",
+        )));
     } else {
         for entry in mem.recent_journal.iter().take(6) {
             let on_undo = actions.on_undo_memory.clone();
@@ -1184,7 +1250,7 @@ fn render_memory_tab(
                             Button::new(SharedString::from(format!("bot-mem-undo-{}", entry.id)))
                                 .xsmall()
                                 .ghost()
-                                .label("Undo")
+                                .label(text("Undo", "撤销", "復原"))
                                 .on_click(move |_, window, cx| {
                                     (on_undo)(bid.clone(), jid.clone(), window, cx);
                                 }),
@@ -1194,7 +1260,11 @@ fn render_memory_tab(
         }
     }
     col = col.child(inspector_section(
-        "Recent memory journal",
+        text(
+            "Recent memory journal",
+            "近期记忆变更日志",
+            "近期記憶變更日誌",
+        ),
         journal_col,
         muted,
     ));
@@ -1208,6 +1278,7 @@ fn render_automation_tab(
     actions: &BotInspectorActions,
     cx: &App,
 ) -> AnyElement {
+    let locale = shared_locale();
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
@@ -1240,9 +1311,11 @@ fn render_automation_tab(
                         .text_color(fg)
                         .child(format_quota_resume_caption(resume_at)),
                 )
-                .child(div().text_xs().text_color(muted).child(
+                .child(div().text_xs().text_color(muted).child(text(
                     "Bot routines and queued workers are paused until the provider quota window resets.",
-                )),
+                    "在供应商配额窗口重置前，Bot 例行巡检与排队中的工作代理已暂停。",
+                    "在供應商配額視窗重設前，Bot 例行巡檢與排隊中的工作代理已暫停。",
+                ))),
         );
     }
 
@@ -1260,16 +1333,16 @@ fn render_automation_tab(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(fg)
-                        .child("Look around routine"),
-                )
-                .child(div().text_xs().text_color(muted).child(format!(
-                    "Every {}m · silent when quiet",
-                    bot.look_around.interval_minutes
+                .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                    "Look around routine",
+                    "定时巡检例程",
+                    "定時巡檢例程",
+                )))
+                .child(div().text_xs().text_color(muted).child(text_filled(
+                    "Every {minutes}m · silent when quiet",
+                    "每 {minutes} 分钟一次 · 无变化时保持安静",
+                    "每 {minutes} 分鐘一次 · 無變化時保持安靜",
+                    &[("minutes", bot.look_around.interval_minutes.to_string())],
                 ))),
         )
         .child(
@@ -1277,12 +1350,22 @@ fn render_automation_tab(
                 .xsmall()
                 .when(look_enabled, |b| b.primary())
                 .when(!look_enabled, |b| b.outline())
-                .label(if look_enabled { "Enabled" } else { "Disabled" })
+                .label(if look_enabled {
+                    text("Enabled", "已开启", "已開啟")
+                } else {
+                    text("Disabled", "已关闭", "已關閉")
+                })
                 .on_click(move |_, window, cx| {
                     (on_toggle_look)(bid_look.clone(), !look_enabled, window, cx);
                 }),
         );
 
+    let allowed_projects_value = text_filled(
+        "{count} allowed",
+        "已授权 {count} 个",
+        "已授權 {count} 個",
+        &[("count", bot.allowed_project_ids.len().to_string())],
+    );
     let config_card = v_flex()
         .p_2p5()
         .rounded(px(6.0))
@@ -1291,26 +1374,26 @@ fn render_automation_tab(
         .border_color(border)
         .gap_1()
         .child(kv_row(
-            "Reply style",
-            bot_reply_style_label(bot.reply_style),
+            text("Reply style", "回复风格", "回覆風格"),
+            bot_reply_style_label_for_locale(bot.reply_style, locale),
             fg,
             muted,
         ))
         .child(kv_row(
-            "Autonomy",
-            bot_autonomy_label(bot.autonomy_preset),
+            text("Autonomy", "自主度", "自主度"),
+            bot_autonomy_label_for_locale(bot.autonomy_preset, locale),
             fg,
             muted,
         ))
         .child(kv_row(
-            "Execution",
-            bot_execution_policy_label(bot.execution_policy.clone()),
+            text("Execution", "执行方式", "執行方式"),
+            bot_execution_policy_label_for_locale(bot.execution_policy.clone(), locale),
             fg,
             muted,
         ))
         .child(kv_row(
-            "Projects",
-            &format!("{} allowed", bot.allowed_project_ids.len()),
+            text("Projects", "项目", "專案"),
+            &allowed_projects_value,
             fg,
             muted,
         ));
@@ -1322,16 +1405,16 @@ fn render_automation_tab(
         .border_1()
         .border_color(border)
         .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .font_semibold()
-                .text_color(fg)
-                .child("IM channel commands"),
-        )
-        .child(div().text_xs().text_color(muted).child(
+        .child(div().text_xs().font_semibold().text_color(fg).child(text(
+            "IM channel commands",
+            "IM 通道命令",
+            "IM 通道命令",
+        )))
+        .child(div().text_xs().text_color(muted).child(text(
             "Use /bots, /fresh, /pause, or /btw in any bound Telegram, Slack, Discord, or Feishu chat.",
-        ));
+            "在任意已绑定的 Telegram、Slack、Discord 或飞书会话中可使用 /bots、/fresh、/pause 或 /btw。",
+            "在任意已綁定的 Telegram、Slack、Discord 或飛書對話中可使用 /bots、/fresh、/pause 或 /btw。",
+        )));
 
     let home_card = v_flex()
         .p_2p5()
@@ -1340,24 +1423,29 @@ fn render_automation_tab(
         .border_1()
         .border_color(border)
         .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .font_semibold()
-                .text_color(fg)
-                .child("Always-on Home"),
-        )
+        .child(div().text_xs().font_semibold().text_color(fg).child(text(
+            "Always-on Home",
+            "常驻主机",
+            "常駐主機",
+        )))
         .child(
             div()
                 .text_xs()
                 .text_color(muted)
                 .child(if status.is_headless_server {
-                    format!(
-                        "Connected to headless vibex-server ({}). Scheduled routines stay online 24/7.",
-                        status.authority_host_label
+                    text_filled(
+                        "Connected to headless vibex-server ({host}). Scheduled routines stay online 24/7.",
+                        "已连接无头 vibex-server（{host}），定时例程 7×24 小时在线运行。",
+                        "已連線無頭 vibex-server（{host}），定時例程 7×24 小時在線執行。",
+                        &[("host", status.authority_host_label.clone())],
                     )
                 } else {
-                    "Running on local Desktop Home. Deploy vibex-server on a VPS or Mac mini to keep Bots online when this laptop sleeps.".to_string()
+                    text(
+                        "Running on local Desktop Home. Deploy vibex-server on a VPS or Mac mini to keep Bots online when this laptop sleeps.",
+                        "当前运行在本地桌面主机。将 vibex-server 部署到 VPS 或 Mac mini 可在笔记本休眠时保持 Bot 在线。",
+                        "目前執行於本機桌面主機。將 vibex-server 部署至 VPS 或 Mac mini 可在筆電休眠時保持 Bot 在線。",
+                    )
+                    .to_string()
                 }),
         );
 
@@ -1378,22 +1466,22 @@ fn render_automation_tab(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(fg)
-                                .child("Portable Bot bundle"),
-                        )
-                        .child(div().text_xs().text_color(muted).child(
+                        .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                            "Portable Bot bundle",
+                            "便携 Bot 迁移包",
+                            "可攜式 Bot 遷移包",
+                        )))
+                        .child(div().text_xs().text_color(muted).child(text(
                             "Exports persona, scrubbed memory, and avatar to .vibex-bot.tar.gz.",
-                        )),
+                            "将人格设定、脱敏记忆与头像导出为 .vibex-bot.tar.gz。",
+                            "將人格設定、脫敏記憶與頭像匯出為 .vibex-bot.tar.gz。",
+                        ))),
                 )
                 .child(
                     Button::new("bot-export-bundle")
                         .xsmall()
                         .outline()
-                        .label("Export Bot")
+                        .label(text("Export Bot", "导出 Bot", "匯出 Bot"))
                         .on_click(move |_, window, cx| {
                             (on_export)(bid_export.clone(), window, cx);
                         }),
@@ -1420,22 +1508,22 @@ fn render_automation_tab(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(fg)
-                                .child("Multi-Bot rooms"),
-                        )
-                        .child(div().text_xs().text_color(muted).child(
+                        .child(div().text_xs().font_semibold().text_color(fg).child(text(
+                            "Multi-Bot rooms",
+                            "多 Bot 协作房间",
+                            "多 Bot 協作房間",
+                        )))
+                        .child(div().text_xs().text_color(muted).child(text(
                             "Sticky routing, mention dedup, and single-entry @everyone funnel.",
-                        )),
+                            "支持粘性路由、提及去重与 @everyone 单入口汇总。",
+                            "支援黏性路由、提及去重與 @everyone 單入口彙整。",
+                        ))),
                 )
                 .child(
                     Button::new("bot-room-create")
                         .xsmall()
                         .outline()
-                        .label("Create Room")
+                        .label(text("Create Room", "创建房间", "建立房間"))
                         .on_click(move |_, window, cx| {
                             (on_create_room)(window, cx);
                         }),
@@ -1443,19 +1531,27 @@ fn render_automation_tab(
         );
 
     if extras.rooms.is_empty() {
-        rooms_card = rooms_card.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No collaboration rooms created yet."),
-        );
+        rooms_card = rooms_card.child(div().text_xs().text_color(muted).child(text(
+            "No collaboration rooms created yet.",
+            "尚未创建协作房间。",
+            "尚未建立協作房間。",
+        )));
     } else {
         for room in extras.rooms.iter().take(6) {
             let sticky_label = room
                 .last_addressed_bot_id
                 .as_ref()
-                .map(|id| format!("sticky {}", id.as_str()))
-                .unwrap_or_else(|| "no sticky target".to_string());
+                .map(|id| {
+                    text_filled(
+                        "sticky {target}",
+                        "粘性对象 {target}",
+                        "黏性對象 {target}",
+                        &[("target", id.as_str().to_string())],
+                    )
+                })
+                .unwrap_or_else(|| {
+                    text("no sticky target", "无粘性对象", "無黏性對象").to_string()
+                });
             rooms_card = rooms_card.child(
                 h_flex()
                     .w_full()
@@ -1475,21 +1571,50 @@ fn render_automation_tab(
                             .text_color(fg)
                             .child(room.title.clone()),
                     )
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "{} bots · {sticky_label}",
-                        room.member_bot_ids.len()
+                    .child(div().text_xs().text_color(muted).child(text_filled(
+                        "{count} bots · {sticky}",
+                        "{count} 个 Bot · {sticky}",
+                        "{count} 個 Bot · {sticky}",
+                        &[
+                            ("count", room.member_bot_ids.len().to_string()),
+                            ("sticky", sticky_label),
+                        ],
                     ))),
             );
         }
     }
 
-    root.child(inspector_section("Proactive routine", look_card, muted))
-        .child(inspector_section("Behavior & policy", config_card, muted))
-        .child(inspector_section("Bot Rooms", rooms_card, muted))
-        .child(inspector_section("Channels", channels_card, muted))
-        .child(inspector_section("Authority host", home_card, muted))
-        .child(inspector_section("Migration", bundle_card, muted))
-        .into_any_element()
+    root.child(inspector_section(
+        text("Proactive routine", "主动巡检例程", "主動巡檢例程"),
+        look_card,
+        muted,
+    ))
+    .child(inspector_section(
+        text("Behavior & policy", "行为与策略", "行為與策略"),
+        config_card,
+        muted,
+    ))
+    .child(inspector_section(
+        text("Bot Rooms", "Bot 协作房间", "Bot 協作房間"),
+        rooms_card,
+        muted,
+    ))
+    .child(inspector_section(
+        text("Channels", "消息通道", "訊息通道"),
+        channels_card,
+        muted,
+    ))
+    .child(inspector_section(
+        text("Authority host", "权威主机", "權威主機"),
+        home_card,
+        muted,
+    ))
+    .child(inspector_section(
+        text("Migration", "迁移与备份", "遷移與備份"),
+        bundle_card,
+        muted,
+    ))
+    .into_any_element()
 }
 
 fn inspector_section(title: &str, body: impl IntoElement, muted: gpui::Hsla) -> AnyElement {

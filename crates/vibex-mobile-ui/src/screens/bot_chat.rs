@@ -137,18 +137,34 @@ pub fn bot_chat_banner(host: BotChatBannerHost) -> impl IntoElement {
                                                 return caption.clone();
                                             }
                                             let host_kind = if v.is_headless_server {
-                                                copy::text(
-                                                    "Always-on Home",
-                                                    "常驻 Home",
-                                                    "常駐 Home",
-                                                )
+                                                copy::text("Always-on Home", "常驻主机", "常駐主機")
                                             } else {
-                                                copy::text("Desktop Home", "桌面 Home", "桌面 Home")
+                                                copy::text("Desktop Home", "桌面主机", "桌面主機")
                                             };
-                                            if v.active_worker_count > 0 {
-                                                format!(
-                                                    "{host_kind} · {} · {} workers",
-                                                    v.authority_host_label, v.active_worker_count
+                                            if v.active_worker_count == 1 {
+                                                copy::fill(
+                                                    "{host_kind} · {host} · {count} worker",
+                                                    "{host_kind} · {host} · {count} 个工作代理",
+                                                    "{host_kind} · {host} · {count} 個工作代理",
+                                                    &[
+                                                        ("host_kind", host_kind.to_string()),
+                                                        ("host", v.authority_host_label.clone()),
+                                                        ("count", "1".to_string()),
+                                                    ],
+                                                )
+                                            } else if v.active_worker_count > 1 {
+                                                copy::fill(
+                                                    "{host_kind} · {host} · {count} workers",
+                                                    "{host_kind} · {host} · {count} 个工作代理",
+                                                    "{host_kind} · {host} · {count} 個工作代理",
+                                                    &[
+                                                        ("host_kind", host_kind.to_string()),
+                                                        ("host", v.authority_host_label.clone()),
+                                                        (
+                                                            "count",
+                                                            v.active_worker_count.to_string(),
+                                                        ),
+                                                    ],
                                                 )
                                             } else {
                                                 format!("{host_kind} · {}", v.authority_host_label)
