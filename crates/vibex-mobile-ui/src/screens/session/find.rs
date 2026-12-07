@@ -284,6 +284,119 @@ pub fn marked_markdown_view(
     })
 }
 
+/// A Markdown document whose inline placeholder/reference tokens render as
+/// colored icon + text interactive controls while preserving find highlights.
+pub fn marked_markdown_view_with_tokens(
+    body: Memo<String>,
+    query: Signal<String>,
+    active: Memo<bool>,
+    streaming: Memo<bool>,
+    known: Memo<Vec<crate::ui::inline_token::KnownInlineEntity>>,
+    on_activate: crate::ui::inline_token::InlineTokenAction,
+    style: impl Fn(nsh_base::text_view::TextViewElement) -> nsh_base::text_view::TextViewElement
+    + Clone
+    + 'static,
+) -> impl IntoElement {
+    dynamic(move || {
+        let query = query.get();
+        let value = body.get();
+        let is_streaming = streaming.get();
+        let options = MarkdownOptions {
+            streaming: is_streaming,
+            ..MarkdownOptions::default()
+        };
+        let color = highlight_color(active.get());
+        let entities = known.get();
+        let parsed = Parser::new().options(options).markdown(&value);
+        let with_tokens = crate::ui::inline_token::transform_document_inline_tokens(
+            parsed,
+            &entities,
+            is_streaming,
+        );
+        let document = marked_document(with_tokens, &query, &color);
+        let activate = on_activate.clone();
+        style(
+            nsh_base::text_view::text_view()
+                .document(Some(document))
+                .options(options)
+                .render_custom(move |node| {
+                    crate::ui::inline_token::render_custom_inline_token(
+                        node,
+                        Some(activate.clone()),
+                    )
+                }),
+        )
+        .into_element()
+    })
+}
+
+/// A user message body rendered with colored inline tokens and find highlights.
+pub fn marked_user_message_view(
+    body: Memo<String>,
+    query: Signal<String>,
+    active: Memo<bool>,
+    known: Memo<Vec<crate::ui::inline_token::KnownInlineEntity>>,
+    on_activate: crate::ui::inline_token::InlineTokenAction,
+) -> impl IntoElement {
+    dynamic(move || {
+        let query = query.get();
+        let value = body.get();
+        let entities = known.get();
+        let has_tokens = !crate::ui::inline_token::scan_inline_tokens(
+            &value, &entities, true, false,
+        )
+        .is_empty();
+        if !has_tokens {
+            let marked = (!query.trim().is_empty())
+                .then(|| spans(&value, &query))
+                .flatten();
+            let Some(marked) = marked else {
+                return text(value)
+                    .selectable(true)
+                    .text_size(px(theme::font_body()))
+                    .line_height(theme::line_height_for(theme::font_body()))
+                    .text_color(theme::foreground)
+                    .into_element();
+            };
+            let color = highlight_tint(active.get());
+            let mut pieces = marked.into_iter();
+            let first = pieces.next().expect("a match always leaves text before it");
+            let mut line = text(first.text);
+            if first.marked {
+                line = line.bg(color).rounded(px(3.0));
+            }
+            let rest = pieces
+                .map(|span| {
+                    let piece = text(span.text);
+                    if span.marked {
+                        piece.bg(color).rounded(px(3.0)).into_element()
+                    } else {
+                        piece.into_element()
+                    }
+                })
+                .collect::<Vec<_>>();
+            return line
+                .children(rest)
+                .selectable(true)
+                .text_size(px(theme::font_body()))
+                .line_height(theme::line_height_for(theme::font_body()))
+                .text_color(theme::foreground)
+                .into_element();
+        }
+        let color = highlight_color(active.get());
+        let doc = crate::ui::inline_token::build_user_message_document(&value, &entities);
+        let document = marked_document(doc, &query, &color);
+        let activate = on_activate.clone();
+        nsh_base::text_view::text_view()
+            .document(Some(document))
+            .selectable(true)
+            .render_custom(move |node| {
+                crate::ui::inline_token::render_custom_inline_token(node, Some(activate.clone()))
+            })
+            .into_element()
+    })
+}
+
 fn marked_block(block: Block, query: &str, color: &str) -> Block {
     match block {
         Block::Paragraph { content } => Block::Paragraph {

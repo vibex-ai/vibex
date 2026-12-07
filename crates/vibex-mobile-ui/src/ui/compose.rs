@@ -292,6 +292,74 @@ pub fn chip(
         )
 }
 
+/// A typed attachment or inline reference chip above the composer field.
+///
+/// Renders its semantic kind icon and matching medium-weight color, with a
+/// trailing remove button.
+pub fn typed_chip(
+    kind: super::inline_token::InlineTokenKind,
+    agent_identity: Option<String>,
+    label: impl IntoReactive<SharedString>,
+    on_press: Option<std::rc::Rc<dyn Fn()>>,
+    on_remove: impl Fn() + 'static,
+) -> View {
+    let icon_src = super::inline_token::token_icon_src(kind, agent_identity.as_deref());
+    let body = button()
+        .on_press(move || {
+            if let Some(press) = on_press.as_ref() {
+                press();
+            }
+        })
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
+        .h(px(30.0))
+        .pl(px(10.0))
+        .pr(px(4.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .active(|style| style.opacity(0.65))
+        .child(
+            svg(icon_src)
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(move || super::inline_token::token_color(kind)),
+        )
+        .child(
+            text(label)
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .truncate()
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || super::inline_token::token_color(kind)),
+        );
+    view()
+        .h(px(30.0))
+        .max_w(relative(1.0))
+        .flex_row()
+        .items_center()
+        .rounded_full()
+        .bg(move || super::inline_token::token_color(kind).opacity(0.12))
+        .child(body)
+        .child(
+            button()
+                .on_press(on_remove)
+                .h(px(30.0))
+                .pl(px(2.0))
+                .pr(px(8.0))
+                .items_center()
+                .justify_center()
+                .active(|style| style.opacity(0.5))
+                .child(
+                    svg(icon!("x"))
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(move || super::inline_token::token_color(kind).opacity(0.75)),
+                ),
+        )
+}
+
 /// The row attached things wrap in, above the field.
 pub fn chips() -> View {
     view()

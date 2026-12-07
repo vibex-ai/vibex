@@ -237,32 +237,128 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                 ))
                 .child(
                     compose::card()
-                        .child(when(
-                            move || !attachments.with(Vec::is_empty),
-                            move || {
-                                let on_remove = on_remove_attachment.clone();
-                                compose::chips().child(each(
-                                    move || attachments.get(),
-                                    |attachment| attachment.id.clone(),
-                                    move |attachment, _| {
-                                        let on_remove = on_remove.clone();
-                                        compose::chip(
-                                            move || {
-                                                SharedString::from(
-                                                    attachment.with(|item| item.label.clone()),
+                        .child({
+                            let prompt_tokens = computed(move || {
+                                let text = prompt.get();
+                                crate::ui::inline_token::scan_inline_tokens(&text, &[], true, false)
+                                    .into_iter()
+                                    .enumerate()
+                                    .collect::<Vec<_>>()
+                            });
+                            when(
+                                move || {
+                                    !attachments.with(Vec::is_empty)
+                                        || !prompt_tokens.with(Vec::is_empty)
+                                },
+                                move || {
+                                    let on_remove = on_remove_attachment.clone();
+                                    compose::chips()
+                                        .child(each(
+                                            move || attachments.get(),
+                                            |attachment| attachment.id.clone(),
+                                            move |attachment, _| {
+                                                let on_remove = on_remove.clone();
+                                                let kind = attachment.with_untracked(|item| {
+                                                    crate::ui::inline_token::classify_attachment_item(
+                                                        &item.mime_type,
+                                                        &item.label,
+                                                        &item.uri,
+                                                    )
+                                                });
+                                                compose::typed_chip(
+                                                    kind,
+                                                    None,
+                                                    move || {
+                                                        SharedString::from(
+                                                            attachment
+                                                                .with(|item| item.label.clone()),
+                                                        )
+                                                    },
+                                                    None,
+                                                    move || {
+                                                        on_remove(
+                                                            &attachment.with_untracked(|item| {
+                                                                item.id.clone()
+                                                            }),
+                                                        )
+                                                    },
                                                 )
                                             },
-                                            move || {
-                                                on_remove(
-                                                    &attachment
-                                                        .with_untracked(|item| item.id.clone()),
+                                        ))
+                                        .child(each(
+                                            move || prompt_tokens.get(),
+                                            |(idx, span)| {
+                                                format!(
+                                                    "{}:{}:{}:{}",
+                                                    idx,
+                                                    span.range.start,
+                                                    span.range.end,
+                                                    span.token.raw
                                                 )
                                             },
-                                        )
-                                    },
-                                ))
-                            },
-                        ))
+                                            move |entry, _| {
+                                                let (kind, agent_identity) =
+                                                    entry.with_untracked(|(_, s)| {
+                                                        (
+                                                            s.token.kind,
+                                                            s.token.agent_identity.clone(),
+                                                        )
+                                                    });
+                                                compose::typed_chip(
+                                                    kind,
+                                                    agent_identity,
+                                                    move || {
+                                                        SharedString::from(
+                                                            entry.with(|(_, s)| {
+                                                                s.token.label.clone()
+                                                            }),
+                                                        )
+                                                    },
+                                                    None,
+                                                    move || {
+                                                        let (range, raw) =
+                                                            entry.with_untracked(|(_, s)| {
+                                                                (
+                                                                    s.range.clone(),
+                                                                    s.token.raw.clone(),
+                                                                )
+                                                            });
+                                                        prompt.update(|text| {
+                                                            let remove_range = if range.end
+                                                                <= text.len()
+                                                                && text
+                                                                    .is_char_boundary(range.start)
+                                                                && text.is_char_boundary(range.end)
+                                                                && &text[range.clone()] == raw
+                                                            {
+                                                                Some(range)
+                                                            } else {
+                                                                text.find(&raw)
+                                                                    .map(|s| s..s + raw.len())
+                                                            };
+                                                            if let Some(mut span) = remove_range {
+                                                                if span.end < text.len()
+                                                                    && text.as_bytes()[span.end]
+                                                                        == b' '
+                                                                {
+                                                                    span.end += 1;
+                                                                } else if span.start > 0
+                                                                    && text.as_bytes()
+                                                                        [span.start - 1]
+                                                                        == b' '
+                                                                {
+                                                                    span.start -= 1;
+                                                                }
+                                                                text.replace_range(span, "");
+                                                            }
+                                                        });
+                                                    },
+                                                )
+                                            },
+                                        ))
+                                },
+                            )
+                        })
                         .child(compose::field(
                             prompt,
                             compose::placeholder(),

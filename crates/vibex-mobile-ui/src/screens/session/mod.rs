@@ -1757,6 +1757,9 @@ fn shell(
                             composer_input,
                             runtime_panel,
                             scroll_to_end_rev,
+                            pager,
+                            tab,
+                            smart_card_sheet_model,
                         )
                     },
                 ))
@@ -2629,6 +2632,13 @@ fn timeline_view(
         resolving: host.resolving,
         on_ui_surface: host.on_ui_surface.clone(),
         open_smart_card_sheet: Rc::new(move |card| smart_card_sheet_model.set(Some(card))),
+        known_entities: known_inline_entities(&host),
+        on_activate_inline_token: inline_token_activator(
+            &host,
+            pager,
+            tab,
+            smart_card_sheet_model,
+        ),
     };
     let list_ref = element_ref();
     effect(move || {
@@ -3271,6 +3281,257 @@ pub(super) fn empty_hint(message: &'static str) -> impl IntoElement {
     )
 }
 
+fn known_inline_entities(
+    host: &SessionHost,
+) -> Memo<Vec<crate::ui::inline_token::KnownInlineEntity>> {
+    let runtime_options = host.runtime_options;
+    let sidebar_bots = host.bot.sidebar_bots;
+    let sessions = host.sessions;
+    computed(move || {
+        use crate::ui::inline_token::{InlineTokenKind, KnownInlineEntity};
+        let mut out = Vec::new();
+        let mut seen_agents = std::collections::HashSet::<String>::new();
+        runtime_options.with(|options| {
+            for option in options {
+                let name = option.agent.trim();
+                let id = option.agent_id.trim();
+                if !name.is_empty() && seen_agents.insert(name.to_ascii_lowercase()) {
+                    out.push(KnownInlineEntity {
+                        kind: InlineTokenKind::Agent,
+                        name: name.to_string(),
+                        target: format!("vibex://agent/{id}"),
+                        agent_identity: Some(id.to_string()),
+                    });
+                }
+                if !id.is_empty() && seen_agents.insert(id.to_ascii_lowercase()) {
+                    out.push(KnownInlineEntity {
+                        kind: InlineTokenKind::Agent,
+                        name: id.to_string(),
+                        target: format!("vibex://agent/{id}"),
+                        agent_identity: Some(id.to_string()),
+                    });
+                }
+            }
+        });
+        sidebar_bots.with(|bots| {
+            for bot in bots {
+                let name = bot.name.trim();
+                if !name.is_empty() {
+                    out.push(KnownInlineEntity {
+                        kind: InlineTokenKind::Bot,
+                        name: name.to_string(),
+                        target: format!("vibex://bot/{}", bot.bot_id),
+                        agent_identity: None,
+                    });
+                }
+            }
+        });
+        sessions.with(|items| {
+            for session in items {
+                let title = session.title.trim();
+                if !title.is_empty() {
+                    out.push(KnownInlineEntity {
+                        kind: InlineTokenKind::Session,
+                        name: title.to_string(),
+                        target: format!("vibex://session/{}", session.id),
+                        agent_identity: None,
+                    });
+                }
+            }
+        });
+        out
+    })
+}
+
+fn inline_token_activator(
+    host: &SessionHost,
+    pager: Pager,
+    tab: Signal<WorkbenchTab>,
+    smart_card_sheet_model: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
+) -> crate::ui::inline_token::InlineTokenAction {
+    let sessions = host.sessions;
+    let timeline = host.timeline;
+    let attachments = host.attachments;
+    let sidebar_bots = host.bot.sidebar_bots;
+    let draft = host.draft;
+    let on_select = host.on_select.clone();
+    let on_select_bot = host.bot.on_select_bot.clone();
+    let on_open_files = host.on_open_files.clone();
+    let on_open_file = host.on_open_file.clone();
+    let on_open_attachment = host.on_open_attachment.clone();
+
+    Rc::new(move |token| {
+        use crate::ui::inline_token::InlineTokenKind;
+        crate::motion::tick();
+        match token.kind {
+            InlineTokenKind::Image => {
+                let target = token.target.trim();
+                let label = token.label.trim();
+                let image_index = target
+                    .strip_prefix("vibex-image://")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .or_else(|| {
+                        label
+                            .strip_prefix("Image #")
+                            .and_then(|s| s.parse::<usize>().ok())
+                    });
+                let found = attachments.with_untracked(|items| {
+                    items
+                        .iter()
+                        .find(|item| {
+                            (!target.is_empty() && item.uri == target)
+                                || (!label.is_empty() && item.label == label)
+                        })
+                        .or_else(|| image_index.and_then(|idx| idx.checked_sub(1).and_then(|i| items.get(i))))
+                        .cloned()
+                })
+                .or_else(|| {
+                    timeline.with_untracked(|entries| {
+                        entries
+                            .iter()
+                            .rev()
+                            .flat_map(|entry| entry.attachments.iter())
+                            .find(|item| {
+                                (!target.is_empty() && item.uri == target)
+                                    || (!label.is_empty() && item.label == label)
+                            })
+                            .cloned()
+                            .or_else(|| {
+                                let idx = image_index?.checked_sub(1)?;
+                                entries
+                                    .iter()
+                                    .rev()
+                                    .find_map(|entry| entry.attachments.get(idx).cloned())
+                            })
+                    })
+                });
+                if let Some(item) = found {
+                    on_open_attachment(&item);
+                } else if !target.is_empty()
+                    && !target.starts_with("vibex-image://")
+                    && !target.starts_with("http://")
+                    && !target.starts_with("https://")
+                {
+                    let path = target.strip_prefix("file://").unwrap_or(target);
+                    on_open_files();
+                    on_open_file(path, None);
+                    tab.set(WorkbenchTab::Files);
+                    pager.open(ShellPage::Workbench);
+                }
+            }
+            InlineTokenKind::File => {
+                let path = token
+                    .target
+                    .trim()
+                    .strip_prefix("file://")
+                    .or_else(|| token.target.trim().strip_prefix("vibex://file/"))
+                    .unwrap_or(token.target.trim());
+                if !path.is_empty() {
+                    on_open_files();
+                    on_open_file(path, None);
+                    tab.set(WorkbenchTab::Files);
+                    pager.open(ShellPage::Workbench);
+                }
+            }
+            InlineTokenKind::Session | InlineTokenKind::Task => {
+                let session_id = token
+                    .target
+                    .trim()
+                    .strip_prefix("vibex://session/")
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let needle = token.label.trim();
+                        sessions.with_untracked(|items| {
+                            items
+                                .iter()
+                                .find(|s| s.id == needle || s.title.eq_ignore_ascii_case(needle))
+                                .map(|s| s.id.clone())
+                        })
+                    });
+                if let Some(id) = session_id {
+                    on_select(&id);
+                }
+            }
+            InlineTokenKind::Bot => {
+                let bot_id = token
+                    .target
+                    .trim()
+                    .strip_prefix("vibex://bot/")
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let needle = token.label.trim();
+                        sidebar_bots.with_untracked(|bots| {
+                            bots.iter()
+                                .find(|b| b.bot_id == needle || b.name.eq_ignore_ascii_case(needle))
+                                .map(|b| b.bot_id.clone())
+                        })
+                    });
+                if let Some(id) = bot_id {
+                    on_select_bot(&id);
+                }
+            }
+            InlineTokenKind::Agent => {
+                let insertion = format!("@{} ", token.label.trim());
+                draft.update(|text| {
+                    if !text.ends_with(&insertion) {
+                        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                            text.push(' ');
+                        }
+                        text.push_str(&insertion);
+                    }
+                });
+            }
+            InlineTokenKind::Command | InlineTokenKind::Skill => {
+                let raw = token.raw.trim();
+                let insertion = if !raw.is_empty() {
+                    format!("{raw} ")
+                } else if token.kind == InlineTokenKind::Command {
+                    format!("/{} ", token.label.trim())
+                } else {
+                    format!("${} ", token.label.trim())
+                };
+                draft.update(|text| {
+                    if !text.ends_with(&insertion) {
+                        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                            text.push(' ');
+                        }
+                        text.push_str(&insertion);
+                    }
+                });
+            }
+            InlineTokenKind::UiSurface => {
+                let surface_id = token
+                    .target
+                    .trim()
+                    .strip_prefix("vibex://ui/")
+                    .unwrap_or(token.target.trim());
+                let card = timeline.with_untracked(|entries| {
+                    entries
+                        .iter()
+                        .rev()
+                        .filter_map(|e| e.smart_card.as_ref())
+                        .find(|card| {
+                            (!surface_id.is_empty() && card.surface_id == surface_id)
+                                || card.title.eq_ignore_ascii_case(token.label.trim())
+                        })
+                        .cloned()
+                });
+                if let Some(card) = card {
+                    smart_card_sheet_model.set(Some(card));
+                }
+            }
+            InlineTokenKind::Paste => {
+                let value = if !token.raw.trim().is_empty() {
+                    token.raw.clone()
+                } else {
+                    token.label.clone()
+                };
+                drop(set_clipboard(value));
+            }
+        }
+    })
+}
+
 #[derive(Clone)]
 struct TranscriptActions {
     toggle_turn: Rc<dyn Fn(&str)>,
@@ -3299,6 +3560,8 @@ struct TranscriptActions {
     resolving: Signal<bool>,
     on_ui_surface: crate::ui::smart_card::SmartCardAction,
     open_smart_card_sheet: Rc<dyn Fn(crate::ui::smart_card::SmartCardModel)>,
+    known_entities: Memo<Vec<crate::ui::inline_token::KnownInlineEntity>>,
+    on_activate_inline_token: crate::ui::inline_token::InlineTokenAction,
 }
 
 /// The find bar's query, as the rows read it.
@@ -3708,6 +3971,8 @@ fn entry_element(
         resolving,
         on_ui_surface,
         open_smart_card_sheet,
+        known_entities,
+        on_activate_inline_token,
         ..
     } = actions;
 
@@ -3770,20 +4035,25 @@ fn entry_element(
         .flex_col()
         .child(when(
             move || kind.with(|kind| *kind == Some(EntryKind::User)),
-            move || {
-                user_bubble(
-                    body,
-                    meta,
-                    attachments,
-                    reaction,
-                    delivery,
-                    sequence,
-                    editable_sequence,
-                    on_edit_message.clone(),
-                    on_open_attachment.clone(),
-                    find.query,
-                    find_active,
-                )
+            {
+                let on_activate_inline_token = on_activate_inline_token.clone();
+                move || {
+                    user_bubble(
+                        body,
+                        meta,
+                        attachments,
+                        reaction,
+                        delivery,
+                        sequence,
+                        editable_sequence,
+                        on_edit_message.clone(),
+                        on_open_attachment.clone(),
+                        find.query,
+                        find_active,
+                        known_entities,
+                        on_activate_inline_token.clone(),
+                    )
+                }
             },
         ))
         .child(when(
@@ -3843,6 +4113,7 @@ fn entry_element(
             move || kind.with(|kind| *kind == Some(EntryKind::Agent)),
             {
                 let on_fork = on_fork.clone();
+                let on_activate_inline_token = on_activate_inline_token.clone();
                 move || {
                     agent_prose(
                         title,
@@ -3855,6 +4126,8 @@ fn entry_element(
                         on_fork.clone(),
                         find.query,
                         find_active,
+                        known_entities,
+                        on_activate_inline_token.clone(),
                     )
                 }
             },
@@ -3985,6 +4258,8 @@ fn user_bubble(
     on_open_attachment: OpenAttachment,
     query: Signal<String>,
     active: Memo<bool>,
+    known_entities: Memo<Vec<crate::ui::inline_token::KnownInlineEntity>>,
+    on_activate_inline_token: crate::ui::inline_token::InlineTokenAction,
 ) -> impl IntoElement {
     // The pill the bubble's lower edge carries: the Agent's reaction and, when
     // the message was not an ordinary prompt, the glyph for what it did. They
@@ -4022,12 +4297,13 @@ fn user_bubble(
                         .bg(theme::bubble)
                         .px(px(surface::ROW_INSET))
                         .py(px(10.0))
-                        .child(find::marked_line(body, query, active, |line| {
-                            line.selectable(true)
-                                .text_size(px(theme::font_body()))
-                                .line_height(theme::line_height_for(theme::font_body()))
-                                .text_color(theme::foreground)
-                        })),
+                        .child(find::marked_user_message_view(
+                            body,
+                            query,
+                            active,
+                            known_entities,
+                            on_activate_inline_token,
+                        )),
                 )
                 .child(when(
                     move || has_edge_marks.get(),
@@ -4122,6 +4398,14 @@ fn message_attachments(
             |item| item.id.clone(),
             move |item, _| {
                 let on_open = on_open.clone();
+                let kind = item.with_untracked(|entry| {
+                    crate::ui::inline_token::classify_attachment_item(
+                        &entry.mime_type,
+                        &entry.label,
+                        &entry.uri,
+                    )
+                });
+                let icon_src = crate::ui::inline_token::token_icon_src(kind, None);
                 button()
                     .on_press(move || {
                         let item = item.get_untracked();
@@ -4129,18 +4413,18 @@ fn message_attachments(
                     })
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .h(px(30.0))
                     .max_w(relative(1.0))
                     .px(px(10.0))
                     .rounded_full()
-                    .bg(theme::fill)
+                    .bg(move || crate::ui::inline_token::token_color(kind).opacity(0.12))
                     .active(|style| style.opacity(0.6))
                     .child(
-                        svg(icon!("paperclip"))
+                        svg(icon_src)
                             .size(px(13.0))
                             .flex_shrink_0()
-                            .text_color(theme::text_muted),
+                            .text_color(move || crate::ui::inline_token::token_color(kind)),
                     )
                     .child(
                         text(move || item.with(|item| item.label.clone()))
@@ -4148,7 +4432,8 @@ fn message_attachments(
                             .flex_shrink(1.0)
                             .truncate()
                             .text_size(px(theme::font_micro()))
-                            .text_color(theme::text_secondary),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || crate::ui::inline_token::token_color(kind)),
                     )
             },
         ))
@@ -4262,6 +4547,8 @@ fn agent_prose(
     on_fork: Rc<dyn Fn(i64)>,
     query: Signal<String>,
     active: Memo<bool>,
+    known_entities: Memo<Vec<crate::ui::inline_token::KnownInlineEntity>>,
+    on_activate_inline_token: crate::ui::inline_token::InlineTokenAction,
 ) -> impl IntoElement {
     let images = computed(move || markdown_images(&body.get()));
     view()
@@ -4278,11 +4565,13 @@ fn agent_prose(
         // pushed the text the reader came for further down the page — and a
         // ring there, over a paragraph that is already arriving, only pushed
         // it further. The fold's header says the turn is still working.
-        .child(find::marked_markdown_view(
+        .child(find::marked_markdown_view_with_tokens(
             body,
             query,
             active,
             streaming,
+            known_entities,
+            on_activate_inline_token,
             |view| view.selectable(true),
         ))
         .child(when(
@@ -5798,8 +6087,23 @@ fn composer(
     composer_input: ElementRef,
     runtime_panel: Signal<RuntimePanel>,
     scroll_to_end_rev: Signal<u64>,
+    pager: Pager,
+    tab: Signal<WorkbenchTab>,
+    smart_card_sheet_model: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
 ) -> impl IntoElement {
     let draft = host.draft;
+    let known_entities = known_inline_entities(&host);
+    let on_activate_inline_token =
+        inline_token_activator(&host, pager, tab, smart_card_sheet_model);
+    let on_open_attachment = host.on_open_attachment.clone();
+    let draft_tokens = computed(move || {
+        let text = draft.get();
+        let entities = known_entities.get();
+        crate::ui::inline_token::scan_inline_tokens(&text, &entities, true, false)
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>()
+    });
     let sending = host.sending;
     let send = host.on_send.clone();
     let commands = host.commands;
@@ -6020,22 +6324,114 @@ fn composer(
         .child(
             compose::card()
                 .child(when(
-                    move || !attachments.with(Vec::is_empty),
                     move || {
-                        let on_remove = on_remove_attachment.clone();
-                        compose::chips().child(each(
-                            move || attachments.get(),
-                            |item| item.id.clone(),
-                            move |item, _| {
-                                let on_remove = on_remove.clone();
-                                compose::chip(
-                                    move || {
-                                        SharedString::from(item.with(|item| item.label.clone()))
+                        !attachments.with(Vec::is_empty) || !draft_tokens.with(Vec::is_empty)
+                    },
+                    {
+                        let on_remove_attachment = on_remove_attachment.clone();
+                        let on_open_attachment = on_open_attachment.clone();
+                        let on_activate_inline_token = on_activate_inline_token.clone();
+                        move || {
+                            let on_remove = on_remove_attachment.clone();
+                            let on_open = on_open_attachment.clone();
+                            let on_activate = on_activate_inline_token.clone();
+                            compose::chips()
+                                .child(each(
+                                    move || attachments.get(),
+                                    |item| item.id.clone(),
+                                    move |item, _| {
+                                        let on_remove = on_remove.clone();
+                                        let on_open = on_open.clone();
+                                        let kind = item.with_untracked(|entry| {
+                                            crate::ui::inline_token::classify_attachment_item(
+                                                &entry.mime_type,
+                                                &entry.label,
+                                                &entry.uri,
+                                            )
+                                        });
+                                        let on_press: Rc<dyn Fn()> = Rc::new(move || {
+                                            let entry = item.get_untracked();
+                                            on_open(&entry);
+                                        });
+                                        compose::typed_chip(
+                                            kind,
+                                            None,
+                                            move || {
+                                                SharedString::from(
+                                                    item.with(|item| item.label.clone()),
+                                                )
+                                            },
+                                            Some(on_press),
+                                            move || {
+                                                on_remove(
+                                                    &item.with_untracked(|item| item.id.clone()),
+                                                )
+                                            },
+                                        )
                                     },
-                                    move || on_remove(&item.with_untracked(|item| item.id.clone())),
-                                )
-                            },
-                        ))
+                                ))
+                                .child(each(
+                                    move || draft_tokens.get(),
+                                    |(idx, span)| {
+                                        format!(
+                                            "{}:{}:{}:{}",
+                                            idx,
+                                            span.range.start,
+                                            span.range.end,
+                                            span.token.raw
+                                        )
+                                    },
+                                    move |entry, _| {
+                                        let on_activate = on_activate.clone();
+                                        let (kind, agent_identity) = entry.with_untracked(|(_, s)| {
+                                            (s.token.kind, s.token.agent_identity.clone())
+                                        });
+                                        let on_press: Rc<dyn Fn()> = Rc::new(move || {
+                                            let token = entry.with_untracked(|(_, s)| s.token.clone());
+                                            on_activate(token);
+                                        });
+                                        compose::typed_chip(
+                                            kind,
+                                            agent_identity,
+                                            move || {
+                                                SharedString::from(
+                                                    entry.with(|(_, s)| s.token.label.clone()),
+                                                )
+                                            },
+                                            Some(on_press),
+                                            move || {
+                                                let (range, raw) = entry.with_untracked(|(_, s)| {
+                                                    (s.range.clone(), s.token.raw.clone())
+                                                });
+                                                draft.update(|text| {
+                                                    let remove_range = if range.end <= text.len()
+                                                        && text.is_char_boundary(range.start)
+                                                        && text.is_char_boundary(range.end)
+                                                        && &text[range.clone()] == raw
+                                                    {
+                                                        Some(range)
+                                                    } else {
+                                                        text.find(&raw).map(|s| s..s + raw.len())
+                                                    };
+                                                    if let Some(mut span) = remove_range {
+                                                        if span.end < text.len()
+                                                            && text.as_bytes()[span.end] == b' '
+                                                        {
+                                                            span.end += 1;
+                                                        } else if span.start > 0
+                                                            && text.as_bytes()[span.start - 1]
+                                                                == b' '
+                                                        {
+                                                            span.start -= 1;
+                                                        }
+                                                        text.replace_range(span, "");
+                                                    }
+                                                });
+                                            },
+                                        )
+                                    },
+                                ))
+                        }
                     },
                 ))
                 .child(

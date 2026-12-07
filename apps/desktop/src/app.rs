@@ -18,6 +18,8 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 #[path = "bot_wiring.rs"]
 mod bot_wiring;
+#[path = "inline_tokens.rs"]
+mod inline_tokens;
 #[path = "message_schedule.rs"]
 mod message_schedule;
 use message_schedule::{MessageSchedule, MessageScheduleEditor, MessageScheduleTarget};
@@ -83,7 +85,7 @@ use gpui_component::{
         Backspace as InputBackspace, Copy as InputCopy, Delete as InputDelete, DisplayMap,
         Enter as InputEnter, Escape as InputEscape, IndentInline as InputIndentInline, InlineToken,
         InlineTokenClickEvent, InlineTokenContext, InlineTokenSpan, Input, InputContent,
-        InputEvent, InputState, InputToken, MoveDown as InputMoveDown, MoveLeft as InputMoveLeft,
+        InputEvent, InputState, MoveDown as InputMoveDown, MoveLeft as InputMoveLeft,
         MoveRight as InputMoveRight, MoveUp as InputMoveUp, Paste as InputPaste, Rope, Textarea,
         TextareaState,
     },
@@ -5405,20 +5407,16 @@ struct ComposerDensityProbe {
 /// (0.25rem). Clamped to `wrap_width`, matching `TextElement::measure_tokens`.
 fn composer_inline_token_width(
     label: &str,
-    is_agent: bool,
+    _is_agent: bool,
     wrap_width: Pixels,
     font: &gpui::Font,
     font_size: f32,
     text_system: &gpui::WindowTextSystem,
 ) -> Pixels {
     let rem_size = (font_size / 0.875).max(1.0);
-    let chrome = 2.0
-        + 0.5 * rem_size
-        + if is_agent {
-            14.0 + 0.25 * rem_size
-        } else {
-            0.0
-        };
+    // Every composer token renders with border_1() (2px), px_1() (0.5rem),
+    // a 14px leading kind icon, and gap_1() (0.25rem).
+    let chrome = 2.0 + 0.5 * rem_size + 14.0 + 0.25 * rem_size;
     let layout = text_system.layout_line(
         label,
         px(font_size),
@@ -44413,6 +44411,241 @@ impl VibexWorkbench {
         ))
     }
 
+    fn known_inline_entities(&self) -> Vec<vibex_ui::inline_token::KnownInlineEntity> {
+        let mut entities = Vec::with_capacity(
+            self.agent_snapshots.len() + self.bot_shell.bots.len() + self.sessions.len(),
+        );
+        for agent in &self.agent_snapshots {
+            let label = agent.label.trim();
+            if label.is_empty() {
+                continue;
+            }
+            entities.push(vibex_ui::inline_token::KnownInlineEntity {
+                kind: vibex_ui::inline_token::InlineTokenKind::Agent,
+                name: label.to_string(),
+                target: format!("vibex://agent/{}", agent.id.as_str()),
+                agent_identity: Some(agent_brand_identity(agent)),
+            });
+        }
+        for bot in &self.bot_shell.bots {
+            let name = bot.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            entities.push(vibex_ui::inline_token::KnownInlineEntity {
+                kind: vibex_ui::inline_token::InlineTokenKind::Bot,
+                name: name.to_string(),
+                target: format!("vibex://bot/{}", bot.id.as_str()),
+                agent_identity: None,
+            });
+        }
+        for session in &self.sessions {
+            let title = session.title.trim();
+            if title.is_empty() {
+                continue;
+            }
+            entities.push(vibex_ui::inline_token::KnownInlineEntity {
+                kind: vibex_ui::inline_token::InlineTokenKind::Session,
+                name: title.to_string(),
+                target: format!("vibex://session/{}", session.id.as_str()),
+                agent_identity: None,
+            });
+        }
+        entities
+    }
+
+    fn inline_token_markdown_plugin(
+        &self,
+        entity: WeakEntity<Self>,
+        attachment_kinds: Arc<BTreeMap<String, vibex_ui::inline_token::InlineTokenKind>>,
+        on_attachment_activate: Option<inline_tokens::InlineAttachmentActivate>,
+    ) -> inline_tokens::InlineTokenMarkdownPlugin {
+        let known = Arc::new(self.known_inline_entities());
+        let locale = self.resolved_locale();
+        let on_activate: inline_tokens::InlineTokenActivate =
+            Arc::new(move |token, window, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.activate_inline_token(token, window, cx);
+                });
+            });
+        inline_tokens::InlineTokenMarkdownPlugin::new(
+            known,
+            attachment_kinds,
+            locale,
+            on_activate,
+            on_attachment_activate,
+        )
+    }
+
+    fn annotate_session_markdown_source(
+        &mut self,
+        cache_key: &str,
+        raw_source: &str,
+        sequence: i64,
+        streaming: bool,
+    ) -> Arc<str> {
+        let known = self.known_inline_entities();
+        let annotated =
+            vibex_ui::inline_token::annotate_markdown_inline_tokens(raw_source, &known, streaming);
+        let (source, _) = timeline_markdown_source_snapshot(
+            &mut self.timeline_markdown_sources,
+            cache_key,
+            annotated.as_ref(),
+            sequence,
+            streaming,
+            Instant::now(),
+            false,
+        );
+        source
+    }
+
+    fn activate_inline_token(
+        &mut self,
+        token: vibex_ui::inline_token::InlineToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use vibex_ui::inline_token::InlineTokenKind;
+        match token.kind {
+            InlineTokenKind::Image => {
+                let target = token.target.trim();
+                let workspace_root = self
+                    .view_session()
+                    .map(|session| session.workspace_root.clone());
+                if let Some(root) = workspace_root.as_deref()
+                    && let Some(relative) = agent_file_operation_preview_path(target, Some(root))
+                {
+                    let full = PathBuf::from(root).join(&relative);
+                    if full.is_file() {
+                        self.open_session_image_preview(full, token.label, window, cx);
+                        return;
+                    }
+                }
+                if let Some(local) = agent_file_operation_platform_path(target)
+                    && local.is_file()
+                {
+                    self.open_session_image_preview(local, token.label, window, cx);
+                    return;
+                }
+                // Match an image attachment in the current timeline by label or index.
+                let label_clean = token.label.trim();
+                let matching_attachment = self.timeline.items.iter().rev().find_map(|item| {
+                    let vibex_core::TimelinePayload::UserMessage(message) = &item.payload else {
+                        return None;
+                    };
+                    message.attachments.iter().find(|attachment| {
+                        vibex_ui::inline_token::attachment_is_image(attachment)
+                            && (attachment.label.trim() == label_clean
+                                || attachment.uri.as_deref() == Some(target))
+                    })
+                });
+                if let Some(attachment) = matching_attachment.cloned() {
+                    self.open_message_attachment_preview(attachment, window, cx);
+                }
+            }
+            InlineTokenKind::File => {
+                let target = token.target.trim();
+                if target.is_empty() {
+                    return;
+                }
+                if self.composer_attachment_workspace_root().is_some() {
+                    let workspace_root = self
+                        .view_session()
+                        .map(|session| session.workspace_root.as_str());
+                    if let Some(preview) = agent_file_operation_preview_path(target, workspace_root)
+                    {
+                        self.open_code_file(preview, window, cx);
+                        return;
+                    }
+                }
+                self.open_markdown_link(target, "", window, cx);
+            }
+            InlineTokenKind::Session => {
+                let target = token.target.trim();
+                let session_id = target
+                    .strip_prefix("vibex://session/")
+                    .and_then(|id| VibexSessionId::parse(id.trim()).ok())
+                    .or_else(|| {
+                        vibex_core::VibexUseRef::parse(target)
+                            .and_then(|reference| reference.session_id())
+                    })
+                    .or_else(|| {
+                        let name = token.label.trim_start_matches('@').trim();
+                        self.sessions
+                            .iter()
+                            .find(|session| session.title.trim() == name)
+                            .map(|session| session.id.clone())
+                    });
+                if let Some(session_id) = session_id {
+                    self.select_session(session_id, cx);
+                }
+            }
+            InlineTokenKind::Bot => {
+                let target = token.target.trim();
+                let raw_id = target.strip_prefix("vibex://bot/").map(str::trim);
+                let name = token.label.trim_start_matches('@').trim();
+                let bot_id = self
+                    .bot_shell
+                    .bots
+                    .iter()
+                    .find(|bot| {
+                        raw_id.is_some_and(|id| bot.id.as_str() == id) || bot.name.trim() == name
+                    })
+                    .map(|bot| bot.id.clone());
+                if let Some(bot_id) = bot_id {
+                    self.select_bot_by_id(bot_id, cx);
+                }
+            }
+            InlineTokenKind::Agent => {
+                let target = token.target.trim();
+                if let Some(session_id) = target
+                    .strip_prefix("vibex://session/")
+                    .and_then(|id| VibexSessionId::parse(id.trim()).ok())
+                {
+                    self.select_session(session_id, cx);
+                    return;
+                }
+                let mention_text = if token.raw.starts_with('@') {
+                    token.raw
+                } else {
+                    format!("@{}", token.label.trim_start_matches('@').trim())
+                };
+                self.insert_composer_text_reference(mention_text, true, window, cx);
+            }
+            InlineTokenKind::UiSurface => {
+                let surface_id = token
+                    .target
+                    .trim()
+                    .strip_prefix("vibex://ui/")
+                    .or_else(|| token.target.trim().strip_prefix("vibex://ui-surface/"))
+                    .unwrap_or(token.target.trim());
+                if !surface_id.is_empty() {
+                    self.reveal_ui_surface_in_timeline(surface_id, cx);
+                }
+            }
+            InlineTokenKind::Task => {
+                let target = token.target.trim();
+                if let Some(session_id) = target
+                    .strip_prefix("vibex://session/")
+                    .and_then(|id| VibexSessionId::parse(id.trim()).ok())
+                {
+                    self.select_session(session_id, cx);
+                }
+            }
+            InlineTokenKind::Command | InlineTokenKind::Skill => {
+                let insertion = if !token.raw.trim().is_empty() {
+                    token.raw
+                } else {
+                    token.label
+                };
+                self.insert_composer_text_reference(insertion, true, window, cx);
+            }
+            InlineTokenKind::Paste => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(token.raw));
+            }
+        }
+    }
+
     /// Opens the right rail's Files tree on a transcript image and selects it.
     ///
     /// The rail is the workbench's own surface, so the reveal runs on the
@@ -45719,11 +45952,22 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = composer_token_reference_path(id) else {
+        if let Some(path) = composer_token_reference_path(id) {
+            let path = path.to_string();
+            self.open_workspace_reference_in_tab(&path, window, cx);
             return;
-        };
-        let path = path.to_string();
-        self.open_workspace_reference_in_tab(&path, window, cx);
+        }
+        if let Some(mention) = VibexUseMention::parse(id)
+            && mention.kind == vibex_core::VibexUseMentionKind::Session
+            && let Some(session_id) = mention.reference.session_id()
+        {
+            self.select_session(session_id, cx);
+            return;
+        }
+        let known = self.known_inline_entities();
+        if let Some(token) = vibex_ui::inline_token::classify_vibex_uri(id, None, &known) {
+            self.activate_inline_token(token, window, cx);
+        }
     }
 
     fn open_workspace_reference_in_tab(
@@ -45935,6 +46179,17 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(token) = vibex_ui::inline_token::decode_inline_token_url(url, "") {
+            self.activate_inline_token(token, window, cx);
+            return;
+        }
+        if url.trim().to_ascii_lowercase().starts_with("vibex://") {
+            let known = self.known_inline_entities();
+            if let Some(token) = vibex_ui::inline_token::classify_vibex_uri(url, None, &known) {
+                self.activate_inline_token(token, window, cx);
+                return;
+            }
+        }
         match markdown_link_kind(url) {
             MarkdownLinkKind::Web => {
                 self.open_web_link(url, window, cx);
@@ -75906,6 +76161,12 @@ impl VibexWorkbench {
                 let attachment_id = attachment.id.clone();
                 let label = attachment.label.clone();
                 let is_image = attachment.is_image();
+                let chip_kind = if is_image {
+                    vibex_ui::inline_token::InlineTokenKind::Image
+                } else {
+                    vibex_ui::inline_token::InlineTokenKind::File
+                };
+                let chip_color = inline_tokens::inline_token_color(chip_kind, cx);
                 let preview_attachment = attachment.clone();
                 let tab_attachment = attachment.clone();
                 let tab_path = (!is_image)
@@ -75938,29 +76199,26 @@ impl VibexWorkbench {
                         .overflow_hidden()
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().muted)
+                        .border_color(chip_color.opacity(0.26))
+                        .bg(chip_color.opacity(0.11))
                         .px(px(7.0))
                         .text_sm()
-                        .font_weight(FontWeight(600.0))
-                        .text_color(cx.theme().foreground)
+                        .font_weight(FontWeight(500.0))
+                        .text_color(chip_color)
                         .role(Role::Button)
                         .aria_label(action_label)
-                        .hover(|style| {
+                        .hover(move |style| {
                             style
-                                .bg(cx.theme().accent)
-                                .border_color(cx.theme().primary.opacity(0.45))
-                                .text_color(cx.theme().accent_foreground)
+                                .bg(chip_color.opacity(0.18))
+                                .border_color(chip_color.opacity(0.45))
+                                .text_color(chip_color)
                         })
-                        .child(
-                            if is_image {
-                                Icon::default().path("icons/vibex/image.svg")
-                            } else {
-                                Icon::new(IconName::File)
-                            }
-                            .size(px(13.0))
-                            .text_color(cx.theme().foreground.opacity(0.80)),
-                        )
+                        .child(inline_tokens::inline_token_icon(
+                            chip_kind,
+                            None,
+                            px(13.0),
+                            chip_color,
+                        ))
                         .child(div().min_w_0().flex_1().truncate().child(label.clone()))
                         .when_some(preview_source, |this, image_source| {
                             let tooltip_source = image_source.clone();
@@ -79214,13 +79472,10 @@ impl VibexWorkbench {
                         return Empty.into_any_element();
                     }
                     let source = window.source(&build_body, index);
-                    let (source, _) = timeline_markdown_source_snapshot(
-                        &mut this.timeline_markdown_sources,
+                    let source = this.annotate_session_markdown_source(
                         &format!("markdown-chunk:{build_row_id}:{index}"),
                         source,
                         revision,
-                        false,
-                        Instant::now(),
                         false,
                     );
                     let state = this.markdown_text_state(
@@ -79231,12 +79486,18 @@ impl VibexWorkbench {
                         cx,
                     );
                     let image_plugin = this.session_image_plugin(build_entity.clone());
+                    let token_plugin = this.inline_token_markdown_plugin(
+                        build_entity.clone(),
+                        Arc::new(BTreeMap::new()),
+                        None,
+                    );
                     let link_entity = build_entity.clone();
                     session_markdown_text_view(
                         &state,
                         presentation,
                         cx,
                         image_plugin,
+                        Some(token_plugin),
                         move |url, _, window, cx| {
                             let _ = link_entity.update(cx, |this, cx| {
                                 this.open_markdown_link(url, "", window, cx)
@@ -82194,6 +82455,7 @@ impl VibexWorkbench {
                 &row.id,
                 row.body.clone(),
                 attachments,
+                &mentions,
                 search_highlight,
                 self.user_message_body_max_width(),
                 cx,
@@ -82386,6 +82648,7 @@ impl VibexWorkbench {
             &row.id,
             row.body.clone(),
             attachments.clone(),
+            &mentions,
             search_highlight,
             None,
             cx,
@@ -82637,10 +82900,21 @@ impl VibexWorkbench {
             context_foldable.then(|| self.timeline_body_reveal_control(row, hidden_body_bytes, cx));
         let markdown_view = (!body_windowed).then(|| {
             let arriving = self.row_is_arriving(row);
+            let annotated_source = self.annotate_session_markdown_source(
+                &format!("markdown-annotated:{}", row.id),
+                markdown_source.as_ref(),
+                row.last_sequence,
+                arriving,
+            );
             let image_plugin = self.session_image_plugin(cx.weak_entity());
+            let token_plugin = self.inline_token_markdown_plugin(
+                cx.weak_entity(),
+                Arc::new(BTreeMap::new()),
+                None,
+            );
             let markdown_state = self.markdown_text_state(
                 &format!("markdown:{}", row.id),
-                &markdown_source,
+                &annotated_source,
                 search_highlight.as_ref(),
                 arriving,
                 cx,
@@ -82651,6 +82925,7 @@ impl VibexWorkbench {
                 MarkdownPresentation::Agent,
                 cx,
                 image_plugin,
+                Some(token_plugin),
                 move |url, _, window, cx| {
                     let _ = markdown_entity
                         .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
@@ -82966,6 +83241,11 @@ impl VibexWorkbench {
     ) -> TextView {
         let markdown_entity = cx.weak_entity();
         let image_plugin = self.session_image_plugin(markdown_entity.clone());
+        let token_plugin = self.inline_token_markdown_plugin(
+            markdown_entity.clone(),
+            Arc::new(BTreeMap::new()),
+            None,
+        );
         let id: ElementId = id.into();
         let state = self.markdown_text_state(
             &format!("{id}"),
@@ -82979,6 +83259,7 @@ impl VibexWorkbench {
             MarkdownPresentation::Thought,
             cx,
             image_plugin,
+            Some(token_plugin),
             move |url, _, window, cx| {
                 let _ = markdown_entity
                     .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
@@ -83318,6 +83599,11 @@ impl VibexWorkbench {
         let (markdown_source, _) = self.timeline_markdown_source(row);
         let markdown_entity = cx.weak_entity();
         let image_plugin = self.session_image_plugin(markdown_entity.clone());
+        let token_plugin = self.inline_token_markdown_plugin(
+            markdown_entity.clone(),
+            Arc::new(BTreeMap::new()),
+            None,
+        );
         let markdown_state = self.markdown_text_state(
             &format!("thought:{}", row.id),
             &markdown_source,
@@ -83330,6 +83616,7 @@ impl VibexWorkbench {
             MarkdownPresentation::Thought,
             cx,
             image_plugin,
+            Some(token_plugin),
             move |url, _, window, cx| {
                 let _ = markdown_entity
                     .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
@@ -86271,36 +86558,48 @@ impl VibexWorkbench {
         message_id: &str,
         text: String,
         attachments: Vec<MessageAttachment>,
+        mentions: &[VibexUseMention],
         search_highlight: Option<SessionSearchHighlight>,
         body_max_width: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = format!("user-message-text:{message_id}");
-        if attachments.is_empty() {
+        let known = self.known_inline_entities();
+        let has_inline_tokens = !mentions.is_empty()
+            || !vibex_ui::inline_token::scan_inline_tokens(
+                &text,
+                mentions,
+                &known,
+                vibex_ui::inline_token::InlineScanOptions::USER_MESSAGE,
+            )
+            .is_empty();
+        if attachments.is_empty() && !has_inline_tokens {
             return self.render_user_message_text(id, text, search_highlight, body_max_width, cx);
         }
 
         let workspace_root = self
             .view_session()
             .map(|session| session.workspace_root.as_str());
-        let (source, attachment_actions) = user_message_inline_document(
-            &text,
-            &attachments,
-            self.resolved_locale(),
-            workspace_root,
-        );
+        let (source, attachment_actions, attachment_kinds) =
+            user_message_inline_document_with_mentions(
+                &text,
+                &attachments,
+                mentions,
+                &known,
+                self.resolved_locale(),
+                workspace_root,
+            );
         let source: Arc<str> = Arc::from(source);
         let state = self.markdown_text_state(&id, &source, search_highlight.as_ref(), false, cx);
         let view = cx.entity().downgrade();
-        markdown_text_view(
-            &state,
-            MarkdownPresentation::Agent,
-            cx,
-            move |url, _, window, cx| {
-                let Some(action) = attachment_actions.get(url.as_ref()).cloned() else {
+        let attachment_view = view.clone();
+        let plugin_actions = attachment_actions.clone();
+        let on_attachment_activate: inline_tokens::InlineAttachmentActivate =
+            Arc::new(move |key, window, cx| {
+                let Some(action) = plugin_actions.get(&key).cloned() else {
                     return;
                 };
-                let _ = view.update(cx, |this, cx| match action {
+                let _ = attachment_view.update(cx, |this, cx| match action {
                     UserMessageAttachmentAction::PreviewImage(attachment) => {
                         this.open_message_attachment_preview(attachment, window, cx)
                     }
@@ -86311,7 +86610,41 @@ impl VibexWorkbench {
                         this.reveal_ui_surface_in_timeline(&surface_id, cx)
                     }
                 });
+            });
+        let token_plugin = self.inline_token_markdown_plugin(
+            view.clone(),
+            attachment_kinds,
+            Some(on_attachment_activate),
+        );
+        let parser_revision = token_plugin.parser_revision();
+        let link_view = view;
+        markdown_text_view(
+            &state,
+            MarkdownPresentation::Agent,
+            cx,
+            move |url, _, window, cx| {
+                if let Some(action) = attachment_actions.get(url.as_ref()).cloned() {
+                    let _ = link_view.update(cx, |this, cx| match action {
+                        UserMessageAttachmentAction::PreviewImage(attachment) => {
+                            this.open_message_attachment_preview(attachment, window, cx)
+                        }
+                        UserMessageAttachmentAction::OpenFile(path) => {
+                            this.open_code_file(path, window, cx)
+                        }
+                        UserMessageAttachmentAction::RevealUiSurface(surface_id) => {
+                            this.reveal_ui_surface_in_timeline(&surface_id, cx)
+                        }
+                    });
+                    return;
+                }
+                let _ = link_view
+                    .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
             },
+        )
+        .markdown_extensions(
+            MarkdownExtensions::default()
+                .plugin(token_plugin)
+                .parser_revision(parser_revision),
         )
         .w_auto()
         .min_w_0()
@@ -96491,64 +96824,14 @@ fn composer_token_agent_identity(
         .map(|(_, identity)| identity.clone())
 }
 
-/// One inline token: the stock chip unless it names a collaborator, in which
-/// case the Agent's own mark leads the label.
+/// One inline token rendered with its semantic icon and color.
 fn render_composer_inline_token(
     context: &InlineTokenContext,
     agents: &[(String, String)],
     active: Option<std::ops::Range<usize>>,
     cx: &mut App,
 ) -> AnyElement {
-    let Some(identity) = composer_token_agent_identity(context.token(), agents) else {
-        return InputToken::new(context).into_any_element();
-    };
-    let theme = cx.theme();
-    // A collaborator chip lights up whenever the controls below are pointed at
-    // it, which is a superset of the input's own range-overlap highlight: that
-    // one leaves both edges dark, so the chip being edited looked inert with the
-    // caret resting against it. Every other token keeps the input's answer.
-    let selected = if composer_token_is_collaborator(context.token()) {
-        active
-            .as_ref()
-            .is_some_and(|range| *range == context.range())
-    } else {
-        context.is_selected()
-    };
-    div()
-        .id("input-token")
-        .flex()
-        .items_center()
-        .gap_1()
-        .px_1()
-        .h(context.line_height())
-        .max_w(context.available_width())
-        .rounded(theme.radius)
-        .border_1()
-        .bg(if selected {
-            theme.selection
-        } else {
-            theme.muted
-        })
-        .border_color(if selected {
-            theme.selection.alpha(1.)
-        } else {
-            theme.border
-        })
-        .text_color(theme.foreground)
-        .when(context.is_disabled(), |this| this.opacity(0.5))
-        .child(
-            div()
-                .flex_none()
-                .debug_selector(|| "composer-inline-agent-logo".to_string())
-                .child(agent_brand_icon(&identity, px(14.0), None)),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(context.token().label().clone()),
-        )
-        .into_any_element()
+    inline_tokens::render_styled_composer_token(context, agents, active, cx)
 }
 
 /// The workspace path a composer token points at, when it points at a file.
@@ -120726,12 +121009,14 @@ fn markdown_text_view(
     view.on_link_click(on_link_click)
 }
 
-/// A session Markdown view that also claims workspace image embeds.
+/// A session Markdown view that claims workspace image embeds and inline
+/// reference tokens.
 fn session_markdown_text_view(
     state: &Entity<TextViewState>,
     presentation: MarkdownPresentation,
     cx: &App,
     image_plugin: Option<session_images::SessionImagePlugin>,
+    token_plugin: Option<inline_tokens::InlineTokenMarkdownPlugin>,
     on_link_click: impl Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
 ) -> TextView {
     // A reader who only sees the label cannot tell where a destination goes, so
@@ -120740,15 +121025,20 @@ fn session_markdown_text_view(
     // their own view, which is built by `markdown_text_view`.
     let view = markdown_text_view(state, presentation, cx, on_link_click)
         .link_tooltip(crate::markdown::link_tooltip);
-    let Some(plugin) = image_plugin else {
+    if image_plugin.is_none() && token_plugin.is_none() {
         return view;
-    };
-    let parser_revision = plugin.parser_revision();
-    view.markdown_extensions(
-        MarkdownExtensions::default()
-            .plugin(plugin)
-            .parser_revision(parser_revision),
-    )
+    }
+    let mut extensions = MarkdownExtensions::default();
+    let mut parser_revision: u64 = 0;
+    if let Some(plugin) = image_plugin {
+        parser_revision ^= plugin.parser_revision().rotate_left(17);
+        extensions = extensions.plugin(plugin);
+    }
+    if let Some(plugin) = token_plugin {
+        parser_revision ^= plugin.parser_revision();
+        extensions = extensions.plugin(plugin);
+    }
+    view.markdown_extensions(extensions.parser_revision(parser_revision))
 }
 
 /// The platform path a local file destination names.
@@ -120863,14 +121153,39 @@ fn probe_markdown_view(
 /// The body is user-authored text, so it is escaped and read literally; every
 /// attachment becomes a Markdown link whose destination is a
 /// `vibex-attachment:<index>` key the link handler resolves back to its action.
+#[cfg(test)]
 fn user_message_inline_document(
     text: &str,
     attachments: &[MessageAttachment],
     locale: locale::ResolvedLocale,
     workspace_root: Option<&str>,
 ) -> (String, Arc<BTreeMap<String, UserMessageAttachmentAction>>) {
+    let (source, attachment_actions, _) = user_message_inline_document_with_mentions(
+        text,
+        attachments,
+        &[],
+        &[],
+        locale,
+        workspace_root,
+    );
+    (source, attachment_actions)
+}
+
+fn user_message_inline_document_with_mentions(
+    text: &str,
+    attachments: &[MessageAttachment],
+    mentions: &[VibexUseMention],
+    known: &[vibex_ui::inline_token::KnownInlineEntity],
+    locale: locale::ResolvedLocale,
+    workspace_root: Option<&str>,
+) -> (
+    String,
+    Arc<BTreeMap<String, UserMessageAttachmentAction>>,
+    Arc<BTreeMap<String, vibex_ui::inline_token::InlineTokenKind>>,
+) {
     let mut source = String::with_capacity(text.len());
     let mut attachment_actions = BTreeMap::new();
+    let mut attachment_kinds = BTreeMap::new();
 
     let segments = user_message_inline_segments(text, attachments);
     for (segment_index, segment) in segments.iter().enumerate() {
@@ -120879,7 +121194,12 @@ fn user_message_inline_document(
                 if value.is_empty() {
                     continue;
                 }
-                source.push_str(&escape_markdown_literal(value));
+                let rendered = vibex_ui::inline_token::render_escaped_markdown_with_tokens(
+                    value,
+                    mentions,
+                    known,
+                );
+                source.push_str(&rendered);
             }
             UserMessageInlineSegment::Attachment(attachment) => {
                 let parsed_ui_quote = vibex_core::parse_ui_surface_quote_attachment(attachment);
@@ -120893,6 +121213,11 @@ fn user_message_inline_document(
                 {
                     source.push(' ');
                 }
+                let kind = if parsed_ui_quote.is_some() {
+                    vibex_ui::inline_token::InlineTokenKind::UiSurface
+                } else {
+                    vibex_ui::inline_token::classify_attachment(attachment)
+                };
                 let label = if let Some(quote) = parsed_ui_quote {
                     if quote.title.trim().is_empty() {
                         locale::text_for(locale, "UI Card", "智能卡片", "智能卡片").to_string()
@@ -120910,13 +121235,26 @@ fn user_message_inline_document(
                 if let Some(action) = user_message_attachment_action(attachment, workspace_root) {
                     let key = format!("vibex-attachment:{segment_index}");
                     attachment_actions.insert(key.clone(), action);
+                    attachment_kinds.insert(key.clone(), kind);
                     source.push('[');
                     source.push_str(&escape_markdown_literal(&label));
                     source.push_str("](");
                     source.push_str(&key);
                     source.push(')');
                 } else {
+                    let token = vibex_ui::inline_token::InlineToken {
+                        kind,
+                        label: label.clone(),
+                        raw: label.clone(),
+                        target: attachment.uri.clone().unwrap_or_default(),
+                        agent_identity: None,
+                    };
+                    let url = vibex_ui::inline_token::encode_inline_token_url(&token);
+                    source.push('[');
                     source.push_str(&escape_markdown_literal(&label));
+                    source.push_str("](");
+                    source.push_str(&url);
+                    source.push(')');
                 }
                 let next_starts_with_text =
                     segments
@@ -120935,7 +121273,11 @@ fn user_message_inline_document(
         }
     }
 
-    (source, Arc::new(attachment_actions))
+    (
+        source,
+        Arc::new(attachment_actions),
+        Arc::new(attachment_kinds),
+    )
 }
 
 /// Where a message's picture can be read for its thumbnail.

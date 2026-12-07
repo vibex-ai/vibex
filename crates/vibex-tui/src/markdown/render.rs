@@ -158,6 +158,21 @@ pub fn render_markdown_with(
     strings: Strings,
     prose: Style,
 ) -> RenderedMarkdown {
+    render_markdown_with_entities(source, theme, width, strings, prose, &[], false)
+}
+
+/// Render markdown with workspace-known inline entities (Agents, Bots,
+/// sessions) so prose mentions and `vibex://` / local file links render with
+/// semantic 1-column glyphs and colors.
+pub fn render_markdown_with_entities(
+    source: &str,
+    theme: &TuiTheme,
+    width: usize,
+    strings: Strings,
+    prose: Style,
+    known: &[vibex_ui::inline_token::KnownInlineEntity],
+    streaming: bool,
+) -> RenderedMarkdown {
     let width = width.max(8);
     let input = MarkdownInput::new(source, "", 0);
     let document = parse_markdown(input);
@@ -167,6 +182,8 @@ pub fn render_markdown_with(
         highlight: HighlightPalette::for_theme(theme),
         width,
         prose,
+        known,
+        streaming,
         lines: Vec::new(),
     };
     builder.blocks(&document.blocks, 0);
@@ -233,15 +250,36 @@ impl StreamingMarkdown {
         strings: Strings,
         prose: Style,
     ) -> &RenderedMarkdown {
+        self.push_with_entities(delta, theme, width, strings, prose, &[])
+    }
+
+    /// As [`Self::push`], with workspace-known inline entities for live token
+    /// rendering.
+    pub fn push_with_entities(
+        &mut self,
+        delta: &str,
+        theme: &TuiTheme,
+        width: usize,
+        strings: Strings,
+        prose: Style,
+        known: &[vibex_ui::inline_token::KnownInlineEntity],
+    ) -> &RenderedMarkdown {
         if delta.is_empty() {
             return &self.rendered;
         }
         self.source.push_str(delta);
-        self.rerender(theme, width, strings, prose);
+        self.rerender(theme, width, strings, prose, known);
         &self.rendered
     }
 
-    fn rerender(&mut self, theme: &TuiTheme, width: usize, strings: Strings, prose: Style) {
+    fn rerender(
+        &mut self,
+        theme: &TuiTheme,
+        width: usize,
+        strings: Strings,
+        prose: Style,
+        known: &[vibex_ui::inline_token::KnownInlineEntity],
+    ) {
         let checkpoint = freeze_point(&self.source, self.frozen_bytes);
         if checkpoint > self.frozen_bytes {
             // The stale tail is dropped before the newly settled source is
@@ -249,24 +287,28 @@ impl StreamingMarkdown {
             // at again.
             self.rendered.lines.truncate(self.frozen_rows);
             self.rendered.plain.truncate(self.frozen_rows);
-            let settled = render_markdown_with(
+            let settled = render_markdown_with_entities(
                 &self.source[self.frozen_bytes..checkpoint],
                 theme,
                 width,
                 strings,
                 prose,
+                known,
+                false,
             );
             self.rendered.lines.extend(settled.lines);
             self.rendered.plain.extend(settled.plain);
             self.frozen_rows = self.rendered.lines.len();
             self.frozen_bytes = checkpoint;
         }
-        let tail = render_markdown_with(
+        let tail = render_markdown_with_entities(
             &self.source[self.frozen_bytes..],
             theme,
             width,
             strings,
             prose,
+            known,
+            true,
         );
         self.rendered.lines.truncate(self.frozen_rows);
         self.rendered.plain.truncate(self.frozen_rows);
@@ -360,6 +402,8 @@ struct Builder<'a> {
     width: usize,
     /// The style ordinary prose is drawn in.
     prose: Style,
+    known: &'a [vibex_ui::inline_token::KnownInlineEntity],
+    streaming: bool,
     lines: Vec<(Line<'static>, String)>,
 }
 
@@ -993,7 +1037,17 @@ impl<'a> Builder<'a> {
 
     fn inline(&self, node: &InlineNode, style: Style, out: &mut Vec<Span<'static>>) {
         match &node.kind {
-            Inline::Text(text) | Inline::Literal(text) => {
+            Inline::Text(text) => {
+                crate::inline_tokens::push_text_with_tokens(
+                    text,
+                    style,
+                    self.known,
+                    self.streaming,
+                    self.theme,
+                    out,
+                );
+            }
+            Inline::Literal(text) => {
                 out.push(Span::styled(text.clone(), style));
             }
             Inline::Code(text) => {
@@ -1056,6 +1110,15 @@ impl<'a> Builder<'a> {
                 children,
                 ..
             } => {
+                let label = plain_inlines(children);
+                if let Some(token) = vibex_ui::inline_token::classify_markdown_link(
+                    &destination.source,
+                    &label,
+                    self.known,
+                ) {
+                    out.extend(crate::inline_tokens::token_spans(&token, self.theme, style));
+                    return;
+                }
                 self.inlines_into(
                     children,
                     style
@@ -1064,7 +1127,6 @@ impl<'a> Builder<'a> {
                     out,
                 );
                 // Show the target when the label does not already name it.
-                let label = plain_inlines(children);
                 let target = resource_target(destination);
                 if !label.contains(&target) {
                     out.push(Span::styled(
@@ -1074,18 +1136,20 @@ impl<'a> Builder<'a> {
                 }
             }
             Inline::Image(image) => {
-                out.push(Span::styled(
-                    format!(
-                        "[{}: {}]",
-                        self.strings.transcript_image(),
-                        if image.alt.is_empty() {
-                            resource_label(&image.destination)
-                        } else {
-                            image.alt.clone()
-                        }
-                    ),
-                    self.theme.muted(),
-                ));
+                let label = if image.alt.is_empty() {
+                    resource_label(&image.destination)
+                } else {
+                    image.alt.clone()
+                };
+                let source = image.destination.source.as_str();
+                let token = vibex_ui::inline_token::InlineToken {
+                    kind: vibex_ui::inline_token::InlineTokenKind::Image,
+                    label: label.clone(),
+                    raw: format!("![{label}]({source})"),
+                    target: source.to_string(),
+                    agent_identity: None,
+                };
+                out.extend(crate::inline_tokens::token_spans(&token, self.theme, style));
             }
             Inline::Math(source) => {
                 out.push(Span::styled(

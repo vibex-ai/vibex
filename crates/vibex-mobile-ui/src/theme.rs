@@ -779,6 +779,11 @@ pub fn accent_purple() -> Hsla {
     color_token("chart-category-8")
 }
 
+/// File references and cyan semantic accents.
+pub fn accent_cyan() -> Hsla {
+    color_token_or("chart-category-3", accent_blue)
+}
+
 fn color_token_or(name: &str, fallback: fn() -> Hsla) -> Hsla {
     theme().color(name).map(color).unwrap_or_else(fallback)
 }

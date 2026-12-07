@@ -11,6 +11,7 @@ pub mod error_copy;
 pub mod files;
 mod generated_tokens;
 pub mod git;
+pub mod inline_token;
 pub use vibex_locale::{locale, locale_copy};
 pub mod management;
 pub mod markdown;

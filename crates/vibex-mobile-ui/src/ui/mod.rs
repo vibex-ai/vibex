@@ -11,6 +11,7 @@ pub mod activity;
 pub mod brand;
 pub mod compose;
 pub mod field;
+pub mod inline_token;
 pub mod menu;
 pub mod sheet;
 pub mod smart_card;

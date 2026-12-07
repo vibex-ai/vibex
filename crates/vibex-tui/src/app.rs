@@ -337,6 +337,11 @@ pub enum Overlay {
         body: String,
         scroll: usize,
     },
+    /// Interactive picker for inline tokens inside a selected transcript block.
+    InlineTokens {
+        tokens: Vec<vibex_ui::inline_token::InlineToken>,
+        selected: usize,
+    },
     /// The actions one project or folder offers, chosen from a list.
     ///
     /// A heading's verbs are a property of the heading — a project can be
@@ -2510,6 +2515,46 @@ impl App {
     pub fn runtime_option_is_current(&self, option: &vibex_core::SessionRuntimeOption) -> bool {
         self.page_runtime_selection()
             .is_some_and(|selection| option_is_selection(option, &selection))
+    }
+
+    /// Workspace-known Agents and sessions used to recognize inline references
+    /// in composer drafts, user bubbles, and AI replies.
+    pub fn known_inline_entities(&self) -> Vec<vibex_ui::inline_token::KnownInlineEntity> {
+        use std::collections::HashSet;
+        use vibex_ui::inline_token::KnownInlineEntity;
+
+        let mut out = Vec::new();
+        let mut seen_agents = HashSet::<String>::new();
+        if let Some(catalog) = self.runtime_options.as_ref() {
+            for option in &catalog.options {
+                let agent_id = option.selection.agent_id.as_str().trim();
+                let label = option.agent_label.trim();
+                let target = format!("vibex://agent/{agent_id}");
+                if !label.is_empty() && seen_agents.insert(label.to_ascii_lowercase()) {
+                    out.push(KnownInlineEntity::agent(
+                        label,
+                        target.clone(),
+                        Some(agent_id.to_string()),
+                    ));
+                }
+                if !agent_id.is_empty() && seen_agents.insert(agent_id.to_ascii_lowercase()) {
+                    out.push(KnownInlineEntity::agent(
+                        agent_id,
+                        target,
+                        Some(agent_id.to_string()),
+                    ));
+                }
+            }
+        }
+        if let Some(sessions) = self.agent.state.sessions.value.as_ref() {
+            for session in sessions {
+                let title = session.title.trim();
+                if !title.is_empty() {
+                    out.push(KnownInlineEntity::session(title, session.id.as_str()));
+                }
+            }
+        }
+        out
     }
 
     /// The index of this page's runtime choice in the loaded catalogue.
@@ -6591,6 +6636,8 @@ impl App {
         } else {
             None
         };
+        self.transcript
+            .set_known_entities(self.known_inline_entities());
         let change = self.transcript.set_blocks(blocks);
         // An activity left open across a rebuild is still waiting for its
         // output: a refresh can put a summary back under it, and a page that

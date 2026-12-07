@@ -56,6 +56,7 @@ pub mod config_center;
 pub mod console;
 pub mod device_center;
 pub mod glyphs;
+pub mod inline_tokens;
 pub mod interface_prefs;
 pub mod keymap;
 pub mod layout;

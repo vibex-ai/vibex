@@ -1523,7 +1523,7 @@ impl VibexWorkbench {
         }));
     }
 
-    fn select_bot_by_id(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+    pub(super) fn select_bot_by_id(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
         self.bot_shell.create_draft = None;
         self.bot_shell.memory_doc = None;
         self.bot_shell.selected_bot_id = Some(bot_id.clone());

@@ -334,8 +334,58 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: &TuiTheme
                 }
             }
         },
-        None => clear_picture(&app.terminal_images, &mut app.picture),
+        None => {
+            clear_picture(&app.terminal_images, &mut app.picture);
+            if showing {
+                let known = app.known_inline_entities();
+                if let Some(token) = crate::inline_tokens::token_at_offset(
+                    app.composer.text(),
+                    app.composer.cursor(),
+                    &known,
+                ) {
+                    render_inline_token(frame, area, &token, &panel);
+                }
+            }
+        }
     }
+}
+
+/// Anchored single-row preview for an inline reference token under the caret
+/// (Agent, Bot, session, file, slash command, skill, UI surface, or task).
+fn render_inline_token(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    token: &vibex_ui::inline_token::InlineToken,
+    panel: &Panel<'_>,
+) {
+    let theme = panel.theme;
+    let width = panel_width(area);
+    let Some(popup) = panel_rect(area, width, 3) else {
+        return;
+    };
+    let kind_label = crate::inline_tokens::token_kind_label(token.kind);
+    let content_area = draw_panel(frame, popup, kind_label, None, theme);
+    if content_area.width == 0 || content_area.height == 0 {
+        return;
+    }
+    let glyph = crate::inline_tokens::token_glyph(token.kind, panel.tier);
+    let token_style = crate::inline_tokens::token_style(token.kind, theme, theme.base());
+    let detail =
+        (!token.target.is_empty() && token.target != token.label).then_some(token.target.as_str());
+    let max_width = usize::from(content_area.width);
+    let mut spans = vec![Span::styled(
+        truncate_to_width(&format!("{glyph} {}", token.label), max_width, "…"),
+        token_style,
+    )];
+    if let Some(target) = detail {
+        let used = crate::text::display_width(&spans[0].content);
+        let remaining = max_width.saturating_sub(used);
+        if remaining > 3 {
+            let suffix = truncate_to_width(&format!(" · {target}"), remaining, "…");
+            spans.push(Span::styled(suffix, theme.muted()));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), content_area);
 }
 
 /// Put the picture the panel is standing in for on the terminal itself.

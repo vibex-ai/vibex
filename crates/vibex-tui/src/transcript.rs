@@ -484,6 +484,8 @@ pub struct Transcript {
     /// the terminal: a picture has no clip rect, so it may only be placed by
     /// the layer that knows which rows the window actually drew.
     window_marks: Vec<WindowMark>,
+    /// Workspace-known Agents, Bots, and sessions for inline token recognition.
+    known_entities: Vec<vibex_ui::inline_token::KnownInlineEntity>,
 }
 
 /// Observable counters. The performance contract is stated in terms of these.
@@ -532,6 +534,23 @@ impl Transcript {
             stats: TranscriptStats::default(),
             pictures: false,
             window_marks: Vec::new(),
+            known_entities: Vec::new(),
+        }
+    }
+
+    /// Update the known Agents, Bots, and sessions used to highlight inline
+    /// references in user bubbles and AI replies.
+    pub fn set_known_entities(
+        &mut self,
+        entities: Vec<vibex_ui::inline_token::KnownInlineEntity>,
+    ) {
+        if self.known_entities == entities {
+            return;
+        }
+        self.known_entities = entities;
+        self.live.clear();
+        for index in 0..self.blocks.len() {
+            self.invalidate(index);
         }
     }
 
@@ -1657,7 +1676,7 @@ impl Transcript {
         }
         if block.body.len() > renderer.source().len() {
             let delta = block.body[renderer.source().len()..].to_string();
-            renderer.push(&delta, theme, width, strings, prose);
+            renderer.push_with_entities(&delta, theme, width, strings, prose, &self.known_entities);
         }
     }
 
@@ -1724,6 +1743,7 @@ impl Transcript {
             self.phase,
             body_open,
             self.pictures,
+            &self.known_entities,
         )
     }
 
@@ -3159,6 +3179,7 @@ pub fn render_block_with_attribution(
         phase,
         block.expanded,
         false,
+        &[],
     )
 }
 
@@ -3175,6 +3196,7 @@ fn render_block_inner(
     phase: u32,
     body_open: bool,
     pictures: bool,
+    known: &[vibex_ui::inline_token::KnownInlineEntity],
 ) -> RenderedBlock {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut plain: Vec<String> = Vec::new();
@@ -3338,24 +3360,17 @@ fn render_block_inner(
         };
         let mut rendered = match streamed {
             Some(rendered) => rendered.clone(),
-            None if is_markdown(block.kind) => {
-                crate::markdown::render_markdown_with(body, theme, body_width, strings, prose)
-            }
+            None if is_markdown(block.kind) => crate::markdown::render_markdown_with_entities(
+                body,
+                theme,
+                body_width,
+                strings,
+                prose,
+                known,
+                block.streaming,
+            ),
             None if block.kind == TimelineRowKind::UserMessage => {
-                let plain = crate::text::wrap_source_text(body, body_width)
-                    .into_iter()
-                    .map(|row| row.text)
-                    .collect::<Vec<_>>();
-                let lines = plain
-                    .iter()
-                    .map(|text| {
-                        Line::from(Span::styled(
-                            text.clone(),
-                            theme.base().bg(theme.roles.surface_raised),
-                        ))
-                    })
-                    .collect();
-                crate::markdown::RenderedMarkdown { lines, plain }
+                crate::inline_tokens::render_user_message(body, known, theme, body_width)
             }
             None => render_plain(body, theme, body_width),
         };

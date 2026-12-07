@@ -654,6 +654,30 @@ impl App {
             Intent::ToggleBlockExpanded => {
                 let index = self.selection_for(Scope::Agent);
                 if !self.transcript.toggle_block(index) {
+                    if let Some(block) = self.transcript.block(index).cloned()
+                        && matches!(
+                            block.kind,
+                            vibex_desktop_model::TimelineRowKind::UserMessage
+                                | vibex_desktop_model::TimelineRowKind::AgentMessage
+                        )
+                    {
+                        let known = self.known_inline_entities();
+                        let tokens = crate::inline_tokens::extract_block_tokens(
+                            &block.body,
+                            &known,
+                            block.kind == vibex_desktop_model::TimelineRowKind::UserMessage,
+                        );
+                        if tokens.len() == 1 {
+                            return self.activate_inline_token(&tokens[0]);
+                        }
+                        if tokens.len() > 1 {
+                            self.overlay = Some(Overlay::InlineTokens {
+                                tokens,
+                                selected: 0,
+                            });
+                            return Outcome::effects(vec![]);
+                        }
+                    }
                     self.toast(Toast::info(
                         self.strings.toast_action_unavailable().to_string(),
                     ));
@@ -5339,6 +5363,167 @@ impl App {
                 }
                 _ => Outcome::quiet(),
             },
+            Overlay::InlineTokens { tokens, selected } => match intent {
+                Intent::SelectNext => {
+                    let next = if tokens.is_empty() {
+                        0
+                    } else {
+                        (selected + 1) % tokens.len()
+                    };
+                    self.overlay = Some(Overlay::InlineTokens {
+                        tokens,
+                        selected: next,
+                    });
+                    Outcome::effects(vec![])
+                }
+                Intent::SelectPrevious => {
+                    let prev = if tokens.is_empty() {
+                        0
+                    } else {
+                        selected.checked_sub(1).unwrap_or(tokens.len() - 1)
+                    };
+                    self.overlay = Some(Overlay::InlineTokens {
+                        tokens,
+                        selected: prev,
+                    });
+                    Outcome::effects(vec![])
+                }
+                Intent::ConfirmOverlay => {
+                    let picked = tokens.get(selected).cloned();
+                    self.overlay = None;
+                    match picked {
+                        Some(token) => self.activate_inline_token(&token),
+                        None => Outcome::quiet(),
+                    }
+                }
+                _ => {
+                    self.overlay = Some(Overlay::InlineTokens { tokens, selected });
+                    Outcome::quiet()
+                }
+            },
+        }
+    }
+
+    /// Perform the semantic action for an inline placeholder or reference token.
+    pub fn activate_inline_token(
+        &mut self,
+        token: &vibex_ui::inline_token::InlineToken,
+    ) -> Outcome {
+        use vibex_ui::inline_token::InlineTokenKind;
+        let glyph = crate::inline_tokens::token_glyph(token.kind, self.glyph_tier());
+        match token.kind {
+            InlineTokenKind::Session | InlineTokenKind::Task => {
+                let target = token.target.trim();
+                let session_id = target
+                    .strip_prefix("vibex://session/")
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let needle = token.label.trim();
+                        self.agent
+                            .state
+                            .sessions
+                            .value
+                            .as_ref()?
+                            .iter()
+                            .find(|s| {
+                                s.id.as_str() == needle || s.title.eq_ignore_ascii_case(needle)
+                            })
+                            .map(|s| s.id.as_str().to_string())
+                    });
+                if let Some(id) = session_id
+                    .as_deref()
+                    .and_then(|raw| vibex_core::VibexSessionId::parse(raw).ok())
+                {
+                    self.open_session_effects(id)
+                } else {
+                    self.toast(Toast::info(format!("{glyph} {}", token.label)));
+                    Outcome::effects(vec![])
+                }
+            }
+            InlineTokenKind::UiSurface => {
+                let surface_id = token
+                    .target
+                    .trim()
+                    .strip_prefix("vibex://ui/")
+                    .unwrap_or(token.target.trim());
+                if !surface_id.is_empty() {
+                    let effects = self.show_ui_surface(surface_id);
+                    if self.overlay.is_some() || !effects.is_empty() {
+                        return Outcome::effects(effects);
+                    }
+                }
+                self.toast(Toast::info(format!("{glyph} {}", token.label)));
+                Outcome::effects(vec![])
+            }
+            InlineTokenKind::Agent | InlineTokenKind::Bot => {
+                let insertion = format!("@{} ", token.label.trim());
+                if !self.composer.text().is_empty()
+                    && !self
+                        .composer
+                        .text()
+                        .ends_with(|ch: char| ch.is_whitespace())
+                {
+                    self.composer.insert_str(" ");
+                }
+                self.composer.insert_str(&insertion);
+                self.focus = Focus::Composer;
+                self.toast(Toast::info(format!("{glyph} @{}", token.label)));
+                Outcome::effects(vec![])
+            }
+            InlineTokenKind::Command | InlineTokenKind::Skill => {
+                let raw = token.raw.trim();
+                let insertion = if !raw.is_empty() {
+                    format!("{raw} ")
+                } else if token.kind == InlineTokenKind::Command {
+                    format!("/{} ", token.label.trim())
+                } else {
+                    format!("${} ", token.label.trim())
+                };
+                if !self.composer.text().is_empty()
+                    && !self
+                        .composer
+                        .text()
+                        .ends_with(|ch: char| ch.is_whitespace())
+                {
+                    self.composer.insert_str(" ");
+                }
+                self.composer.insert_str(&insertion);
+                self.focus = Focus::Composer;
+                self.toast(Toast::info(format!("{glyph} {}", token.label)));
+                Outcome::effects(vec![])
+            }
+            InlineTokenKind::File | InlineTokenKind::Image => {
+                let path = token
+                    .target
+                    .trim()
+                    .strip_prefix("file://")
+                    .or_else(|| token.target.trim().strip_prefix("vibex://file/"))
+                    .unwrap_or(token.target.trim());
+                let text = if !path.is_empty() {
+                    path.to_string()
+                } else {
+                    token.label.clone()
+                };
+                self.toast(Toast::success(format!(
+                    "{glyph} {} · {}",
+                    token.label,
+                    self.strings.copied()
+                )));
+                Outcome::effects(vec![Effect::Clipboard { text }])
+            }
+            InlineTokenKind::Paste => {
+                let text = if !token.raw.trim().is_empty() {
+                    token.raw.clone()
+                } else {
+                    token.label.clone()
+                };
+                self.toast(Toast::success(format!(
+                    "{glyph} {} · {}",
+                    token.label,
+                    self.strings.copied()
+                )));
+                Outcome::effects(vec![Effect::Clipboard { text }])
+            }
         }
     }
 

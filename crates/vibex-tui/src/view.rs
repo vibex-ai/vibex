@@ -528,6 +528,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // starts with none wanted, the pages that draw rows ask for the ones they
     // show, and the settle at the end of this function takes down the rest.
     app.row_marks.begin_frame();
+    if app.page == Page::Agent {
+        let known = app.known_inline_entities();
+        app.transcript.set_known_entities(known);
+    }
     match app.page {
         // The workbench pages share the scrollback band; they are views over the
         // same session, so they occupy the same part of the screen.
@@ -5044,7 +5048,28 @@ fn render_composer(
             );
         }
     } else {
-        let chips = app.composer.chip_ranges();
+        let draft_text = app.composer.text();
+        let known = app.known_inline_entities();
+        let mut token_ranges: Vec<(usize, usize, vibex_ui::inline_token::InlineTokenKind)> = app
+            .composer
+            .chip_ranges()
+            .into_iter()
+            .map(|(start, end)| {
+                let kind = draft_text
+                    .get(start..end)
+                    .map(crate::inline_tokens::classify_composer_chip)
+                    .unwrap_or(vibex_ui::inline_token::InlineTokenKind::Paste);
+                (start, end, kind)
+            })
+            .collect();
+        for (start, end, token) in crate::inline_tokens::scan_composer_tokens(draft_text, &known) {
+            let overlaps = token_ranges
+                .iter()
+                .any(|(cs, ce, _)| start < *ce && end > *cs);
+            if !overlaps {
+                token_ranges.push((start, end, token.kind));
+            }
+        }
         let selection = app.composer.selection();
         let rows = app.composer.display_rows(width);
         let visible = usize::from(text_area.height).max(1);
@@ -5072,7 +5097,7 @@ fn render_composer(
                     style,
                     theme,
                     row.source_start,
-                    &chips,
+                    &token_ranges,
                     selection,
                 ));
                 Line::from(spans)
@@ -8232,22 +8257,19 @@ fn composer_line_spans(
     style: Style,
     theme: &TuiTheme,
     source_start: usize,
-    chips: &[(usize, usize)],
+    tokens: &[(usize, usize, vibex_ui::inline_token::InlineTokenKind)],
     selection: Option<(usize, usize)>,
 ) -> Vec<Span<'static>> {
-    let chip_style = Style::default()
-        .fg(theme.roles.accent_attention)
-        .add_modifier(Modifier::BOLD);
     let selection_style = selection_style(theme);
     let style_for = |offset: usize| -> Style {
         let absolute = source_start + offset;
         if selection.is_some_and(|(start, end)| absolute >= start && absolute < end) {
             selection_style
-        } else if chips
+        } else if let Some((_, _, kind)) = tokens
             .iter()
-            .any(|(start, end)| absolute >= *start && absolute < *end)
+            .find(|(start, end, _)| absolute >= *start && absolute < *end)
         {
-            chip_style
+            crate::inline_tokens::token_style(*kind, theme, style)
         } else {
             style
         }
@@ -10610,6 +10632,63 @@ fn render_overlay(
             body,
             scroll,
         } => render_text_view(frame, area, app, title, body, *scroll, theme),
+        Overlay::InlineTokens { tokens, selected } => {
+            let tier = app.glyph_tier();
+            let title = match strings.locale {
+                crate::locale::Locale::ZhCn | crate::locale::Locale::ZhTw => "引用与占位块",
+                _ => "References & Placeholders",
+            };
+            let hints = vec![
+                ModalHint::new("↑↓", strings.hint_nav()),
+                ModalHint::new("Enter", strings.hint_open()),
+                ModalHint::new("Esc", strings.close()),
+            ];
+            let chrome = modal_chrome(app, title, ModalSizing::picker(), hints);
+            let Some(layout) = render_modal(frame, area, &chrome, theme, app) else {
+                return;
+            };
+            let max_label = usize::from(layout.content.width).saturating_sub(14).max(12);
+            let items = tokens
+                .iter()
+                .enumerate()
+                .map(|(index, token)| {
+                    let is_selected = index == *selected;
+                    let row_base = if is_selected {
+                        theme.selected()
+                    } else {
+                        theme.base()
+                    };
+                    let glyph = crate::inline_tokens::token_glyph(token.kind, tier);
+                    let token_style =
+                        crate::inline_tokens::token_style(token.kind, theme, row_base);
+                    let kind_label = crate::inline_tokens::token_kind_label(token.kind);
+                    let mut spans = vec![
+                        Span::styled(
+                            if is_selected { "❯ " } else { "  " }.to_string(),
+                            Style::default().fg(theme.roles.accent_user),
+                        ),
+                        Span::styled(
+                            format!("{glyph} {}", truncate_to_width(&token.label, max_label, "…")),
+                            token_style,
+                        ),
+                        Span::styled(format!("  [{kind_label}]"), theme.muted()),
+                    ];
+                    if !token.target.is_empty() && token.target != token.label {
+                        spans.push(Span::styled(
+                            format!(" {}", truncate_to_width(&token.target, 28, "…")),
+                            theme.dimmed(theme.roles.gray_dim),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans))
+                })
+                .collect::<Vec<_>>();
+            if items.is_empty() {
+                return;
+            }
+            let mut state = ratatui::widgets::ListState::default();
+            state.select(Some((*selected).min(items.len() - 1)));
+            frame.render_stateful_widget(List::new(items), layout.content, &mut state);
+        }
     }
 }
 

@@ -1,0 +1,541 @@
+//! Inline placeholder and reference token styling and interaction for the TUI.
+//!
+//! Renders Agents, Bots, sessions, files, pasted images, collapsed pastes,
+//! slash commands, skills, UI surface quotes, and delegated tasks with a
+//! strictly 1-column semantic glyph and distinct theme color across the
+//! composer, user message bubbles, and AI / Bot Markdown replies.
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
+use vibex_ui::inline_token::{
+    InlineScanOptions, InlineToken, InlineTokenKind, KnownInlineEntity, classify_markdown_link,
+    scan_inline_tokens,
+};
+
+use crate::glyphs::GlyphTier;
+use crate::markdown::RenderedMarkdown;
+use crate::text::display_width;
+use crate::theme::TuiTheme;
+
+/// Strictly 1-column semantic glyph for each inline token category.
+///
+/// Widths are fixed at one terminal cell in both Unicode (`Full`) and ASCII
+/// (`Legacy`) modes so inline tokens never shift surrounding columns
+/// unpredictably across terminal emulators.
+pub const fn token_glyph(kind: InlineTokenKind, tier: GlyphTier) -> &'static str {
+    match (kind, tier) {
+        (InlineTokenKind::Image, GlyphTier::Full) => "▣",
+        (InlineTokenKind::File, GlyphTier::Full) => "▤",
+        (InlineTokenKind::Agent, GlyphTier::Full) => "◆",
+        (InlineTokenKind::Bot, GlyphTier::Full) => "◉",
+        (InlineTokenKind::Session, GlyphTier::Full) => "◈",
+        (InlineTokenKind::Paste, GlyphTier::Full) => "❐",
+        (InlineTokenKind::Command, GlyphTier::Full) => "⌘",
+        (InlineTokenKind::Skill, GlyphTier::Full) => "✦",
+        (InlineTokenKind::UiSurface, GlyphTier::Full) => "◫",
+        (InlineTokenKind::Task, GlyphTier::Full) => "◎",
+        (InlineTokenKind::Image, GlyphTier::Legacy) => "I",
+        (InlineTokenKind::File, GlyphTier::Legacy) => "F",
+        (InlineTokenKind::Agent, GlyphTier::Legacy) => "@",
+        (InlineTokenKind::Bot, GlyphTier::Legacy) => "B",
+        (InlineTokenKind::Session, GlyphTier::Legacy) => "#",
+        (InlineTokenKind::Paste, GlyphTier::Legacy) => "P",
+        (InlineTokenKind::Command, GlyphTier::Legacy) => "/",
+        (InlineTokenKind::Skill, GlyphTier::Legacy) => "$",
+        (InlineTokenKind::UiSurface, GlyphTier::Legacy) => "U",
+        (InlineTokenKind::Task, GlyphTier::Legacy) => "T",
+    }
+}
+
+/// Short semantic category label shown in token previews and pickers.
+pub const fn token_kind_label(kind: InlineTokenKind) -> &'static str {
+    match kind {
+        InlineTokenKind::Image => "Image",
+        InlineTokenKind::File => "File",
+        InlineTokenKind::Agent => "Agent",
+        InlineTokenKind::Bot => "Bot",
+        InlineTokenKind::Session => "Session",
+        InlineTokenKind::Paste => "Paste",
+        InlineTokenKind::Command => "Command",
+        InlineTokenKind::Skill => "Skill",
+        InlineTokenKind::UiSurface => "UI",
+        InlineTokenKind::Task => "Task",
+    }
+}
+
+/// Distinct semantic foreground color for each inline token category, derived
+/// from the active [`TuiTheme`] so truecolor / 256 / 16 / NO_COLOR degradation
+/// works automatically.
+pub fn token_color(kind: InlineTokenKind, theme: &TuiTheme) -> Color {
+    match kind {
+        InlineTokenKind::Agent | InlineTokenKind::Bot => theme.roles.link,
+        InlineTokenKind::Session | InlineTokenKind::Skill => theme.markdown.special,
+        InlineTokenKind::File => theme.markdown.code_path,
+        InlineTokenKind::Image => theme.roles.success,
+        InlineTokenKind::Paste | InlineTokenKind::Command => theme.roles.warning,
+        InlineTokenKind::UiSurface | InlineTokenKind::Task => theme.roles.accent_agent,
+    }
+}
+
+/// Styled foreground + bold emphasis for an inline token, inheriting any
+/// background color from `base`.
+pub fn token_style(kind: InlineTokenKind, theme: &TuiTheme, base: Style) -> Style {
+    let mut style = Style::default()
+        .fg(token_color(kind, theme))
+        .add_modifier(Modifier::BOLD);
+    if let Some(bg) = base.bg {
+        style = style.bg(bg);
+    }
+    style
+}
+
+/// Render an inline token as a colored 1-column glyph followed by its colored
+/// label. Used in read-only transcript lines (user bubbles and AI replies).
+pub fn token_spans(token: &InlineToken, theme: &TuiTheme, base: Style) -> Vec<Span<'static>> {
+    let tier = GlyphTier::of(theme);
+    let glyph = token_glyph(token.kind, tier);
+    let style = token_style(token.kind, theme, base);
+    vec![Span::styled(format!("{glyph} {}", token.label), style)]
+}
+
+/// Scan the editable composer buffer for inline placeholders and references.
+///
+/// Returns `(start_byte, end_byte, InlineToken)` ranges in ascending order so
+/// [`crate::view`] can color exact buffer ranges without inserting extra
+/// characters that would shift caret column coordinates.
+pub fn scan_composer_tokens(
+    text: &str,
+    known: &[KnownInlineEntity],
+) -> Vec<(usize, usize, InlineToken)> {
+    scan_inline_tokens(text, &[], known, InlineScanOptions::COMPOSER)
+        .into_iter()
+        .map(|span| (span.start, span.end, span.token))
+        .collect()
+}
+
+/// Classify a composer chip slice (such as `[Image #1]` or `[Pasted: 40 lines]`)
+/// into its [`InlineTokenKind`].
+pub fn classify_composer_chip(slice: &str) -> InlineTokenKind {
+    let trimmed = slice.trim();
+    if trimmed.starts_with("[Image ") || trimmed.starts_with("[图片") {
+        InlineTokenKind::Image
+    } else if trimmed.starts_with("[Pasted") || trimmed.starts_with("[粘贴") {
+        InlineTokenKind::Paste
+    } else if trimmed.starts_with('@') {
+        InlineTokenKind::File
+    } else if trimmed.starts_with('/') {
+        InlineTokenKind::Command
+    } else if trimmed.starts_with('$') {
+        InlineTokenKind::Skill
+    } else {
+        InlineTokenKind::Paste
+    }
+}
+
+/// Return the inline token under or immediately touching `cursor` in `text`,
+/// used to render the anchored token peek bar above the composer.
+pub fn token_at_offset(
+    text: &str,
+    cursor: usize,
+    known: &[KnownInlineEntity],
+) -> Option<InlineToken> {
+    scan_inline_tokens(text, &[], known, InlineScanOptions::COMPOSER)
+        .into_iter()
+        .find(|span| cursor >= span.start && cursor <= span.end)
+        .map(|span| span.token)
+}
+
+/// Render a plain text run inside Markdown prose, upgrading detected inline
+/// tokens into colored icon + text spans.
+pub fn push_text_with_tokens(
+    text: &str,
+    style: Style,
+    known: &[KnownInlineEntity],
+    streaming: bool,
+    theme: &TuiTheme,
+    out: &mut Vec<Span<'static>>,
+) {
+    let spans = scan_inline_tokens(
+        text,
+        &[],
+        known,
+        InlineScanOptions::assistant_markdown(streaming),
+    );
+    if spans.is_empty() {
+        out.push(Span::styled(text.to_string(), style));
+        return;
+    }
+    let mut cursor = 0usize;
+    for found in spans {
+        if found.start > cursor {
+            out.push(Span::styled(text[cursor..found.start].to_string(), style));
+        }
+        out.extend(token_spans(&found.token, theme, style));
+        cursor = found.end;
+    }
+    if cursor < text.len() {
+        out.push(Span::styled(text[cursor..].to_string(), style));
+    }
+}
+
+/// Render a user message bubble body with colored 1-column icon + text tokens
+/// on the `surface_raised` background, wrapped to `width` terminal columns.
+pub fn render_user_message(
+    body: &str,
+    known: &[KnownInlineEntity],
+    theme: &TuiTheme,
+    width: usize,
+) -> RenderedMarkdown {
+    let base = theme.base().bg(theme.roles.surface_raised);
+    let max_width = width.max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut plain: Vec<String> = Vec::new();
+
+    for raw_line in body.split('\n') {
+        let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if raw_line.is_empty() {
+            lines.push(Line::from(Span::styled(String::new(), base)));
+            plain.push(String::new());
+            continue;
+        }
+        let spans = scan_inline_tokens(raw_line, &[], known, InlineScanOptions::USER_MESSAGE);
+        let mut logical: Vec<Span<'static>> = Vec::new();
+        if spans.is_empty() {
+            logical.push(Span::styled(raw_line.to_string(), base));
+        } else {
+            let mut cursor = 0usize;
+            for found in spans {
+                if found.start > cursor {
+                    logical.push(Span::styled(
+                        raw_line[cursor..found.start].to_string(),
+                        base,
+                    ));
+                }
+                logical.extend(token_spans(&found.token, theme, base));
+                cursor = found.end;
+            }
+            if cursor < raw_line.len() {
+                logical.push(Span::styled(raw_line[cursor..].to_string(), base));
+            }
+        }
+        let wrapped = wrap_styled_spans(&logical, max_width, base);
+        for (line, text) in wrapped {
+            lines.push(line);
+            plain.push(text);
+        }
+    }
+
+    RenderedMarkdown { lines, plain }
+}
+
+/// Extract deduplicated interactive inline tokens from a transcript block body.
+pub fn extract_block_tokens(
+    body: &str,
+    known: &[KnownInlineEntity],
+    is_user: bool,
+) -> Vec<InlineToken> {
+    let mut out: Vec<InlineToken> = Vec::new();
+    let mut push_unique = |token: InlineToken| {
+        if !out.iter().any(|existing| {
+            existing.kind == token.kind
+                && existing.label == token.label
+                && existing.target == token.target
+        }) {
+            out.push(token);
+        }
+    };
+
+    let options = if is_user {
+        InlineScanOptions::USER_MESSAGE
+    } else {
+        InlineScanOptions::assistant_markdown(false)
+    };
+
+    if !is_user {
+        // Also collect structured Markdown links (`vibex://...`, local file/image links).
+        let input = crate::markdown::MarkdownInput::new(body, "", 0);
+        let doc = crate::markdown::parse_markdown(input);
+        collect_markdown_link_tokens(&doc.blocks, known, &mut push_unique);
+    }
+
+    for span in scan_inline_tokens(body, &[], known, options) {
+        push_unique(span.token);
+    }
+
+    out
+}
+
+fn collect_markdown_link_tokens(
+    blocks: &[crate::markdown::BlockNode],
+    known: &[KnownInlineEntity],
+    push: &mut impl FnMut(InlineToken),
+) {
+    use crate::markdown::Block;
+    for node in blocks {
+        match &node.kind {
+            Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+                collect_inline_link_tokens(inlines, known, push);
+            }
+            Block::Quote(children)
+            | Block::Callout { children, .. }
+            | Block::Details { children, .. }
+            | Block::FootnoteDefinition { children, .. }
+            | Block::SafeHtml(children) => collect_markdown_link_tokens(children, known, push),
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_markdown_link_tokens(&item.children, known, push);
+                }
+            }
+            Block::Table { header, rows, .. } => {
+                if let Some(header_row) = header {
+                    for cell in &header_row.cells {
+                        collect_inline_link_tokens(cell, known, push);
+                    }
+                }
+                for row in rows {
+                    for cell in &row.cells {
+                        collect_inline_link_tokens(cell, known, push);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_inline_link_tokens(
+    inlines: &[crate::markdown::InlineNode],
+    known: &[KnownInlineEntity],
+    push: &mut impl FnMut(InlineToken),
+) {
+    use crate::markdown::Inline;
+    for node in inlines {
+        match &node.kind {
+            Inline::Link {
+                destination,
+                children,
+                ..
+            } => {
+                let label = inline_plain_text(children);
+                if let Some(token) = classify_markdown_link(&destination.source, &label, known) {
+                    push(token);
+                }
+            }
+            Inline::Image(image) => {
+                let source = image.destination.source.as_str();
+                let label = if image.alt.trim().is_empty() {
+                    source
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(source)
+                        .to_string()
+                } else {
+                    image.alt.clone()
+                };
+                push(InlineToken {
+                    kind: InlineTokenKind::Image,
+                    label: label.clone(),
+                    raw: format!("![{label}]({source})"),
+                    target: source.to_string(),
+                    agent_identity: None,
+                });
+            }
+            Inline::Emphasis(c)
+            | Inline::Strong(c)
+            | Inline::Deletion(c)
+            | Inline::Underline(c)
+            | Inline::Superscript(c)
+            | Inline::Subscript(c)
+            | Inline::Mark(c)
+            | Inline::Keycap(c) => collect_inline_link_tokens(c, known, push),
+            _ => {}
+        }
+    }
+}
+
+fn inline_plain_text(inlines: &[crate::markdown::InlineNode]) -> String {
+    use crate::markdown::Inline;
+    let mut out = String::new();
+    for node in inlines {
+        match &node.kind {
+            Inline::Text(t) | Inline::Literal(t) | Inline::Code(t) => out.push_str(t),
+            Inline::Emphasis(c)
+            | Inline::Strong(c)
+            | Inline::Deletion(c)
+            | Inline::Underline(c)
+            | Inline::Superscript(c)
+            | Inline::Subscript(c)
+            | Inline::Mark(c)
+            | Inline::Keycap(c)
+            | Inline::Link { children: c, .. } => out.push_str(&inline_plain_text(c)),
+            Inline::Break => out.push(' '),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Grapheme-aware span wrapper preserving per-span styles across wrapped rows.
+fn wrap_styled_spans(
+    spans: &[Span<'static>],
+    max_width: usize,
+    empty_style: Style,
+) -> Vec<(Line<'static>, String)> {
+    let mut rows: Vec<(Line<'static>, String)> = Vec::new();
+    let mut current_spans: Vec<Span<'static>> = Vec::new();
+    let mut current_plain = String::new();
+    let mut current_width = 0usize;
+
+    let flush = |rows: &mut Vec<(Line<'static>, String)>,
+                 current_spans: &mut Vec<Span<'static>>,
+                 current_plain: &mut String,
+                 current_width: &mut usize| {
+        if current_spans.is_empty() {
+            rows.push((
+                Line::from(Span::styled(String::new(), empty_style)),
+                String::new(),
+            ));
+        } else {
+            rows.push((
+                Line::from(std::mem::take(current_spans)),
+                std::mem::take(current_plain),
+            ));
+        }
+        *current_width = 0;
+    };
+
+    for span in spans {
+        let style = span.style;
+        let mut run = String::new();
+        for grapheme in span.content.as_ref().graphemes(true) {
+            let gw = display_width(grapheme);
+            if current_width > 0 && current_width + gw > max_width {
+                if !run.is_empty() {
+                    current_spans.push(Span::styled(std::mem::take(&mut run), style));
+                }
+                flush(
+                    &mut rows,
+                    &mut current_spans,
+                    &mut current_plain,
+                    &mut current_width,
+                );
+            }
+            run.push_str(grapheme);
+            current_plain.push_str(grapheme);
+            current_width += gw;
+        }
+        if !run.is_empty() {
+            current_spans.push(Span::styled(run, style));
+        }
+    }
+
+    if !current_spans.is_empty() || rows.is_empty() {
+        flush(
+            &mut rows,
+            &mut current_spans,
+            &mut current_plain,
+            &mut current_width,
+        );
+    }
+
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ColorCapability, ColorMode, GlyphMode, TuiTheme};
+    use vibex_ui::GpuiThemeMode;
+
+    #[test]
+    fn all_token_glyphs_are_strictly_one_column_wide() {
+        let kinds = [
+            InlineTokenKind::Image,
+            InlineTokenKind::File,
+            InlineTokenKind::Agent,
+            InlineTokenKind::Bot,
+            InlineTokenKind::Session,
+            InlineTokenKind::Paste,
+            InlineTokenKind::Command,
+            InlineTokenKind::Skill,
+            InlineTokenKind::UiSurface,
+            InlineTokenKind::Task,
+        ];
+        for kind in kinds {
+            for tier in [GlyphTier::Full, GlyphTier::Legacy] {
+                let glyph = token_glyph(kind, tier);
+                assert_eq!(
+                    display_width(glyph),
+                    1,
+                    "glyph {glyph:?} for {kind:?} ({tier:?}) must be 1 column"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn renders_user_message_with_icon_and_colored_tokens() {
+        let theme = TuiTheme::resolve(
+            None,
+            GpuiThemeMode::Dark,
+            ColorCapability {
+                mode: ColorMode::TrueColor,
+                glyphs: GlyphMode::Unicode,
+            },
+        );
+        let known = vec![
+            KnownInlineEntity::bot("记忆管理员", "bot-1"),
+            KnownInlineEntity::agent("Claude", "vibex://agent/claude", Some("claude".into())),
+        ];
+        let rendered = render_user_message(
+            "请 @Claude 看看 [Image #1] 和 @src/app.rs，通知 记忆管理员",
+            &known,
+            &theme,
+            80,
+        );
+        let text = rendered.text();
+        assert!(text.contains("◆ Claude"), "rendered: {text}");
+        assert!(text.contains("▣ Image #1"), "rendered: {text}");
+        assert!(text.contains("▤ src/app.rs"), "rendered: {text}");
+        assert!(text.contains("◉ 记忆管理员"), "rendered: {text}");
+        let has_colored_bold = rendered.lines.iter().flat_map(|l| l.spans.iter()).any(|s| {
+            s.style.fg == Some(theme.roles.link) && s.style.add_modifier.contains(Modifier::BOLD)
+        });
+        assert!(has_colored_bold);
+    }
+
+    #[test]
+    fn composer_scan_preserves_exact_byte_spans() {
+        let known = vec![KnownInlineEntity::bot("记忆管理员", "bot-1")];
+        let draft = "发给 @记忆管理员 看 [Image #1] 和 @crates/vibex-tui/src/view.rs";
+        let spans = scan_composer_tokens(draft, &known);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(&draft[spans[0].0..spans[0].1], "@记忆管理员");
+        assert_eq!(spans[0].2.kind, InlineTokenKind::Bot);
+        assert_eq!(&draft[spans[1].0..spans[1].1], "[Image #1]");
+        assert_eq!(spans[1].2.kind, InlineTokenKind::Image);
+        assert_eq!(
+            &draft[spans[2].0..spans[2].1],
+            "@crates/vibex-tui/src/view.rs"
+        );
+        assert_eq!(spans[2].2.kind, InlineTokenKind::File);
+    }
+
+    #[test]
+    fn extracts_tokens_from_assistant_markdown_links_and_bare_bot() {
+        let known = vec![KnownInlineEntity::bot("记忆管理员", "bot-1")];
+        let md = "Master，记忆管理 bot 建好了，叫 记忆管理员。详情看 [app.rs](apps/desktop/src/app.rs)。";
+        let tokens = extract_block_tokens(md, &known, false);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == InlineTokenKind::Bot && t.label == "记忆管理员")
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == InlineTokenKind::File && t.target == "apps/desktop/src/app.rs")
+        );
+    }
+}
