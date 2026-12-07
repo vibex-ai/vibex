@@ -1443,6 +1443,28 @@ fn render_opposite_palette_dropdown(
         .into_any_element()
 }
 
+fn visible_onboarding_palettes(
+    all_themes: &[&'static GpuiThemeDefinition],
+    selected_id: &str,
+    collapsed_limit: usize,
+    expanded: bool,
+) -> Vec<&'static GpuiThemeDefinition> {
+    if expanded || all_themes.len() <= collapsed_limit {
+        return all_themes.to_vec();
+    }
+    if collapsed_limit == 0 {
+        return Vec::new();
+    }
+    match all_themes.iter().position(|def| def.id == selected_id) {
+        Some(pos) if pos >= collapsed_limit => {
+            let mut visible = all_themes[..collapsed_limit - 1].to_vec();
+            visible.push(all_themes[pos]);
+            visible
+        }
+        _ => all_themes[..collapsed_limit].to_vec(),
+    }
+}
+
 fn render_palette_grid(
     mode: GpuiThemeMode,
     selected_id: &'static str,
@@ -1459,21 +1481,13 @@ fn render_palette_grid(
     let all_themes: Vec<&'static GpuiThemeDefinition> = themes_for(mode).collect();
     let columns: usize = if content_width >= 390.0 { 3 } else { 2 };
     let collapsed_limit = columns * PALETTE_COLLAPSED_ROWS;
-    let selected_pos = all_themes
-        .iter()
-        .position(|def| def.id == selected_id)
-        .unwrap_or(0);
-    let effective_expanded = expanded || selected_pos >= collapsed_limit;
-    let visible_count = if effective_expanded {
-        all_themes.len()
-    } else {
-        all_themes.len().min(collapsed_limit)
-    };
+    let visible_themes =
+        visible_onboarding_palettes(&all_themes, selected_id, collapsed_limit, expanded);
     let has_more = all_themes.len() > collapsed_limit;
     let hidden_count = all_themes.len().saturating_sub(collapsed_limit);
 
     let mut rows: Vec<AnyElement> = Vec::new();
-    for chunk in all_themes[..visible_count].chunks(columns) {
+    for chunk in visible_themes.chunks(columns) {
         let mut row = h_flex().w_full().items_stretch().gap(px(7.0));
         for def in chunk {
             let selected = def.id == selected_id;
@@ -1572,7 +1586,7 @@ fn render_palette_grid(
         .gap(px(7.0))
         .children(rows)
         .when(has_more, |this| {
-            let toggle_label = if effective_expanded {
+            let toggle_label = if expanded {
                 locale::text("Show fewer palettes", "收起更多配色", "收起更多配色").to_string()
             } else {
                 match locale::current_locale() {
@@ -1591,14 +1605,14 @@ fn render_palette_grid(
                     .xsmall()
                     .ghost()
                     .w_full()
-                    .icon(if effective_expanded {
+                    .icon(if expanded {
                         IconName::ChevronUp
                     } else {
                         IconName::ChevronDown
                     })
                     .label(toggle_label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.onboarding.show_all_palettes = !effective_expanded;
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.onboarding.show_all_palettes = !this.onboarding.show_all_palettes;
                         cx.notify();
                     })),
             )
@@ -6469,6 +6483,33 @@ mod tests {
         assert_eq!(headlines.len(), 3);
         assert_eq!(badges.len(), 3);
         assert_eq!(summaries.len(), 3);
+    }
+
+    #[test]
+    fn visible_onboarding_palettes_collapses_when_selected_palette_is_below_fold() {
+        let all_light: Vec<&'static GpuiThemeDefinition> =
+            themes_for(GpuiThemeMode::Light).collect();
+        let collapsed_limit = 3 * PALETTE_COLLAPSED_ROWS;
+        assert!(all_light.len() > collapsed_limit);
+
+        let first_id = all_light[0].id;
+        let below_fold = all_light[all_light.len() - 2];
+
+        let expanded =
+            visible_onboarding_palettes(&all_light, below_fold.id, collapsed_limit, true);
+        assert_eq!(expanded.len(), all_light.len());
+
+        let collapsed_top =
+            visible_onboarding_palettes(&all_light, first_id, collapsed_limit, false);
+        assert_eq!(collapsed_top.len(), collapsed_limit);
+        assert_eq!(collapsed_top[0].id, first_id);
+
+        let collapsed_below =
+            visible_onboarding_palettes(&all_light, below_fold.id, collapsed_limit, false);
+        assert_eq!(collapsed_below.len(), collapsed_limit);
+        assert_eq!(collapsed_below.last().unwrap().id, below_fold.id);
+        let unique_ids: BTreeSet<&str> = collapsed_below.iter().map(|def| def.id).collect();
+        assert_eq!(unique_ids.len(), collapsed_limit);
     }
 
     #[test]
