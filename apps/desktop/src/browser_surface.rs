@@ -281,9 +281,13 @@ pub struct BrowserSurface {
     /// What the panel asks the encoder for. JPEG 80 by default; the toolbar's
     /// HD toggle switches to lossless PNG.
     capture_quality: BrowserCaptureQuality,
-    /// When true, hides the browser address toolbar and passes unfocused wheel
-    /// scrolls through to the enclosing timeline (used for inline Agent Canvas cards).
+    /// When true, hides the browser address toolbar and applies scroll-chaining
+    /// for inline Agent Canvas cards.
     embedded_chrome_hidden: bool,
+    /// Unclamped document content height reported by the embedded canvas bridge
+    /// (`vibex:resize`), used to decide whether wheel events scroll the canvas
+    /// or chain to the enclosing timeline.
+    reported_content_height: Option<f32>,
     #[cfg(test)]
     pub(crate) input_log: Vec<String>,
 }
@@ -384,18 +388,25 @@ impl BrowserSurface {
                 .to_string(),
             capture_quality: BrowserCaptureQuality::default(),
             embedded_chrome_hidden: false,
+            reported_content_height: None,
             #[cfg(test)]
             input_log: Vec::new(),
         }
     }
 
     /// Toggles chromeless inline mode (hides the browser address toolbar and
-    /// yields unfocused scroll wheel events to the enclosing timeline).
+    /// enables smart wheel scroll-chaining with the enclosing timeline).
     pub fn set_embedded_chrome_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         if self.embedded_chrome_hidden != hidden {
             self.embedded_chrome_hidden = hidden;
             cx.notify();
         }
+    }
+
+    /// Records the unclamped document content height reported by an inline
+    /// canvas (`vibex:resize`) so wheel scrolling can chain at scroll edges.
+    pub fn set_reported_content_height(&mut self, height: Option<f32>) {
+        self.reported_content_height = height.filter(|value| value.is_finite() && *value > 0.0);
     }
 
     /// Attaches the transport and the runtime-side tab.
@@ -2152,16 +2163,30 @@ impl BrowserSurface {
                 this.probe_cursor(x, y, cx);
             }))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
-                if this.embedded_chrome_hidden && !this.focus.is_focused(window) {
-                    return;
-                }
                 let Some((x, y)) = this.to_viewport_point(event.position) else {
                     return;
                 };
+                let (delta_x, delta_y) = wheel_delta_cdp(event.delta, WHEEL_LINE_STEP);
                 if this.embedded_chrome_hidden {
+                    let viewport_height = if this.frame_metadata.device_height > 0.0 {
+                        this.frame_metadata.device_height
+                    } else {
+                        this.frame_bounds
+                            .map(|bounds| f64::from(f32::from(bounds.size.height)))
+                            .unwrap_or(0.0)
+                    };
+                    if !embedded_wheel_should_scroll_canvas(
+                        delta_x,
+                        delta_y,
+                        this.frame_metadata.scroll_offset_y,
+                        viewport_height,
+                        this.reported_content_height,
+                        this.focus.is_focused(window),
+                    ) {
+                        return;
+                    }
                     cx.stop_propagation();
                 }
-                let (delta_x, delta_y) = wheel_delta_cdp(event.delta, WHEEL_LINE_STEP);
                 this.dispatch(
                     vibex_browser::BrowserInput::Wheel {
                         x,
@@ -3373,6 +3398,52 @@ const WHEEL_LINE_STEP: Pixels = px(40.0);
 fn wheel_delta_cdp(delta: gpui::ScrollDelta, line_step: Pixels) -> (f64, f64) {
     let delta = delta.pixel_delta(line_step);
     (-f64::from(delta.x), -f64::from(delta.y))
+}
+
+/// Decides whether a wheel gesture over an inline embedded HTML canvas should
+/// scroll the canvas itself or propagate to the enclosing chat timeline.
+///
+/// Users should be able to scroll an overflowing canvas directly without
+/// clicking to focus it first, while hitting the top/bottom edge — or hovering
+/// a canvas that already fits its full content height — chains smoothly to the
+/// enclosing timeline.
+fn embedded_wheel_should_scroll_canvas(
+    delta_x: f64,
+    delta_y: f64,
+    scroll_y: f64,
+    viewport_height: f64,
+    content_height: Option<f32>,
+    focused: bool,
+) -> bool {
+    const EDGE_EPSILON: f64 = 2.0;
+
+    let Some(content_height) = content_height.filter(|h| h.is_finite() && *h > 0.0) else {
+        // Before the first `vibex:resize` measurement arrives, honor direct
+        // wheel gestures over the canvas without requiring focus.
+        return true;
+    };
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return true;
+    }
+
+    let max_scroll_y = (f64::from(content_height) - viewport_height).max(0.0);
+    if max_scroll_y > EDGE_EPSILON {
+        if delta_y > 0.0 && scroll_y < max_scroll_y - EDGE_EPSILON {
+            return true;
+        }
+        if delta_y < 0.0 && scroll_y > EDGE_EPSILON {
+            return true;
+        }
+        if delta_x.abs() > 0.0 && delta_y.abs() <= f64::EPSILON {
+            return true;
+        }
+        return false;
+    }
+
+    // The entire page fits inside the inline viewport: let unfocused wheels
+    // scroll the enclosing timeline freely, while a focused canvas still
+    // receives wheels for nested scrollable containers or wheel-zoom SVGs.
+    focused
 }
 
 /// True when a click is close enough to a probed point to trust its hint.
@@ -5775,5 +5846,68 @@ mod tests {
                 .unwrap_or_else(|| panic!("no `{key}` in {entry}"))
         };
         (number_after("x: "), number_after("y: "))
+    }
+
+    #[test]
+    fn embedded_wheel_scrolls_directly_without_focus_and_chains_at_edges() {
+        // Before content height is measured, scroll the canvas directly without focus.
+        assert!(embedded_wheel_should_scroll_canvas(
+            0.0, 48.0, 0.0, 600.0, None, false
+        ));
+
+        // Overflowing canvas (2000px in 1200px viewport): unfocused wheel scrolls directly.
+        assert!(embedded_wheel_should_scroll_canvas(
+            0.0,
+            48.0,
+            0.0,
+            1200.0,
+            Some(2000.0),
+            false
+        ));
+        assert!(embedded_wheel_should_scroll_canvas(
+            0.0,
+            -48.0,
+            400.0,
+            1200.0,
+            Some(2000.0),
+            false
+        ));
+
+        // At top scrolling up, or at bottom scrolling down: chain to enclosing timeline.
+        assert!(!embedded_wheel_should_scroll_canvas(
+            0.0,
+            -48.0,
+            0.0,
+            1200.0,
+            Some(2000.0),
+            false
+        ));
+        assert!(!embedded_wheel_should_scroll_canvas(
+            0.0,
+            48.0,
+            800.0,
+            1200.0,
+            Some(2000.0),
+            false
+        ));
+
+        // Canvas fits completely inside viewport: unfocused passes through to timeline,
+        // focused still forwards to nested scrollable elements or wheel-zoom SVGs.
+        assert!(!embedded_wheel_should_scroll_canvas(
+            0.0,
+            48.0,
+            0.0,
+            920.0,
+            Some(920.0),
+            false
+        ));
+        assert!(embedded_wheel_should_scroll_canvas(
+            0.0,
+            48.0,
+            0.0,
+            920.0,
+            Some(920.0),
+            true
+        ));
     }
 }

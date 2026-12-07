@@ -79,6 +79,21 @@ impl VibexWorkbench {
         })
     }
 
+    pub(super) fn inline_html_canvas_height(&self, surface: &UiSurfacePayload) -> f32 {
+        let raw_height = self
+            .ui_surface_measured_heights
+            .get(surface.surface_id.as_str())
+            .copied()
+            .or_else(|| {
+                surface
+                    .html_meta
+                    .as_ref()
+                    .and_then(|meta| meta.preferred_height_px)
+            })
+            .unwrap_or(480);
+        raw_height.clamp(240, 1600) as f32
+    }
+
     pub(super) fn estimated_ui_surface_height(
         &self,
         row: &TimelineRow,
@@ -97,13 +112,7 @@ impl VibexWorkbench {
             return 44.0;
         }
         if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
-            let canvas_height = surface
-                .html_meta
-                .as_ref()
-                .and_then(|meta| meta.preferred_height_px)
-                .unwrap_or(480)
-                .clamp(320, 680) as f32;
-            return canvas_height + 108.0;
+            return self.inline_html_canvas_height(surface) + 108.0;
         }
         let node_count = surface
             .spec
@@ -656,7 +665,7 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    fn invalidate_ui_surface_turn_measurement(&mut self, surface_id: &str) {
+    pub(super) fn invalidate_ui_surface_turn_measurement(&mut self, surface_id: &str) {
         let target_row_id = format!("ui-surface:{surface_id}");
         let turns = self.conversation_turns_cached();
         let turn_id = turns.iter().rev().find_map(|turn| {
@@ -1069,12 +1078,7 @@ impl VibexWorkbench {
             .can_host_inline_ui_surface_browser(&surface_id);
         let has_inline_browser = inline_browser.is_some();
         let expect_inline_canvas = has_inline_browser || inline_browser_capable;
-        let canvas_height = surface
-            .html_meta
-            .as_ref()
-            .and_then(|meta| meta.preferred_height_px)
-            .unwrap_or(480)
-            .clamp(320, 680) as f32;
+        let canvas_height = self.inline_html_canvas_height(&surface);
 
         let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
         let origin_label = if surface.origin_label.trim().is_empty() {

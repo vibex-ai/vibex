@@ -862,6 +862,10 @@ fn build_bridge_script(
         window.VibexAndroidBridge.postMessage(JSON.stringify(message));
         return true;
       }}
+      if (window.nsh && typeof window.nsh.postMessage === "function") {{
+        window.nsh.postMessage(JSON.stringify(message));
+        return true;
+      }}
       if (window.parent && window.parent !== window) {{
         window.parent.postMessage(message, "*");
         return true;
@@ -1020,13 +1024,68 @@ fn build_bridge_script(
         detail: {{ surfaceId: surfaceId, revision: revision, originLabel: originLabel, toolInput: initialToolInput, toolResult: initialToolResult }}
       }}));
     }} catch (_) {{}}
-    if (typeof ResizeObserver === "function" && document.body) {{
-      const observer = new ResizeObserver(function() {{
-        window.vibex.notifyResize(document.body.scrollHeight);
-      }});
-      observer.observe(document.body);
-      window.vibex.notifyResize(document.body.scrollHeight);
+    let lastReportedHeight = 0;
+    let resizeRaf = 0;
+
+    function measureContentHeight() {{
+      const body = document.body;
+      const docEl = document.documentElement;
+      if (!body) return 0;
+      const bodyRect = body.getBoundingClientRect();
+      const bodyStyle = window.getComputedStyle ? window.getComputedStyle(body) : null;
+      const padBottom = bodyStyle ? (parseFloat(bodyStyle.paddingBottom) || 0) : 0;
+      const marginBottom = bodyStyle ? (parseFloat(bodyStyle.marginBottom) || 0) : 0;
+      let childrenBottom = 0;
+      const children = body.children || [];
+      for (let i = 0; i < children.length; i++) {{
+        const child = children[i];
+        const tag = child.tagName;
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "LINK" || tag === "META" || tag === "TEMPLATE") {{
+          continue;
+        }}
+        const rect = child.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        const childStyle = window.getComputedStyle ? window.getComputedStyle(child) : null;
+        if (childStyle && childStyle.display === "none") continue;
+        const childMarginBottom = childStyle ? (parseFloat(childStyle.marginBottom) || 0) : 0;
+        const bottom = (rect.bottom - bodyRect.top) + childMarginBottom;
+        if (bottom > childrenBottom) childrenBottom = bottom;
+      }}
+      const measuredChildren = childrenBottom > 0 ? Math.ceil(childrenBottom + padBottom + marginBottom) : 0;
+      const scrollHeight = Math.max(body.scrollHeight || 0, docEl ? (docEl.scrollHeight || 0) : 0);
+      if (scrollHeight > (window.innerHeight || 0) + 2) {{
+        return Math.max(scrollHeight, measuredChildren);
+      }}
+      return measuredChildren > 0 ? measuredChildren : scrollHeight;
     }}
+
+    function reportResizeNow() {{
+      resizeRaf = 0;
+      const next = Math.round(measureContentHeight());
+      if (!Number.isFinite(next) || next <= 0) return;
+      if (lastReportedHeight > 0 && Math.abs(next - lastReportedHeight) < 4) return;
+      lastReportedHeight = next;
+      window.vibex.notifyResize(next);
+    }}
+
+    function scheduleResizeReport() {{
+      if (resizeRaf) return;
+      if (typeof requestAnimationFrame === "function") {{
+        resizeRaf = requestAnimationFrame(reportResizeNow);
+      }} else {{
+        resizeRaf = setTimeout(reportResizeNow, 16);
+      }}
+    }}
+
+    if (typeof ResizeObserver === "function" && document.body) {{
+      const observer = new ResizeObserver(scheduleResizeReport);
+      observer.observe(document.body);
+    }}
+    window.addEventListener("load", scheduleResizeReport);
+    if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {{
+      document.fonts.ready.then(scheduleResizeReport).catch(function() {{}});
+    }}
+    scheduleResizeReport();
   }});
 }})();"##
     )
@@ -1344,6 +1403,8 @@ mod tests {
 
         assert!(doc.contains("connect-src https://api.example.com;"));
         assert!(doc.contains("window.__vibexBridge"));
+        assert!(doc.contains("window.nsh.postMessage"));
+        assert!(doc.contains("measureContentHeight"));
         assert!(doc.contains("__vibexResolveBridge"));
         assert!(doc.contains("ui/notifications/tool-input"));
         assert!(doc.contains("ui/notifications/tool-result"));

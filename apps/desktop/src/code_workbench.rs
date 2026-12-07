@@ -442,6 +442,11 @@ pub(crate) enum CodeWorkbenchEvent {
     BrowserCaptureQualityChanged(BrowserCaptureQuality),
     /// An inline timeline HTML/MCP App browser surface became ready or updated.
     InlineUiSurfaceReady,
+    /// An inline timeline HTML/MCP App browser surface reported its rendered content height.
+    InlineUiSurfaceResized {
+        surface_id: String,
+        height_px: u32,
+    },
     /// Insert a file or code selection reference into the active Agent composer.
     InsertComposerReference {
         text: String,
@@ -452,6 +457,8 @@ pub(crate) enum CodeWorkbenchEvent {
 }
 
 const MAX_INLINE_UI_BROWSER_SURFACES: usize = 6;
+const INLINE_UI_MIN_HEIGHT_PX: f64 = 240.0;
+const INLINE_UI_MAX_HEIGHT_PX: f64 = 1600.0;
 
 struct InlineUiBrowserEntry {
     browser_tab_id: String,
@@ -462,6 +469,7 @@ struct InlineUiBrowserEntry {
     is_dark: bool,
     preview_path: String,
     last_used_seq: u64,
+    measured_height_px: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -6877,12 +6885,16 @@ impl CodeWorkbench {
             entry.revision = revision;
             entry.is_dark = is_dark;
             entry.preview_path = path_str;
+            if needs_reload {
+                entry.measured_height_px = None;
+            }
             let surface = entry.surface.clone();
             let was_active = surface.read(cx).is_active();
             if needs_reload || !was_active {
                 surface.update(cx, |surface, cx| {
                     surface.set_active(true, cx);
                     if needs_reload {
+                        surface.set_reported_content_height(None);
                         surface.refresh_tab(cx);
                     }
                 });
@@ -6999,6 +7011,7 @@ impl CodeWorkbench {
                         is_dark,
                         preview_path: path_str,
                         last_used_seq: seq,
+                        measured_height_px: None,
                     },
                 );
                 while workbench.inline_ui_browser_surfaces.len() > MAX_INLINE_UI_BROWSER_SURFACES {
@@ -7880,9 +7893,6 @@ impl CodeWorkbench {
         let Some(meta) = self.ui_surface_meta_for_browser_tab(tab_id.as_str()) else {
             return;
         };
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
             return;
         };
@@ -7890,6 +7900,49 @@ impl CodeWorkbench {
             .get("type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
+        if msg_type == "vibex:resize" {
+            let Some(raw_height) = value
+                .get("height")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|height| height.is_finite() && *height >= 80.0)
+            else {
+                return;
+            };
+            let bounded_raw_height = raw_height.min(20_000.0);
+            let target_height = bounded_raw_height
+                .round()
+                .clamp(INLINE_UI_MIN_HEIGHT_PX, INLINE_UI_MAX_HEIGHT_PX)
+                as u32;
+            let surface_id = meta.surface_id.to_string();
+            let mut should_emit = false;
+            if let Some(entry) = self
+                .inline_ui_browser_surfaces
+                .values_mut()
+                .find(|entry| entry.browser_tab_id == tab_id.as_str())
+            {
+                entry.surface.update(cx, |surface, _| {
+                    surface.set_reported_content_height(Some(bounded_raw_height as f32));
+                });
+                if entry
+                    .measured_height_px
+                    .is_none_or(|prev| prev.abs_diff(target_height) >= 6)
+                {
+                    entry.measured_height_px = Some(target_height);
+                    should_emit = true;
+                }
+            }
+            if should_emit {
+                cx.emit(CodeWorkbenchEvent::InlineUiSurfaceResized {
+                    surface_id,
+                    height_px: target_height,
+                });
+                cx.notify();
+            }
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
         match msg_type {
             "vibex:mcp_request" => {
                 let request_id = value
@@ -7999,6 +8052,7 @@ impl CodeWorkbench {
                     .map(str::to_string);
                 let values = value
                     .get("values")
+                    .or_else(|| value.get("payload"))
                     .and_then(serde_json::Value::as_object)
                     .map(|obj| {
                         obj.iter()

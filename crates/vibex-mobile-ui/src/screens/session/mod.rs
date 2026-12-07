@@ -3936,20 +3936,26 @@ fn entry_element(
                 let open_file = open_file.clone();
                 let open_smart_card_sheet = open_smart_card_sheet.clone();
                 move || {
-                    if let Some(model) =
-                        entry.with_untracked(|e| e.as_ref().and_then(|e| e.smart_card.clone()))
-                    {
-                        crate::ui::smart_card::timeline_smart_card(
-                            model,
-                            resolving,
-                            on_ui_surface.clone(),
-                            open_file.clone(),
-                            open_smart_card_sheet.clone(),
-                        )
-                        .into_element()
-                    } else {
-                        decision_card(title, body, meta, find.query, find_active).into_element()
-                    }
+                    let card_memo = computed(move || {
+                        entry.with(|e| e.as_ref().and_then(|e| e.smart_card.clone()))
+                    });
+                    let on_ui_surface = on_ui_surface.clone();
+                    let open_file = open_file.clone();
+                    let open_smart_card_sheet = open_smart_card_sheet.clone();
+                    dynamic(move || {
+                        if let Some(model) = card_memo.get() {
+                            crate::ui::smart_card::timeline_smart_card(
+                                model,
+                                resolving,
+                                on_ui_surface.clone(),
+                                open_file.clone(),
+                                open_smart_card_sheet.clone(),
+                            )
+                            .into_element()
+                        } else {
+                            decision_card(title, body, meta, find.query, find_active).into_element()
+                        }
+                    })
                 }
             },
         ))

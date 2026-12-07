@@ -13026,6 +13026,7 @@ pub struct VibexWorkbench {
     ui_surface_forms: BTreeMap<String, vibex_ui::UiSurfaceFormState>,
     ui_surface_snapshots: BTreeMap<String, ui_surface_card::UiSurfaceSnapshotEntry>,
     ui_surface_html_cache: BTreeMap<String, String>,
+    ui_surface_measured_heights: BTreeMap<String, u32>,
     ui_surface_inline_loading: BTreeSet<String>,
     composer_submission_locators: Vec<ComposerSubmissionLocator>,
     composer_submission_states: Vec<MessageSubmissionState>,
@@ -15145,6 +15146,18 @@ impl VibexWorkbench {
                 CodeWorkbenchEvent::InlineUiSurfaceReady => {
                     cx.notify();
                 }
+                CodeWorkbenchEvent::InlineUiSurfaceResized {
+                    surface_id,
+                    height_px,
+                } => {
+                    let prev = this
+                        .ui_surface_measured_heights
+                        .insert(surface_id.clone(), *height_px);
+                    if prev != Some(*height_px) {
+                        this.invalidate_ui_surface_turn_measurement(surface_id);
+                        cx.notify();
+                    }
+                }
                 CodeWorkbenchEvent::InsertComposerReference { text, focus } => {
                     this.insert_composer_text_reference(text.clone(), *focus, window, cx);
                 }
@@ -15340,6 +15353,7 @@ impl VibexWorkbench {
             ui_surface_forms: BTreeMap::new(),
             ui_surface_snapshots: BTreeMap::new(),
             ui_surface_html_cache: BTreeMap::new(),
+            ui_surface_measured_heights: BTreeMap::new(),
             ui_surface_inline_loading: BTreeSet::new(),
             composer_submission_locators: Vec::new(),
             composer_submission_states: Vec::new(),

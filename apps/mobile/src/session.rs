@@ -352,6 +352,10 @@ pub struct SessionService {
     /// The question the card shows, kept for typed submissions.
     question_request: Rc<RefCell<Option<ElicitationRequest>>>,
     ui_surface: Signal<Option<vibex_mobile_ui::ui::smart_card::SmartCardModel>>,
+    /// Prefetched sandboxed HTML documents for inline timeline rendering, keyed by `"{surface_id}:{revision}"`.
+    ui_surface_html_cache: Rc<RefCell<BTreeMap<String, String>>>,
+    /// Surface keys currently being prefetched for inline HTML rendering.
+    ui_surface_html_loading: Rc<RefCell<BTreeSet<String>>>,
     commands: Signal<Vec<CommandEntry>>,
     commands_scope: Rc<RefCell<Option<PaletteScope>>>,
     commands_generation: Rc<Cell<u64>>,
@@ -765,6 +769,8 @@ impl SessionService {
             question: signal(None),
             question_request: Rc::new(RefCell::new(None)),
             ui_surface: signal(None),
+            ui_surface_html_cache: Rc::new(RefCell::new(BTreeMap::new())),
+            ui_surface_html_loading: Rc::new(RefCell::new(BTreeSet::new())),
             commands: signal(Vec::new()),
             commands_scope: Rc::new(RefCell::new(None)),
             commands_generation: Rc::new(Cell::new(0)),
@@ -6194,8 +6200,19 @@ impl SessionService {
             })
             .unwrap_or(0);
         drop(model);
+        let inline_html_to_prefetch: Vec<(String, u32)> = entries
+            .iter()
+            .filter_map(|entry| entry.smart_card.as_ref())
+            .filter(|card| card.is_rich_surface() && card.inline_html.is_none())
+            .map(|card| (card.surface_id.clone(), card.revision))
+            .collect();
         if self.timeline.with_untracked(|current| *current != entries) {
             self.timeline.set(entries);
+        }
+        if let Some(session_id) = active.as_deref() {
+            for (surface_id, revision) in inline_html_to_prefetch {
+                self.prefetch_inline_ui_surface_html(session_id, surface_id, revision);
+            }
         }
         // The runtime's rows have arrived, so the placeholder turn steps aside.
         // It is dropped after the real ones are in place, never before: the
@@ -6289,7 +6306,14 @@ impl SessionService {
                 .flatten(),
             delivery: delivery_of(payload),
             smart_card: (kind == EntryKind::UiSurface)
-                .then(|| smart_card_from_row(row, items))
+                .then(|| {
+                    let mut card = smart_card_from_row(row, items)?;
+                    if card.is_rich_surface() {
+                        let key = format!("{}:{}", card.surface_id, card.revision);
+                        card.inline_html = self.ui_surface_html_cache.borrow().get(&key).cloned();
+                    }
+                    Some(card)
+                })
                 .flatten(),
             activity: shared.map(|shared| ActivityView {
                 glyph: activity_glyph(shared.icon()),
@@ -6589,11 +6613,76 @@ impl SessionService {
         *self.question_request.borrow_mut() = question_request;
     }
 
+    /// Prefetches sandboxed HTML for an inline timeline card and republishes once ready.
+    fn prefetch_inline_ui_surface_html(&self, session_id: &str, surface_id: String, revision: u32) {
+        let cache_key = format!("{surface_id}:{revision}");
+        if self.ui_surface_html_cache.borrow().contains_key(&cache_key)
+            || !self
+                .ui_surface_html_loading
+                .borrow_mut()
+                .insert(cache_key.clone())
+        {
+            return;
+        }
+        let Ok(parsed_session) = VibexSessionId::parse(session_id.to_owned()) else {
+            self.ui_surface_html_loading.borrow_mut().remove(&cache_key);
+            return;
+        };
+        let Ok(parsed_surface) = vibex_core::UiSurfaceId::parse(surface_id) else {
+            self.ui_surface_html_loading.borrow_mut().remove(&cache_key);
+            return;
+        };
+        let session_id = session_id.to_owned();
+        let service = self.clone();
+        let backend = self.backend.clone();
+        spawn(async move {
+            let outcome = crate::runtime::handle()
+                .spawn(async move {
+                    backend
+                        .read_ui_surface_html(vibex_core::ReadUiSurfaceHtmlRequest {
+                            session_id: parsed_session,
+                            surface_id: parsed_surface,
+                            revision: Some(revision),
+                            dark_mode: None,
+                        })
+                        .await
+                })
+                .await;
+            service
+                .ui_surface_html_loading
+                .borrow_mut()
+                .remove(&cache_key);
+            if let Ok(Ok(response)) = outcome {
+                service
+                    .ui_surface_html_cache
+                    .borrow_mut()
+                    .insert(cache_key, response.html);
+                if service.active.get_untracked().as_deref() == Some(session_id.as_str()) {
+                    service.publish();
+                }
+            }
+        });
+    }
+
     /// Submits, dismisses, pins, quotes, or opens a UI surface and refreshes the transcript.
     fn handle_ui_surface_action(
         &self,
         event: vibex_mobile_ui::ui::smart_card::SmartCardActionEvent,
     ) {
+        if let vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::HtmlBridgeMessage {
+            surface_id,
+            revision,
+            payload,
+        } = event
+        {
+            self.handle_html_sheet_mcp_request(crate::host::HtmlSheetAction {
+                surface_id,
+                revision,
+                action_id: crate::host::HTML_SHEET_MCP_REQUEST_ACTION.to_owned(),
+                values_json: payload,
+            });
+            return;
+        }
         if let vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::Quote {
             surface_id,
             revision,
@@ -6753,6 +6842,9 @@ impl SessionService {
                                     .map(|_| ())
                             }
                             vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::Quote {
+                                ..
+                            }
+                            | vibex_mobile_ui::ui::smart_card::SmartCardActionEvent::HtmlBridgeMessage {
                                 ..
                             } => Ok(()),
                         }
@@ -15129,6 +15221,12 @@ fn smart_card_from_resolved(
         submitted_values,
         has_wide_table,
         input_field_count,
+        preferred_height_px: resolved
+            .payload
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.preferred_height_px),
+        inline_html: None,
     }
 }
 

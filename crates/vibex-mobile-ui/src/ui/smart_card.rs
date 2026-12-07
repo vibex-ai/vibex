@@ -54,6 +54,12 @@ pub enum SmartCardActionEvent {
         summary: Option<String>,
         selected_values: BTreeMap<String, serde_json::Value>,
     },
+    /// Raw JSON bridge message posted from an inline mobile WebView canvas (e.g. `vibex:mcp_request`).
+    HtmlBridgeMessage {
+        surface_id: String,
+        revision: u32,
+        payload: String,
+    },
 }
 
 /// Visual status of a declarative UI surface.
@@ -317,6 +323,10 @@ pub struct SmartCardModel {
     pub submitted_values: BTreeMap<String, serde_json::Value>,
     pub has_wide_table: bool,
     pub input_field_count: usize,
+    /// Optional preferred viewport height declared by HTML / MCP App surfaces.
+    pub preferred_height_px: Option<u32>,
+    /// Prefetched sandboxed HTML document rendered directly inline in the mobile timeline.
+    pub inline_html: Option<String>,
 }
 
 impl SmartCardModel {
@@ -677,6 +687,89 @@ pub fn smart_card_sheet(
     )
 }
 
+const MOBILE_INLINE_HTML_MIN_HEIGHT_PX: f32 = 220.0;
+const MOBILE_INLINE_HTML_DEFAULT_HEIGHT_PX: f32 = 380.0;
+const MOBILE_INLINE_HTML_MAX_HEIGHT_PX: f32 = 520.0;
+
+/// Injected before page scripts so both newly generated and already-persisted
+/// sandboxed HTML canvases forward `window.__vibexBridge(...)` to `nsh`'s
+/// native `window.nsh.postMessage(...)` handler.
+const MOBILE_INLINE_BRIDGE_SHIM: &str = r#"(function(){
+  if (typeof window.__vibexBridge !== "function") {
+    window.__vibexBridge = function(payload) {
+      try {
+        if (window.nsh && typeof window.nsh.postMessage === "function") {
+          window.nsh.postMessage(typeof payload === "string" ? payload : JSON.stringify(payload));
+        }
+      } catch (_) {}
+    };
+  }
+})();"#;
+
+#[derive(Debug, PartialEq)]
+enum MobileInlineBridgeMessage {
+    Resize(f32),
+    Action {
+        action_id: Option<String>,
+        label: Option<String>,
+        values: BTreeMap<String, serde_json::Value>,
+    },
+    McpRequest,
+}
+
+fn clamp_mobile_inline_html_height(height_px: f32) -> f32 {
+    if !height_px.is_finite() || height_px <= 0.0 {
+        return MOBILE_INLINE_HTML_DEFAULT_HEIGHT_PX;
+    }
+    height_px.clamp(
+        MOBILE_INLINE_HTML_MIN_HEIGHT_PX,
+        MOBILE_INLINE_HTML_MAX_HEIGHT_PX,
+    )
+}
+
+fn parse_mobile_inline_bridge_message(payload: &str) -> Option<MobileInlineBridgeMessage> {
+    let value = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    let msg_type = value.get("type").and_then(serde_json::Value::as_str)?;
+    match msg_type {
+        "vibex:resize" => {
+            let raw = value.get("height").and_then(serde_json::Value::as_f64)?;
+            if !raw.is_finite() || raw < 80.0 {
+                return None;
+            }
+            Some(MobileInlineBridgeMessage::Resize(
+                clamp_mobile_inline_html_height(raw as f32),
+            ))
+        }
+        "vibex:action" => {
+            let action_id = value
+                .get("actionId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let label = value
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let values = value
+                .get("values")
+                .or_else(|| value.get("payload"))
+                .and_then(serde_json::Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<BTreeMap<String, serde_json::Value>>()
+                })
+                .unwrap_or_default();
+            Some(MobileInlineBridgeMessage::Action {
+                action_id,
+                label,
+                values,
+            })
+        }
+        "vibex:mcp_request" => Some(MobileInlineBridgeMessage::McpRequest),
+        _ => None,
+    }
+}
+
 fn html_entry_card(
     model: SmartCardModel,
     resolving: Signal<bool>,
@@ -701,6 +794,19 @@ fn html_entry_card(
     let pin_action = on_action.clone();
     let quote_event = model.quote_event();
     let quote_action = on_action.clone();
+    let inline_html = model.inline_html.clone();
+    let has_inline_html = inline_html.is_some();
+    let initial_height = clamp_mobile_inline_html_height(
+        model
+            .preferred_height_px
+            .map(|h| h as f32)
+            .unwrap_or(MOBILE_INLINE_HTML_DEFAULT_HEIGHT_PX),
+    );
+    let canvas_height = signal(initial_height);
+    let webview_unavailable = signal(false);
+
+    let msg_surface_id = surface_id.clone();
+    let msg_action = on_action.clone();
 
     view().w_full().pt(px(theme::SPACING_SM)).child(
         view()
@@ -745,7 +851,87 @@ fn html_entry_card(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::foreground),
             )
-            .when(!excerpt.is_empty(), |card| {
+            .when_some(inline_html, |card, html| {
+                let fallback_excerpt = excerpt.clone();
+                card.child(
+                    view()
+                        .w_full()
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .overflow_hidden()
+                        .border(px(1.0))
+                        .border_color(theme::border_default)
+                        .child(when(
+                            move || !webview_unavailable.get(),
+                            move || {
+                                let msg_surface_id = msg_surface_id.clone();
+                                let msg_action = msg_action.clone();
+                                nsh_core::element::web_view_html(html.clone(), None)
+                                    .w_full()
+                                    .h(move || px(canvas_height.get()))
+                                    .incognito(true)
+                                    .java_script_enabled(true)
+                                    .scrollable(true)
+                                    .injected_java_script_before_content(
+                                        MOBILE_INLINE_BRIDGE_SHIM.to_owned(),
+                                    )
+                                    .on_message(move |payload: &str| {
+                                        let Some(parsed) =
+                                            parse_mobile_inline_bridge_message(payload)
+                                        else {
+                                            return;
+                                        };
+                                        match parsed {
+                                            MobileInlineBridgeMessage::Resize(next_height) => {
+                                                let current = canvas_height.get_untracked();
+                                                if (next_height - current).abs() >= 6.0 {
+                                                    canvas_height.set(next_height);
+                                                }
+                                            }
+                                            MobileInlineBridgeMessage::Action {
+                                                action_id,
+                                                label,
+                                                values,
+                                            } => {
+                                                msg_action(SmartCardActionEvent::Submit {
+                                                    surface_id: msg_surface_id.clone(),
+                                                    revision,
+                                                    action_id,
+                                                    label,
+                                                    values,
+                                                });
+                                            }
+                                            MobileInlineBridgeMessage::McpRequest => {
+                                                msg_action(
+                                                    SmartCardActionEvent::HtmlBridgeMessage {
+                                                        surface_id: msg_surface_id.clone(),
+                                                        revision,
+                                                        payload: payload.to_owned(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    })
+                                    .on_unavailable(move |_: &str| {
+                                        webview_unavailable.set(true);
+                                    })
+                            },
+                        ))
+                        .child(when(
+                            move || webview_unavailable.get() && !fallback_excerpt.is_empty(),
+                            {
+                                let fallback_excerpt = excerpt.clone();
+                                move || {
+                                    view().p(px(theme::SPACING_SM)).child(
+                                        text(fallback_excerpt.clone())
+                                            .text_size(px(theme::font_caption()))
+                                            .text_color(theme::text_secondary),
+                                    )
+                                }
+                            },
+                        )),
+                )
+            })
+            .when(!has_inline_html && !excerpt.is_empty(), |card| {
                 card.child(
                     text(excerpt.clone())
                         .text_size(px(theme::font_caption()))
@@ -760,7 +946,11 @@ fn html_entry_card(
                     .gap(px(theme::SPACING_XS))
                     .child(
                         action::solid(
-                            copy::text("Open Preview", "打开预览", "開啟預覽"),
+                            if has_inline_html {
+                                copy::text("Full Screen", "全屏预览", "全螢幕預覽")
+                            } else {
+                                copy::text("Open Preview", "打开预览", "開啟預覽")
+                            },
                             move || {
                                 on_action(SmartCardActionEvent::OpenHtml {
                                     surface_id: surface_id.clone(),
@@ -2692,5 +2882,55 @@ fn status_label(status: SmartCardStatus) -> &'static str {
         SmartCardStatus::Settled => copy::text("Submitted", "已提交", "已提交"),
         SmartCardStatus::Dismissed => copy::text("Dismissed", "已关闭", "已關閉"),
         SmartCardStatus::Error => copy::text("Error", "错误", "錯誤"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_inline_html_height_clamps_within_bounds() {
+        assert_eq!(clamp_mobile_inline_html_height(100.0), 220.0);
+        assert_eq!(clamp_mobile_inline_html_height(360.0), 360.0);
+        assert_eq!(clamp_mobile_inline_html_height(980.0), 520.0);
+        assert_eq!(clamp_mobile_inline_html_height(f32::NAN), 380.0);
+    }
+
+    #[test]
+    fn mobile_inline_bridge_message_parses_resize_action_and_mcp() {
+        assert_eq!(
+            parse_mobile_inline_bridge_message(r#"{"type":"vibex:resize","height":440}"#),
+            Some(MobileInlineBridgeMessage::Resize(440.0))
+        );
+        assert_eq!(
+            parse_mobile_inline_bridge_message(r#"{"type":"vibex:resize","height":900}"#),
+            Some(MobileInlineBridgeMessage::Resize(520.0))
+        );
+        assert_eq!(
+            parse_mobile_inline_bridge_message(r#"{"type":"vibex:resize","height":20}"#),
+            None
+        );
+
+        let parsed_action = parse_mobile_inline_bridge_message(
+            r#"{"type":"vibex:action","actionId":"apply","payload":{"preset":"fast"}}"#,
+        );
+        let mut expected_values = BTreeMap::new();
+        expected_values.insert("preset".to_owned(), serde_json::json!("fast"));
+        assert_eq!(
+            parsed_action,
+            Some(MobileInlineBridgeMessage::Action {
+                action_id: Some("apply".to_owned()),
+                label: None,
+                values: expected_values,
+            })
+        );
+
+        assert_eq!(
+            parse_mobile_inline_bridge_message(
+                r#"{"type":"vibex:mcp_request","requestId":"mcp_1","method":"ui/open-link"}"#
+            ),
+            Some(MobileInlineBridgeMessage::McpRequest)
+        );
     }
 }
