@@ -55,6 +55,7 @@ markdown.workspace = true
 # external editor that rewrites a file reaches the tab that is showing it.
 notify.workspace = true
 qrcode.workspace = true
+regex.workspace = true
 resvg.workspace = true
 pdfium-render.workspace = true
 serde.workspace = true

@@ -15,6 +15,8 @@ use vibex_content::{
     OfficeSheetDocument, OfficeTextDocument,
 };
 
+use crate::locale;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OfficeSurfacePhase {
     Empty,
@@ -29,6 +31,7 @@ pub struct OfficeSurface {
     document_path: Option<PathBuf>,
     generation: u64,
     phase: OfficeSurfacePhase,
+    active_sheet_index: usize,
     note: Option<String>,
 }
 
@@ -63,16 +66,23 @@ impl OfficeSurface {
             OfficeSurfacePhase::Ready(OfficeDocumentModel::Text(document)) => {
                 (true, false, "docx", document.paragraphs.len(), true)
             }
-            OfficeSurfacePhase::Ready(OfficeDocumentModel::Sheet(document)) => (
-                true,
-                false,
-                match document.kind {
-                    OfficeFileKind::Ods => "ods",
-                    _ => "xlsx",
-                },
-                document.rows.len(),
-                true,
-            ),
+            OfficeSurfacePhase::Ready(OfficeDocumentModel::Sheet(document)) => {
+                let row_count = document
+                    .sheets
+                    .get(self.active_sheet_index)
+                    .map(|tab| tab.rows.len())
+                    .unwrap_or_else(|| document.rows.len());
+                (
+                    true,
+                    false,
+                    match document.kind {
+                        OfficeFileKind::Ods => "ods",
+                        _ => "xlsx",
+                    },
+                    row_count,
+                    true,
+                )
+            }
             OfficeSurfacePhase::Ready(OfficeDocumentModel::Presentation(document)) => {
                 (true, false, "pptx", document.slides.len(), true)
             }
@@ -108,6 +118,7 @@ impl OfficeSurface {
             document_path: None,
             generation: 0,
             phase: OfficeSurfacePhase::Empty,
+            active_sheet_index: 0,
             note: None,
         };
         if let Some(path) = document_path {
@@ -120,6 +131,7 @@ impl OfficeSurface {
         self.generation = self.generation.saturating_add(1).max(1);
         let generation = self.generation;
         self.document_path = Some(path.clone());
+        self.active_sheet_index = 0;
         self.phase = OfficeSurfacePhase::Loading;
         let load = cx.background_spawn(async move { load_office_document(path, generation) });
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
@@ -133,6 +145,7 @@ impl OfficeSurface {
                     return;
                 }
                 this.controller = controller;
+                this.active_sheet_index = 0;
                 if matches!(phase, OfficeSurfacePhase::Ready(_)) {
                     this.note = None;
                 }
@@ -153,8 +166,16 @@ impl OfficeSurface {
     fn close_document(&mut self, cx: &mut Context<Self>) {
         let _ = self.controller.close(self.generation);
         self.document_path = None;
+        self.active_sheet_index = 0;
         self.phase = OfficeSurfacePhase::Closed;
-        self.note = Some("Office document closed and parsed content released".into());
+        self.note = Some(
+            locale::text(
+                "Office document closed and parsed content released",
+                "已关闭 Office 文档并释放解析内容",
+                "已關閉 Office 文件並釋放解析內容",
+            )
+            .into(),
+        );
         cx.notify();
     }
 
@@ -177,7 +198,12 @@ impl OfficeSurface {
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                "System open requested".into()
+                locale::text(
+                    "System open requested",
+                    "已请求系统应用打开",
+                    "已請求系統應用開啟",
+                )
+                .into()
             }
             Err(error) => format!("System open failed: {error}"),
         });
@@ -193,16 +219,18 @@ impl OfficeSurface {
                 .gap_2()
                 .p_4()
                 .child(
-                    div()
-                        .font_semibold()
-                        .child("Legacy Office format is not previewable"),
+                    div().font_semibold().child(locale::text(
+                        "Legacy Office format is not previewable",
+                        "旧版 Office 格式暂不支持预览",
+                        "舊版 Office 格式暫不支援預覽",
+                    )),
                 )
                 .child(div().text_sm().child(document.reason_code.clone()))
-                .child(
-                    div()
-                        .text_sm()
-                        .child("Use the explicit system-open action if needed."),
-                )
+                .child(div().text_sm().child(locale::text(
+                    "Use the explicit system-open action if needed.",
+                    "如需查看，请点击“系统打开”。",
+                    "如需檢視，請點擊「系統開啟」。",
+                )))
                 .into_any_element(),
         }
     }
@@ -229,58 +257,148 @@ impl OfficeSurface {
     }
 
     fn render_sheet(&self, sheet: &OfficeSheetDocument, cx: &mut Context<Self>) -> AnyElement {
+        let sheet_count = sheet.sheets.len();
+        let active_index = if sheet_count > 0 {
+            self.active_sheet_index.min(sheet_count - 1)
+        } else {
+            0
+        };
+        let (active_name, active_rows, max_cols) = if let Some(tab) = sheet.sheets.get(active_index)
+        {
+            let cols = tab.rows.iter().map(Vec::len).max().unwrap_or(0);
+            (tab.name.as_str(), tab.rows.as_slice(), cols)
+        } else {
+            let cols = sheet.rows.iter().map(Vec::len).max().unwrap_or(0);
+            (sheet.sheet_name.as_str(), sheet.rows.as_slice(), cols)
+        };
+        let row_count = active_rows.len();
+        let table_min_width = px(((max_cols.max(1) as f32) * 132.0) + 52.0);
+        let sheet_tabs = sheet
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| (idx, tab.name.clone()))
+            .collect::<Vec<_>>();
+
         v_flex()
             .size_full()
             .min_h_0()
             .gap_2()
             .p_3()
             .child(
-                div()
+                h_flex()
                     .flex_none()
-                    .font_semibold()
-                    .child(format!("First sheet · {}", sheet.sheet_name)),
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .overflow_x_scrollbar()
+                            .when(sheet_tabs.len() > 1, |this| {
+                                this.children(sheet_tabs.into_iter().map(|(idx, name)| {
+                                    let selected = idx == active_index;
+                                    Button::new(format!("office-sheet-tab-{idx}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .when(selected, |btn| btn.secondary())
+                                        .label(name)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.active_sheet_index = idx;
+                                            cx.notify();
+                                        }))
+                                }))
+                            })
+                            .when(sheet_count <= 1, |this| {
+                                this.child(
+                                    div()
+                                        .font_semibold()
+                                        .text_sm()
+                                        .child(active_name.to_string()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{row_count} × {max_cols}")),
+                    ),
             )
             .child(
-                uniform_list(
-                    "office-sheet-rows",
-                    sheet.rows.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        let OfficeSurfacePhase::Ready(OfficeDocumentModel::Sheet(sheet)) =
-                            &this.phase
-                        else {
-                            return Vec::new();
-                        };
-                        range
-                            .filter_map(|row_index| {
-                                sheet.rows.get(row_index).map(|row| (row_index, row))
-                            })
-                            .map(|(row_index, row)| {
-                                h_flex().h(px(30.0)).children(row.iter().enumerate().map(
-                                    |(column_index, value)| {
-                                        div()
-                                            .w(px(132.0))
-                                            .h_full()
-                                            .flex_none()
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .px_2()
-                                            .py_1()
-                                            .text_xs()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(if value.is_empty() {
-                                                format!("R{}C{}", row_index + 1, column_index + 1)
-                                            } else {
-                                                value.clone()
-                                            })
-                                    },
-                                ))
-                            })
-                            .collect()
-                    }),
-                )
-                .flex_1()
-                .min_h_0(),
+                div()
+                    .id("office-sheet-horizontal-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_x_scrollbar()
+                    .child(
+                        v_flex().h_full().min_h_0().min_w(table_min_width).child(
+                            uniform_list(
+                                ("office-sheet-rows", active_index),
+                                row_count,
+                                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                    let OfficeSurfacePhase::Ready(OfficeDocumentModel::Sheet(
+                                        sheet,
+                                    )) = &this.phase
+                                    else {
+                                        return Vec::new();
+                                    };
+                                    let rows = sheet
+                                        .sheets
+                                        .get(active_index)
+                                        .map(|tab| tab.rows.as_slice())
+                                        .unwrap_or(sheet.rows.as_slice());
+                                    range
+                                        .filter_map(|row_index| {
+                                            rows.get(row_index).map(|row| (row_index, row))
+                                        })
+                                        .map(|(row_index, row)| {
+                                            let is_header = row_index == 0;
+                                            h_flex()
+                                                .h(px(30.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(44.0))
+                                                        .h_full()
+                                                        .flex_none()
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
+                                                        .bg(cx.theme().muted.opacity(0.45))
+                                                        .px_1p5()
+                                                        .py_1()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("{}", row_index + 1)),
+                                                )
+                                                .children(row.iter().map(|value| {
+                                                    div()
+                                                        .w(px(132.0))
+                                                        .h_full()
+                                                        .flex_none()
+                                                        .border_1()
+                                                        .border_color(cx.theme().border)
+                                                        .when(is_header, |cell| {
+                                                            cell.bg(cx.theme().muted.opacity(0.35))
+                                                                .font_semibold()
+                                                        })
+                                                        .px_2()
+                                                        .py_1()
+                                                        .text_xs()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .child(value.clone())
+                                                }))
+                                        })
+                                        .collect()
+                                }),
+                            )
+                            .flex_1()
+                            .min_h_0(),
+                        ),
+                    ),
             )
             .into_any_element()
     }
@@ -334,16 +452,18 @@ impl Render for OfficeSurface {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        div()
-                            .font_semibold()
-                            .child("Bounded read-only Office preview"),
+                        div().font_semibold().child(locale::text(
+                            "Office preview (read-only)",
+                            "Office 只读预览",
+                            "Office 唯讀預覽",
+                        )),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .child(
                                 Button::new("office-retry")
-                                    .label("Retry")
+                                    .label(locale::text("Retry", "重试", "重試"))
                                     .secondary()
                                     .small()
                                     .disabled(!can_retry)
@@ -351,7 +471,11 @@ impl Render for OfficeSurface {
                             )
                             .child(
                                 Button::new("office-system-open")
-                                    .label("Open in system")
+                                    .label(locale::text(
+                                        "Open in system",
+                                        "系统打开",
+                                        "系統開啟",
+                                    ))
                                     .secondary()
                                     .small()
                                     .disabled(!can_open)
@@ -361,7 +485,7 @@ impl Render for OfficeSurface {
                             )
                             .child(
                                 Button::new("office-close")
-                                    .label("Close")
+                                    .label(locale::text("Close", "关闭", "關閉"))
                                     .secondary()
                                     .small()
                                     .disabled(!can_open)
@@ -375,23 +499,39 @@ impl Render for OfficeSurface {
                 let body = match &self.phase {
                     OfficeSurfacePhase::Empty => div()
                         .p_4()
-                        .child("No Office document selected")
+                        .child(locale::text(
+                            "No Office document selected",
+                            "未选择 Office 文档",
+                            "未選擇 Office 文件",
+                        ))
                         .into_any_element(),
                     OfficeSurfacePhase::Loading => div()
                         .p_4()
-                        .child("Loading Office document…")
+                        .child(locale::text(
+                            "Loading Office document…",
+                            "正在加载 Office 文档…",
+                            "正在載入 Office 文件…",
+                        ))
                         .into_any_element(),
                     OfficeSurfacePhase::Ready(model) => self.render_model(model, cx),
                     OfficeSurfacePhase::Error { code, message } => v_flex()
                         .gap_2()
                         .p_4()
-                        .child(div().font_semibold().child("Office preview failed"))
+                        .child(div().font_semibold().child(locale::text(
+                            "Office preview failed",
+                            "Office 预览失败",
+                            "Office 預覽失敗",
+                        )))
                         .child(div().text_sm().child(code.clone()))
                         .child(div().text_sm().child(message.clone()))
                         .into_any_element(),
                     OfficeSurfacePhase::Closed => div()
                         .p_4()
-                        .child("Office preview closed")
+                        .child(locale::text(
+                            "Office preview closed",
+                            "Office 预览已关闭",
+                            "Office 預覽已關閉",
+                        ))
                         .into_any_element(),
                 };
                 // Sheets scroll via their own uniform_list; wrapping them in the

@@ -1154,6 +1154,11 @@ fn baseline_file_tree_search(root: &Path) -> VibexResult<PerformanceBaselineChec
         case_sensitive: false,
         whole_word: false,
         regex: false,
+        include_ignored: false,
+        path_prefix: None,
+        include_globs: Vec::new(),
+        exclude_globs: Vec::new(),
+        fuzzy: false,
         limit: Some(120),
     })?;
     let elapsed_ms = elapsed_ms(started);

@@ -1277,6 +1277,11 @@ mod tests {
                 case_sensitive: false,
                 whole_word: false,
                 regex: false,
+                include_ignored: false,
+                path_prefix: None,
+                include_globs: Vec::new(),
+                exclude_globs: Vec::new(),
+                fuzzy: false,
                 limit: Some(10_000),
             })
             .await

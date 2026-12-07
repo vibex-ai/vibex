@@ -7,9 +7,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, Render, RenderImage, ScrollHandle,
-    StatefulInteractiveElement as _, Task, WeakEntity, Window, div, img, prelude::*, px,
-    uniform_list,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, Render, RenderImage,
+    ScrollHandle, StatefulInteractiveElement as _, Subscription, Task, WeakEntity, Window, div,
+    img, prelude::*, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, IconName, Selectable as _, Sizable as _,
@@ -17,17 +17,19 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
+    input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
     status_bar::StatusBar,
     v_flex,
 };
-use image::{Frame, RgbaImage};
+use image::{Frame, RgbaImage, imageops};
 use serde::Serialize;
 use vibex_content::{
     ContentResourceMetrics, PdfCancellationToken, PdfDocumentMetadata, PdfPageBitmap,
 };
 use vibex_core::{VibexError, VibexResult};
 
+use crate::locale;
 use crate::pdf_worker::{
     IsolatedPdfExecution, PDF_WORKER_TIMEOUT, PdfWorkerDisposition, PdfWorkerFailure,
     PdfWorkerFaultMode, released_worker_resources, run_isolated_pdf_request,
@@ -51,7 +53,7 @@ enum PdfZoomMode {
 impl PdfZoomMode {
     fn label(self) -> String {
         match self {
-            Self::FitWidth => "Fit width".into(),
+            Self::FitWidth => locale::text("Fit width", "适应宽度", "適應寬度").into(),
             Self::Percent(percent) => format!("{percent}%"),
         }
     }
@@ -85,6 +87,7 @@ struct PdfRenderedPage {
     page_index: usize,
     width: u32,
     height: u32,
+    raw_bgra: Arc<RgbaImage>,
     image: Arc<RenderImage>,
 }
 
@@ -246,6 +249,8 @@ pub struct PdfSurface {
     worker_processes: PdfWorkerProcessMetrics,
     current_page: usize,
     zoom_mode: PdfZoomMode,
+    rotation_quarter_turns: u8,
+    continuous_scroll: bool,
     current_target_width: u16,
     viewport_width: f32,
     document_generation: u64,
@@ -256,6 +261,8 @@ pub struct PdfSurface {
     picker_task: Option<Task<()>>,
     resize_task: Option<Task<()>>,
     viewport_scroll: ScrollHandle,
+    page_jump_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
     note: Option<String>,
 }
 
@@ -304,6 +311,27 @@ impl PdfSurface {
         self.zoom_in(cx);
     }
 
+    fn rotate_clockwise(&mut self, cx: &mut Context<Self>) {
+        self.rotation_quarter_turns = (self.rotation_quarter_turns + 1) % 4;
+        self.apply_rotation_to_rendered_pages();
+        cx.notify();
+    }
+
+    fn toggle_continuous_scroll(&mut self, cx: &mut Context<Self>) {
+        self.continuous_scroll = !self.continuous_scroll;
+        cx.notify();
+    }
+
+    fn apply_rotation_to_rendered_pages(&mut self) {
+        let turns = self.rotation_quarter_turns;
+        for page in &mut self.rendered_pages {
+            let rotated = rotate_rgba_image(&page.raw_bgra, turns);
+            page.width = rotated.width();
+            page.height = rotated.height();
+            page.image = Arc::new(RenderImage::new(vec![Frame::new(rotated)]));
+        }
+    }
+
     pub fn new(
         library_path: Result<PathBuf, VibexError>,
         initial_document: Option<PathBuf>,
@@ -313,6 +341,17 @@ impl PdfSurface {
     ) -> Self {
         let library_path = library_path.map_err(Into::into);
         let viewport_width = f32::from(window.viewport_size().width);
+        let page_jump_input = cx.new(|cx| InputState::new(window, cx).placeholder("1"));
+        let sub = cx.subscribe(&page_jump_input, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let raw = state.read(cx).value().trim().to_string();
+                if let Ok(page_one_based) = raw.parse::<usize>()
+                    && page_one_based >= 1
+                {
+                    this.request_page(page_one_based - 1, cx);
+                }
+            }
+        });
         let mut this = Self {
             library_path,
             document_path: None,
@@ -325,6 +364,8 @@ impl PdfSurface {
             worker_processes: PdfWorkerProcessMetrics::default(),
             current_page: 0,
             zoom_mode: PdfZoomMode::FitWidth,
+            rotation_quarter_turns: 0,
+            continuous_scroll: false,
             current_target_width: fit_target_width(viewport_width),
             viewport_width,
             document_generation: 0,
@@ -335,6 +376,8 @@ impl PdfSurface {
             picker_task: None,
             resize_task: None,
             viewport_scroll: ScrollHandle::new(),
+            page_jump_input,
+            _subscriptions: vec![sub],
             note: None,
         };
         if let Some(path) = initial_document {
@@ -579,11 +622,17 @@ impl PdfSurface {
             Ok(PdfWorkerValue::Loaded { metadata, pages }) => {
                 self.metadata = Some(metadata);
                 self.rendered_pages = pages;
+                if self.rotation_quarter_turns != 0 {
+                    self.apply_rotation_to_rendered_pages();
+                }
                 self.phase = PdfSurfacePhase::Ready;
                 self.scroll_to_current_page();
             }
             Ok(PdfWorkerValue::Rendered { pages }) => {
                 self.rendered_pages = pages;
+                if self.rotation_quarter_turns != 0 {
+                    self.apply_rotation_to_rendered_pages();
+                }
                 self.phase = PdfSurfacePhase::Ready;
                 self.scroll_to_current_page();
             }
@@ -760,6 +809,8 @@ impl PdfSurface {
             .map_or(0, |metadata| metadata.page_count);
         let current_page = self.current_page;
         let zoom_mode = self.zoom_mode;
+        let continuous = self.continuous_scroll;
+        let rotation_deg = u16::from(self.rotation_quarter_turns) * 90;
         h_flex()
             .h(px(44.0))
             .flex_none()
@@ -777,7 +828,7 @@ impl PdfSurface {
                             .small()
                             .secondary()
                             .icon(IconName::File)
-                            .label("Open PDF")
+                            .label(locale::text("Open PDF", "打开 PDF", "開啟 PDF"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.choose_document(cx))),
                     )
@@ -786,7 +837,7 @@ impl PdfSurface {
                             .small()
                             .secondary()
                             .icon(IconName::ExternalLink)
-                            .label("System open")
+                            .label(locale::text("System open", "系统打开", "系統開啟"))
                             .disabled(!has_document)
                             .on_click(cx.listener(|this, _, _, cx| this.open_in_system(cx))),
                     )
@@ -794,13 +845,14 @@ impl PdfSurface {
                         Button::new("pdf-close")
                             .small()
                             .ghost()
-                            .label("Close")
+                            .label(locale::text("Close", "关闭", "關閉"))
                             .disabled(!has_document)
                             .on_click(cx.listener(|this, _, _, cx| this.close_document(cx))),
                     ),
             )
             .child(
                 h_flex()
+                    .items_center()
                     .gap_1()
                     .child(
                         Button::new("pdf-previous")
@@ -812,13 +864,22 @@ impl PdfSurface {
                                 this.request_page(this.current_page.saturating_sub(1), cx)
                             })),
                     )
-                    .child(div().min_w(px(74.0)).text_center().text_sm().child(
-                        if page_count == 0 {
-                            "— / —".into()
-                        } else {
-                            format!("{} / {page_count}", current_page + 1)
-                        },
-                    ))
+                    .child(
+                        div()
+                            .w(px(52.0))
+                            .child(Input::new(&self.page_jump_input).xsmall().disabled(page_count == 0)),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(44.0))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if page_count == 0 {
+                                "/ —".into()
+                            } else {
+                                format!("/ {page_count} ({})", current_page + 1)
+                            }),
+                    )
                     .child(
                         Button::new("pdf-next")
                             .small()
@@ -828,6 +889,30 @@ impl PdfSurface {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.request_page(this.current_page.saturating_add(1), cx)
                             })),
+                    )
+                    .child(
+                        Button::new("pdf-rotate")
+                            .small()
+                            .ghost()
+                            .label(if rotation_deg == 0 {
+                                "90°".to_string()
+                            } else {
+                                format!("{rotation_deg}°")
+                            })
+                            .tooltip(locale::text("Rotate 90°", "旋转 90°", "旋轉 90°"))
+                            .disabled(page_count == 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.rotate_clockwise(cx))),
+                    )
+                    .child(
+                        Button::new("pdf-continuous")
+                            .small()
+                            .ghost()
+                            .selected(continuous)
+                            .label(locale::text("Continuous", "连续", "連續"))
+                            .disabled(page_count == 0)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_continuous_scroll(cx)),
+                            ),
                     )
                     .child(
                         Button::new("pdf-zoom-out")
@@ -882,7 +967,7 @@ impl PdfSurface {
                     .text_xs()
                     .font_semibold()
                     .text_color(cx.theme().muted_foreground)
-                    .child("PAGES"),
+                    .child(locale::text("PAGES", "页面", "頁面")),
             )
             .child(
                 uniform_list(
@@ -897,7 +982,7 @@ impl PdfSurface {
                                     .w_full()
                                     .justify_start()
                                     .selected(page_index == selected)
-                                    .label(format!("Page {}", page_index + 1))
+                                    .label(format!("{} {}", locale::text("Page", "第", "第"), page_index + 1))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.request_page(page_index, cx)
                                     }))
@@ -914,6 +999,7 @@ impl PdfSurface {
     fn render_document(&self, cx: &mut Context<Self>) -> AnyElement {
         let pages = self.rendered_pages.clone();
         let current_page = self.current_page;
+        let continuous = self.continuous_scroll;
         let rendering = self.phase == PdfSurfacePhase::Rendering;
         v_flex()
             .flex_1()
@@ -935,8 +1021,10 @@ impl PdfSurface {
                     .children(
                         pages
                             .into_iter()
-                            .filter(move |page| page.page_index == current_page)
+                            .filter(move |page| continuous || page.page_index == current_page)
                             .map(|page| {
+                                let page_index = page.page_index;
+                                let is_current = page_index == current_page;
                                 v_flex()
                                     .id(format!("pdf-rendered-page-{}", page.page_index))
                                     .flex_none()
@@ -945,15 +1033,31 @@ impl PdfSurface {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
+                                            .text_color(if is_current {
+                                                cx.theme().foreground
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
                                             .child(format!("Page {}", page.page_index + 1)),
                                     )
                                     .child(
-                                        div().rounded_sm().bg(gpui::white()).shadow_md().child(
-                                            img(page.image)
-                                                .w(px(page.width as f32))
-                                                .h(px(page.height as f32)),
-                                        ),
+                                        div()
+                                            .rounded_sm()
+                                            .bg(gpui::white())
+                                            .shadow_md()
+                                            .child(
+                                                img(page.image)
+                                                    .w(px(page.width as f32))
+                                                    .h(px(page.height as f32)),
+                                            )
+                                            .when(continuous && !is_current, |this| {
+                                                this.cursor_pointer().on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.request_page(page_index, cx);
+                                                    }),
+                                                )
+                                            }),
                                     )
                             }),
                     ),
@@ -971,7 +1075,11 @@ impl PdfSurface {
                         .px_3()
                         .py_2()
                         .text_sm()
-                        .child("Rendering visible pages…"),
+                        .child(locale::text(
+                            "Rendering visible pages…",
+                            "正在渲染页面…",
+                            "正在渲染頁面…",
+                        )),
                 )
             })
             .into_any_element()
@@ -1242,6 +1350,15 @@ fn render_images(
     Ok(pages)
 }
 
+fn rotate_rgba_image(buffer: &RgbaImage, quarter_turns: u8) -> RgbaImage {
+    match quarter_turns % 4 {
+        1 => imageops::rotate90(buffer),
+        2 => imageops::rotate180(buffer),
+        3 => imageops::rotate270(buffer),
+        _ => buffer.clone(),
+    }
+}
+
 fn render_image(bitmap: PdfPageBitmap) -> Result<PdfRenderedPage, PdfSurfaceError> {
     let mut bgra = bitmap.rgba.to_vec();
     for pixel in bgra.as_chunks_mut::<4>().0 {
@@ -1253,10 +1370,12 @@ fn render_image(bitmap: PdfPageBitmap) -> Result<PdfRenderedPage, PdfSurfaceErro
             "PDF page bitmap could not be prepared for GPUI",
         ))
     })?;
+    let raw_bgra = Arc::new(buffer.clone());
     Ok(PdfRenderedPage {
         page_index: bitmap.page_index,
         width: bitmap.width,
         height: bitmap.height,
+        raw_bgra,
         image: Arc::new(RenderImage::new(vec![Frame::new(buffer)])),
     })
 }

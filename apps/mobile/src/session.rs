@@ -10891,6 +10891,11 @@ impl SessionService {
                             case_sensitive: options.case_sensitive,
                             whole_word: options.whole_word,
                             regex: options.regex,
+                            include_ignored: false,
+                            path_prefix: None,
+                            include_globs: Vec::new(),
+                            exclude_globs: Vec::new(),
+                            fuzzy: false,
                             limit: Some(50),
                         })
                         .await

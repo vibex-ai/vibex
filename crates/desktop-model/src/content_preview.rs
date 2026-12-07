@@ -33,7 +33,8 @@ pub fn content_preview_kind(file: &FileReadResponse) -> ContentPreviewKind {
         FilePreviewKind::Markdown => ContentPreviewKind::Markdown,
         FilePreviewKind::Image => ContentPreviewKind::Image,
         FilePreviewKind::Binary => match path_kind {
-            ContentPreviewKind::MediaExternalOnly
+            ContentPreviewKind::Image
+            | ContentPreviewKind::MediaExternalOnly
             | ContentPreviewKind::Pdf
             | ContentPreviewKind::Office => path_kind,
             _ => ContentPreviewKind::UnsupportedBinary,
@@ -44,7 +45,9 @@ pub fn content_preview_kind(file: &FileReadResponse) -> ContentPreviewKind {
 pub fn content_preview_kind_for_path(path: &str) -> ContentPreviewKind {
     match extension(path).as_deref() {
         Some("md" | "mdx" | "markdown") => ContentPreviewKind::Markdown,
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp") => ContentPreviewKind::Image,
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tif" | "tiff") => {
+            ContentPreviewKind::Image
+        }
         Some(
             "aac" | "avi" | "flac" | "m4a" | "mkv" | "mov" | "mp3" | "mp4" | "ogg" | "wav" | "webm",
         ) => ContentPreviewKind::MediaExternalOnly,

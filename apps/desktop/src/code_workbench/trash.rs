@@ -1,0 +1,209 @@
+//! Cross-platform move-to-trash helper for local workspace files.
+//!
+//! Keeps deleted workspace files recoverable via the OS Trash / Recycle Bin
+//! instead of permanently unlinking them when the user performs a standard
+//! delete in the File panel.
+
+use std::path::Path;
+
+pub fn move_path_to_trash(path: &Path) -> Result<(), String> {
+    if !path.exists() && path.symlink_metadata().is_err() {
+        return Err(format!("Path does not exist: {}", path.display()));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        move_to_linux_xdg_trash(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        move_to_macos_trash(path)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        move_to_windows_recycle_bin(path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+        Err("Trash is not supported on this operating system".to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn move_to_linux_xdg_trash(path: &Path) -> Result<(), String> {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    // Prefer `gio trash` when installed since it handles cross-mount trash
+    // directories cleanly per the FreeDesktop Trash specification.
+    if let Ok(output) = Command::new("gio").arg("trash").arg(path).output()
+        && output.status.success()
+    {
+        return Ok(());
+    }
+
+    let trash_root = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local").join("share"))
+        })
+        .ok_or_else(|| "Unable to determine user Trash directory".to_string())?
+        .join("Trash");
+
+    let files_dir = trash_root.join("files");
+    let info_dir = trash_root.join("info");
+    fs::create_dir_all(&files_dir).map_err(|error| format!("Failed to prepare Trash: {error}"))?;
+    fs::create_dir_all(&info_dir)
+        .map_err(|error| format!("Failed to prepare Trash metadata: {error}"))?;
+
+    let abs_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let base_name = abs_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("item");
+
+    let mut candidate_name = base_name.to_string();
+    let mut counter = 1usize;
+    while files_dir.join(&candidate_name).exists()
+        || info_dir.join(format!("{candidate_name}.trashinfo")).exists()
+    {
+        counter += 1;
+        candidate_name = format!("{base_name}.{counter}");
+    }
+
+    let encoded_path = percent_encode_trash_path(&abs_path.to_string_lossy());
+    let deletion_date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let trash_info = format!(
+        "[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n"
+    );
+    let info_path = info_dir.join(format!("{candidate_name}.trashinfo"));
+    fs::write(&info_path, trash_info)
+        .map_err(|error| format!("Failed to write Trash metadata: {error}"))?;
+
+    let target_path = files_dir.join(&candidate_name);
+    if let Err(rename_error) = fs::rename(&abs_path, &target_path) {
+        // Cross-device rename fallback: copy then remove original.
+        if let Err(copy_error) = copy_recursive(&abs_path, &target_path) {
+            let _ = fs::remove_file(&info_path);
+            return Err(format!(
+                "Failed to move to Trash ({rename_error}; copy fallback: {copy_error})"
+            ));
+        }
+        let remove_result = if abs_path.is_dir() && !abs_path.is_symlink() {
+            fs::remove_dir_all(&abs_path)
+        } else {
+            fs::remove_file(&abs_path)
+        };
+        if let Err(remove_error) = remove_result {
+            return Err(format!(
+                "Copied to Trash but failed to remove original: {remove_error}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn percent_encode_trash_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            other => {
+                encoded.push_str(&format!("%{other:02X}"));
+            }
+        }
+    }
+    encoded
+}
+
+#[cfg(target_os = "linux")]
+fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::fs;
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn move_to_macos_trash(path: &Path) -> Result<(), String> {
+    use std::process::Command;
+
+    let abs_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let escaped = abs_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let script = format!("tell application \"Finder\" to delete POSIX file \"{escaped}\"");
+    let output = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|error| format!("Failed to invoke Finder Trash: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| "Unable to determine macOS Trash directory".to_string())?;
+    let trash_dir = std::path::PathBuf::from(home).join(".Trash");
+    let base_name = abs_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("item");
+    let mut candidate = trash_dir.join(base_name);
+    let mut counter = 1usize;
+    while candidate.exists() {
+        counter += 1;
+        candidate = trash_dir.join(format!("{base_name}.{counter}"));
+    }
+    std::fs::rename(&abs_path, &candidate)
+        .map_err(|error| format!("Failed to move to ~/.Trash: {error}"))
+}
+
+#[cfg(target_os = "windows")]
+fn move_to_windows_recycle_bin(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Command;
+
+    let abs_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let escaped = abs_path.to_string_lossy().replace('\'', "''");
+    let script = if abs_path.is_dir() {
+        format!(
+            "Add-Type -AssemblyName Microsoft.VisualBasic; \
+             [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+        )
+    } else {
+        format!(
+            "Add-Type -AssemblyName Microsoft.VisualBasic; \
+             [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+        )
+    };
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    cmd.creation_flags(0x0800_0000);
+    let output = cmd
+        .output()
+        .map_err(|error| format!("Failed to move item to Recycle Bin: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}

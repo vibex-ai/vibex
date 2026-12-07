@@ -461,6 +461,17 @@ impl PreviewState {
         true
     }
 
+    pub fn promote_temporary_tab(&mut self, tab_id: &str) -> bool {
+        let Some(tab) = self.tabs.get_mut(tab_id) else {
+            return false;
+        };
+        if !tab.temporary {
+            return false;
+        }
+        tab.temporary = false;
+        true
+    }
+
     pub fn focus(&mut self, tab_id: &str) -> bool {
         let Some(pane_id) = pane_containing_tab(&self.root, tab_id).map(str::to_string) else {
             return false;

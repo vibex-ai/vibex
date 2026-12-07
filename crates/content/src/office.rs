@@ -88,12 +88,23 @@ pub struct OfficeTextDocument {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OfficeSheetTab {
+    pub name: String,
+    pub rows: Vec<Vec<String>>,
+    pub truncated_rows: bool,
+    pub truncated_columns: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OfficeSheetDocument {
     pub kind: OfficeFileKind,
     pub sheet_name: String,
     pub rows: Vec<Vec<String>>,
     pub truncated_rows: bool,
     pub truncated_columns: bool,
+    #[serde(default)]
+    pub sheets: Vec<OfficeSheetTab>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -640,6 +651,37 @@ fn parse_docx<R: Read + std::io::Seek>(
     })
 }
 
+fn parse_xlsx_workbook_sheet_names(
+    xml: &str,
+    guard: &OfficeParseGuard<'_>,
+) -> VibexResult<Vec<String>> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut names = Vec::new();
+    loop {
+        guard.check()?;
+        match reader.read_event_into(&mut buf).map_err(|_| {
+            VibexError::validation("office_xml_malformed", "Office XML is malformed")
+        })? {
+            Event::Empty(event) | Event::Start(event)
+                if local_name(event.name().as_ref()) == b"sheet" =>
+            {
+                for attr in event.attributes().flatten() {
+                    if local_name(attr.key.as_ref()) == b"name"
+                        && let Ok(name) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    {
+                        names.push(name.into_owned());
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(names)
+}
+
 fn parse_xlsx<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     stats: &mut ArchiveStats,
@@ -649,16 +691,69 @@ fn parse_xlsx<R: Read + std::io::Seek>(
         .map(|xml| extract_text_nodes(&xml, &[b"t"], guard))
         .transpose()?
         .unwrap_or_default();
-    let sheet_xml = read_archive_text(archive, "xl/worksheets/sheet1.xml", stats, guard)?;
-    let rows = parse_xlsx_sheet(&sheet_xml, &shared_strings, guard)?;
+    let workbook_names = read_optional_archive_text(archive, "xl/workbook.xml", stats, guard)?
+        .map(|xml| parse_xlsx_workbook_sheet_names(&xml, guard))
+        .transpose()?
+        .unwrap_or_default();
+
+    let mut sheet_paths: Vec<(usize, String)> = Vec::new();
+    for index in 0..archive.len() {
+        guard.check()?;
+        let file = archive.by_index(index).map_err(|_| {
+            VibexError::validation(
+                "office_archive_entry_invalid",
+                "Office archive entry is invalid",
+            )
+        })?;
+        let Ok(name) = file.name() else {
+            continue;
+        };
+        let name = name.into_owned();
+        if let Some(rest) = name
+            .strip_prefix("xl/worksheets/sheet")
+            .and_then(|s| s.strip_suffix(".xml"))
+            && let Ok(order) = rest.parse::<usize>()
+        {
+            sheet_paths.push((order, name));
+        }
+    }
+    sheet_paths.sort_by_key(|(order, _)| *order);
+    if sheet_paths.is_empty() {
+        sheet_paths.push((1, "xl/worksheets/sheet1.xml".to_string()));
+    }
+
+    let mut sheets = Vec::new();
+    for (idx, (_, path)) in sheet_paths.into_iter().take(16).enumerate() {
+        let sheet_xml = read_archive_text(archive, &path, stats, guard)?;
+        let rows = parse_xlsx_sheet(&sheet_xml, &shared_strings, guard)?;
+        let truncated_rows = rows.len() >= OFFICE_SHEET_ROW_LIMIT;
+        let truncated_columns = rows.iter().any(|row| row.len() >= OFFICE_SHEET_COLUMN_LIMIT);
+        let name = workbook_names
+            .get(idx)
+            .cloned()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("Sheet{}", idx + 1));
+        sheets.push(OfficeSheetTab {
+            name,
+            rows,
+            truncated_rows,
+            truncated_columns,
+        });
+    }
+
+    let first = sheets.first().cloned().unwrap_or(OfficeSheetTab {
+        name: "Sheet1".to_string(),
+        rows: Vec::new(),
+        truncated_rows: false,
+        truncated_columns: false,
+    });
     Ok(OfficeSheetDocument {
         kind: OfficeFileKind::Xlsx,
-        sheet_name: "Sheet1".to_string(),
-        truncated_rows: rows.len() >= OFFICE_SHEET_ROW_LIMIT,
-        truncated_columns: rows
-            .iter()
-            .any(|row| row.len() >= OFFICE_SHEET_COLUMN_LIMIT),
-        rows,
+        sheet_name: first.name,
+        truncated_rows: first.truncated_rows,
+        truncated_columns: first.truncated_columns,
+        rows: first.rows,
+        sheets,
     })
 }
 
@@ -770,11 +865,14 @@ fn parse_ods<R: Read + std::io::Seek>(
     guard: &OfficeParseGuard<'_>,
 ) -> VibexResult<OfficeSheetDocument> {
     let xml = read_archive_text(archive, "content.xml", stats, guard)?;
-    let mut rows = Vec::new();
+    let mut sheets: Vec<OfficeSheetTab> = Vec::new();
+    let mut current_sheet_name = String::from("Sheet1");
+    let mut rows: Vec<Vec<String>> = Vec::new();
     let mut current = Vec::new();
     let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
+    let mut in_table = false;
     let mut in_cell = false;
     let mut depth = 0usize;
     loop {
@@ -791,6 +889,21 @@ fn parse_ods<R: Read + std::io::Seek>(
                     ));
                 }
                 match local_name(event.name().as_ref()) {
+                    b"table" => {
+                        in_table = true;
+                        rows = Vec::new();
+                        current_sheet_name = event
+                            .attributes()
+                            .flatten()
+                            .find(|attr| local_name(attr.key.as_ref()) == b"name")
+                            .and_then(|attr| {
+                                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .ok()
+                            })
+                            .map(|name| name.into_owned())
+                            .filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| format!("Sheet{}", sheets.len() + 1));
+                    }
                     b"table-row" => current = Vec::new(),
                     b"table-cell" => in_cell = true,
                     _ => {}
@@ -830,6 +943,21 @@ fn parse_ods<R: Read + std::io::Seek>(
                     b"table-row" if rows.len() < OFFICE_SHEET_ROW_LIMIT => {
                         rows.push(current.clone());
                     }
+                    b"table" if in_table => {
+                        in_table = false;
+                        if sheets.len() < 16 {
+                            let truncated_rows = rows.len() >= OFFICE_SHEET_ROW_LIMIT;
+                            let truncated_columns = rows
+                                .iter()
+                                .any(|row| row.len() >= OFFICE_SHEET_COLUMN_LIMIT);
+                            sheets.push(OfficeSheetTab {
+                                name: current_sheet_name.clone(),
+                                rows: std::mem::take(&mut rows),
+                                truncated_rows,
+                                truncated_columns,
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 depth = depth.saturating_sub(1);
@@ -845,14 +973,26 @@ fn parse_ods<R: Read + std::io::Seek>(
         }
         buf.clear();
     }
+    if sheets.is_empty() {
+        let truncated_rows = rows.len() >= OFFICE_SHEET_ROW_LIMIT;
+        let truncated_columns = rows
+            .iter()
+            .any(|row| row.len() >= OFFICE_SHEET_COLUMN_LIMIT);
+        sheets.push(OfficeSheetTab {
+            name: "Sheet1".to_string(),
+            rows,
+            truncated_rows,
+            truncated_columns,
+        });
+    }
+    let first = sheets[0].clone();
     Ok(OfficeSheetDocument {
         kind: OfficeFileKind::Ods,
-        sheet_name: "Sheet1".to_string(),
-        truncated_rows: rows.len() >= OFFICE_SHEET_ROW_LIMIT,
-        truncated_columns: rows
-            .iter()
-            .any(|row| row.len() >= OFFICE_SHEET_COLUMN_LIMIT),
-        rows,
+        sheet_name: first.name,
+        truncated_rows: first.truncated_rows,
+        truncated_columns: first.truncated_columns,
+        rows: first.rows,
+        sheets,
     })
 }
 

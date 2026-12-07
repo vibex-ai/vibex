@@ -26,6 +26,9 @@ pub enum FileEncoding {
     #[default]
     Utf8,
     Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Latin1,
     Binary,
 }
 
@@ -127,6 +130,16 @@ pub struct FileSearchRequest {
     pub whole_word: bool,
     #[serde(default)]
     pub regex: bool,
+    #[serde(default)]
+    pub include_ignored: bool,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default)]
+    pub fuzzy: bool,
     pub limit: Option<u32>,
 }
 

@@ -1,3 +1,8 @@
+mod editor_commands;
+mod formatter;
+mod outline;
+mod trash;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::Read;
@@ -18,13 +23,13 @@ use crate::terminal_transport::{
 use crate::typography::code_font_weight;
 use gpui::{
     AccessibleAction, Anchor, AnyElement, AnyWindowHandle, App, ClipboardItem, Context,
-    DismissEvent, DragMoveEvent, Entity, EntityId, FocusHandle, Focusable as _, HighlightStyle,
-    Hsla, Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton,
+    DismissEvent, DragMoveEvent, Entity, EntityId, ExternalPaths, FocusHandle, Focusable as _,
+    HighlightStyle, Hsla, Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton,
     MouseDownEvent, Orientation, ParentElement as _, PathBuilder, Render, RenderImage, Resource,
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, canvas, deferred,
-    div, img, list, point, prelude::*, px, relative, uniform_list,
+    Styled as _, StyledText, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    canvas, deferred, div, img, list, point, prelude::*, px, relative, uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, IndexPath, Rope,
@@ -39,10 +44,12 @@ use gpui_component::{
     },
     h_flex,
     input::{
-        Editor, EditorState, Input, InputEvent, InputGroup, InputGroupAddon,
-        InputGroupAddonAlignment, InputGroupButton, InputGroupInput, InputState,
+        Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEvent,
+        InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton, InputGroupInput,
+        InputState, LineDecoration, LineDecorationCollection, LineDecorationProvider,
         OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position,
-        Replace, Search, TextDecoration, TextDecorationCollection, Textarea, TextareaState,
+        Replace, Search, TabSize, TextDecoration, TextDecorationCollection, Textarea,
+        TextareaState,
     },
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::NotificationType,
@@ -79,25 +86,31 @@ use vibex_core::{
 use vibex_desktop_model::{
     BoundedImageCache, BrowserUiState, ContentPreviewKind, DEFAULT_EDITOR_AUTOSAVE_DELAY_MS,
     EditorAutosaveMode, EditorBufferAvailability, EditorBufferRegistry, EditorExternalState,
-    EditorRecoverySnapshot, FILE_TREE_POLL_MS, FileExplorerRow, FileIconKind, FileMutationKind,
-    FileTreeLoadState, FileTreeProjection, GitCommitPatchRow, GitMutationKind,
-    GitPathSelectionState, GitQueryKind, GitSelectionKey, GitTreeRow, GitTreeRowKind,
-    GitWorkbenchMode, GitWorkbenchPresentation, GitWorkbenchState, ImageCacheKey,
+    EditorRecoverySnapshot, FILE_TREE_POLL_MS, FileExplorerRow, FileIconKind,
+    FileMutationKind, FileTreeLoadState, FileTreeProjection, FileTreeSortMode, GitCommitPatchRow,
+    GitMutationKind, GitPathSelectionState, GitQueryKind, GitSelectionKey, GitTreeRow,
+    GitTreeRowKind, GitWorkbenchMode, GitWorkbenchPresentation, GitWorkbenchState, ImageCacheKey,
     PendingFileMutation, PreviewCloseDisposition, PreviewPane, PreviewSplitNode,
     PreviewSplitPosition, PreviewState, PreviewTab, PreviewTarget, UnifiedDiffLineKind,
-    WorktreeLifecycleDisplayState, WorktreeLifecycleView, clamp_editor_autosave_delay_ms,
-    content_preview_kind, content_preview_kind_for_path, file_icon_descriptor, mutation_scope,
+    WordDiffKind, WorktreeLifecycleDisplayState, WorktreeLifecycleView,
+    clamp_editor_autosave_delay_ms, content_preview_kind, content_preview_kind_for_path,
+    file_icon_descriptor, mutation_scope,
 };
 use vibex_desktop_runtime::validate_external_open_url;
 use vibex_terminal::TerminalManager;
 
-use crate::actions::{GoToLineInEditor, SaveActiveFile};
+use crate::actions::{
+    FocusWorkspaceSearch, FormatActiveFile, GoToLineInEditor, OpenDocumentOutline, OpenQuickOpen,
+    SaveActiveFile, SendSelectionToChat, ToggleLineComment, ZoomEditorIn, ZoomEditorOut,
+    ZoomEditorReset,
+};
 use crate::app::{VibexWorkbench, session_search_keyword_highlight, session_search_match_ranges};
 use crate::assets::{BUNDLED_SANS_FAMILY, agent_brand_icon, file_icon, open_tool_brand_icon};
 use crate::browser_surface::{BrowserSurface, BrowserSurfaceEvent, OrphanTextures};
 use crate::directory_picker::{DirectoryPickHandler, DirectoryPickerDialog};
 use crate::gpui_ext::{ScrollGutter as _, solid_empty_border, tab_strip_drop_cue};
 use crate::hint_layer::{self, hint_notification};
+use crate::image_editor::ImageEditSession;
 use crate::locale;
 use crate::motion::{hover_blend, hover_listener};
 use crate::office_surface::OfficeSurface;
@@ -362,6 +375,8 @@ struct FileSearchOptions {
     case_sensitive: bool,
     whole_word: bool,
     regex: bool,
+    fuzzy: bool,
+    include_ignored: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +384,8 @@ enum FileSearchOption {
     CaseSensitive,
     WholeWord,
     Regex,
+    Fuzzy,
+    IncludeIgnored,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,7 +431,7 @@ pub(crate) struct CodeWorkbenchPersistedState {
     pub selected_terminal_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CodeWorkbenchEvent {
     LayoutChanged {
         fullscreen: bool,
@@ -424,6 +441,13 @@ pub(crate) enum CodeWorkbenchEvent {
     BrowserCaptureQualityChanged(BrowserCaptureQuality),
     /// An inline timeline HTML/MCP App browser surface became ready or updated.
     InlineUiSurfaceReady,
+    /// Insert a file or code selection reference into the active Agent composer.
+    InsertComposerReference {
+        text: String,
+        focus: bool,
+    },
+    /// Ask the right rail to reveal the Files tab and focus the workspace search bar.
+    FocusWorkspaceSearchRequested,
 }
 
 const MAX_INLINE_UI_BROWSER_SURFACES: usize = 3;
@@ -568,6 +592,17 @@ struct EditorFindState {
     replace_input: Entity<InputState>,
     /// Whether the replace row is on screen.
     replace_open: bool,
+    /// Advanced find options. When all are false, the editor's native search
+    /// session drives matches; when any is enabled, custom match ranges drive
+    /// highlights and replacement.
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    in_selection: bool,
+    selection_scope: Option<Range<usize>>,
+    advanced_matches: Vec<Range<usize>>,
+    advanced_current: usize,
+    advanced_error: Option<String>,
     /// The field's typing and Enter, routed to the bar for as long as it lives.
     _query_events: Subscription,
     /// The replace field's Enter, routed the same way.
@@ -576,6 +611,7 @@ struct EditorFindState {
     /// did not change it must not push it again, or the session's anchor would
     /// move on every repaint.
     synced_query: String,
+    synced_options_key: (bool, bool, bool, bool, Option<Range<usize>>),
 }
 
 impl EditorFindState {
@@ -583,6 +619,20 @@ impl EditorFindState {
     /// literally: trimming would stop a reader from matching a leading space.
     fn query(&self, cx: &App) -> String {
         self.query_input.read(cx).value().to_string()
+    }
+
+    fn uses_advanced(&self) -> bool {
+        self.case_sensitive || self.whole_word || self.regex || self.in_selection
+    }
+
+    fn options_key(&self) -> (bool, bool, bool, bool, Option<Range<usize>>) {
+        (
+            self.case_sensitive,
+            self.whole_word,
+            self.regex,
+            self.in_selection,
+            self.selection_scope.clone(),
+        )
     }
 }
 
@@ -786,6 +836,23 @@ struct ParkedStateLayout {
     panel: PanelPresentationState,
 }
 
+struct AgentEditLineProvider {
+    rows: BTreeSet<usize>,
+}
+
+impl LineDecorationProvider for AgentEditLineProvider {
+    fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
+        if self.rows.is_empty() {
+            return Vec::new();
+        }
+        let tint = cx.theme().accent.opacity(0.14);
+        self.rows
+            .range(rows)
+            .map(|&row| LineDecoration::new(row).with_background(tint))
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 struct EditorBinding {
     id: u64,
@@ -794,12 +861,110 @@ struct EditorBinding {
     /// [`editor_selection_mirror`].
     selection_mirror: TextDecorationCollection,
     /// The find bar's hits, marked on the editor's scrollbar track.
-    ///
-    /// The bar's count says how many matches there are; the ruler says where.
-    /// It draws on the scrollbar rather than in the text, so an empty
-    /// collection costs no layout and the file does not shift when a find
-    /// opens or closes.
     find_ruler: OverviewRulerDecorationCollection,
+    /// Inline Git diff bars painted in the gutter for dirty hunks.
+    git_gutter: GutterDecorationCollection,
+    /// Transient highlight band painted on lines rewritten by an external agent/tool.
+    agent_edit_lines: LineDecorationCollection,
+    /// Custom highlights when advanced find (case/word/regex/selection) is active.
+    advanced_find_decorations: TextDecorationCollection,
+    /// Active indentation width & tab style for this buffer.
+    tab_size: usize,
+    hard_tabs: bool,
+    /// Cached dirty hunks computed against the buffer's saved content.
+    last_hunks: Vec<editor_commands::EditorDiffHunk>,
+    /// Whether an external clean reload recently updated this buffer.
+    agent_edited_notice: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MarkdownViewMode {
+    #[default]
+    Preview,
+    Split,
+    Source,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiffTabViewOptions {
+    split_view: bool,
+    wrap_lines: bool,
+}
+
+impl Default for DiffTabViewOptions {
+    fn default() -> Self {
+        Self {
+            split_view: false,
+            wrap_lines: true,
+        }
+    }
+}
+
+struct QuickOpenEntry {
+    path: String,
+    is_open: bool,
+}
+
+struct QuickOpenOverlay {
+    input: Entity<InputState>,
+    all_entries: Vec<QuickOpenEntry>,
+    filtered: Vec<String>,
+    selected_index: usize,
+    loading: bool,
+    _subscription: Subscription,
+}
+
+struct OutlineOverlay {
+    path: String,
+    input: Entity<InputState>,
+    all_symbols: Vec<outline::DocumentSymbol>,
+    filtered: Vec<outline::DocumentSymbol>,
+    selected_index: usize,
+    _subscription: Subscription,
+}
+
+struct ConflictDiffModal {
+    path: String,
+    diff_rows: Vec<(char, Option<usize>, Option<usize>, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageAnnotationTool {
+    Brush,
+    Rectangle,
+    Mosaic,
+}
+
+struct ImageViewerState {
+    zoom: f32,
+    fit_to_view: bool,
+    rotation_quarter_turns: u8,
+    checkerboard: bool,
+    rotated_cache: Option<(u8, Arc<RenderImage>)>,
+    editing: bool,
+    edit_session: Option<ImageEditSession>,
+    edit_render: Option<(u64, Arc<RenderImage>)>,
+    edit_tool: ImageAnnotationTool,
+    edit_drag_start: Option<(f32, f32)>,
+    edit_drag_base: Option<image::RgbaImage>,
+}
+
+impl Default for ImageViewerState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            fit_to_view: true,
+            rotation_quarter_turns: 0,
+            checkerboard: false,
+            rotated_cache: None,
+            editing: false,
+            edit_session: None,
+            edit_render: None,
+            edit_tool: ImageAnnotationTool::Brush,
+            edit_drag_start: None,
+            edit_drag_base: None,
+        }
+    }
 }
 
 struct GotoLineOverlay {
@@ -834,6 +999,10 @@ enum FilePresentation {
     Image {
         image: Arc<RenderImage>,
         cache_key: ImageCacheKey,
+        raw_bytes: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+        size_bytes: u64,
     },
     MediaExternalOnly,
     Pdf(Entity<PdfSurface>),
@@ -859,10 +1028,11 @@ impl FilePresentation {
 }
 
 #[derive(Clone)]
-struct FileRowDrag {
-    path: String,
-    name: SharedString,
-    kind: FileEntryKind,
+pub(crate) struct FileRowDrag {
+    pub(crate) path: String,
+    pub(crate) paths: Vec<String>,
+    pub(crate) name: SharedString,
+    pub(crate) kind: FileEntryKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -881,9 +1051,13 @@ enum FileClipboardOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileClipboardEntry {
     operation: FileClipboardOperation,
-    path: String,
-    name: String,
-    kind: FileEntryKind,
+    items: Vec<(String, String, FileEntryKind)>,
+}
+
+impl FileClipboardEntry {
+    fn contains_path(&self, path: &str) -> bool {
+        self.items.iter().any(|(item_path, _, _)| item_path == path)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -902,6 +1076,7 @@ struct FileMutationFinished {
 
 impl Render for FileRowDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.paths.len();
         h_flex()
             .gap_2()
             .px_2()
@@ -916,6 +1091,18 @@ impl Render for FileRowDrag {
                 IconName::File
             }))
             .child(self.name.clone())
+            .when(count > 1, |this| {
+                this.child(
+                    div()
+                        .px_1p5()
+                        .rounded_full()
+                        .bg(cx.theme().primary.opacity(0.16))
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().primary)
+                        .child(format!("+{count}")),
+                )
+            })
     }
 }
 
@@ -1047,7 +1234,9 @@ struct PreviewTabDropTarget {
 enum PreviewPaneDropRegion {
     TabGroup,
     Content,
+    Left,
     Right,
+    Top,
     Bottom,
 }
 
@@ -1106,6 +1295,12 @@ struct CodeRightRailRevision {
     mode: RightRailMode,
     amend_commit: bool,
     selected_git_path: Option<String>,
+    file_tree_sort_mode: FileTreeSortMode,
+    file_tree_show_hidden: bool,
+    file_tree_show_ignored: bool,
+    auto_reveal_active_file: bool,
+    active_file_path: Option<String>,
+    is_local_authority: bool,
 }
 
 #[derive(Clone)]
@@ -1115,6 +1310,13 @@ struct CodeRightRailFileProjection {
     rows: Arc<Vec<FileExplorerRow>>,
     expanded_paths: Arc<BTreeSet<String>>,
     selected_directory_path: Option<String>,
+    selected_paths: BTreeSet<String>,
+    sort_mode: FileTreeSortMode,
+    show_hidden: bool,
+    show_ignored: bool,
+    auto_reveal_active_file: bool,
+    active_file_path: Option<String>,
+    is_local_authority: bool,
     root_name: String,
     loading: bool,
     mutation_pending: bool,
@@ -1582,8 +1784,11 @@ pub struct CodeWorkbench {
     editor_bindings: BTreeMap<String, EditorBinding>,
     next_editor_binding_id: u64,
     editor_subscriptions: Vec<Subscription>,
-    markdown_edit_paths: BTreeSet<String>,
+    markdown_view_modes: BTreeMap<String, MarkdownViewMode>,
+    markdown_toc_open: BTreeSet<String>,
     presentations: BTreeMap<String, FilePresentation>,
+    image_viewer_states: BTreeMap<String, ImageViewerState>,
+    diff_view_options: BTreeMap<String, DiffTabViewOptions>,
     image_cache: BoundedImageCache,
     lifecycles: BTreeMap<String, ContentSurfaceLifecycle>,
     activation_generation: u64,
@@ -1689,6 +1894,9 @@ pub struct CodeWorkbench {
     preview_tab_drop_target: Option<PreviewTabDropTarget>,
     preview_pane_drop_target: Option<PreviewPaneDropTarget>,
     goto_line: Option<GotoLineOverlay>,
+    quick_open: Option<QuickOpenOverlay>,
+    outline_overlay: Option<OutlineOverlay>,
+    conflict_diff: Option<ConflictDiffModal>,
     restore_hydration_scheduled: bool,
     recovery_persist_generation: u64,
     recovery_persist_task: Option<Task<()>>,
@@ -1698,6 +1906,8 @@ pub struct CodeWorkbench {
     editor_show_whitespaces: bool,
     editor_autosave: EditorAutosaveMode,
     editor_autosave_delay_ms: u64,
+    auto_reveal_active_file: bool,
+    format_on_save: bool,
     autosave_generation: u64,
     autosave_task: Option<Task<()>>,
     pending_close_after_save: BTreeSet<String>,
@@ -1710,6 +1920,10 @@ pub struct CodeWorkbench {
     file_watch: Option<crate::file_watch::FileWatch>,
     /// Keeps the watcher's event task alive for as long as the workbench is.
     file_watch_task: Option<Task<()>>,
+    /// Non-recursive watcher over the workspace root and expanded local directories.
+    dir_watch: Option<crate::file_watch::DirectoryWatch>,
+    /// Keeps the directory watcher's event loop alive.
+    dir_watch_task: Option<Task<()>>,
     /// Set while a watch-driven read is in flight, so an event that arrives
     /// during the read does not queue a second one for the same path.
     file_watch_reads: BTreeSet<String>,
@@ -1853,8 +2067,11 @@ impl CodeWorkbench {
             editor_bindings: BTreeMap::new(),
             next_editor_binding_id: 0,
             editor_subscriptions: Vec::new(),
-            markdown_edit_paths: BTreeSet::new(),
+            markdown_view_modes: BTreeMap::new(),
+            markdown_toc_open: BTreeSet::new(),
             presentations: BTreeMap::new(),
+            image_viewer_states: BTreeMap::new(),
+            diff_view_options: BTreeMap::new(),
             image_cache: BoundedImageCache::default(),
             lifecycles: BTreeMap::new(),
             activation_generation: 0,
@@ -1919,6 +2136,9 @@ impl CodeWorkbench {
             preview_tab_drop_target: None,
             preview_pane_drop_target: None,
             goto_line: None,
+            quick_open: None,
+            outline_overlay: None,
+            conflict_diff: None,
             restore_hydration_scheduled: false,
             recovery_persist_generation: 0,
             recovery_persist_task: None,
@@ -1928,12 +2148,16 @@ impl CodeWorkbench {
             editor_show_whitespaces,
             editor_autosave,
             editor_autosave_delay_ms: clamp_editor_autosave_delay_ms(editor_autosave_delay_ms),
+            auto_reveal_active_file: false,
+            format_on_save: false,
             autosave_generation: 0,
             autosave_task: None,
             pending_close_after_save: BTreeSet::new(),
             window_activation_subscription: None,
             file_watch: None,
             file_watch_task: None,
+            dir_watch: None,
+            dir_watch_task: None,
             file_watch_reads: BTreeSet::new(),
             pending_editor_refresh: BTreeSet::new(),
         };
@@ -2238,6 +2462,15 @@ impl CodeWorkbench {
         });
     }
 
+    fn active_preview_file_path(&self) -> Option<String> {
+        let tab_id = self.preview.active_tab_id(&self.preview.focused_pane_id)?;
+        match &self.preview.tabs.get(tab_id)?.target {
+            PreviewTarget::File { path } if !is_local_external_path(path) => Some(path.clone()),
+            PreviewTarget::GitDiff { path, .. } => Some(path.clone()),
+            _ => None,
+        }
+    }
+
     fn right_rail_revision(&self) -> CodeRightRailRevision {
         CodeRightRailRevision {
             file_tree: self.file_tree.presentation_revision(),
@@ -2266,6 +2499,12 @@ impl CodeWorkbench {
             mode: self.right_rail_mode,
             amend_commit: self.amend_commit,
             selected_git_path: self.selected_git_path.clone(),
+            file_tree_sort_mode: self.file_tree.sort_mode(),
+            file_tree_show_hidden: self.file_tree.show_hidden(),
+            file_tree_show_ignored: self.file_tree.show_ignored(),
+            auto_reveal_active_file: self.auto_reveal_active_file,
+            active_file_path: self.active_preview_file_path(),
+            is_local_authority: self.is_local_authority,
         }
     }
 
@@ -2294,6 +2533,13 @@ impl CodeWorkbench {
                     .file_tree
                     .selected_directory_path()
                     .map(str::to_string),
+                selected_paths: self.file_tree.selected_paths().clone(),
+                sort_mode: self.file_tree.sort_mode(),
+                show_hidden: self.file_tree.show_hidden(),
+                show_ignored: self.file_tree.show_ignored(),
+                auto_reveal_active_file: self.auto_reveal_active_file,
+                active_file_path: self.active_preview_file_path(),
+                is_local_authority: self.is_local_authority,
                 root_name: self.file_tree.root_name().to_string(),
                 loading: self.tree_loading,
                 mutation_pending: self.file_mutation_pending,
@@ -2431,13 +2677,16 @@ impl CodeWorkbench {
     }
 
     /// Opens the find bar for the file whose source editor sent the chord.
-    ///
-    /// The editor is deliberately not `searchable`, so its own `Search` action
-    /// travels up to the workbench root instead of mounting the kit's panel.
-    /// The action only arrives from the editor that had the keyboard, in either
-    /// host, so this reads the focused binding directly: a root with no editor
-    /// in front of it does nothing rather than opening a bar over another tab.
     pub(crate) fn open_root_editor_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_root_editor_find_with_replace(false, window, cx);
+    }
+
+    pub(crate) fn open_root_editor_find_with_replace(
+        &mut self,
+        replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(input) = self.focused_editor_ungated(window, cx) else {
             return;
         };
@@ -2449,14 +2698,10 @@ impl CodeWorkbench {
         else {
             return;
         };
-        self.open_editor_find(path, false, window, cx);
+        self.open_editor_find(path, replace, window, cx);
     }
 
     /// Opens the file's find bar, or moves the open one onto it.
-    ///
-    /// The field is seeded from the editor's selection, the way every editor's
-    /// find is: a reader who selects a word and hits the chord expects to search
-    /// that word. A reopen with no selection keeps the query already typed.
     pub(crate) fn open_editor_find(
         &mut self,
         path: String,
@@ -2471,24 +2716,23 @@ impl CodeWorkbench {
         else {
             return;
         };
-        let selected = input.read(cx).selected_text().to_string();
-        // A multi-line selection is not a query; every editor drops it rather
-        // than searching half a block.
-        let selected = if selected.contains(['\n', '\r']) {
+        let raw_selected_range = input.read(cx).selected_range();
+        let selected_raw = input.read(cx).selected_text().to_string();
+        let is_multiline_selection = selected_raw.contains(['\n', '\r']);
+        let selected = if is_multiline_selection {
             String::new()
         } else {
-            selected
+            selected_raw
         };
         let same_file = self
             .editor_find
             .as_ref()
             .is_some_and(|find| find.path == path && find.input.entity_id() == input.entity_id());
         if !same_file && let Some(previous) = self.editor_find.take() {
-            // The bar is moving to another file, so the hits it painted belong
-            // to a document nobody is searching any more.
             previous
                 .input
                 .update(cx, |input, cx| input.close_search(cx));
+            self.clear_editor_find_ruler(&previous.path, cx);
         }
         let (query_input, replace_input) = match &self.editor_find {
             Some(find) => (find.query_input.clone(), find.replace_input.clone()),
@@ -2500,23 +2744,32 @@ impl CodeWorkbench {
         if !same_file {
             let (query_events, replace_events) =
                 subscribe_editor_find_inputs(cx, window, &path, &query_input, &replace_input);
+            let initial_selection_scope =
+                (is_multiline_selection && raw_selected_range.start < raw_selected_range.end)
+                    .then_some(raw_selected_range.clone());
             self.editor_find = Some(EditorFindState {
                 path: path.clone(),
                 input: input.clone(),
                 query_input: query_input.clone(),
                 replace_input: replace_input.clone(),
                 replace_open: replace,
+                case_sensitive: false,
+                whole_word: false,
+                regex: false,
+                in_selection: initial_selection_scope.is_some(),
+                selection_scope: initial_selection_scope,
+                advanced_matches: Vec::new(),
+                advanced_current: 0,
+                advanced_error: None,
                 _query_events: query_events,
                 _replace_events: replace_events,
                 synced_query: String::new(),
+                synced_options_key: (false, false, false, false, None),
             });
         }
         if replace && let Some(find) = self.editor_find.as_mut() {
             find.replace_open = true;
         }
-        // A different document searches from scratch. Reopening over the same
-        // file keeps what the reader already typed, unless the new selection is
-        // itself the query they expect to search.
         if !same_file {
             query_input.update(cx, |field, cx| {
                 field.set_value(selected.clone(), window, cx);
@@ -2527,17 +2780,17 @@ impl CodeWorkbench {
             });
         }
         self.apply_editor_find_query(&path, cx);
-        // The bar's field takes the keyboard with the whole query selected, so
-        // the next character replaces it rather than landing in the middle.
-        window.focus(&query_input.read(cx).focus_handle(cx), cx);
-        query_input.update(cx, |field, cx| field.select_all(window, cx));
+        let focus_replace = replace && !query_input.read(cx).value().is_empty();
+        if focus_replace {
+            window.focus(&replace_input.read(cx).focus_handle(cx), cx);
+            replace_input.update(cx, |field, cx| field.select_all(window, cx));
+        } else {
+            window.focus(&query_input.read(cx).focus_handle(cx), cx);
+            query_input.update(cx, |field, cx| field.select_all(window, cx));
+        }
         cx.notify();
     }
 
-    /// Whether the editor find bar owns the keyboard.
-    ///
-    /// The bar is the topmost dismissible layer over the file: Escape closes it
-    /// and a second chord belongs to it rather than to the conversation.
     fn editor_find_owns_keyboard(&self, window: &Window, cx: &App) -> bool {
         let Some(find) = self.editor_find.as_ref() else {
             return false;
@@ -2553,10 +2806,6 @@ impl CodeWorkbench {
                 .is_focused(window)
     }
 
-    /// Closes the editor find bar and takes its highlights off the file.
-    ///
-    /// The keyboard goes back to the editor, which is where the reader was
-    /// before they searched it.
     pub(crate) fn close_editor_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(find) = self.editor_find.take() else {
             return;
@@ -2568,34 +2817,103 @@ impl CodeWorkbench {
         cx.notify();
     }
 
-    /// Pushes the field's query into the file's search session.
-    ///
-    /// The session keeps the matches and the current hit, so the bar only reads
-    /// them; the query is written when it actually changed, because every write
-    /// re-anchors the session to the viewport.
+    fn toggle_editor_find_case_sensitive(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(find) = self.editor_find.as_mut().filter(|f| f.path == path) {
+            find.case_sensitive = !find.case_sensitive;
+        }
+        self.apply_editor_find_query(path, cx);
+    }
+
+    fn toggle_editor_find_whole_word(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(find) = self.editor_find.as_mut().filter(|f| f.path == path) {
+            find.whole_word = !find.whole_word;
+        }
+        self.apply_editor_find_query(path, cx);
+    }
+
+    fn toggle_editor_find_regex(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(find) = self.editor_find.as_mut().filter(|f| f.path == path) {
+            find.regex = !find.regex;
+        }
+        self.apply_editor_find_query(path, cx);
+    }
+
+    fn toggle_editor_find_in_selection(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(find) = self.editor_find.as_mut().filter(|f| f.path == path) {
+            if find.in_selection {
+                find.in_selection = false;
+                find.selection_scope = None;
+            } else {
+                let range = find.input.read(cx).selected_range();
+                if range.start < range.end {
+                    find.in_selection = true;
+                    find.selection_scope = Some(range);
+                }
+            }
+        }
+        self.apply_editor_find_query(path, cx);
+    }
+
     fn apply_editor_find_query(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(find) = self.editor_find.as_mut().filter(|find| find.path == path) else {
             return;
         };
         let query = find.query(cx);
-        if query == find.synced_query {
+        let options_key = find.options_key();
+        if query == find.synced_query && options_key == find.synced_options_key {
             return;
         }
         find.synced_query = query.clone();
+        find.synced_options_key = options_key;
+        let uses_advanced = find.uses_advanced();
         let input = find.input.clone();
-        input.update(cx, |input, cx| {
-            if query.is_empty() {
-                input.close_search(cx);
-            } else {
-                // The session's own default is a case-insensitive search; the
-                // file's find keeps that. A closed search is reopened first so
-                // the highlights come back after an empty query cleared them.
-                if !input.search_session().is_active() {
-                    input.open_search(false, cx);
+
+        if uses_advanced {
+            input.update(cx, |input, cx| {
+                if input.search_session().is_active() {
+                    input.close_search(cx);
                 }
-                input.set_search_query(query, true, cx);
+            });
+            let text = input.read(cx).value().to_string();
+            let scope = if find.in_selection {
+                find.selection_scope.clone()
+            } else {
+                None
+            };
+            match editor_commands::compute_advanced_find_matches(
+                &text,
+                &query,
+                find.case_sensitive,
+                find.whole_word,
+                find.regex,
+                scope,
+            ) {
+                Ok(matches) => {
+                    find.advanced_matches = matches;
+                    find.advanced_current = 0;
+                    find.advanced_error = None;
+                }
+                Err(err) => {
+                    find.advanced_matches.clear();
+                    find.advanced_current = 0;
+                    find.advanced_error = Some(err);
+                }
             }
-        });
+        } else {
+            find.advanced_matches.clear();
+            find.advanced_current = 0;
+            find.advanced_error = None;
+            input.update(cx, |input, cx| {
+                if query.is_empty() {
+                    input.close_search(cx);
+                } else {
+                    if !input.search_session().is_active() {
+                        input.open_search(false, cx);
+                    }
+                    input.set_search_query(query, true, cx);
+                }
+            });
+        }
         self.sync_editor_find_ruler(path, cx);
         cx.notify();
     }
@@ -2606,6 +2924,28 @@ impl CodeWorkbench {
             return;
         };
         let input = find.input.clone();
+        if find.uses_advanced() {
+            let count = find.advanced_matches.len();
+            if count == 0 {
+                return;
+            }
+            if delta < 0 {
+                find.advanced_current = if find.advanced_current == 0 {
+                    count - 1
+                } else {
+                    find.advanced_current - 1
+                };
+            } else {
+                find.advanced_current = (find.advanced_current + 1) % count;
+            }
+            let target_range = find.advanced_matches[find.advanced_current].clone();
+            input.update(cx, |input, cx| {
+                input.set_selected_range(target_range, cx);
+            });
+            self.sync_editor_find_ruler(path, cx);
+            cx.notify();
+            return;
+        }
         input.update(cx, |input, cx| {
             if delta < 0 {
                 input.previous_search_match(cx);
@@ -2617,19 +2957,40 @@ impl CodeWorkbench {
         cx.notify();
     }
 
-    /// Mark the find bar's hits on the file's scrollbar track.
-    ///
-    /// The count in the bar says how many hits there are; the ruler is what
-    /// says where they sit in a file taller than the viewport. It is a view of
-    /// the session's own matches rather than a second search, so it cannot
-    /// drift from what Enter steps through. Closing the bar clears it: the
-    /// marks belong to the find, not to the document.
     fn sync_editor_find_ruler(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(binding) = self.editor_bindings.get(path) else {
             return;
         };
         let ruler = binding.find_ruler.clone();
+        let adv_decorations = binding.advanced_find_decorations.clone();
         let input = binding.input.clone();
+
+        if let Some(find) = self
+            .editor_find
+            .as_ref()
+            .filter(|f| f.path == path && f.uses_advanced())
+        {
+            let normal_bg = session_search_keyword_highlight(false, cx);
+            let active_bg = session_search_keyword_highlight(true, cx);
+            let mut text_decos = Vec::with_capacity(find.advanced_matches.len());
+            let mut ruler_decos = Vec::with_capacity(find.advanced_matches.len());
+            for (idx, range) in find.advanced_matches.iter().enumerate() {
+                let style = if idx == find.advanced_current {
+                    active_bg
+                } else {
+                    normal_bg
+                };
+                text_decos.push(TextDecoration::new(range.clone(), style));
+                ruler_decos.push(
+                    OverviewRulerDecoration::new(range.clone()).with_lane(OverviewRulerLane::Center),
+                );
+            }
+            adv_decorations.set(text_decos, cx);
+            ruler.set(ruler_decos, cx);
+            return;
+        }
+
+        adv_decorations.clear(cx);
         let decorations = input
             .read(cx)
             .search_session()
@@ -2642,17 +3003,13 @@ impl CodeWorkbench {
         ruler.set(decorations, cx);
     }
 
-    /// Clear the ruler marks a closed find bar left on `path`.
     fn clear_editor_find_ruler(&mut self, path: &str, cx: &mut App) {
         if let Some(binding) = self.editor_bindings.get(path) {
             binding.find_ruler.clear(cx);
+            binding.advanced_find_decorations.clear(cx);
         }
     }
 
-    /// Replaces the current hit with the row's text and steps to the next one.
-    ///
-    /// [`forward`] is Enter and Shift+Enter walks backwards, matching the
-    /// search field's own direction.
     fn replace_editor_find_match(
         &mut self,
         path: &str,
@@ -2660,14 +3017,61 @@ impl CodeWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let editable = !is_local_external_path(path)
+            && self
+                .editors
+                .buffers
+                .get(path)
+                .is_some_and(|buffer| buffer.editable());
+        if !editable {
+            return;
+        }
         let Some(find) = self.editor_find.as_mut().filter(|find| find.path == path) else {
             return;
         };
         let replacement = find.replace_input.read(cx).value().to_string();
         let input = find.input.clone();
+        if find.uses_advanced() {
+            let Some(range) = find.advanced_matches.get(find.advanced_current).cloned() else {
+                return;
+            };
+            let current_text = input.read(cx).value().to_string();
+            if range.end > current_text.len() || !current_text.is_char_boundary(range.start) || !current_text.is_char_boundary(range.end) {
+                return;
+            }
+            let mut next_text = String::with_capacity(current_text.len() + replacement.len());
+            next_text.push_str(&current_text[..range.start]);
+            next_text.push_str(&replacement);
+            next_text.push_str(&current_text[range.end..]);
+            let delta_len = replacement.len() as isize - (range.end - range.start) as isize;
+            if let Some(scope) = find.selection_scope.as_mut() {
+                scope.end = (scope.end as isize + delta_len).max(scope.start as isize) as usize;
+            }
+            let prev_idx = find.advanced_current;
+            find.synced_query.clear();
+            input.update(cx, |input, cx| {
+                input.set_value(next_text, window, cx);
+            });
+            self.apply_editor_find_query(path, cx);
+            if let Some(find) = self.editor_find.as_mut().filter(|f| f.path == path) {
+                let count = find.advanced_matches.len();
+                if count > 0 {
+                    find.advanced_current = if forward {
+                        prev_idx % count
+                    } else {
+                        prev_idx.saturating_sub(1) % count
+                    };
+                    let sel = find.advanced_matches[find.advanced_current].clone();
+                    find.input.update(cx, |input, cx| {
+                        input.set_selected_range(sel, cx);
+                    });
+                }
+            }
+            self.sync_editor_find_ruler(path, cx);
+            cx.notify();
+            return;
+        }
         input.update(cx, |input, cx| {
-            // The engine refuses when the file is not editable, which is the
-            // same answer the editor's own typing gets.
             if !input.replace_current_search_match(&replacement, window, cx) {
                 return;
             }
@@ -2677,8 +3081,61 @@ impl CodeWorkbench {
                 input.previous_search_match(cx);
             }
         });
-        // A replace moves the text under the marks and the session has already
-        // re-anchored them; the ruler has to follow before the next frame.
+        self.sync_editor_find_ruler(path, cx);
+        cx.notify();
+    }
+
+    fn replace_all_editor_find_matches(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editable = !is_local_external_path(path)
+            && self
+                .editors
+                .buffers
+                .get(path)
+                .is_some_and(|buffer| buffer.editable());
+        if !editable {
+            return;
+        }
+        let Some(find) = self.editor_find.as_mut().filter(|find| find.path == path) else {
+            return;
+        };
+        let replacement = find.replace_input.read(cx).value().to_string();
+        let input = find.input.clone();
+        if find.uses_advanced() {
+            if find.advanced_matches.is_empty() {
+                return;
+            }
+            let current_text = input.read(cx).value().to_string();
+            let mut next_text = String::with_capacity(current_text.len());
+            let mut cursor = 0usize;
+            let count = find.advanced_matches.len();
+            for range in &find.advanced_matches {
+                if range.start >= cursor && range.end <= current_text.len() {
+                    next_text.push_str(&current_text[cursor..range.start]);
+                    next_text.push_str(&replacement);
+                    cursor = range.end;
+                }
+            }
+            next_text.push_str(&current_text[cursor..]);
+            find.synced_query.clear();
+            input.update(cx, |input, cx| {
+                input.set_value(next_text, window, cx);
+            });
+            self.apply_editor_find_query(path, cx);
+            self.pending_note = Some(format!("Replaced {count} occurrences"));
+            cx.notify();
+            return;
+        }
+        let replaced = input.update(cx, |input, cx| {
+            input.replace_all_search_matches(&replacement, window, cx)
+        });
+        if replaced > 0 {
+            self.pending_note = Some(format!("Replaced {replaced} occurrences"));
+        }
         self.sync_editor_find_ruler(path, cx);
         cx.notify();
     }
@@ -3082,7 +3539,13 @@ impl CodeWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.presentations.clear();
-        self.markdown_edit_paths.clear();
+        self.markdown_view_modes.clear();
+        self.markdown_toc_open.clear();
+        self.image_viewer_states.clear();
+        self.diff_view_options.clear();
+        self.quick_open = None;
+        self.outline_overlay = None;
+        self.conflict_diff = None;
         self.close_all_lifecycles();
         self.apply_persisted_state(
             preview,
@@ -3675,7 +4138,13 @@ impl CodeWorkbench {
         self.editors = EditorBufferRegistry::default();
         self.editor_bindings.clear();
         self.editor_subscriptions.clear();
-        self.markdown_edit_paths.clear();
+        self.markdown_view_modes.clear();
+        self.markdown_toc_open.clear();
+        self.image_viewer_states.clear();
+        self.diff_view_options.clear();
+        self.quick_open = None;
+        self.outline_overlay = None;
+        self.conflict_diff = None;
         self.presentations.clear();
         self.close_all_lifecycles();
         self.file_tree = FileTreeProjection::default();
@@ -3688,6 +4157,8 @@ impl CodeWorkbench {
         // did not read.
         self.file_watch = None;
         self.file_watch_task = None;
+        self.dir_watch = None;
+        self.dir_watch_task = None;
         self.file_watch_reads.clear();
         self.pending_editor_refresh.clear();
         self.file_tasks.clear();
@@ -3824,7 +4295,13 @@ impl CodeWorkbench {
         self.backend = Some(backend.clone());
         self.pending_workspace = None;
         self.presentations.clear();
-        self.markdown_edit_paths.clear();
+        self.markdown_view_modes.clear();
+        self.markdown_toc_open.clear();
+        self.image_viewer_states.clear();
+        self.diff_view_options.clear();
+        self.quick_open = None;
+        self.outline_overlay = None;
+        self.conflict_diff = None;
         self.close_all_lifecycles();
         self.pending_editor_refresh.clear();
         self.file_tasks.clear();
@@ -3832,6 +4309,8 @@ impl CodeWorkbench {
         // its registrations must go with the buffers they described.
         self.file_watch = None;
         self.file_watch_task = None;
+        self.dir_watch = None;
+        self.dir_watch_task = None;
         self.file_watch_reads.clear();
         self.tree_tasks.clear();
         self.tree_loading = false;
@@ -4425,13 +4904,18 @@ impl CodeWorkbench {
         // re-reads authoritative state, and the authority is asked over the
         // backend facade either way.
         let file_tree_interval = Duration::from_millis(FILE_TREE_POLL_MS);
+        let watched_fallback_interval = Duration::from_secs(15);
         let background = cx.background_executor().clone();
         self.workspace_poll_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             loop {
                 let interval = entity
                     .read_with(cx, |this, _| {
                         if this.files_surface_visible {
-                            file_tree_interval
+                            if this.dir_watch.is_some() && this.local_workspace_root.is_some() {
+                                watched_fallback_interval
+                            } else {
+                                file_tree_interval
+                            }
                         } else {
                             HIDDEN_WORKSPACE_POLL_INTERVAL
                         }
@@ -4577,10 +5061,98 @@ impl CodeWorkbench {
                 ) {
                     this.reconcile_file_selection();
                     this.continue_file_tree_reveal(cx);
+                    this.sync_directory_watch(cx);
                     cx.notify();
                 }
             });
         }));
+    }
+
+    fn sync_directory_watch(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.local_workspace_root.clone() else {
+            self.dir_watch = None;
+            self.dir_watch_task = None;
+            return;
+        };
+        if !self.workspace_root_available {
+            self.dir_watch = None;
+            self.dir_watch_task = None;
+            return;
+        }
+        let mut dirs = BTreeSet::new();
+        dirs.insert(root.clone());
+        for rel in self.file_tree.expanded_directory_paths() {
+            if !rel.is_empty() {
+                dirs.insert(root.join(&rel));
+            }
+        }
+        if self.dir_watch.is_none() {
+            let Some(mut watch) = crate::file_watch::DirectoryWatch::start(dirs.clone()) else {
+                return;
+            };
+            let Some(mut events) = watch.take_stream() else {
+                return;
+            };
+            self.dir_watch = Some(watch);
+            self.dir_watch_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                while let Some(batch) = events.recv().await {
+                    let alive = entity.update(cx, |this, cx| {
+                        this.apply_directory_watch_batch(batch, cx);
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
+        if let Some(watch) = self.dir_watch.as_mut() {
+            watch.reconcile(dirs);
+        }
+    }
+
+    fn apply_directory_watch_batch(
+        &mut self,
+        batch: BTreeSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.is_none() || self.file_mutation_pending {
+            return;
+        }
+        let Some(root) = self.local_workspace_root.clone() else {
+            return;
+        };
+        let normalized_root = std::fs::canonicalize(&root).unwrap_or(root);
+        let mut rel_dirs = BTreeSet::new();
+        for dir in batch {
+            let candidate = std::fs::canonicalize(&dir).unwrap_or(dir);
+            if let Ok(rel) = candidate.strip_prefix(&normalized_root) {
+                let rel_str = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string();
+                if rel_str.is_empty() || self.file_tree.is_expanded(&rel_str) {
+                    rel_dirs.insert(rel_str);
+                } else {
+                    rel_dirs.insert(String::new());
+                }
+            }
+        }
+        if rel_dirs.is_empty() {
+            return;
+        }
+        if rel_dirs.contains("") || rel_dirs.len() > 6 {
+            self.refresh_file_tree(cx);
+        } else {
+            for rel in rel_dirs {
+                if !self.tree_tasks.contains_key(&rel) {
+                    self.load_tree_path(rel, cx);
+                }
+            }
+        }
+        if self.git_repository_available && !self.status_loading && self.git.pending_mutation.is_none() {
+            self.load_git_status(cx);
+        }
     }
 
     fn load_tree_path(&mut self, path: String, cx: &mut Context<Self>) {
@@ -4626,6 +5198,7 @@ impl CodeWorkbench {
                             this.reconcile_file_selection();
                             this.continue_file_search_directory_reveal(cx);
                             this.continue_file_tree_reveal(cx);
+                            this.sync_directory_watch(cx);
                         }
                     }
                     Ok(Err(error)) => {
@@ -4664,6 +5237,7 @@ impl CodeWorkbench {
         {
             self.load_tree_path(path, cx);
         }
+        self.sync_directory_watch(cx);
         cx.notify();
     }
 
@@ -4685,6 +5259,7 @@ impl CodeWorkbench {
                 self.load_tree_path(path, cx);
             }
         }
+        self.sync_directory_watch(cx);
         cx.notify();
     }
 
@@ -4705,7 +5280,109 @@ impl CodeWorkbench {
         {
             self.load_tree_path(path, cx);
         }
+        self.sync_directory_watch(cx);
         cx.notify();
+    }
+
+    pub(crate) fn set_file_tree_sort_mode(
+        &mut self,
+        mode: FileTreeSortMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_tree.set_sort_mode(mode);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_file_tree_show_hidden(&mut self, cx: &mut Context<Self>) {
+        let next = !self.file_tree.show_hidden();
+        self.file_tree.set_show_hidden(next);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_file_tree_show_ignored(&mut self, cx: &mut Context<Self>) {
+        let next = !self.file_tree.show_ignored();
+        self.file_tree.set_show_ignored(next);
+        cx.notify();
+    }
+
+    pub(crate) fn collapse_all_file_tree(&mut self, cx: &mut Context<Self>) {
+        self.file_tree.collapse_all();
+        self.sync_directory_watch(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_reveal_active_file(&mut self, cx: &mut Context<Self>) {
+        self.auto_reveal_active_file = !self.auto_reveal_active_file;
+        if self.auto_reveal_active_file {
+            if let Some(path) = self.active_preview_file_path() {
+                self.reveal_file_in_tree_silently(path, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reveal_active_file_in_tree(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.active_preview_file_path() {
+            self.reveal_file_in_right_rail(path, cx);
+        }
+    }
+
+    fn reveal_file_in_tree_silently(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(path) = normalized_relative_path(&path) else {
+            return;
+        };
+        self.selected_file_path = Some(path.clone());
+        self.pending_file_tree_reveal = Some(path);
+        self.continue_file_tree_reveal(cx);
+    }
+
+    pub(crate) fn select_file_tree_row(
+        &mut self,
+        path: String,
+        extend: bool,
+        toggle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_tree.clear_selected_directory();
+        self.file_tree.select(&path, extend, toggle);
+        self.selected_file_path = self
+            .file_tree
+            .primary_selected_path()
+            .map(ToString::to_string)
+            .or_else(|| Some(path));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn move_file_tree_selection(
+        &mut self,
+        delta: isize,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let path = self.file_tree.move_selection(delta, extend)?;
+        self.selected_file_path = Some(path.clone());
+        if let Some(index) = self.file_tree.visible_row_position(&path) {
+            self.file_scroll
+                .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        }
+        cx.notify();
+        Some(path)
+    }
+
+    pub(crate) fn select_file_tree_typeahead(
+        &mut self,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let path = self.file_tree.select_first_matching_substring(query)?;
+        self.selected_file_path = Some(path.clone());
+        if let Some(index) = self.file_tree.visible_row_position(&path) {
+            self.file_scroll
+                .scroll_to_item(index, gpui::ScrollStrategy::Center);
+        }
+        cx.notify();
+        Some(path)
     }
 
     pub(crate) fn retry_directory(&mut self, path: String, cx: &mut Context<Self>) {
@@ -6360,7 +7037,8 @@ impl CodeWorkbench {
         reveal.path = path.clone();
         self.pending_file_search_reveal = Some(reveal);
         if content_preview_kind_for_path(&path) == ContentPreviewKind::Markdown {
-            self.markdown_edit_paths.insert(path.clone());
+            self.markdown_view_modes
+                .insert(path.clone(), MarkdownViewMode::Source);
         }
         self.request_preview_panel(cx);
         // A search hit names a line, and a line only exists in the editor: a
@@ -7718,6 +8396,14 @@ impl CodeWorkbench {
                 // unreplaceable while the file is read-only.
                 .searchable(false)
                 .replaceable(true)
+                .folding(true)
+                .indent_guides(true)
+                .auto_close(true)
+                .smart_indent(true)
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
                 .soft_wrap(self.editor_soft_wrap)
                 .show_whitespaces(self.editor_show_whitespaces)
                 .scroll_beyond_last_line(Some(3))
@@ -7729,6 +8415,20 @@ impl CodeWorkbench {
         });
         let find_ruler = input.update(cx, |state, cx| {
             state.create_overview_ruler_decorations_collection(Vec::new(), cx)
+        });
+        let git_gutter = input.update(cx, |state, cx| {
+            state.create_gutter_decorations_collection(Vec::new(), cx)
+        });
+        let agent_edit_lines = input.update(cx, |state, cx| {
+            state.create_line_decorations_collection(
+                Rc::new(AgentEditLineProvider {
+                    rows: BTreeSet::new(),
+                }),
+                cx,
+            )
+        });
+        let advanced_find_decorations = input.update(cx, |state, cx| {
+            state.create_decorations_collection(Vec::new(), cx)
         });
         self.editor_subscriptions
             .push(cx.observe(&input, |_, _, cx| cx.notify()));
@@ -7746,6 +8446,12 @@ impl CodeWorkbench {
                 let Some(path) = path else {
                     return;
                 };
+                if let Some(binding) = this.editor_bindings.get_mut(&path) {
+                    if binding.agent_edited_notice {
+                        binding.agent_edited_notice = false;
+                        binding.agent_edit_lines.clear(cx);
+                    }
+                }
                 let value = input.read(cx).value().to_string();
                 if this
                     .editors
@@ -7753,6 +8459,7 @@ impl CodeWorkbench {
                     .get_mut(&path)
                     .is_some_and(|buffer| buffer.update_content(value))
                 {
+                    this.sync_editor_git_gutter(&path, cx);
                     this.schedule_editor_autosave(path, cx);
                     this.persist_editor_recovery(cx);
                     cx.notify();
@@ -7775,6 +8482,13 @@ impl CodeWorkbench {
                 input: input.clone(),
                 selection_mirror,
                 find_ruler,
+                git_gutter,
+                agent_edit_lines,
+                advanced_find_decorations,
+                tab_size: 4,
+                hard_tabs: false,
+                last_hunks: Vec::new(),
+                agent_edited_notice: false,
             },
         );
         input
@@ -8148,9 +8862,11 @@ impl CodeWorkbench {
         // `pending_save` returned above, so a dirty buffer is the only way
         // this read can conflict with local work.
         let conflicted = buffer.dirty;
+        let old_content = buffer.content.clone();
         if !buffer.observe_external(file) {
             return;
         }
+        let new_content = buffer.content.clone();
         if conflicted {
             // The buffer keeps the reader's text. The status line already says
             // "External conflict" and the toolbar's Reload control is now
@@ -8162,6 +8878,25 @@ impl CodeWorkbench {
             self.persist_editor_recovery(cx);
             cx.notify();
             return;
+        }
+        if old_content != new_content {
+            let hunks = editor_commands::compute_git_gutter_hunks(&old_content, &new_content);
+            let mut changed_rows = BTreeSet::new();
+            for hunk in &hunks {
+                for row in hunk.current_lines.clone() {
+                    changed_rows.insert(row);
+                }
+            }
+            if let Some(binding) = self.editor_bindings.get_mut(&path) {
+                binding.last_hunks.clear();
+                binding.git_gutter.set(Vec::new(), cx);
+                if !changed_rows.is_empty() {
+                    binding.agent_edited_notice = true;
+                    binding
+                        .agent_edit_lines
+                        .set_provider(Rc::new(AgentEditLineProvider { rows: changed_rows }), cx);
+                }
+            }
         }
         self.pending_editor_refresh.insert(path);
         self.persist_editor_recovery(cx);
@@ -8308,10 +9043,20 @@ impl CodeWorkbench {
                                     );
                                 }
                                 let input = this.ensure_editor_binding(&task_path, window, cx);
+                                let (tab_size, hard_tabs) =
+                                    editor_commands::detect_indentation(&content);
+                                if let Some(binding) = this.editor_bindings.get_mut(&task_path) {
+                                    binding.tab_size = tab_size;
+                                    binding.hard_tabs = hard_tabs;
+                                    binding.agent_edited_notice = false;
+                                    binding.agent_edit_lines.clear(cx);
+                                }
                                 input.update(cx, |input, cx| {
                                     input.set_highlighter(language_for_path(&task_path), cx);
+                                    input.set_tab_size(TabSize { tab_size, hard_tabs }, cx);
                                     input.set_value(content.clone(), window, cx);
                                 });
+                                this.sync_editor_git_gutter(&task_path, cx);
                                 if !markdown {
                                     this.presentations.remove(&task_path);
                                 }
@@ -8462,11 +9207,12 @@ impl CodeWorkbench {
             gpui_tokio::Tokio::spawn(cx, async move {
                 let metadata = read_local_preview_file(Path::new(&local_path), workspace_id)?;
                 let bytes = read_local_file_bytes(Path::new(&local_path), IMAGE_SOURCE_MAX_BYTES)?;
+                let raw_bytes = Arc::new(bytes.clone());
                 let image = Image::from_bytes(format, bytes);
                 let rendered = image.to_image_data(svg_renderer).map_err(|error| {
                     BackendError::failed("image_decode_failed", error.to_string())
                 })?;
-                Ok::<_, BackendError>((metadata, rendered))
+                Ok::<_, BackendError>((metadata, raw_bytes, rendered))
             })
         } else {
             let (Some(backend), Some(workspace)) = (self.backend.clone(), workspace) else {
@@ -8485,11 +9231,12 @@ impl CodeWorkbench {
                     .file()
                     .read_file_bytes(workspace_id, byte_path, IMAGE_SOURCE_MAX_BYTES)
                     .await?;
+                let raw_bytes = Arc::new(bytes.clone());
                 let image = Image::from_bytes(format, bytes);
                 let rendered = image.to_image_data(svg_renderer).map_err(|error| {
                     BackendError::failed("image_decode_failed", error.to_string())
                 })?;
-                Ok::<_, BackendError>((metadata, rendered))
+                Ok::<_, BackendError>((metadata, raw_bytes, rendered))
             })
         };
         let task_path = path.clone();
@@ -8503,7 +9250,7 @@ impl CodeWorkbench {
                     return;
                 }
                 match outcome {
-                    Ok(Ok((metadata, rendered))) => {
+                    Ok(Ok((metadata, raw_bytes, rendered))) => {
                         let size = rendered.size(0);
                         let width = u32::try_from(size.width.0).unwrap_or(u32::MAX);
                         let height = u32::try_from(size.height.0).unwrap_or(u32::MAX);
@@ -8522,11 +9269,16 @@ impl CodeWorkbench {
                                 this.presentations.retain(|_, presentation| {
                                     !matches!(presentation, FilePresentation::Image { cache_key, .. } if evicted.contains(cache_key))
                                 });
+                                this.image_viewer_states.remove(&task_path);
                                 this.presentations.insert(
                                     task_path.clone(),
                                     FilePresentation::Image {
                                         image: rendered,
                                         cache_key,
+                                        raw_bytes,
+                                        width,
+                                        height,
+                                        size_bytes: metadata.size_bytes,
                                     },
                                 );
                             }
@@ -8707,7 +9459,9 @@ impl CodeWorkbench {
             if force || !self.editors.buffers.contains_key(path) {
                 self.editor_bindings.remove(path);
                 self.presentations.remove(path);
-                self.markdown_edit_paths.remove(path);
+                self.markdown_view_modes.remove(path);
+                self.markdown_toc_open.remove(path);
+                self.image_viewer_states.remove(path);
                 if self
                     .markdown_find
                     .as_ref()
@@ -8755,13 +9509,30 @@ impl CodeWorkbench {
         cx: &mut Context<Self>,
     ) {
         if self.preview.focus(&tab_id) {
-            if let Some(PreviewTarget::Terminal { terminal_id }) =
-                self.preview.tabs.get(&tab_id).map(|tab| &tab.target)
-            {
-                self.selected_terminal_id = Some(terminal_id.clone());
+            let mut auto_reveal_path = None;
+            match self.preview.tabs.get(&tab_id).map(|tab| &tab.target) {
+                Some(PreviewTarget::Terminal { terminal_id }) => {
+                    self.selected_terminal_id = Some(terminal_id.clone());
+                }
+                Some(PreviewTarget::File { path })
+                    if self.auto_reveal_active_file && !is_local_external_path(path) =>
+                {
+                    auto_reveal_path = Some(path.clone());
+                }
+                _ => {}
             }
             self.activate_tab(&tab_id, cx);
+            if let Some(path) = auto_reveal_path {
+                self.reveal_file_in_tree_silently(path, cx);
+            }
             self.focus_tab_editor_input(&tab_id, window, cx);
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn promote_temporary_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        if self.preview.promote_temporary_tab(&tab_id) {
             self.persist(cx);
             cx.notify();
         }
@@ -8833,8 +9604,26 @@ impl CodeWorkbench {
             .cloned()
     }
 
-    pub(crate) fn toggle_markdown_source(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.markdown_edit_paths.remove(&path) {
+    fn markdown_view_mode(&self, path: &str) -> MarkdownViewMode {
+        self.markdown_view_modes
+            .get(path)
+            .copied()
+            .unwrap_or(MarkdownViewMode::Preview)
+    }
+
+    pub(crate) fn set_markdown_view_mode(
+        &mut self,
+        path: String,
+        mode: MarkdownViewMode,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.markdown_view_mode(&path);
+        if mode == MarkdownViewMode::Preview {
+            self.markdown_view_modes.remove(&path);
+        } else {
+            self.markdown_view_modes.insert(path.clone(), mode);
+        }
+        if prev == MarkdownViewMode::Source && mode != MarkdownViewMode::Source {
             if let Some(source) = self
                 .editors
                 .buffers
@@ -8843,10 +9632,23 @@ impl CodeWorkbench {
             {
                 self.start_markdown_scan(path, source, cx);
             }
-        } else {
-            self.markdown_edit_paths.insert(path);
         }
         cx.notify();
+    }
+
+    pub(crate) fn toggle_markdown_toc(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.markdown_toc_open.remove(&path) {
+            self.markdown_toc_open.insert(path);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_markdown_source(&mut self, path: String, cx: &mut Context<Self>) {
+        let next = match self.markdown_view_mode(&path) {
+            MarkdownViewMode::Source => MarkdownViewMode::Preview,
+            MarkdownViewMode::Preview | MarkdownViewMode::Split => MarkdownViewMode::Source,
+        };
+        self.set_markdown_view_mode(path, next, cx);
     }
 
     /// Start writing an editor buffer back to disk. Returns whether a write was
@@ -8862,6 +9664,21 @@ impl CodeWorkbench {
         announce: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.save_editor_inner(path, announce, false, false, cx)
+    }
+
+    pub(crate) fn force_save_editor(&mut self, path: String, cx: &mut Context<Self>) -> bool {
+        self.save_editor_inner(path, true, true, true, cx)
+    }
+
+    fn save_editor_inner(
+        &mut self,
+        path: String,
+        announce: bool,
+        force: bool,
+        skip_format: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if is_local_external_path(&path) {
             self.pending_error = Some(
                 locale::text(
@@ -8874,11 +9691,48 @@ impl CodeWorkbench {
             cx.notify();
             return false;
         }
+        if self.format_on_save && announce && !force && !skip_format {
+            if let Some(buffer) = self.editors.buffers.get(&path) {
+                let content = buffer.content.clone();
+                let lang = buffer
+                    .language
+                    .clone()
+                    .or_else(|| Some(language_for_path(&path).to_string()));
+                let req_path = path.clone();
+                let req_content = content.clone();
+                let runner = cx.background_spawn(async move {
+                    formatter::format_code_content(&req_path, lang.as_deref(), &req_content)
+                });
+                let task_path = path.clone();
+                let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                    let result = runner.await;
+                    let _ = entity.update(cx, |this, cx| {
+                        this.file_tasks.remove(&format!("format-save:{task_path}"));
+                        if let Ok(formatted) = result
+                            && formatted != content
+                            && let Some(buffer) = this.editors.buffers.get_mut(&task_path)
+                            && buffer.content == content
+                        {
+                            buffer.update_content(formatted);
+                            this.pending_editor_refresh.insert(task_path.clone());
+                        }
+                        this.save_editor_inner(task_path, true, false, true, cx);
+                    });
+                });
+                self.file_tasks.insert(format!("format-save:{path}"), task);
+                return true;
+            }
+        }
         let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
         else {
             return false;
         };
-        let Some(ticket) = self.editors.begin_save(&path) else {
+        let ticket = if force {
+            self.editors.begin_force_save(&path)
+        } else {
+            self.editors.begin_save(&path)
+        };
+        let Some(ticket) = ticket else {
             self.pending_error =
                 Some("The editor is not ready to save or has an external conflict".into());
             cx.notify();
@@ -8921,6 +9775,9 @@ impl CodeWorkbench {
                         buffer.fail_save(request_id, "file_save_task_failed");
                         this.pending_error = Some(format!("file save task failed: {error}"));
                     }
+                }
+                if stored {
+                    this.sync_editor_git_gutter(&task_path, cx);
                 }
                 // An autosave only closes the gap it was scheduled for: edits
                 // made while the write was in flight stay unsaved and either
@@ -9453,9 +10310,17 @@ impl CodeWorkbench {
             );
         }
         self.presentations = presentations;
-        self.markdown_edit_paths = std::mem::take(&mut self.markdown_edit_paths)
+        self.markdown_view_modes = std::mem::take(&mut self.markdown_view_modes)
+            .into_iter()
+            .map(|(path, mode)| (replace_path_prefix(&path, source, destination), mode))
+            .collect();
+        self.markdown_toc_open = std::mem::take(&mut self.markdown_toc_open)
             .into_iter()
             .map(|path| replace_path_prefix(&path, source, destination))
+            .collect();
+        self.image_viewer_states = std::mem::take(&mut self.image_viewer_states)
+            .into_iter()
+            .map(|(path, state)| (replace_path_prefix(&path, source, destination), state))
             .collect();
         self.markdown_previews = std::mem::take(&mut self.markdown_previews)
             .into_iter()
@@ -9540,6 +10405,7 @@ impl CodeWorkbench {
         );
     }
 
+    #[allow(dead_code)]
     pub(crate) fn copy_path(
         &mut self,
         source: String,
@@ -9678,6 +10544,1885 @@ impl CodeWorkbench {
             },
             cx,
         );
+    }
+
+    pub(crate) fn create_file_with_parents(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(clean) = normalized_relative_path(&path) else {
+            return;
+        };
+        if !clean.contains('/') {
+            self.create_file(clean, cx);
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let parent = relative_parent_path(&clean).to_string();
+        let workspace_id = workspace.id.clone();
+        let dir_request = FileMutationRequest {
+            workspace_id: workspace_id.clone(),
+            path: parent,
+            new_path: None,
+            recursive: true,
+            overwrite: false,
+        };
+        let file_request = FileWriteRequest {
+            workspace_id,
+            path: clean.clone(),
+            content: String::new(),
+            create_if_missing: true,
+            expected_revision: None,
+            encoding: None,
+            line_ending: None,
+        };
+        self.start_file_mutation(
+            FileMutationKind::CreateFile,
+            clean,
+            None,
+            move || {
+                let backend = backend.clone();
+                async move {
+                    let _ = backend
+                        .file()
+                        .create_directory(MutationRequest::new(dir_request))
+                        .await;
+                    backend
+                        .file()
+                        .write_file(MutationRequest::new(file_request))
+                        .await
+                        .map(|_| ())
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn trash_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(root) = self
+            .workspace
+            .as_ref()
+            .filter(|w| self.is_local_authority && w.root.is_dir())
+            .map(|w| w.root.clone())
+            .or_else(|| self.local_workspace_root.clone())
+        else {
+            self.delete_paths(paths, cx);
+            return;
+        };
+        let normalized = paths
+            .into_iter()
+            .filter_map(|p| normalized_relative_path(&p))
+            .collect::<Vec<_>>();
+        if normalized.is_empty() {
+            return;
+        }
+        let apply_paths = normalized.clone();
+        let first_path = normalized[0].clone();
+        let full_paths = normalized
+            .iter()
+            .map(|rel| root.join(rel))
+            .collect::<Vec<_>>();
+        self.start_file_mutation_with_apply(
+            FileMutationKind::Delete,
+            first_path,
+            None,
+            move || async move {
+                for abs in full_paths {
+                    trash::move_path_to_trash(&abs).map_err(|error| {
+                        BackendError::failed("trash_failed", error)
+                    })?;
+                }
+                Ok(())
+            },
+            move |this, cx| {
+                let protected = this.protected_tab_ids();
+                for apply_path in &apply_paths {
+                    let removed_tab_ids = this
+                        .preview
+                        .tabs
+                        .iter()
+                        .filter(|(tab_id, tab)| {
+                            !protected.contains(*tab_id)
+                                && preview_target_references_path(&tab.target, apply_path)
+                        })
+                        .map(|(tab_id, _)| tab_id.clone())
+                        .collect::<Vec<_>>();
+                    this.file_tree.delete_path(apply_path);
+                    this.preview.delete_path_guarded(apply_path, &protected);
+                    this.update_parked_previews_of_current_workspace(|layout| {
+                        layout.delete_path_guarded(apply_path, &protected);
+                    });
+                    this.editors.delete_path(apply_path);
+                    this.git.delete_path(apply_path);
+                    for tab_id in removed_tab_ids {
+                        this.cleanup_closed_tab(&tab_id, true, cx);
+                    }
+                    this.presentations
+                        .retain(|path, _| !path_is_equal_or_descendant(path, apply_path));
+                    this.editor_bindings
+                        .retain(|path, _| !path_is_equal_or_descendant(path, apply_path));
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn delete_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let normalized = paths
+            .into_iter()
+            .filter_map(|p| normalized_relative_path(&p))
+            .collect::<Vec<_>>();
+        if normalized.is_empty() {
+            return;
+        }
+        if normalized.len() == 1 {
+            self.delete_path(normalized[0].clone(), cx);
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let workspace_id = workspace.id.clone();
+        let apply_paths = normalized.clone();
+        let first_path = normalized[0].clone();
+        self.start_file_mutation_with_apply(
+            FileMutationKind::Delete,
+            first_path,
+            None,
+            move || {
+                let backend = backend.clone();
+                async move {
+                    for path in normalized {
+                        let request = FileMutationRequest {
+                            workspace_id: workspace_id.clone(),
+                            path,
+                            new_path: None,
+                            recursive: true,
+                            overwrite: false,
+                        };
+                        backend
+                            .file()
+                            .delete_path(MutationRequest::new(request))
+                            .await?;
+                    }
+                    Ok(())
+                }
+            },
+            move |this, cx| {
+                let protected = this.protected_tab_ids();
+                for apply_path in &apply_paths {
+                    let removed_tab_ids = this
+                        .preview
+                        .tabs
+                        .iter()
+                        .filter(|(tab_id, tab)| {
+                            !protected.contains(*tab_id)
+                                && preview_target_references_path(&tab.target, apply_path)
+                        })
+                        .map(|(tab_id, _)| tab_id.clone())
+                        .collect::<Vec<_>>();
+                    this.file_tree.delete_path(apply_path);
+                    this.preview.delete_path_guarded(apply_path, &protected);
+                    this.update_parked_previews_of_current_workspace(|layout| {
+                        layout.delete_path_guarded(apply_path, &protected);
+                    });
+                    this.editors.delete_path(apply_path);
+                    this.git.delete_path(apply_path);
+                    for tab_id in removed_tab_ids {
+                        this.cleanup_closed_tab(&tab_id, true, cx);
+                    }
+                    this.presentations
+                        .retain(|path, _| !path_is_equal_or_descendant(path, apply_path));
+                    this.editor_bindings
+                        .retain(|path, _| !path_is_equal_or_descendant(path, apply_path));
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn copy_paths_to_dir(
+        &mut self,
+        sources: Vec<(String, FileEntryKind)>,
+        target_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let mut pairs = Vec::new();
+        for (source, kind) in sources {
+            let Some(name) = source.rsplit('/').next().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let dest = self.unique_destination_in_dir(&target_dir, name);
+            if dest == source || path_is_equal_or_descendant(&dest, &source) {
+                continue;
+            }
+            pairs.push((source, dest, matches!(kind, FileEntryKind::Directory)));
+        }
+        if pairs.is_empty() {
+            return;
+        }
+        let first_src = pairs[0].0.clone();
+        let first_dst = pairs[0].1.clone();
+        let workspace_id = workspace.id.clone();
+        self.start_file_mutation(
+            FileMutationKind::Copy,
+            first_src,
+            Some(first_dst),
+            move || {
+                let backend = backend.clone();
+                async move {
+                    for (source, destination, recursive) in pairs {
+                        let request = FileMutationRequest {
+                            workspace_id: workspace_id.clone(),
+                            path: source,
+                            new_path: Some(destination),
+                            recursive,
+                            overwrite: false,
+                        };
+                        backend
+                            .file()
+                            .copy_path(MutationRequest::new(request))
+                            .await
+                            .map(|_| ())?;
+                    }
+                    Ok(())
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn move_paths_to_dir(
+        &mut self,
+        sources: Vec<String>,
+        target_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let mut pairs = Vec::new();
+        for source in sources {
+            let Some(name) = source.rsplit('/').next().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let dest = join_relative_path(&target_dir, name);
+            if dest == source || path_is_equal_or_descendant(&dest, &source) {
+                continue;
+            }
+            pairs.push((source, dest));
+        }
+        if pairs.is_empty() {
+            return;
+        }
+        let first_src = pairs[0].0.clone();
+        let first_dst = pairs[0].1.clone();
+        let apply_pairs = pairs.clone();
+        let workspace_id = workspace.id.clone();
+        self.start_file_mutation_with_apply(
+            FileMutationKind::Rename,
+            first_src,
+            Some(first_dst),
+            move || {
+                let backend = backend.clone();
+                async move {
+                    for (source, destination) in pairs {
+                        let request = FileMutationRequest {
+                            workspace_id: workspace_id.clone(),
+                            path: source,
+                            new_path: Some(destination),
+                            recursive: true,
+                            overwrite: false,
+                        };
+                        backend
+                            .file()
+                            .rename_path(MutationRequest::new(request))
+                            .await
+                            .map(|_| ())?;
+                    }
+                    Ok(())
+                }
+            },
+            move |this, _cx| {
+                for (source, destination) in &apply_pairs {
+                    this.file_tree.move_path(source, destination);
+                    this.preview.move_path(source, destination);
+                    this.update_parked_previews_of_current_workspace(|layout| {
+                        layout.move_path(source, destination)
+                    });
+                    this.editors.move_path(source, destination);
+                    this.git.move_path(source, destination);
+                    this.remap_editor_bindings(source, destination);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn duplicate_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let mut sources = Vec::new();
+        for path in paths {
+            let kind = self
+                .file_tree
+                .entry(&path)
+                .map(|entry| entry.kind)
+                .unwrap_or(FileEntryKind::File);
+            let parent = relative_parent_path(&path).to_string();
+            let Some(name) = path.rsplit('/').next().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let dest = self.unique_copy_destination(&parent, name);
+            sources.push((path, dest, matches!(kind, FileEntryKind::Directory)));
+        }
+        if sources.is_empty() {
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let first_src = sources[0].0.clone();
+        let first_dst = sources[0].1.clone();
+        let workspace_id = workspace.id.clone();
+        self.start_file_mutation(
+            FileMutationKind::Copy,
+            first_src,
+            Some(first_dst),
+            move || {
+                let backend = backend.clone();
+                async move {
+                    for (source, destination, recursive) in sources {
+                        let request = FileMutationRequest {
+                            workspace_id: workspace_id.clone(),
+                            path: source,
+                            new_path: Some(destination),
+                            recursive,
+                            overwrite: false,
+                        };
+                        backend
+                            .file()
+                            .copy_path(MutationRequest::new(request))
+                            .await
+                            .map(|_| ())?;
+                    }
+                    Ok(())
+                }
+            },
+            cx,
+        );
+    }
+
+    fn unique_destination_in_dir(&self, dir: &str, name: &str) -> String {
+        let candidate = join_relative_path(dir, name);
+        if !self.file_tree.contains_path(&candidate) {
+            return candidate;
+        }
+        self.unique_copy_destination(dir, name)
+    }
+
+    fn unique_copy_destination(&self, dir: &str, name: &str) -> String {
+        let (stem, ext) = match name.rfind('.') {
+            Some(idx) if idx > 0 => (&name[..idx], Some(&name[idx..])),
+            _ => (name, None),
+        };
+        for index in 1..=999 {
+            let suffix = if index == 1 {
+                " copy".to_string()
+            } else {
+                format!(" copy {index}")
+            };
+            let candidate_name = match ext {
+                Some(ext) => format!("{stem}{suffix}{ext}"),
+                None => format!("{stem}{suffix}"),
+            };
+            let candidate = join_relative_path(dir, &candidate_name);
+            if !self.file_tree.contains_path(&candidate) {
+                return candidate;
+            }
+        }
+        join_relative_path(dir, &format!("{name}.copy"))
+    }
+
+    pub(crate) fn import_external_paths(
+        &mut self,
+        sources: Vec<PathBuf>,
+        target_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let Some(root) = self
+            .workspace
+            .as_ref()
+            .filter(|w| self.is_local_authority && w.root.is_dir())
+            .map(|w| w.root.clone())
+            .or_else(|| self.local_workspace_root.clone())
+        else {
+            self.pending_error = Some(
+                locale::text(
+                    "Drag-and-drop import is only supported for local workspaces",
+                    "拖拽导入仅支持本地工作区",
+                    "拖曳匯入僅支援本機工作區",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let target_root = if target_dir.is_empty() {
+            root
+        } else {
+            root.join(&target_dir)
+        };
+        let count = sources.len();
+        self.start_file_mutation(
+            FileMutationKind::Copy,
+            target_dir.clone(),
+            None,
+            move || async move {
+                for src in sources {
+                    let Some(name) = src.file_name() else {
+                        continue;
+                    };
+                    let mut dst = target_root.join(name);
+                    if dst == src || dst.starts_with(&src) {
+                        continue;
+                    }
+                    if dst.exists() {
+                        let base = name.to_string_lossy();
+                        let (stem, ext) = match base.rfind('.') {
+                            Some(i) if i > 0 => (&base[..i], Some(&base[i..])),
+                            _ => (base.as_ref(), None),
+                        };
+                        for idx in 1..=999 {
+                            let alt = match ext {
+                                Some(ext) => format!("{stem} ({idx}){ext}"),
+                                None => format!("{stem} ({idx})"),
+                            };
+                            let candidate = target_root.join(alt);
+                            if !candidate.exists() {
+                                dst = candidate;
+                                break;
+                            }
+                        }
+                    }
+                    copy_external_fs_entry(&src, &dst)
+                        .map_err(|err| BackendError::failed("import_failed", err))?;
+                }
+                Ok(())
+            },
+            cx,
+        );
+        self.pending_note = Some(format!(
+            "{} ({count})",
+            locale::text("Importing files", "正在导入文件", "正在匯入檔案")
+        ));
+    }
+
+    pub(crate) fn emit_composer_reference(&self, text: String, focus: bool, cx: &mut Context<Self>) {
+        cx.emit(CodeWorkbenchEvent::InsertComposerReference { text, focus });
+    }
+
+    pub(crate) fn request_focus_workspace_search(&self, cx: &mut Context<Self>) {
+        cx.emit(CodeWorkbenchEvent::FocusWorkspaceSearchRequested);
+    }
+
+    pub(crate) fn stage_or_unstage_file(
+        &mut self,
+        path: String,
+        currently_staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let request = GitStageRequest {
+            workspace_id: workspace.id,
+            paths: vec![path.clone()],
+        };
+        let git = backend.git().clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            if currently_staged {
+                git.unstage(MutationRequest::new(request)).await
+            } else {
+                git.stage(MutationRequest::new(request)).await
+            }
+        });
+        self.mutation_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(status)) => {
+                        this.file_tree.set_git_changes(&status.changes);
+                        this.refresh_git(cx);
+                        this.pending_note = Some(if currently_staged {
+                            format!("Unstaged {path}")
+                        } else {
+                            format!("Staged {path}")
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        this.pending_error = Some(format!("{}: {}", error.code, error.message));
+                    }
+                    Err(error) => {
+                        this.pending_error = Some(format!("git stage task failed: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn sync_editor_git_gutter(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(buffer) = self.editors.buffers.get(path) else {
+            return;
+        };
+        let hunks = editor_commands::compute_git_gutter_hunks(&buffer.saved_content, &buffer.content);
+        let content = buffer.content.clone();
+        let Some(binding) = self.editor_bindings.get_mut(path) else {
+            return;
+        };
+        let mut decorations = Vec::with_capacity(hunks.len());
+        let added_color = cx.theme().success;
+        let modified_color = cx.theme().warning;
+        let deleted_color = cx.theme().danger;
+        for hunk in &hunks {
+            let start = byte_offset_for_line(&content, hunk.current_lines.start);
+            let end = byte_offset_for_line(
+                &content,
+                hunk.current_lines.end.max(hunk.current_lines.start + 1),
+            )
+            .max(start.saturating_add(1))
+            .min(content.len());
+            let color = match hunk.kind {
+                editor_commands::EditorDiffHunkKind::Added => added_color,
+                editor_commands::EditorDiffHunkKind::Modified => modified_color,
+                editor_commands::EditorDiffHunkKind::Deleted => deleted_color,
+            };
+            decorations.push(GutterDecoration::new(start..end).with_color(color));
+        }
+        binding.last_hunks = hunks;
+        binding.git_gutter.set(decorations, cx);
+    }
+
+    pub(crate) fn jump_editor_git_hunk(
+        &mut self,
+        path: String,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(binding) = self.editor_bindings.get(&path).cloned() else {
+            return;
+        };
+        if binding.last_hunks.is_empty() {
+            return;
+        }
+        let current_line = binding.input.read(cx).cursor_position().line as usize;
+        let target = if delta >= 0 {
+            binding
+                .last_hunks
+                .iter()
+                .find(|h| h.current_lines.start > current_line)
+                .or_else(|| binding.last_hunks.first())
+        } else {
+            binding
+                .last_hunks
+                .iter()
+                .rev()
+                .find(|h| h.current_lines.start < current_line)
+                .or_else(|| binding.last_hunks.last())
+        };
+        if let Some(hunk) = target {
+            let line = hunk.current_lines.start as u32;
+            binding.input.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(line, 0), window, cx);
+                state.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn revert_editor_git_hunk(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(binding) = self.editor_bindings.get(&path).cloned() else {
+            return;
+        };
+        let Some(buffer) = self.editors.buffers.get(&path) else {
+            return;
+        };
+        if binding.last_hunks.is_empty() {
+            return;
+        }
+        let current_line = binding.input.read(cx).cursor_position().line as usize;
+        let hunk = binding
+            .last_hunks
+            .iter()
+            .find(|h| {
+                current_line >= h.current_lines.start
+                    && current_line < h.current_lines.end.max(h.current_lines.start + 1)
+            })
+            .or_else(|| {
+                binding
+                    .last_hunks
+                    .iter()
+                    .min_by_key(|h| h.current_lines.start.abs_diff(current_line))
+            })
+            .cloned();
+        let Some(hunk) = hunk else {
+            return;
+        };
+        let reverted =
+            editor_commands::revert_diff_hunk(&buffer.saved_content, &buffer.content, &hunk);
+        self.apply_editor_text_mutation(&path, reverted, None, window, cx);
+    }
+
+    fn apply_editor_text_mutation(
+        &mut self,
+        path: &str,
+        next_text: String,
+        next_selection: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(binding) = self.editor_bindings.get(path).cloned() else {
+            return;
+        };
+        let prev_cursor = binding.input.read(cx).cursor_position();
+        binding.input.update(cx, |state, cx| {
+            state.set_value(next_text.clone(), window, cx);
+            if let Some(sel) = next_selection {
+                let clamped_start = sel.start.min(next_text.len());
+                let clamped_end = sel.end.min(next_text.len());
+                state.set_selected_range(clamped_start..clamped_end, cx);
+            } else {
+                let text = state.text().clone();
+                let line = (prev_cursor.line as usize).min(text.lines_len().saturating_sub(1));
+                let col = (prev_cursor.character as usize).min(text.slice_line(line).len_chars());
+                state.set_cursor_position(Position::new(line as u32, col as u32), window, cx);
+            }
+        });
+        if let Some(buffer) = self.editors.buffers.get_mut(path) {
+            buffer.update_content(next_text);
+        }
+        self.sync_editor_git_gutter(path, cx);
+        self.schedule_editor_autosave(path.to_string(), cx);
+        self.persist_editor_recovery(cx);
+        cx.notify();
+    }
+
+    fn active_editable_editor_path(&self) -> Option<String> {
+        let path = self.active_preview_file_path()?;
+        if !self.editor_bindings.contains_key(&path) {
+            return None;
+        }
+        if is_local_external_path(&path) {
+            return None;
+        }
+        Some(path)
+    }
+
+    pub(crate) fn toggle_line_comment_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_editable_editor_path() else {
+            return;
+        };
+        let Some(binding) = self.editor_bindings.get(&path).cloned() else {
+            return;
+        };
+        let text = binding.input.read(cx).value().to_string();
+        let selection = binding.input.read(cx).selected_range();
+        let lang = self
+            .editors
+            .buffers
+            .get(&path)
+            .and_then(|b| b.language.as_deref())
+            .or_else(|| Some(language_for_path(&path)));
+        let result = editor_commands::toggle_line_comment(&text, selection, lang);
+        self.apply_editor_text_mutation(&path, result.content, Some(result.selection), window, cx);
+    }
+
+    pub(crate) fn move_active_editor_lines(
+        &mut self,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_editable_editor_path() else {
+            return;
+        };
+        let Some(binding) = self.editor_bindings.get(&path).cloned() else {
+            return;
+        };
+        let text = binding.input.read(cx).value().to_string();
+        let selection = binding.input.read(cx).selected_range();
+        if let Some(result) = editor_commands::move_lines(&text, selection, up) {
+            self.apply_editor_text_mutation(&path, result.content, Some(result.selection), window, cx);
+        }
+    }
+
+    pub(crate) fn duplicate_active_editor_lines(
+        &mut self,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_editable_editor_path() else {
+            return;
+        };
+        let Some(binding) = self.editor_bindings.get(&path).cloned() else {
+            return;
+        };
+        let text = binding.input.read(cx).value().to_string();
+        let selection = binding.input.read(cx).selected_range();
+        let result = editor_commands::duplicate_lines(&text, selection, up);
+        self.apply_editor_text_mutation(&path, result.content, Some(result.selection), window, cx);
+    }
+
+    pub(crate) fn delete_active_editor_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_editable_editor_path() else {
+            return;
+        };
+        let Some(binding) = self.editor_bindings.get(&path).cloned() else {
+            return;
+        };
+        let text = binding.input.read(cx).value().to_string();
+        let selection = binding.input.read(cx).selected_range();
+        let result = editor_commands::delete_lines(&text, selection);
+        self.apply_editor_text_mutation(&path, result.content, Some(result.selection), window, cx);
+    }
+
+    pub(crate) fn select_next_occurrence_active(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_preview_file_path() else {
+            return;
+        };
+        let Some(binding) = self.editor_bindings.get(&path).cloned() else {
+            return;
+        };
+        binding.input.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            if sel.is_empty() {
+                if let Some(word) = editor_commands::word_range_at_offset(&text, sel.start) {
+                    state.set_selected_range(word, cx);
+                }
+                return;
+            }
+            let needle = text.get(sel.clone()).unwrap_or_default().to_string();
+            if needle.is_empty() {
+                return;
+            }
+            if let Some(next) = editor_commands::find_next_occurrence(&text, &needle, sel.end) {
+                if next != sel {
+                    state.add_selection(next, cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_all_occurrences_active(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_preview_file_path() else {
+            return;
+        };
+        let Some(binding) = self.editor_bindings.get(&path).cloned() else {
+            return;
+        };
+        binding.input.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let mut sel = state.selected_range();
+            if sel.is_empty() {
+                if let Some(word) = editor_commands::word_range_at_offset(&text, sel.start) {
+                    sel = word;
+                } else {
+                    return;
+                }
+            }
+            let needle = text.get(sel.clone()).unwrap_or_default().to_string();
+            if needle.is_empty() {
+                return;
+            }
+            let all = editor_commands::find_all_occurrences(&text, &needle);
+            if let Some((first, rest)) = all.split_first() {
+                state.set_selected_range(first.clone(), cx);
+                for r in rest.iter().take(256) {
+                    state.add_selection(r.clone(), cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fold_all_active_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.active_preview_file_path()
+            && let Some(binding) = self.editor_bindings.get(&path)
+        {
+            binding.input.update(cx, |state, cx| state.fold_all(cx));
+        }
+    }
+
+    pub(crate) fn unfold_all_active_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.active_preview_file_path()
+            && let Some(binding) = self.editor_bindings.get(&path)
+        {
+            binding.input.update(cx, |state, cx| state.unfold_all(cx));
+        }
+    }
+
+    pub(crate) fn set_editor_indentation(
+        &mut self,
+        path: String,
+        tab_size: usize,
+        hard_tabs: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(binding) = self.editor_bindings.get_mut(&path) {
+            binding.tab_size = tab_size;
+            binding.hard_tabs = hard_tabs;
+            binding.input.update(cx, |state, cx| {
+                state.set_tab_size(TabSize { tab_size, hard_tabs }, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn convert_editor_indentation(
+        &mut self,
+        path: String,
+        to_spaces: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tab_size, text)) = self.editor_bindings.get(&path).map(|b| {
+            (b.tab_size, b.input.read(cx).value().to_string())
+        }) else {
+            return;
+        };
+        let converted = editor_commands::convert_indentation(&text, tab_size, to_spaces);
+        self.set_editor_indentation(path.clone(), tab_size, !to_spaces, cx);
+        if converted != text {
+            self.apply_editor_text_mutation(&path, converted, None, window, cx);
+        }
+    }
+
+    pub(crate) fn set_editor_encoding(
+        &mut self,
+        path: String,
+        encoding: FileEncoding,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(buffer) = self.editors.buffers.get_mut(&path) {
+            if buffer.set_encoding(encoding) {
+                self.persist_editor_recovery(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn set_editor_line_ending(
+        &mut self,
+        path: String,
+        line_ending: FileLineEnding,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(buffer) = self.editors.buffers.get_mut(&path) {
+            if buffer.set_line_ending(line_ending) {
+                self.persist_editor_recovery(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn set_editor_language(
+        &mut self,
+        path: String,
+        language: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let highlighter = language.as_deref().unwrap_or("text");
+        if let Some(buffer) = self.editors.buffers.get_mut(&path) {
+            buffer.set_language(language.clone());
+        }
+        if let Some(binding) = self.editor_bindings.get(&path) {
+            binding.input.update(cx, |state, cx| {
+                state.set_highlighter(highlighter, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn format_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_editable_editor_path() else {
+            return;
+        };
+        let Some(binding) = self.editor_bindings.get(&path).cloned() else {
+            return;
+        };
+        let content = binding.input.read(cx).value().to_string();
+        let lang = self
+            .editors
+            .buffers
+            .get(&path)
+            .and_then(|b| b.language.clone())
+            .or_else(|| Some(language_for_path(&path).to_string()));
+        let req_path = path.clone();
+        let req_content = content.clone();
+        let runner = cx.background_spawn(async move {
+            formatter::format_code_content(&req_path, lang.as_deref(), &req_content)
+        });
+        let task_path = path.clone();
+        let task = cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
+            let result = runner.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.file_tasks.remove(&format!("format:{task_path}"));
+                match result {
+                    Ok(formatted) => {
+                        if formatted == content {
+                            this.pending_note = Some(
+                                locale::text("Already formatted", "代码已格式化", "程式碼已格式化")
+                                    .to_string(),
+                            );
+                            cx.notify();
+                        } else {
+                            this.apply_editor_text_mutation(&task_path, formatted, None, window, cx);
+                            this.pending_note = Some(
+                                locale::text("Formatted document", "已格式化文档", "已格式化文件")
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        this.pending_warning = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.file_tasks.insert(format!("format:{path}"), task);
+    }
+
+    pub(crate) fn zoom_editor(&mut self, delta: Option<i16>, cx: &mut Context<Self>) {
+        let next = match delta {
+            Some(step) => ((self.code_font_size as i16) + step).clamp(10, 28) as u16,
+            None => 13,
+        };
+        if self.code_font_size != next {
+            self.code_font_size = next;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn send_selection_to_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_preview_file_path() else {
+            return;
+        };
+        let reference = if let Some(binding) = self.editor_bindings.get(&path) {
+            let state = binding.input.read(cx);
+            let sel = state.selected_range();
+            let text = state.value();
+            if sel.is_empty() {
+                format!("@{path} ")
+            } else {
+                let start_line = text[..sel.start.min(text.len())].bytes().filter(|&b| b == b'\n').count() + 1;
+                let end_line = text[..sel.end.min(text.len())].bytes().filter(|&b| b == b'\n').count() + 1;
+                let snippet = text.get(sel).unwrap_or_default();
+                let lang = self
+                    .editors
+                    .buffers
+                    .get(&path)
+                    .and_then(|b| b.language.as_deref())
+                    .unwrap_or_else(|| language_for_path(&path));
+                if start_line == end_line {
+                    format!("@{path}#L{start_line}\n```{lang}\n{snippet}\n```\n")
+                } else {
+                    format!("@{path}#L{start_line}-L{end_line}\n```{lang}\n{snippet}\n```\n")
+                }
+            }
+        } else {
+            format!("@{path} ")
+        };
+        self.emit_composer_reference(reference, true, cx);
+    }
+
+    pub(crate) fn open_conflict_diff_modal(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(local_content) = self
+            .editors
+            .buffers
+            .get(&path)
+            .map(|b| b.content.clone())
+        else {
+            return;
+        };
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let req_path = path.clone();
+        let workspace_id = workspace.id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .file()
+                .read_file(FileReadRequest {
+                    workspace_id,
+                    path: req_path,
+                    max_bytes: Some(FILE_PREVIEW_MAX_BYTES),
+                })
+                .await
+        });
+        let task_path = path.clone();
+        let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.file_tasks.remove(&format!("conflict-diff:{task_path}"));
+                match outcome {
+                    Ok(Ok(file)) => {
+                        let disk_content = file.content.unwrap_or_default();
+                        let diff = similar::TextDiff::from_lines(&disk_content, &local_content);
+                        let mut diff_rows = Vec::new();
+                        for change in diff.iter_all_changes() {
+                            let tag = match change.tag() {
+                                similar::ChangeTag::Delete => '-',
+                                similar::ChangeTag::Insert => '+',
+                                similar::ChangeTag::Equal => ' ',
+                            };
+                            let text = change.to_string_lossy().trim_end_matches(&['\r', '\n'][..]).to_string();
+                            diff_rows.push((
+                                tag,
+                                change.old_index().map(|i| i + 1),
+                                change.new_index().map(|i| i + 1),
+                                text,
+                            ));
+                        }
+                        this.conflict_diff = Some(ConflictDiffModal {
+                            path: task_path,
+                            diff_rows,
+                        });
+                        cx.notify();
+                    }
+                    Ok(Err(error)) => {
+                        this.pending_error = Some(format!("{}: {}", error.code, error.message));
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.pending_error = Some(format!("failed to read disk version: {error}"));
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.file_tasks.insert(format!("conflict-diff:{path}"), task);
+    }
+
+    pub(crate) fn close_conflict_diff_modal(&mut self, cx: &mut Context<Self>) {
+        if self.conflict_diff.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.is_none() {
+            return;
+        }
+        self.request_preview_panel(cx);
+        self.outline_overlay = None;
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Go to file (type path or path:line)...",
+                "快速打开文件（输入路径或 path:行号）...",
+                "快速開啟檔案（輸入路徑或 path:行號）...",
+            ))
+        });
+        let sub = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().to_string();
+                    this.filter_quick_open(&query, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_quick_open(window, cx);
+                }
+                _ => {}
+            }
+        });
+        let mut seen = BTreeSet::new();
+        let mut all_entries = Vec::new();
+        for tab in self.preview.tabs.values() {
+            if let PreviewTarget::File { path } = &tab.target {
+                if !is_local_external_path(path) && seen.insert(path.clone()) {
+                    all_entries.push(QuickOpenEntry {
+                        path: path.clone(),
+                        is_open: true,
+                    });
+                }
+            }
+        }
+        for entry in self.file_tree.all_entries() {
+            if matches!(entry.kind, FileEntryKind::File) && seen.insert(entry.path.clone()) {
+                all_entries.push(QuickOpenEntry {
+                    path: entry.path.clone(),
+                    is_open: false,
+                });
+            }
+        }
+        let filtered = all_entries
+            .iter()
+            .take(80)
+            .map(|e| e.path.clone())
+            .collect::<Vec<_>>();
+        self.quick_open = Some(QuickOpenOverlay {
+            input: input.clone(),
+            all_entries,
+            filtered,
+            selected_index: 0,
+            loading: true,
+            _subscription: sub,
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        // Also query the backend for the full workspace file list (up to 600) so unloaded subtrees appear immediately.
+        if let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone()) {
+            let request = FileSearchRequest {
+                workspace_id: workspace.id,
+                query: String::new(),
+                include_content: false,
+                limit: Some(600),
+                case_sensitive: false,
+                whole_word: false,
+                regex: false,
+                include_ignored: false,
+                path_prefix: None,
+                include_globs: Vec::new(),
+                exclude_globs: Vec::new(),
+                fuzzy: true,
+            };
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend.file().search_files(request).await
+            });
+            let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.file_tasks.remove("quick-open-index");
+                    let Some(overlay) = this.quick_open.as_mut() else {
+                        return;
+                    };
+                    overlay.loading = false;
+                    if let Ok(Ok(response)) = outcome {
+                        let mut existing = overlay
+                            .all_entries
+                            .iter()
+                            .map(|e| e.path.clone())
+                            .collect::<BTreeSet<_>>();
+                        for hit in response {
+                            if existing.insert(hit.path.clone()) {
+                                overlay.all_entries.push(QuickOpenEntry {
+                                    path: hit.path,
+                                    is_open: false,
+                                });
+                            }
+                        }
+                        let query = overlay.input.read(cx).value().to_string();
+                        this.filter_quick_open(&query, cx);
+                    }
+                    cx.notify();
+                });
+            });
+            self.file_tasks.insert("quick-open-index".into(), task);
+        }
+        cx.notify();
+    }
+
+    fn filter_quick_open(&mut self, raw_query: &str, cx: &mut Context<Self>) {
+        let Some(overlay) = self.quick_open.as_mut() else {
+            return;
+        };
+        let (path_part, _) = split_path_and_line(raw_query.trim());
+        let query_lower = path_part.to_ascii_lowercase();
+        let mut scored: Vec<(i32, String)> = overlay
+            .all_entries
+            .iter()
+            .filter_map(|entry| {
+                if query_lower.is_empty() {
+                    let boost = if entry.is_open { 10_000 } else { 0 };
+                    return Some((boost, entry.path.clone()));
+                }
+                let score = quick_open_fuzzy_score(&entry.path, &query_lower)?;
+                let boost = if entry.is_open { 500 } else { 0 };
+                Some((score + boost, entry.path.clone()))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        overlay.filtered = scored.into_iter().take(80).map(|(_, p)| p).collect();
+        overlay.selected_index = 0;
+        cx.notify();
+    }
+
+    fn confirm_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overlay) = self.quick_open.as_ref() else {
+            return;
+        };
+        let raw_query = overlay.input.read(cx).value().to_string();
+        let (_, target_line) = split_path_and_line(raw_query.trim());
+        let Some(path) = overlay.filtered.get(overlay.selected_index).cloned() else {
+            return;
+        };
+        self.quick_open = None;
+        if let Some(line) = target_line {
+            self.open_file_search_result(
+                FileSearchReveal {
+                    path,
+                    query: String::new(),
+                    line: line as u32,
+                    match_start: None,
+                    match_end: None,
+                },
+                window,
+                cx,
+            );
+        } else {
+            self.open_file(path, false, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_quick_open(&mut self, cx: &mut Context<Self>) {
+        if self.quick_open.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_document_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_preview_file_path() else {
+            return;
+        };
+        let Some(content) = self
+            .editors
+            .buffers
+            .get(&path)
+            .map(|b| b.content.clone())
+        else {
+            return;
+        };
+        let lang = self
+            .editors
+            .buffers
+            .get(&path)
+            .and_then(|b| b.language.as_deref())
+            .or_else(|| Some(language_for_path(&path)));
+        let all_symbols = outline::extract_document_symbols(&content, lang);
+        self.quick_open = None;
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Go to symbol in file...",
+                "跳转到文件符号...",
+                "跳轉到檔案符號...",
+            ))
+        });
+        let sub = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().to_string();
+                    this.filter_document_outline(&query, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_document_outline(window, cx);
+                }
+                _ => {}
+            }
+        });
+        let filtered = all_symbols.clone();
+        self.outline_overlay = Some(OutlineOverlay {
+            path,
+            input: input.clone(),
+            all_symbols,
+            filtered,
+            selected_index: 0,
+            _subscription: sub,
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn filter_document_outline(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(overlay) = self.outline_overlay.as_mut() else {
+            return;
+        };
+        let q = query.trim().to_ascii_lowercase();
+        overlay.filtered = overlay
+            .all_symbols
+            .iter()
+            .filter(|sym| {
+                q.is_empty()
+                    || sym.name.to_ascii_lowercase().contains(&q)
+                    || sym.kind.badge().to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+        overlay.selected_index = 0;
+        cx.notify();
+    }
+
+    fn confirm_document_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(overlay) = self.outline_overlay.as_ref() else {
+            return;
+        };
+        let Some(symbol) = overlay.filtered.get(overlay.selected_index).cloned() else {
+            return;
+        };
+        let path = overlay.path.clone();
+        self.outline_overlay = None;
+        self.open_file_search_result(
+            FileSearchReveal {
+                path,
+                query: String::new(),
+                line: symbol.line as u32,
+                match_start: None,
+                match_end: None,
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn close_document_outline(&mut self, cx: &mut Context<Self>) {
+        if self.outline_overlay.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    #[inline(never)]
+    fn render_quick_open_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let overlay = self.quick_open.as_ref()?;
+        let entity = cx.weak_entity();
+        let selected_index = overlay.selected_index;
+        let filtered = overlay.filtered.clone();
+        let loading = overlay.loading;
+        let input = overlay.input.clone();
+
+        Some(
+            div()
+                .id("quick-open-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::black().opacity(0.22))
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(48.0))
+                .on_mouse_down(MouseButton::Left, {
+                    let entity = entity.clone();
+                    move |_, _, cx| {
+                        let _ = entity.update(cx, |this, cx| this.close_quick_open(cx));
+                    }
+                })
+                .child(
+                    v_flex()
+                        .id("quick-open-modal")
+                        .w(px(540.0))
+                        .max_w(relative(0.92))
+                        .max_h(px(420.0))
+                        .rounded(cx.theme().radius_lg)
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_key_down({
+                            let entity = entity.clone();
+                            move |event: &KeyDownEvent, window, cx| {
+                                match event.keystroke.key.as_str() {
+                                    "escape" => {
+                                        let _ = entity.update(cx, |this, cx| this.close_quick_open(cx));
+                                        cx.stop_propagation();
+                                    }
+                                    "up" => {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            if let Some(o) = this.quick_open.as_mut() {
+                                                if o.selected_index > 0 {
+                                                    o.selected_index -= 1;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                    "down" => {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            if let Some(o) = this.quick_open.as_mut() {
+                                                if o.selected_index + 1 < o.filtered.len() {
+                                                    o.selected_index += 1;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                    "enter" => {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.confirm_quick_open(window, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        })
+                        .child(
+                            div()
+                                .p_2()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(Input::new(&input).small().cleanable(true)),
+                        )
+                        .child(
+                            v_flex()
+                                .id("quick-open-results")
+                                .flex_1()
+                                .min_h_0()
+                                .max_h(px(340.0))
+                                .overflow_y_scroll()
+                                .p_1()
+                                .gap(px(2.0))
+                                .when(filtered.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .px_3()
+                                            .py_4()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(if loading {
+                                                locale::text("Indexing workspace files...", "正在索引工作区文件...", "正在索引工作區檔案...")
+                                            } else {
+                                                locale::text("No matching files", "未找到匹配文件", "找不到相符檔案")
+                                            }),
+                                    )
+                                })
+                                .children(filtered.into_iter().enumerate().map(|(idx, path)| {
+                                    let active = idx == selected_index;
+                                    let file_name = path
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or(path.as_str())
+                                        .to_string();
+                                    let parent = relative_parent_path(&path).to_string();
+                                    let click_entity = entity.clone();
+                                    let click_path = path.clone();
+                                    h_flex()
+                                        .id(SharedString::from(format!("quick-open-row:{idx}")))
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded(cx.theme().radius)
+                                        .cursor_pointer()
+                                        .when(active, |this| this.bg(cx.theme().list_active))
+                                        .hover(|style| style.bg(cx.theme().list_hover))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = click_entity.update(cx, |this, cx| {
+                                                this.quick_open = None;
+                                                this.open_file(click_path.clone(), false, window, cx);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            Icon::new(IconName::File)
+                                                .xsmall()
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().foreground)
+                                                .child(file_name),
+                                        )
+                                        .when(!parent.is_empty(), |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(parent),
+                                            )
+                                        })
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[inline(never)]
+    fn render_document_outline_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let overlay = self.outline_overlay.as_ref()?;
+        let entity = cx.weak_entity();
+        let selected_index = overlay.selected_index;
+        let filtered = overlay.filtered.clone();
+        let path = overlay.path.clone();
+        let input = overlay.input.clone();
+
+        Some(
+            div()
+                .id("outline-overlay-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::black().opacity(0.22))
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(48.0))
+                .on_mouse_down(MouseButton::Left, {
+                    let entity = entity.clone();
+                    move |_, _, cx| {
+                        let _ = entity.update(cx, |this, cx| this.close_document_outline(cx));
+                    }
+                })
+                .child(
+                    v_flex()
+                        .id("outline-overlay-modal")
+                        .w(px(520.0))
+                        .max_w(relative(0.92))
+                        .max_h(px(420.0))
+                        .rounded(cx.theme().radius_lg)
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_key_down({
+                            let entity = entity.clone();
+                            move |event: &KeyDownEvent, window, cx| {
+                                match event.keystroke.key.as_str() {
+                                    "escape" => {
+                                        let _ = entity.update(cx, |this, cx| this.close_document_outline(cx));
+                                        cx.stop_propagation();
+                                    }
+                                    "up" => {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            if let Some(o) = this.outline_overlay.as_mut() {
+                                                if o.selected_index > 0 {
+                                                    o.selected_index -= 1;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                    "down" => {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            if let Some(o) = this.outline_overlay.as_mut() {
+                                                if o.selected_index + 1 < o.filtered.len() {
+                                                    o.selected_index += 1;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                    "enter" => {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.confirm_document_outline(window, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        })
+                        .child(
+                            div()
+                                .p_2()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(Input::new(&input).small().cleanable(true)),
+                        )
+                        .child(
+                            v_flex()
+                                .id("outline-overlay-results")
+                                .flex_1()
+                                .min_h_0()
+                                .max_h(px(340.0))
+                                .overflow_y_scroll()
+                                .p_1()
+                                .gap(px(2.0))
+                                .when(filtered.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .px_3()
+                                            .py_4()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(locale::text(
+                                                "No symbols found in this file",
+                                                "当前文件未找到符号",
+                                                "目前檔案未找到符號",
+                                            )),
+                                    )
+                                })
+                                .children(filtered.into_iter().enumerate().map(|(idx, sym)| {
+                                    let active = idx == selected_index;
+                                    let click_entity = entity.clone();
+                                    let click_path = path.clone();
+                                    let line = sym.line;
+                                    h_flex()
+                                        .id(SharedString::from(format!("outline-row:{idx}")))
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .pl(px(8.0 + (sym.depth as f32) * 12.0))
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded(cx.theme().radius)
+                                        .cursor_pointer()
+                                        .when(active, |this| this.bg(cx.theme().list_active))
+                                        .hover(|style| style.bg(cx.theme().list_hover))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = click_entity.update(cx, |this, cx| {
+                                                this.outline_overlay = None;
+                                                this.open_file_search_result(
+                                                    FileSearchReveal {
+                                                        path: click_path.clone(),
+                                                        query: String::new(),
+                                                        line: line as u32,
+                                                        match_start: None,
+                                                        match_end: None,
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .px_1()
+                                                .rounded(px(3.0))
+                                                .bg(cx.theme().secondary)
+                                                .text_size(px(10.0))
+                                                .font_family(self.code_font_family.clone())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(sym.kind.badge()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .child(sym.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(self.code_font_family.clone())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("L{line}")),
+                                        )
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[inline(never)]
+    fn render_conflict_diff_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.conflict_diff.as_ref()?;
+        let entity = cx.weak_entity();
+        let path = modal.path.clone();
+        let rows = modal.diff_rows.clone();
+
+        Some(
+            div()
+                .id("conflict-diff-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::black().opacity(0.35))
+                .flex()
+                .justify_center()
+                .items_center()
+                .p_6()
+                .on_mouse_down(MouseButton::Left, {
+                    let entity = entity.clone();
+                    move |_, _, cx| {
+                        let _ = entity.update(cx, |this, cx| this.close_conflict_diff_modal(cx));
+                    }
+                })
+                .child(
+                    v_flex()
+                        .id("conflict-diff-modal")
+                        .w(px(760.0))
+                        .max_w(relative(0.95))
+                        .max_h(relative(0.85))
+                        .rounded(cx.theme().radius_lg)
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_medium()
+                                        .child(format!(
+                                            "{}: {path}",
+                                            locale::text(
+                                                "Compare Disk vs Local Edits",
+                                                "对比磁盘版本与本地修改",
+                                                "比對磁碟版本與本機修改",
+                                            )
+                                        )),
+                                )
+                                .child(
+                                    Button::new("conflict-reload-disk")
+                                        .xsmall()
+                                        .outline()
+                                        .label(locale::text(
+                                            "Reload from Disk",
+                                            "从磁盘重新加载",
+                                            "從磁碟重新載入",
+                                        ))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            let path = path.clone();
+                                            move |_, window, cx| {
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.close_conflict_diff_modal(cx);
+                                                    this.reload_editor_from_disk(path.clone(), window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("conflict-overwrite-disk")
+                                        .xsmall()
+                                        .danger()
+                                        .label(locale::text(
+                                            "Overwrite Disk",
+                                            "覆盖磁盘版本",
+                                            "覆寫磁碟版本",
+                                        ))
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            let path = path.clone();
+                                            move |_, _, cx| {
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.close_conflict_diff_modal(cx);
+                                                    this.force_save_editor(path.clone(), cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("conflict-close-modal")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Close)
+                                        .on_click({
+                                            let entity = entity.clone();
+                                            move |_, _, cx| {
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    this.close_conflict_diff_modal(cx);
+                                                });
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .id("conflict-diff-body")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_2()
+                                .font_family(self.code_font_family.clone())
+                                .text_size(px(f32::from(self.code_font_size)))
+                                .children(rows.into_iter().take(2000).map(|(tag, old_l, new_l, line)| {
+                                    let bg = match tag {
+                                        '-' => Some(cx.theme().danger.opacity(0.14)),
+                                        '+' => Some(cx.theme().success.opacity(0.14)),
+                                        _ => None,
+                                    };
+                                    let marker_color = match tag {
+                                        '-' => cx.theme().danger,
+                                        '+' => cx.theme().success,
+                                        _ => cx.theme().muted_foreground,
+                                    };
+                                    h_flex()
+                                        .w_full()
+                                        .px_2()
+                                        .gap_2()
+                                        .when_some(bg, |this, bg| this.bg(bg))
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .text_right()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(old_l.map(|n| n.to_string()).unwrap_or_default()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .text_right()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(new_l.map(|n| n.to_string()).unwrap_or_default()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .text_color(marker_color)
+                                                .child(tag.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(cx.theme().foreground)
+                                                .child(line),
+                                        )
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn start_file_mutation<F, Fut>(
@@ -10506,11 +13251,16 @@ impl CodeWorkbench {
                     }
                     let content_top = header_bottom;
                     let content_height = (event.bounds.size.height - px(36.0)).max(px(1.0));
-                    let region = if event.event.position.y >= content_top + content_height * 0.5 {
+                    let rel_x = (event.event.position.x - event.bounds.origin.x)
+                        / event.bounds.size.width.max(px(1.0));
+                    let rel_y = (event.event.position.y - content_top) / content_height;
+                    let region = if rel_y >= 0.72 {
                         PreviewPaneDropRegion::Bottom
-                    } else if event.event.position.x
-                        >= event.bounds.origin.x + event.bounds.size.width * 0.5
-                    {
+                    } else if rel_y <= 0.25 {
+                        PreviewPaneDropRegion::Top
+                    } else if rel_x <= 0.28 {
+                        PreviewPaneDropRegion::Left
+                    } else if rel_x >= 0.72 {
                         PreviewPaneDropRegion::Right
                     } else {
                         PreviewPaneDropRegion::Content
@@ -10547,11 +13297,16 @@ impl CodeWorkbench {
                             this.persist(cx);
                         }
                     }
-                    PreviewPaneDropRegion::Right | PreviewPaneDropRegion::Bottom => {
-                        let position = if target.region == PreviewPaneDropRegion::Right {
-                            PreviewSplitPosition::Right
-                        } else {
-                            PreviewSplitPosition::Bottom
+                    PreviewPaneDropRegion::Left
+                    | PreviewPaneDropRegion::Right
+                    | PreviewPaneDropRegion::Top
+                    | PreviewPaneDropRegion::Bottom => {
+                        let position = match target.region {
+                            PreviewPaneDropRegion::Left => PreviewSplitPosition::Left,
+                            PreviewPaneDropRegion::Right => PreviewSplitPosition::Right,
+                            PreviewPaneDropRegion::Top => PreviewSplitPosition::Top,
+                            PreviewPaneDropRegion::Bottom => PreviewSplitPosition::Bottom,
+                            _ => PreviewSplitPosition::Right,
                         };
                         this.split_tab_with_pruning(
                             drag.tab_id.clone(),
@@ -10933,6 +13688,20 @@ impl CodeWorkbench {
                             div()
                                 .absolute()
                                 .inset_0()
+                                .when(region == PreviewPaneDropRegion::Left, |overlay| {
+                                    overlay.child(
+                                        div()
+                                            .absolute()
+                                            .top_2()
+                                            .left_2()
+                                            .bottom_2()
+                                            .right(relative(0.5))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(cx.theme().primary.opacity(0.45))
+                                            .bg(cx.theme().primary.opacity(0.15)),
+                                    )
+                                })
                                 .when(region == PreviewPaneDropRegion::Right, |overlay| {
                                     overlay.child(
                                         div()
@@ -10941,6 +13710,20 @@ impl CodeWorkbench {
                                             .right_2()
                                             .bottom_2()
                                             .left(relative(0.5))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(cx.theme().primary.opacity(0.45))
+                                            .bg(cx.theme().primary.opacity(0.15)),
+                                    )
+                                })
+                                .when(region == PreviewPaneDropRegion::Top, |overlay| {
+                                    overlay.child(
+                                        div()
+                                            .absolute()
+                                            .top_2()
+                                            .right_2()
+                                            .left_2()
+                                            .bottom(relative(0.5))
                                             .rounded(px(6.0))
                                             .border_1()
                                             .border_color(cx.theme().primary.opacity(0.45))
@@ -11179,10 +13962,11 @@ impl CodeWorkbench {
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     if event.click_count() > 1 {
-                        // A double click commits a preview tab so it stops being
-                        // replaced by the next file opened from the file tree.
+                        // A double click promotes a preview tab into a regular
+                        // tab so it stops being replaced by the next file opened
+                        // from the file tree.
                         if temporary && !pinned {
-                            this.toggle_pin(select_id.clone(), cx);
+                            this.promote_temporary_tab(select_id.clone(), cx);
                         }
                         cx.stop_propagation();
                         return;
@@ -11229,7 +14013,7 @@ impl CodeWorkbench {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, _, cx| {
-                    this.close_tab(middle_close_id.clone(), true, cx);
+                    this.close_tab(middle_close_id.clone(), false, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -11440,9 +14224,15 @@ impl CodeWorkbench {
                             .update(cx, |this, cx| this.focus_tab(focus_id.clone(), window, cx));
                         let pin_entity = context_entity.clone();
                         let pin_id = tab_id.clone();
+                        let split_left_entity = context_entity.clone();
+                        let split_left_id = tab_id.clone();
+                        let split_left_pane = context_pane_id.clone();
                         let split_right_entity = context_entity.clone();
                         let split_right_id = tab_id.clone();
                         let split_right_pane = context_pane_id.clone();
+                        let split_up_entity = context_entity.clone();
+                        let split_up_id = tab_id.clone();
+                        let split_up_pane = context_pane_id.clone();
                         let split_down_entity = context_entity.clone();
                         let split_down_id = tab_id.clone();
                         let split_down_pane = context_pane_id.clone();
@@ -11549,6 +14339,24 @@ impl CodeWorkbench {
                             .separator()
                             .item(
                                 PopupMenuItem::new(locale::text(
+                                    "Split left",
+                                    "向左拆分",
+                                    "向左分割",
+                                ))
+                                .icon(Icon::default().path("icons/vibex/chevrons-left.svg"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = split_left_entity.update(cx, |this, cx| {
+                                        this.split_tab(
+                                            split_left_id.clone(),
+                                            split_left_pane.clone(),
+                                            PreviewSplitPosition::Left,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(locale::text(
                                     "Split right",
                                     "向右拆分",
                                     "向右分割",
@@ -11560,6 +14368,24 @@ impl CodeWorkbench {
                                             split_right_id.clone(),
                                             split_right_pane.clone(),
                                             PreviewSplitPosition::Right,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(locale::text(
+                                    "Split up",
+                                    "向上拆分",
+                                    "向上分割",
+                                ))
+                                .icon(Icon::default().path("icons/vibex/chevrons-down-up.svg"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = split_up_entity.update(cx, |this, cx| {
+                                        this.split_tab(
+                                            split_up_id.clone(),
+                                            split_up_pane.clone(),
+                                            PreviewSplitPosition::Top,
                                             cx,
                                         )
                                     });
@@ -12233,7 +15059,7 @@ impl CodeWorkbench {
         matches!(
             self.presentations.get(path),
             Some(FilePresentation::Markdown { .. })
-        ) && !self.markdown_edit_paths.contains(path)
+        ) && self.markdown_view_mode(path) == MarkdownViewMode::Preview
             && self.preview_active_tab_is(
                 PreviewTarget::File {
                     path: path.to_string(),
@@ -12474,113 +15300,229 @@ impl CodeWorkbench {
     /// highlighted matches rather than a second count that could disagree.
     fn render_editor_find_bar(&self, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let find = self.editor_find.as_ref().filter(|find| find.path == path)?;
-        let session = find.input.read(cx).search_session();
-        let counter = if session.query.is_empty() {
-            String::new()
-        } else if session.matcher.is_empty() {
-            locale::text("No matches", "无匹配", "無相符").to_string()
+        let query_text = find.query_input.read(cx).value().to_string();
+        let (counter, has_matches) = if find.uses_advanced() {
+            if let Some(err) = &find.advanced_error {
+                (err.clone(), false)
+            } else if query_text.is_empty() {
+                (String::new(), false)
+            } else if find.advanced_matches.is_empty() {
+                (
+                    locale::text("No matches", "无匹配", "無相符").to_string(),
+                    false,
+                )
+            } else {
+                (
+                    format!("{} / {}", find.advanced_current + 1, find.advanced_matches.len()),
+                    true,
+                )
+            }
         } else {
-            format!(
-                "{} / {}",
-                session.matcher.current_match_index() + 1,
-                session.matcher.len()
-            )
+            let session = find.input.read(cx).search_session();
+            if session.query.is_empty() {
+                (String::new(), false)
+            } else if session.matcher.is_empty() {
+                (
+                    locale::text("No matches", "无匹配", "無相符").to_string(),
+                    false,
+                )
+            } else {
+                (
+                    format!(
+                        "{} / {}",
+                        session.matcher.current_match_index() + 1,
+                        session.matcher.len()
+                    ),
+                    true,
+                )
+            }
         };
-        let has_matches = !session.matcher.is_empty();
         let step_path = find.path.clone();
         let step_back_path = find.path.clone();
         let replace_path = find.path.clone();
+        let replace_all_path = find.path.clone();
+        let case_path = find.path.clone();
+        let word_path = find.path.clone();
+        let regex_path = find.path.clone();
+        let selection_path = find.path.clone();
         let replace_open = find.replace_open;
-        let bar = h_flex()
+        let case_sensitive = find.case_sensitive;
+        let whole_word = find.whole_word;
+        let regex = find.regex;
+        let in_selection = find.in_selection;
+        let has_error = find.advanced_error.is_some();
+        let bar = v_flex()
             .id("editor-find")
             .debug_selector(|| "editor-find".to_string())
             .flex_none()
             .w_full()
             .px_2()
             .py_1()
-            .gap_2()
-            .items_center()
+            .gap_1()
             .border_b_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().muted)
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&find.query_input).small()),
-            )
-            .child(
-                Button::new("editor-find-replace-toggle")
-                    .icon(Icon::new(IconName::Replace))
-                    .ghost()
-                    .xsmall()
-                    .selected(replace_open)
-                    .tooltip(locale::text("Replace", "替换", "取代"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(find) = this.editor_find.as_mut() {
-                            find.replace_open = !find.replace_open;
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(counter),
-            )
-            .child(
-                Button::new("editor-find-previous")
-                    .icon(Icon::new(IconName::ArrowUp))
-                    .ghost()
-                    .xsmall()
-                    .disabled(!has_matches)
-                    .tooltip(locale::text("Previous match", "上一个匹配", "上一個相符"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.step_editor_find(&step_back_path, -1, cx)
-                    })),
-            )
-            .child(
-                Button::new("editor-find-next")
-                    .icon(Icon::new(IconName::ArrowDown))
-                    .ghost()
-                    .xsmall()
-                    .disabled(!has_matches)
-                    .tooltip(locale::text("Next match", "下一个匹配", "下一個相符"))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.step_editor_find(&step_path, 1, cx)),
-                    ),
-            )
-            .child(
-                Button::new("editor-find-close")
-                    .icon(Icon::new(IconName::Close))
-                    .ghost()
-                    .xsmall()
-                    .tooltip(locale::text("Close find", "关闭查找", "關閉尋找"))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.close_editor_find(window, cx)),
+                h_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&find.query_input).small()),
+                    )
+                    .child(
+                        Button::new("editor-find-case")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .selected(case_sensitive)
+                            .label("Aa")
+                            .tooltip(locale::text("Match case", "区分大小写", "區分大小寫"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_editor_find_case_sensitive(&case_path, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-word")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .selected(whole_word)
+                            .label("ab")
+                            .tooltip(locale::text("Match whole word", "全词匹配", "全詞相符"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_editor_find_whole_word(&word_path, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-regex")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .selected(regex)
+                            .label(".*")
+                            .tooltip(locale::text(
+                                "Use regular expression",
+                                "使用正则表达式",
+                                "使用正規表示式",
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_editor_find_regex(&regex_path, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-selection")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .selected(in_selection)
+                            .icon(Icon::default().path("icons/vibex/list-checks.svg"))
+                            .tooltip(locale::text(
+                                "Find in selection",
+                                "在选区内查找",
+                                "在選區內尋找",
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_editor_find_in_selection(&selection_path, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-replace-toggle")
+                            .icon(Icon::new(IconName::Replace))
+                            .ghost()
+                            .xsmall()
+                            .selected(replace_open)
+                            .tooltip(locale::text("Replace", "替换", "取代"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(find) = this.editor_find.as_mut() {
+                                    find.replace_open = !find.replace_open;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(140.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(if has_error {
+                                cx.theme().danger
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(counter),
+                    )
+                    .child(
+                        Button::new("editor-find-previous")
+                            .icon(Icon::new(IconName::ArrowUp))
+                            .ghost()
+                            .xsmall()
+                            .disabled(!has_matches)
+                            .tooltip(locale::text("Previous match", "上一个匹配", "上一個相符"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.step_editor_find(&step_back_path, -1, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-next")
+                            .icon(Icon::new(IconName::ArrowDown))
+                            .ghost()
+                            .xsmall()
+                            .disabled(!has_matches)
+                            .tooltip(locale::text("Next match", "下一个匹配", "下一個相符"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.step_editor_find(&step_path, 1, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-find-close")
+                            .icon(Icon::new(IconName::Close))
+                            .ghost()
+                            .xsmall()
+                            .tooltip(locale::text("Close find", "关闭查找", "關閉尋找"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_editor_find(window, cx)
+                            })),
                     ),
             )
             .when(replace_open, |this| {
                 this.child(
                     h_flex()
-                        .flex_none()
-                        .gap_1()
+                        .w_full()
+                        .gap_1p5()
+                        .items_center()
                         .child(
                             div()
-                                .w(px(180.0))
+                                .flex_1()
                                 .min_w_0()
                                 .child(Input::new(&find.replace_input).small()),
                         )
                         .child(
                             Button::new("editor-find-replace-one")
-                                .small()
+                                .xsmall()
                                 .secondary()
                                 .label(locale::text("Replace", "替换", "取代"))
                                 .disabled(!has_matches)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.replace_editor_find_match(&replace_path, true, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("editor-find-replace-all")
+                                .xsmall()
+                                .secondary()
+                                .label(locale::text("Replace All", "全部替换", "全部取代"))
+                                .disabled(!has_matches)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.replace_all_editor_find_matches(
+                                        &replace_all_path,
+                                        window,
+                                        cx,
+                                    )
                                 })),
                         ),
                 )
@@ -12676,12 +15618,23 @@ impl CodeWorkbench {
                 None
             }
         });
+        let md_mode = self.markdown_view_mode(&path);
         if let Some((source, images, links)) = markdown
-            && !self.markdown_edit_paths.contains(&path)
+            && md_mode != MarkdownViewMode::Source
         {
             let edit_path = path.clone();
+            let split_path = path.clone();
+            let preview_only_path = path.clone();
+            let toc_path = path.clone();
+            let toc_open = self.markdown_toc_open.contains(&path);
+            let live_source = self
+                .editors
+                .buffers
+                .get(&path)
+                .map(|b| Arc::<str>::from(b.content.as_str()))
+                .unwrap_or(source);
             let workspace_links = links.iter().take(32).cloned().collect::<Vec<_>>();
-            let state = self.markdown_preview_state(&path, &source, cx);
+            let state = self.markdown_preview_state(&path, &live_source, cx);
             self.feed_markdown_preview(&path, cx);
             // The frame that feeds the preview is also the frame that paints
             // the bar's hits over the part of the document it now holds.
@@ -12689,6 +15642,11 @@ impl CodeWorkbench {
             let markdown_entity = cx.weak_entity();
             let locate_path = path.clone();
             let base_path = base_path_for_file(&path);
+            let headings = if toc_open {
+                outline::extract_markdown_headings(&live_source)
+            } else {
+                Vec::new()
+            };
             let mut markdown_view =
                 TextView::new(&state)
                     // The view scrolls the document itself, and a scrolling text
@@ -12719,6 +15677,132 @@ impl CodeWorkbench {
             if let Some(style) = text_view_style(MarkdownPresentation::Document, cx) {
                 markdown_view = markdown_view.style(style);
             }
+            let preview_pane = h_flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .when(toc_open, |this| {
+                    let toc_jump_path = path.clone();
+                    this.child(
+                        v_flex()
+                            .id(format!("markdown-toc:{path}"))
+                            .w(px(210.0))
+                            .flex_none()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .border_r_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().muted.opacity(0.14))
+                            .p_2()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .px_1()
+                                    .pb_1()
+                                    .child(locale::text("Outline", "大纲", "大綱")),
+                            )
+                            .when(headings.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .px_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(locale::text(
+                                            "No headings",
+                                            "无标题",
+                                            "無標題",
+                                        )),
+                                )
+                            })
+                            .children(headings.into_iter().enumerate().map(|(idx, heading)| {
+                                let jump_path = toc_jump_path.clone();
+                                let line = heading.line;
+                                div()
+                                    .id(SharedString::from(format!("md-toc-item:{idx}")))
+                                    .w_full()
+                                    .truncate()
+                                    .rounded(px(4.0))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .pl(px(6.0 + (heading.depth as f32) * 10.0))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(cx.theme().foreground)
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.markdown_view_mode(&jump_path)
+                                            == MarkdownViewMode::Preview
+                                        {
+                                            this.set_markdown_view_mode(
+                                                jump_path.clone(),
+                                                MarkdownViewMode::Split,
+                                                cx,
+                                            );
+                                        }
+                                        if let Some(binding) =
+                                            this.editor_bindings.get(&jump_path).cloned()
+                                        {
+                                            binding.input.update(cx, |state, cx| {
+                                                state.set_cursor_position(
+                                                    Position::new(line.saturating_sub(1) as u32, 0),
+                                                    window,
+                                                    cx,
+                                                );
+                                                state.focus(window, cx);
+                                            });
+                                        }
+                                    }))
+                                    .child(heading.name)
+                            })),
+                    )
+                })
+                .child(div().flex_1().min_h_0().min_w_0().p_4().child(markdown_view));
+
+            let body = if md_mode == MarkdownViewMode::Split
+                && let Some(binding) = self.editor_bindings.get(&path).cloned()
+            {
+                let editable = !is_local_external_path(&path)
+                    && self
+                        .editors
+                        .buffers
+                        .get(&path)
+                        .is_some_and(|buffer| buffer.editable());
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        h_resizable(format!("markdown-split:{path}"))
+                            .child(
+                                resizable_panel().size_range(px(220.0)..px(4000.0)).child(
+                                    div()
+                                        .size_full()
+                                        .min_h_0()
+                                        .font_family(self.code_font_family.clone())
+                                        .text_size(px(f32::from(self.code_font_size)))
+                                        .font_weight(code_font_weight(cx))
+                                        .child(
+                                            Editor::new(&binding.input)
+                                                .appearance(false)
+                                                .h_full()
+                                                .disabled(!editable),
+                                        ),
+                                ),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size_range(px(220.0)..px(4000.0))
+                                    .child(preview_pane),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                preview_pane.into_any_element()
+            };
+
             return v_flex()
                 .size_full()
                 .min_h_0()
@@ -12754,6 +15838,50 @@ impl CodeWorkbench {
                                 .flex_none()
                                 .items_center()
                                 .gap_1()
+                                .child(
+                                    Button::new(format!("toc-markdown:{path}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .selected(toc_open)
+                                        .icon(Icon::default().path("icons/vibex/list-checks.svg"))
+                                        .tooltip(locale::text(
+                                            "Toggle outline",
+                                            "切换目录大纲",
+                                            "切換目錄大綱",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_markdown_toc(toc_path.clone(), cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("split-markdown:{path}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .selected(md_mode == MarkdownViewMode::Split)
+                                        .icon(Icon::default().path("icons/vibex/columns-2.svg"))
+                                        .disabled(is_local_external_path(&path))
+                                        .tooltip(locale::text(
+                                            "Split edit & preview",
+                                            "分屏实时预览",
+                                            "分割即時預覽",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let next = if this.markdown_view_mode(&split_path)
+                                                == MarkdownViewMode::Split
+                                            {
+                                                MarkdownViewMode::Preview
+                                            } else {
+                                                MarkdownViewMode::Split
+                                            };
+                                            this.set_markdown_view_mode(
+                                                preview_only_path.clone(),
+                                                next,
+                                                cx,
+                                            );
+                                        })),
+                                )
                                 .child(
                                     Button::new(format!("edit-markdown:{path}"))
                                         .small()
@@ -12810,7 +15938,7 @@ impl CodeWorkbench {
                 .when_some(self.render_markdown_find_bar(&path, cx), |this, bar| {
                     this.child(bar)
                 })
-                .child(div().flex_1().min_h_0().p_4().child(markdown_view))
+                .child(body)
                 .into_any_element();
         }
         if let Some(binding) = self.editor_bindings.get(&path).cloned() {
@@ -12818,6 +15946,7 @@ impl CodeWorkbench {
             let save_path = path.clone();
             let reload_path = path.clone();
             let markdown_path = path.clone();
+            let markdown_split_path = path.clone();
             let reveal_path = path.clone();
             let external_file = is_local_external_path(&path);
             let editable =
@@ -12845,6 +15974,23 @@ impl CodeWorkbench {
                 .unwrap_or(path.as_str())
                 .to_string();
             let parent_path = relative_parent_path(&path).to_string();
+            let breadcrumb_segments: Vec<(String, String)> = if external_file || parent_path.is_empty()
+            {
+                Vec::new()
+            } else {
+                let mut acc = String::new();
+                parent_path
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(|seg| {
+                        if !acc.is_empty() {
+                            acc.push('/');
+                        }
+                        acc.push_str(seg);
+                        (seg.to_string(), acc.clone())
+                    })
+                    .collect()
+            };
             let input_state = binding.input.read(cx);
             let cursor = input_state.cursor_position();
             let line_count = input_state.text().lines_len().max(1);
@@ -12853,15 +15999,18 @@ impl CodeWorkbench {
             let language = buffer
                 .as_ref()
                 .and_then(|buffer| buffer.language.as_deref())
-                .unwrap_or_else(|| language_for_path(&path));
-            let encoding = buffer
+                .unwrap_or_else(|| language_for_path(&path))
+                .to_string();
+            let encoding_val = buffer
                 .as_ref()
-                .map(|buffer| editor_encoding_label(buffer.encoding))
-                .unwrap_or("UTF-8");
-            let line_ending = buffer
+                .map(|buffer| buffer.encoding)
+                .unwrap_or(FileEncoding::Utf8);
+            let encoding = editor_encoding_label(encoding_val);
+            let line_ending_val = buffer
                 .as_ref()
-                .map(|buffer| editor_line_ending_label(buffer.line_ending))
-                .unwrap_or("LF");
+                .map(|buffer| buffer.line_ending)
+                .unwrap_or(FileLineEnding::Lf);
+            let line_ending = editor_line_ending_label(line_ending_val);
             let size = buffer
                 .as_ref()
                 .map(|buffer| format_editor_bytes(buffer.size_bytes))
@@ -12874,10 +16023,22 @@ impl CodeWorkbench {
                         | EditorExternalState::Deleted
                 )
             });
+            let hunk_count = binding.last_hunks.len();
+            let agent_edited_notice = binding.agent_edited_notice;
+            let tab_size = binding.tab_size;
+            let hard_tabs = binding.hard_tabs;
+            let format_on_save = self.format_on_save;
             let soft_wrap = self.editor_soft_wrap;
             let show_whitespaces = self.editor_show_whitespaces;
             let soft_wrap_entity = cx.weak_entity();
             let whitespace_entity = cx.weak_entity();
+            let hunk_prev_path = path.clone();
+            let hunk_next_path = path.clone();
+            let hunk_revert_path = path.clone();
+            let agent_dismiss_path = path.clone();
+            let conflict_compare_path = path.clone();
+            let conflict_reload_path = path.clone();
+            let conflict_overwrite_path = path.clone();
             let element = v_flex()
                 .size_full()
                 .min_h_0()
@@ -12898,6 +16059,7 @@ impl CodeWorkbench {
                                 .min_w_0()
                                 .flex_1()
                                 .gap_2()
+                                .items_center()
                                 .child(
                                     v_flex()
                                         .min_w_0()
@@ -12907,6 +16069,7 @@ impl CodeWorkbench {
                                             h_flex()
                                                 .min_w_0()
                                                 .gap_1p5()
+                                                .items_center()
                                                 .child(
                                                     div()
                                                         .min_w_0()
@@ -12933,17 +16096,55 @@ impl CodeWorkbench {
                                                     )
                                                 }),
                                         )
-                                        .when(!parent_path.is_empty(), |this| {
-                                            this.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(parent_path.clone()),
-                                            )
-                                        }),
+                                        .when(!breadcrumb_segments.is_empty(), |this| {
+                                            this.child(self.render_editor_breadcrumbs(
+                                                &path,
+                                                breadcrumb_segments,
+                                                cx,
+                                            ))
+                                        })
+                                        .when(
+                                            external_file && !parent_path.is_empty(),
+                                            |this| {
+                                                this.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(parent_path.clone()),
+                                                )
+                                            },
+                                        ),
                                 )
+                                .when(agent_edited_notice, |this| {
+                                    this.child(
+                                        Button::new(format!("agent-edited-dismiss:{path}"))
+                                            .xsmall()
+                                            .secondary()
+                                            .compact()
+                                            .icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                                            .label(locale::text(
+                                                "Updated on disk",
+                                                "已同步外部变更",
+                                                "已同步外部變更",
+                                            ))
+                                            .tooltip(locale::text(
+                                                "Dismiss highlight",
+                                                "清除变更高亮",
+                                                "清除變更醒目提示",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(b) =
+                                                    this.editor_bindings.get_mut(&agent_dismiss_path)
+                                                {
+                                                    b.agent_edited_notice = false;
+                                                    b.agent_edit_lines.clear(cx);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_none()
@@ -12963,11 +16164,144 @@ impl CodeWorkbench {
                             h_flex()
                                 .flex_none()
                                 .gap_1()
+                                .items_center()
+                                .when(hunk_count > 0, |this| {
+                                    this.child(
+                                        Button::new(format!("hunk-prev:{path}"))
+                                            .small()
+                                            .ghost()
+                                            .compact()
+                                            .icon(IconName::ArrowUp)
+                                            .tooltip(locale::text(
+                                                "Previous change",
+                                                "上一处修改",
+                                                "上一處修改",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.jump_editor_git_hunk(
+                                                    hunk_prev_path.clone(),
+                                                    -1,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("hunk-next:{path}"))
+                                            .small()
+                                            .ghost()
+                                            .compact()
+                                            .icon(IconName::ArrowDown)
+                                            .tooltip(locale::text(
+                                                "Next change",
+                                                "下一处修改",
+                                                "下一處修改",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.jump_editor_git_hunk(
+                                                    hunk_next_path.clone(),
+                                                    1,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("hunk-revert:{path}"))
+                                            .small()
+                                            .ghost()
+                                            .compact()
+                                            .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
+                                            .tooltip(locale::text(
+                                                "Revert hunk",
+                                                "还原当前修改块",
+                                                "還原目前修改區塊",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.revert_editor_git_hunk(
+                                                    hunk_revert_path.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new(format!("outline-editor:{path}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .icon(Icon::default().path("icons/vibex/braces.svg"))
+                                        .tooltip(locale::text(
+                                            "Document outline (Cmd/Ctrl+Shift+O)",
+                                            "文档大纲 (Cmd/Ctrl+Shift+O)",
+                                            "文件大綱 (Cmd/Ctrl+Shift+O)",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_document_outline(window, cx)
+                                        })),
+                                )
+                                .when(editable, |this| {
+                                    this.child(
+                                        Button::new(format!("format-editor:{path}"))
+                                            .small()
+                                            .ghost()
+                                            .compact()
+                                            .icon(Icon::default().path("icons/vibex/code-xml.svg"))
+                                            .tooltip(locale::text(
+                                                "Format document (Shift+Alt+F)",
+                                                "格式化文档 (Shift+Alt+F)",
+                                                "格式化文件 (Shift+Alt+F)",
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.format_active_file(window, cx)
+                                            })),
+                                    )
+                                })
+                                .when(!external_file, |this| {
+                                    this.child(
+                                        Button::new(format!("send-chat-editor:{path}"))
+                                            .small()
+                                            .ghost()
+                                            .compact()
+                                            .icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                                            .tooltip(locale::text(
+                                                "Send selection to Chat (Cmd/Ctrl+L)",
+                                                "发送选中代码到对话 (Cmd/Ctrl+L)",
+                                                "傳送選取程式碼到對話 (Cmd/Ctrl+L)",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.send_selection_to_chat(cx)
+                                            })),
+                                    )
+                                })
                                 .when(
                                     content_preview_kind_for_path(&path)
                                         == ContentPreviewKind::Markdown,
                                     |this| {
                                         this.child(
+                                            Button::new(format!("split-markdown-src:{path}"))
+                                                .small()
+                                                .ghost()
+                                                .compact()
+                                                .icon(
+                                                    Icon::default()
+                                                        .path("icons/vibex/columns-2.svg"),
+                                                )
+                                                .tooltip(locale::text(
+                                                    "Split edit & preview",
+                                                    "分屏实时预览",
+                                                    "分割即時預覽",
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_markdown_view_mode(
+                                                        markdown_split_path.clone(),
+                                                        MarkdownViewMode::Split,
+                                                        cx,
+                                                    )
+                                                })),
+                                        )
+                                        .child(
                                             Button::new(format!("preview-markdown:{path}"))
                                                 .small()
                                                 .ghost()
@@ -12993,9 +16327,7 @@ impl CodeWorkbench {
                                         .ghost()
                                         .compact()
                                         .selected(soft_wrap)
-                                        .icon(
-                                            Icon::default().path("icons/vibex/chevrons-right.svg"),
-                                        )
+                                        .icon(Icon::default().path("icons/vibex/text-wrap.svg"))
                                         .tooltip(if soft_wrap {
                                             locale::text(
                                                 "Disable soft wrap",
@@ -13088,100 +16420,123 @@ impl CodeWorkbench {
                                 }),
                         ),
                 )
+                .when(external_conflict && !external_file, |this| {
+                    this.child(
+                        h_flex()
+                            .flex_none()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .bg(cx.theme().warning.opacity(0.14))
+                            .border_b_1()
+                            .border_color(cx.theme().warning.opacity(0.4))
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .xsmall()
+                                            .text_color(cx.theme().warning),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .child(locale::text(
+                                                "This file changed on disk while you have unsaved edits.",
+                                                "磁盘上的文件已变更，当前存在未保存的本地编辑。",
+                                                "磁碟上的檔案已變更，目前存在未儲存的本機編輯。",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(format!("conflict-compare:{path}"))
+                                            .xsmall()
+                                            .secondary()
+                                            .label(locale::text(
+                                                "Compare with Disk",
+                                                "对比差异",
+                                                "比對差異",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_conflict_diff_modal(
+                                                    conflict_compare_path.clone(),
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("conflict-reload:{path}"))
+                                            .xsmall()
+                                            .outline()
+                                            .label(locale::text(
+                                                "Reload from Disk",
+                                                "重新加载",
+                                                "重新載入",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.reload_editor_from_disk(
+                                                    conflict_reload_path.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("conflict-overwrite:{path}"))
+                                            .xsmall()
+                                            .danger()
+                                            .label(locale::text(
+                                                "Overwrite Disk",
+                                                "强制覆盖",
+                                                "強制覆寫",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.force_save_editor(
+                                                    conflict_overwrite_path.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
                 .when_some(self.render_editor_find_bar(&path, cx), |this, bar| {
                     this.child(bar)
                 })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .font_family(self.code_font_family.clone())
-                        .text_size(px(f32::from(self.code_font_size)))
-                        .font_weight(code_font_weight(cx))
-                        // Alt+click is the code-to-element direction: the caret
-                        // has already moved by the time the button is released,
-                        // so the line under the pointer is the line that was
-                        // asked about.
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener({
-                                let reveal_path = path.clone();
-                                move |this, event: &gpui::MouseUpEvent, window, cx| {
-                                    if !event.modifiers.alt {
-                                        return;
-                                    }
-                                    let line = this
-                                        .editor_bindings
-                                        .get(&reveal_path)
-                                        .map(|binding| {
-                                            binding.input.read(cx).cursor_position().line + 1
-                                        })
-                                        .unwrap_or(1);
-                                    this.reveal_source_in_browser(
-                                        reveal_path.clone(),
-                                        line,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }),
-                        )
-                        .child(
-                            Editor::new(&binding.input)
-                                .appearance(false)
-                                .h_full()
-                                .disabled(!editable),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .h(px(26.0))
-                        .flex_none()
-                        .justify_between()
-                        .gap_2()
-                        .px_3()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().muted.opacity(0.16))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .gap_3()
-                                .child(
-                                    Button::new(format!("editor-goto-line:{path}"))
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .label(format!(
-                                            "Ln {}, Col {}",
-                                            cursor.line.saturating_add(1),
-                                            cursor.character.saturating_add(1)
-                                        ))
-                                        .tooltip(locale::text("Go to line", "跳转到行", "跳轉到行"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.begin_goto_line(window, cx)
-                                        })),
-                                )
-                                .when_some(selection.clone(), |this, selection| {
-                                    this.child(div().child(selection))
-                                })
-                                .child(format!("{} lines", line_count)),
-                        )
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .justify_end()
-                                .gap_3()
-                                .child(language.to_string())
-                                .child(encoding)
-                                .child(line_ending)
-                                .child(size),
-                        ),
-                );
+                .child(self.render_editor_surface(
+                    path.clone(),
+                    binding.input.clone(),
+                    editable,
+                    external_file,
+                    cx,
+                ))
+                .child(self.render_editor_status_bar(
+                    &path,
+                    cursor,
+                    selection,
+                    line_count,
+                    hunk_count,
+                    tab_size,
+                    hard_tabs,
+                    language,
+                    encoding_val,
+                    encoding,
+                    line_ending_val,
+                    line_ending,
+                    editable,
+                    format_on_save,
+                    size,
+                    cx,
+                ));
             let element = match self
                 .goto_line
                 .as_ref()
@@ -13231,12 +16586,21 @@ impl CodeWorkbench {
                 locale::text("Loading file", "正在加载文件", "正在載入檔案"),
                 cx,
             ),
-            Some(FilePresentation::Image { image, .. }) => div()
-                .size_full()
-                .overflow_scrollbar()
-                .p_3()
-                .child(img(image.clone()).max_w_full().max_h_full())
-                .into_any_element(),
+            Some(FilePresentation::Image {
+                image,
+                raw_bytes,
+                width,
+                height,
+                size_bytes,
+                ..
+            }) => {
+                let image = image.clone();
+                let raw_bytes = raw_bytes.clone();
+                let width = *width;
+                let height = *height;
+                let size_bytes = *size_bytes;
+                self.render_image_viewer(path, image, raw_bytes, width, height, size_bytes, cx)
+            }
             Some(FilePresentation::MediaExternalOnly) => self.render_native_boundary(
                 IconName::ExternalLink,
                 locale::text(
@@ -13282,6 +16646,1084 @@ impl CodeWorkbench {
         }
     }
 
+    #[inline(never)]
+    fn render_editor_breadcrumbs(
+        &self,
+        path: &str,
+        breadcrumb_segments: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let crumb_entity = cx.weak_entity();
+        let path = path.to_string();
+        h_flex()
+            .min_w_0()
+            .gap_0p5()
+            .items_center()
+            .overflow_hidden()
+            .children(
+                breadcrumb_segments
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(idx, (seg, dir_path))| {
+                        let ce = crumb_entity.clone();
+                        let dp = dir_path.clone();
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .when(idx > 0, |this| {
+                                this.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("/"),
+                                )
+                            })
+                            .child(
+                                Button::new(format!("breadcrumb:{path}:{idx}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .text_size(px(11.0))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .label(seg)
+                                    .dropdown_menu(move |mut menu, _, cx| {
+                                        let entries = ce
+                                            .read_with(cx, |this, _| {
+                                                let prefix = format!("{dp}/");
+                                                this.file_tree
+                                                    .all_entries()
+                                                    .filter(|e| {
+                                                        e.path.starts_with(&prefix)
+                                                            && !e.path[prefix.len()..]
+                                                                .contains('/')
+                                                    })
+                                                    .map(|e| (e.path.clone(), e.name.clone(), e.kind))
+                                                    .take(36)
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .unwrap_or_default();
+                                        if entries.is_empty() {
+                                            let ce2 = ce.clone();
+                                            let dp2 = dp.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Reveal folder in Files",
+                                                    "在文件面板中定位目录",
+                                                    "在檔案面板中定位目錄",
+                                                ))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = ce2.update(cx, |this, cx| {
+                                                        this.reveal_file_search_directory(
+                                                            dp2.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            );
+                                        } else {
+                                            for (epath, ename, ekind) in entries {
+                                                let ce2 = ce.clone();
+                                                let icon =
+                                                    if matches!(ekind, FileEntryKind::Directory) {
+                                                        IconName::Folder
+                                                    } else {
+                                                        IconName::File
+                                                    };
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(ename).icon(icon).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = ce2.update(cx, |this, cx| {
+                                                                if matches!(
+                                                                    ekind,
+                                                                    FileEntryKind::Directory
+                                                                ) {
+                                                                    this.reveal_file_search_directory(
+                                                                        epath.clone(),
+                                                                        cx,
+                                                                    );
+                                                                } else {
+                                                                    this.open_file(
+                                                                        epath.clone(),
+                                                                        false,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            });
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        menu
+                                    }),
+                            )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_editor_surface(
+        &self,
+        path: String,
+        input: Entity<EditorState>,
+        editable: bool,
+        external_file: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let menu_entity = cx.weak_entity();
+        div()
+            .flex_1()
+            .min_h_0()
+            .font_family(self.code_font_family.clone())
+            .text_size(px(f32::from(self.code_font_size)))
+            .font_weight(code_font_weight(cx))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let primary = event.keystroke.modifiers.platform
+                    || event.keystroke.modifiers.control;
+                let alt = event.keystroke.modifiers.alt;
+                let shift = event.keystroke.modifiers.shift;
+                match event.keystroke.key.as_str() {
+                    "up" if alt && shift && !primary => {
+                        this.duplicate_active_editor_lines(true, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "down" if alt && shift && !primary => {
+                        this.duplicate_active_editor_lines(false, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" if alt && !shift && !primary => {
+                        this.move_active_editor_lines(true, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "down" if alt && !shift && !primary => {
+                        this.move_active_editor_lines(false, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "k" if primary && shift && !alt => {
+                        this.delete_active_editor_lines(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "d" if primary && !shift && !alt => {
+                        this.select_next_occurrence_active(cx);
+                        cx.stop_propagation();
+                    }
+                    "l" if primary && shift && !alt => {
+                        this.select_all_occurrences_active(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            // Alt+click is the code-to-element direction: the caret
+            // has already moved by the time the button is released,
+            // so the line under the pointer is the line that was
+            // asked about.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener({
+                    let reveal_path = path;
+                    move |this, event: &gpui::MouseUpEvent, window, cx| {
+                        if !event.modifiers.alt {
+                            return;
+                        }
+                        let line = this
+                            .editor_bindings
+                            .get(&reveal_path)
+                            .map(|binding| binding.input.read(cx).cursor_position().line + 1)
+                            .unwrap_or(1);
+                        this.reveal_source_in_browser(reveal_path.clone(), line, window, cx);
+                    }
+                }),
+            )
+            .context_menu(move |menu, _, _| {
+                let e1 = menu_entity.clone();
+                let e2 = menu_entity.clone();
+                let e3 = menu_entity.clone();
+                let e4 = menu_entity.clone();
+                let e5 = menu_entity.clone();
+                let e6 = menu_entity.clone();
+                menu.item(
+                    PopupMenuItem::new(locale::text(
+                        "Toggle line comment",
+                        "切换行注释",
+                        "切換行註解",
+                    ))
+                    .disabled(!editable)
+                    .on_click(move |_, window, cx| {
+                        let _ = e1.update(cx, |this, cx| {
+                            this.toggle_line_comment_active(window, cx)
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(locale::text(
+                        "Format document",
+                        "格式化文档",
+                        "格式化文件",
+                    ))
+                    .disabled(!editable)
+                    .on_click(move |_, window, cx| {
+                        let _ = e2.update(cx, |this, cx| this.format_active_file(window, cx));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(locale::text(
+                        "Document outline",
+                        "文档大纲",
+                        "文件大綱",
+                    ))
+                    .on_click(move |_, window, cx| {
+                        let _ = e3.update(cx, |this, cx| this.open_document_outline(window, cx));
+                    }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(locale::text("Fold all", "全部折叠", "全部摺疊")).on_click(
+                        move |_, _, cx| {
+                            let _ = e4.update(cx, |this, cx| this.fold_all_active_editor(cx));
+                        },
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(locale::text("Unfold all", "全部展开", "全部展開"))
+                        .on_click(move |_, _, cx| {
+                            let _ = e5.update(cx, |this, cx| this.unfold_all_active_editor(cx));
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(locale::text(
+                        "Send selection to Chat",
+                        "发送选中内容到对话",
+                        "傳送選取內容到對話",
+                    ))
+                    .icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                    .disabled(external_file)
+                    .on_click(move |_, _, cx| {
+                        let _ = e6.update(cx, |this, cx| this.send_selection_to_chat(cx));
+                    }),
+                )
+            })
+            .child(Editor::new(&input).appearance(false).h_full().disabled(!editable))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_editor_status_bar(
+        &self,
+        path: &str,
+        cursor: Position,
+        selection: Option<String>,
+        line_count: usize,
+        hunk_count: usize,
+        tab_size: usize,
+        hard_tabs: bool,
+        language: String,
+        encoding_val: FileEncoding,
+        encoding: &'static str,
+        line_ending_val: FileLineEnding,
+        line_ending: &'static str,
+        editable: bool,
+        format_on_save: bool,
+        size: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let status_entity = cx.weak_entity();
+        h_flex()
+            .h(px(26.0))
+            .flex_none()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.16))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        Button::new(format!("editor-goto-line:{path}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .label(format!(
+                                "Ln {}, Col {}",
+                                cursor.line.saturating_add(1),
+                                cursor.character.saturating_add(1)
+                            ))
+                            .tooltip(locale::text("Go to line", "跳转到行", "跳轉到行"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_goto_line(window, cx)
+                            })),
+                    )
+                    .when_some(selection, |this, selection| {
+                        this.child(div().child(selection))
+                    })
+                    .child(format!("{} lines", line_count))
+                    .when(hunk_count > 0, |this| {
+                        this.child(
+                            div()
+                                .text_color(cx.theme().warning)
+                                .child(format!("{hunk_count} Δ")),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .child({
+                        let se = status_entity.clone();
+                        let p = path.to_string();
+                        let label = if hard_tabs {
+                            format!("Tabs: {tab_size}")
+                        } else {
+                            format!("Spaces: {tab_size}")
+                        };
+                        Button::new(format!("editor-indent:{path}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .label(label)
+                            .dropdown_menu(move |menu, _, _| {
+                                let se1 = se.clone();
+                                let p1 = p.clone();
+                                let se2 = se.clone();
+                                let p2 = p.clone();
+                                let se3 = se.clone();
+                                let p3 = p.clone();
+                                let se4 = se.clone();
+                                let p4 = p.clone();
+                                let se5 = se.clone();
+                                let p5 = p.clone();
+                                menu.item(
+                                    PopupMenuItem::new("Spaces: 2")
+                                        .checked(!hard_tabs && tab_size == 2)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = se1.update(cx, |this, cx| {
+                                                this.set_editor_indentation(
+                                                    p1.clone(),
+                                                    2,
+                                                    false,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Spaces: 4")
+                                        .checked(!hard_tabs && tab_size == 4)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = se2.update(cx, |this, cx| {
+                                                this.set_editor_indentation(
+                                                    p2.clone(),
+                                                    4,
+                                                    false,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Tabs: 4")
+                                        .checked(hard_tabs)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = se3.update(cx, |this, cx| {
+                                                this.set_editor_indentation(
+                                                    p3.clone(),
+                                                    4,
+                                                    true,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Convert indentation to spaces",
+                                        "将缩进转换为空格",
+                                        "將縮排轉換為空格",
+                                    ))
+                                    .disabled(!editable)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = se4.update(cx, |this, cx| {
+                                            this.convert_editor_indentation(
+                                                p4.clone(),
+                                                true,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Convert indentation to tabs",
+                                        "将缩进转换为制表符",
+                                        "將縮排轉換為定位字元",
+                                    ))
+                                    .disabled(!editable)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = se5.update(cx, |this, cx| {
+                                            this.convert_editor_indentation(
+                                                p5.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                                )
+                            })
+                    })
+                    .child({
+                        let se = status_entity.clone();
+                        let p = path.to_string();
+                        let cur_lang = language.clone();
+                        Button::new(format!("editor-lang:{path}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .label(language)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for &(id, label) in EDITOR_LANGUAGE_CHOICES {
+                                    let se_i = se.clone();
+                                    let p_i = p.clone();
+                                    let checked = cur_lang == id;
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label).checked(checked).on_click(
+                                            move |_, _, cx| {
+                                                let _ = se_i.update(cx, |this, cx| {
+                                                    this.set_editor_language(
+                                                        p_i.clone(),
+                                                        Some(id.to_string()),
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            })
+                    })
+                    .child({
+                        let se = status_entity.clone();
+                        let p = path.to_string();
+                        Button::new(format!("editor-encoding:{path}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .label(encoding)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for enc in [
+                                    FileEncoding::Utf8,
+                                    FileEncoding::Utf8Bom,
+                                    FileEncoding::Utf16Le,
+                                    FileEncoding::Utf16Be,
+                                    FileEncoding::Latin1,
+                                ] {
+                                    let se_i = se.clone();
+                                    let p_i = p.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(editor_encoding_label(enc))
+                                            .checked(encoding_val == enc)
+                                            .disabled(!editable)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = se_i.update(cx, |this, cx| {
+                                                    this.set_editor_encoding(p_i.clone(), enc, cx)
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            })
+                    })
+                    .child({
+                        let se = status_entity.clone();
+                        let p = path.to_string();
+                        Button::new(format!("editor-eol:{path}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .label(line_ending)
+                            .dropdown_menu(move |menu, _, _| {
+                                let se1 = se.clone();
+                                let p1 = p.clone();
+                                let se2 = se.clone();
+                                let p2 = p.clone();
+                                menu.item(
+                                    PopupMenuItem::new("LF")
+                                        .checked(line_ending_val == FileLineEnding::Lf)
+                                        .disabled(!editable)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = se1.update(cx, |this, cx| {
+                                                this.set_editor_line_ending(
+                                                    p1.clone(),
+                                                    FileLineEnding::Lf,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("CRLF")
+                                        .checked(line_ending_val == FileLineEnding::Crlf)
+                                        .disabled(!editable)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = se2.update(cx, |this, cx| {
+                                                this.set_editor_line_ending(
+                                                    p2.clone(),
+                                                    FileLineEnding::Crlf,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                )
+                            })
+                    })
+                    .child(
+                        Button::new(format!("editor-fos:{path}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .selected(format_on_save)
+                            .text_xs()
+                            .text_color(if format_on_save {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .label("Fmt")
+                            .tooltip(locale::text(
+                                "Toggle format on save",
+                                "切换保存时自动格式化",
+                                "切換儲存時自動格式化",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.format_on_save = !this.format_on_save;
+                                cx.notify();
+                            })),
+                    )
+                    .child(size),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_image_viewer(
+        &mut self,
+        path: String,
+        base_image: Arc<RenderImage>,
+        raw_bytes: Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+        size_bytes: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = self.image_viewer_states.entry(path.clone()).or_default();
+        let zoom = state.zoom;
+        let fit_to_view = state.fit_to_view;
+        let turns = state.rotation_quarter_turns;
+        let checkerboard = state.checkerboard;
+        let editing = state.editing;
+        let edit_tool = state.edit_tool;
+        let can_undo = state
+            .edit_session
+            .as_ref()
+            .is_some_and(ImageEditSession::can_undo);
+        let can_redo = state
+            .edit_session
+            .as_ref()
+            .is_some_and(ImageEditSession::can_redo);
+        let is_svg = path.to_ascii_lowercase().ends_with(".svg");
+        let can_edit_raster = !is_svg && !is_local_external_path(&path) && self.local_workspace_root.is_some();
+
+        let displayed_image = if editing {
+            if let Some(session) = state.edit_session.as_ref() {
+                let rev = session.revision();
+                let needs_render = state
+                    .edit_render
+                    .as_ref()
+                    .is_none_or(|(cached_rev, _)| *cached_rev != rev);
+                if needs_render {
+                    let rendered = rgba_image_to_render_image(session.current().clone());
+                    state.edit_render = Some((rev, rendered.clone()));
+                    rendered
+                } else {
+                    state
+                        .edit_render
+                        .as_ref()
+                        .map(|(_, img)| img.clone())
+                        .unwrap_or_else(|| base_image.clone())
+                }
+            } else {
+                base_image.clone()
+            }
+        } else if turns > 0 {
+            let needs_rotate = state
+                .rotated_cache
+                .as_ref()
+                .is_none_or(|(cached_turns, _)| *cached_turns != turns);
+            if needs_rotate {
+                let rotated = image::load_from_memory(&raw_bytes)
+                    .ok()
+                    .map(|dyn_img| {
+                        let rgba = dyn_img.to_rgba8();
+                        let rotated = rotate_rgba_quarter_turns(&rgba, turns);
+                        rgba_image_to_render_image(rotated)
+                    })
+                    .unwrap_or_else(|| base_image.clone());
+                state.rotated_cache = Some((turns, rotated.clone()));
+                rotated
+            } else {
+                state
+                    .rotated_cache
+                    .as_ref()
+                    .map(|(_, img)| img.clone())
+                    .unwrap_or_else(|| base_image.clone())
+            }
+        } else {
+            base_image.clone()
+        };
+
+        let disp_size = displayed_image.size(0);
+        let disp_w = (disp_size.width.0.max(1) as f32) * zoom;
+        let disp_h = (disp_size.height.0.max(1) as f32) * zoom;
+
+        let z_out_path = path.clone();
+        let z_in_path = path.clone();
+        let z_fit_path = path.clone();
+        let z_100_path = path.clone();
+        let rot_path = path.clone();
+        let bg_path = path.clone();
+        let edit_toggle_path = path.clone();
+        let edit_raw = raw_bytes.clone();
+        let tool_brush_path = path.clone();
+        let tool_rect_path = path.clone();
+        let tool_mosaic_path = path.clone();
+        let undo_path = path.clone();
+        let redo_path = path.clone();
+        let save_img_path = path.clone();
+        let draw_down_path = path.clone();
+        let draw_up_path = path.clone();
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .h(px(36.0))
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .bg(cx.theme().muted.opacity(0.18))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(format!("img-zoom-out:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Minus)
+                                    .tooltip(locale::text("Zoom out", "缩小", "縮小"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let st = this.image_viewer_states.entry(z_out_path.clone()).or_default();
+                                        st.fit_to_view = false;
+                                        st.zoom = (st.zoom / 1.25).clamp(0.1, 8.0);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(42.0))
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if fit_to_view {
+                                        locale::text("Fit", "适应", "適應").to_string()
+                                    } else {
+                                        format!("{}%", (zoom * 100.0).round() as i32)
+                                    }),
+                            )
+                            .child(
+                                Button::new(format!("img-zoom-in:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Plus)
+                                    .tooltip(locale::text("Zoom in", "放大", "放大"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let st = this.image_viewer_states.entry(z_in_path.clone()).or_default();
+                                        st.fit_to_view = false;
+                                        st.zoom = (st.zoom * 1.25).clamp(0.1, 8.0);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("img-fit:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .selected(fit_to_view)
+                                    .label(locale::text("Fit", "适应", "適應"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let st = this.image_viewer_states.entry(z_fit_path.clone()).or_default();
+                                        st.fit_to_view = true;
+                                        st.zoom = 1.0;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("img-100:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .selected(!fit_to_view && (zoom - 1.0).abs() < 0.01)
+                                    .label("100%")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let st = this.image_viewer_states.entry(z_100_path.clone()).or_default();
+                                        st.fit_to_view = false;
+                                        st.zoom = 1.0;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(!is_svg && !editing, |this| {
+                                this.child(
+                                    Button::new(format!("img-rotate:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
+                                        .tooltip(locale::text("Rotate 90°", "旋转 90°", "旋轉 90°"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let st = this.image_viewer_states.entry(rot_path.clone()).or_default();
+                                            st.rotation_quarter_turns = (st.rotation_quarter_turns + 1) % 4;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(format!("img-checker:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .selected(checkerboard)
+                                    .icon(Icon::default().path("icons/vibex/layers.svg"))
+                                    .tooltip(locale::text(
+                                        "Toggle checkerboard background",
+                                        "切换透明棋盘格背景",
+                                        "切換透明棋盤格背景",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let st = this.image_viewer_states.entry(bg_path.clone()).or_default();
+                                        st.checkerboard = !st.checkerboard;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .when(editing, |this| {
+                                this.child(
+                                    Button::new(format!("img-tool-brush:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .selected(edit_tool == ImageAnnotationTool::Brush)
+                                        .icon(Icon::default().path("icons/vibex/pencil.svg"))
+                                        .tooltip(locale::text("Brush", "画笔", "畫筆"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(st) = this.image_viewer_states.get_mut(&tool_brush_path) {
+                                                st.edit_tool = ImageAnnotationTool::Brush;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("img-tool-rect:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .selected(edit_tool == ImageAnnotationTool::Rectangle)
+                                        .icon(Icon::default().path("icons/vibex/rectangle-outline.svg"))
+                                        .tooltip(locale::text("Rectangle", "矩形框", "矩形框"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(st) = this.image_viewer_states.get_mut(&tool_rect_path) {
+                                                st.edit_tool = ImageAnnotationTool::Rectangle;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("img-tool-mosaic:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .selected(edit_tool == ImageAnnotationTool::Mosaic)
+                                        .icon(Icon::default().path("icons/vibex/mosaic.svg"))
+                                        .tooltip(locale::text("Mosaic", "马赛克", "馬賽克"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(st) = this.image_viewer_states.get_mut(&tool_mosaic_path) {
+                                                st.edit_tool = ImageAnnotationTool::Mosaic;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("img-undo:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .disabled(!can_undo)
+                                        .icon(IconName::Undo)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(st) = this.image_viewer_states.get_mut(&undo_path)
+                                                && let Some(session) = st.edit_session.as_mut()
+                                            {
+                                                session.undo();
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("img-redo:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .disabled(!can_redo)
+                                        .icon(IconName::Redo)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(st) = this.image_viewer_states.get_mut(&redo_path)
+                                                && let Some(session) = st.edit_session.as_mut()
+                                            {
+                                                session.redo();
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("img-save:{path}"))
+                                        .xsmall()
+                                        .primary()
+                                        .label(locale::text("Save", "保存", "儲存"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.save_edited_image(save_img_path.clone(), window, cx);
+                                        })),
+                                )
+                            })
+                            .when(can_edit_raster, |this| {
+                                this.child(
+                                    Button::new(format!("img-edit-toggle:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .selected(editing)
+                                        .icon(Icon::default().path("icons/vibex/pencil.svg"))
+                                        .label(if editing {
+                                            locale::text("Done", "完成", "完成")
+                                        } else {
+                                            locale::text("Annotate", "标注", "標註")
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let st = this
+                                                .image_viewer_states
+                                                .entry(edit_toggle_path.clone())
+                                                .or_default();
+                                            if st.editing {
+                                                st.editing = false;
+                                                st.edit_drag_start = None;
+                                                st.edit_drag_base = None;
+                                            } else if let Ok(dyn_img) = image::load_from_memory(&edit_raw) {
+                                                st.edit_session = Some(ImageEditSession::new(dyn_img.to_rgba8()));
+                                                st.edit_render = None;
+                                                st.editing = true;
+                                                st.fit_to_view = false;
+                                                st.zoom = 1.0;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{width} × {height} · {}",
+                                        format_editor_bytes(size_bytes)
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_scrollbar()
+                    .bg(if checkerboard {
+                        cx.theme().muted.opacity(0.65)
+                    } else {
+                        cx.theme().background
+                    })
+                    .p_4()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if editing {
+                        div()
+                            .id(format!("img-edit-canvas:{path}"))
+                            .relative()
+                            .w(px(disp_w))
+                            .h(px(disp_h))
+                            .cursor_crosshair()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    if let Some(st) = this.image_viewer_states.get_mut(&draw_down_path)
+                                        && let Some(session) = st.edit_session.as_ref()
+                                    {
+                                        st.edit_drag_base = Some(session.current_clone());
+                                        st.edit_drag_start = Some((
+                                            f32::from(event.position.x),
+                                            f32::from(event.position.y),
+                                        ));
+                                        cx.stop_propagation();
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                                    if let Some(st) = this.image_viewer_states.get_mut(&draw_up_path)
+                                        && let (Some((sx, sy)), Some(base)) =
+                                            (st.edit_drag_start.take(), st.edit_drag_base.take())
+                                        && let Some(session) = st.edit_session.as_mut()
+                                    {
+                                        let ex = f32::from(event.position.x);
+                                        let ey = f32::from(event.position.y);
+                                        let img_w = base.width().max(1);
+                                        let img_h = base.height().max(1);
+                                        let dx = ((ex - sx) / st.zoom.max(0.1)).round() as i32;
+                                        let dy = ((ey - sy) / st.zoom.max(0.1)).round() as i32;
+                                        let cx_px = (img_w / 2) as i32;
+                                        let cy_px = (img_h / 2) as i32;
+                                        let from = (
+                                            (cx_px - dx / 2).clamp(0, (img_w - 1) as i32) as u32,
+                                            (cy_px - dy / 2).clamp(0, (img_h - 1) as i32) as u32,
+                                        );
+                                        let to = (
+                                            (cx_px + dx / 2).clamp(0, (img_w - 1) as i32) as u32,
+                                            (cy_px + dy / 2).clamp(0, (img_h - 1) as i32) as u32,
+                                        );
+                                        let tool = st.edit_tool;
+                                        let mut next = base;
+                                        match tool {
+                                            ImageAnnotationTool::Brush => {
+                                                crate::image_editor::apply_brush(&mut next, from, to);
+                                            }
+                                            ImageAnnotationTool::Rectangle => {
+                                                crate::image_editor::apply_rectangle(&mut next, from, to);
+                                            }
+                                            ImageAnnotationTool::Mosaic => {
+                                                crate::image_editor::apply_mosaic(&mut next, from, to);
+                                            }
+                                        }
+                                        session.commit(next);
+                                        st.edit_render = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(img(displayed_image).size_full())
+                            .into_any_element()
+                    } else if fit_to_view {
+                        img(displayed_image)
+                            .max_w_full()
+                            .max_h_full()
+                            .into_any_element()
+                    } else {
+                        img(displayed_image)
+                            .w(px(disp_w))
+                            .h(px(disp_h))
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn save_edited_image(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.local_workspace_root.clone() else {
+            return;
+        };
+        let Some(rgba) = self
+            .image_viewer_states
+            .get(&path)
+            .and_then(|st| st.edit_session.as_ref())
+            .map(ImageEditSession::current_clone)
+        else {
+            return;
+        };
+        let target = root.join(&path);
+        let save_path = path.clone();
+        let runner = cx.background_spawn(async move {
+            rgba.save(&target).map_err(|err| err.to_string())
+        });
+        let task = cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
+            let result = runner.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.file_tasks.remove(&format!("img-save:{save_path}"));
+                match result {
+                    Ok(()) => {
+                        this.pending_note = Some(format!("Saved {save_path}"));
+                        this.image_viewer_states.remove(&save_path);
+                        this.load_image(save_path, window, cx);
+                    }
+                    Err(err) => {
+                        this.pending_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.file_tasks.insert(format!("img-save:{path}"), task);
+    }
+
     fn render_diff_content(
         &mut self,
         tab_id: &str,
@@ -13292,13 +17734,42 @@ impl CodeWorkbench {
         if let Some(error) = preview_error {
             return self.render_git_preview_error(&key.path, error, cx);
         }
-        let Some((count, truncated, has_files, revision)) =
+        let view_options = self
+            .diff_view_options
+            .get(tab_id)
+            .copied()
+            .unwrap_or_default();
+        let Some((count, truncated, has_files, revision, split_pairs, hunk_indices, patch_text)) =
             self.git.diff_mut(&key).map(|document| {
+                let split_pairs = if view_options.split_view {
+                    diff_split_pairs(&document.rows)
+                } else {
+                    Vec::new()
+                };
+                let hunk_indices = if view_options.split_view {
+                    diff_split_hunk_starts(&document.rows, &split_pairs)
+                } else {
+                    diff_unified_hunk_starts(&document.rows)
+                };
+                let row_count = if view_options.split_view {
+                    split_pairs.len()
+                } else {
+                    document.rows.len()
+                };
+                let revision = format!(
+                    "{}:{}:{}",
+                    document.revision,
+                    if view_options.split_view { "s" } else { "u" },
+                    if view_options.wrap_lines { "w" } else { "n" }
+                );
                 (
-                    document.rows.len(),
+                    row_count,
                     document.truncated,
                     !document.files.is_empty(),
-                    document.revision.clone(),
+                    revision,
+                    split_pairs,
+                    hunk_indices,
+                    diff_rows_to_patch(&document.rows),
                 )
             })
         else {
@@ -13307,7 +17778,11 @@ impl CodeWorkbench {
         let path = key.path.clone();
         let key_for_list = key.clone();
         let code_font_family = self.code_font_family.clone();
-        let diff_row_height = diff_row_height(self.code_font_size);
+        let code_font_size = self.code_font_size;
+        let diff_row_height = diff_row_height(code_font_size);
+        let wrap_lines = view_options.wrap_lines;
+        let split_view = view_options.split_view;
+        let mut active_list_state = None;
         let list = if !has_files {
             self.render_empty(locale::text("No diff", "没有差异", "沒有差異"), cx)
         } else if count == 0 {
@@ -13329,19 +17804,48 @@ impl CodeWorkbench {
                 .or_insert_with(|| PatchListState::new(revision.clone(), count, diff_row_height));
             list_state.reconcile(&revision, count, diff_row_height);
             let list_state = list_state.list.clone();
+            active_list_state = Some(list_state.clone());
+            let split_pairs = Arc::new(split_pairs);
             self.render_patch_list(
                 format!("diff-rows:{}:{}", key.staged, key.path),
                 list_state,
                 move |this, index, _, cx| {
-                    let Some(row) = this
-                        .git
-                        .diffs
-                        .get_mut(&key_for_list)
-                        .and_then(|document| document.rows.prepared_row(index))
-                    else {
-                        return div().w_full().h(px(diff_row_height)).into_any_element();
-                    };
-                    render_diff_row(row, &code_font_family, diff_row_height, true, cx)
+                    if split_view {
+                        let Some(&(left_ix, right_ix)) = split_pairs.get(index) else {
+                            return div().w_full().h(px(diff_row_height)).into_any_element();
+                        };
+                        let Some(document) = this.git.diffs.get_mut(&key_for_list) else {
+                            return div().w_full().h(px(diff_row_height)).into_any_element();
+                        };
+                        let left = left_ix.and_then(|ix| document.rows.prepared_row(ix));
+                        let right = right_ix.and_then(|ix| document.rows.prepared_row(ix));
+                        render_split_diff_row(
+                            left,
+                            right,
+                            &code_font_family,
+                            code_font_size,
+                            diff_row_height,
+                            wrap_lines,
+                            cx,
+                        )
+                    } else {
+                        let Some(row) = this
+                            .git
+                            .diffs
+                            .get_mut(&key_for_list)
+                            .and_then(|document| document.rows.prepared_row(index))
+                        else {
+                            return div().w_full().h(px(diff_row_height)).into_any_element();
+                        };
+                        render_diff_row(
+                            row,
+                            &code_font_family,
+                            code_font_size,
+                            diff_row_height,
+                            wrap_lines,
+                            cx,
+                        )
+                    }
                 },
                 cx,
             )
@@ -13355,6 +17859,16 @@ impl CodeWorkbench {
         let edit_tab_id = tab_id.to_string();
         let locate_path = path.clone();
         let locate_tab_id = tab_id.to_string();
+        let split_tab_id = tab_id.to_string();
+        let wrap_tab_id = tab_id.to_string();
+        let stage_path = path.clone();
+        let currently_staged = key.staged;
+        let has_hunks = !hunk_indices.is_empty() && active_list_state.is_some();
+        let prev_hunks = hunk_indices.clone();
+        let prev_list = active_list_state.clone();
+        let next_hunks = hunk_indices;
+        let next_list = active_list_state;
+        let copy_patch_text = patch_text;
         v_flex()
             .size_full()
             .min_h_0()
@@ -13414,7 +17928,156 @@ impl CodeWorkbench {
                         h_flex()
                             .flex_none()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
+                            .when(has_hunks, |this| {
+                                this.child(
+                                    Button::new(format!("git-diff-prev-hunk:{tab_id}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .p_0()
+                                        .icon(IconName::ArrowUp)
+                                        .tooltip(locale::text(
+                                            "Previous change",
+                                            "上一处更改",
+                                            "上一處變更",
+                                        ))
+                                        .on_click(cx.listener(move |_, _, _, _| {
+                                            if let Some(list) = prev_list.as_ref() {
+                                                let current = list.logical_scroll_top().item_ix;
+                                                let target = prev_hunks
+                                                    .iter()
+                                                    .rev()
+                                                    .copied()
+                                                    .find(|ix| *ix < current)
+                                                    .or_else(|| prev_hunks.last().copied());
+                                                if let Some(item_ix) = target {
+                                                    list.scroll_to(ListOffset {
+                                                        item_ix,
+                                                        offset_in_item: px(0.0),
+                                                    });
+                                                }
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("git-diff-next-hunk:{tab_id}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .p_0()
+                                        .icon(IconName::ArrowDown)
+                                        .tooltip(locale::text(
+                                            "Next change",
+                                            "下一处更改",
+                                            "下一處變更",
+                                        ))
+                                        .on_click(cx.listener(move |_, _, _, _| {
+                                            if let Some(list) = next_list.as_ref() {
+                                                let current = list.logical_scroll_top().item_ix;
+                                                let target = next_hunks
+                                                    .iter()
+                                                    .copied()
+                                                    .find(|ix| *ix > current)
+                                                    .or_else(|| next_hunks.first().copied());
+                                                if let Some(item_ix) = target {
+                                                    list.scroll_to(ListOffset {
+                                                        item_ix,
+                                                        offset_in_item: px(0.0),
+                                                    });
+                                                }
+                                            }
+                                        })),
+                                )
+                            })
+                            .child(commit_view_toggle(
+                                format!("git-diff-split:{tab_id}"),
+                                Icon::default()
+                                    .path("icons/vibex/columns-2.svg")
+                                    .size(px(14.0))
+                                    .into_any_element(),
+                                locale::text("Side-by-side diff", "双栏显示", "雙欄顯示"),
+                                split_view,
+                                cx.listener(move |this, _, _, cx| {
+                                    let entry = this
+                                        .diff_view_options
+                                        .entry(split_tab_id.clone())
+                                        .or_default();
+                                    entry.split_view = !entry.split_view;
+                                    this.preview_diff_lists.remove(&split_tab_id);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(commit_view_toggle(
+                                format!("git-diff-wrap:{tab_id}"),
+                                Icon::default()
+                                    .path("icons/vibex/text-wrap.svg")
+                                    .size(px(14.0))
+                                    .into_any_element(),
+                                locale::text("Wrap lines", "自动换行", "自動換行"),
+                                wrap_lines,
+                                cx.listener(move |this, _, _, cx| {
+                                    let entry = this
+                                        .diff_view_options
+                                        .entry(wrap_tab_id.clone())
+                                        .or_default();
+                                    entry.wrap_lines = !entry.wrap_lines;
+                                    this.preview_diff_lists.remove(&wrap_tab_id);
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(!copy_patch_text.is_empty(), |this| {
+                                this.child(
+                                    Button::new(format!("git-diff-copy-patch:{tab_id}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .p_0()
+                                        .icon(IconName::Copy)
+                                        .tooltip(locale::text(
+                                            "Copy patch",
+                                            "复制补丁",
+                                            "複製補丁",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_patch_text.clone(),
+                                            ));
+                                            this.pending_note = Some(
+                                                locale::text(
+                                                    "Patch copied",
+                                                    "已复制补丁",
+                                                    "已複製補丁",
+                                                )
+                                                .to_string(),
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(format!("git-diff-stage-toggle:{tab_id}"))
+                                    .xsmall()
+                                    .outline()
+                                    .label(if currently_staged {
+                                        locale::text("Unstage", "取消暂存", "取消暫存")
+                                    } else {
+                                        locale::text("Stage", "暂存", "暫存")
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stage_or_unstage_file(
+                                            stage_path.clone(),
+                                            currently_staged,
+                                            cx,
+                                        );
+                                    })),
+                            )
                             .child(
                                 Button::new(format!("git-diff-edit:{edit_tab_id}"))
                                     .small()
@@ -13501,6 +18164,7 @@ impl CodeWorkbench {
         }
         let hash_for_list = hash.clone();
         let code_font_family = self.code_font_family.clone();
+        let code_font_size = self.code_font_size;
         let list_font_family = code_font_family.clone();
         let wrap_lines = view_options.wrap_lines;
         let list = if row_count == 0 {
@@ -13522,6 +18186,7 @@ impl CodeWorkbench {
                                 row,
                                 hash_for_list.clone(),
                                 list_font_family.clone(),
+                                code_font_size,
                                 diff_row_height,
                                 file_row_height,
                                 wrap_lines,
@@ -13979,6 +18644,8 @@ impl Render for CodeWorkbench {
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.git_preview_errors
             .retain(|tab_id, _| tab_ids.contains(tab_id));
+        self.diff_view_options
+            .retain(|tab_id, _| tab_ids.contains(tab_id));
         let is_fullscreen = self.preview_panel_fullscreen;
         let is_detached = self.preview_detached;
         let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
@@ -13990,6 +18657,7 @@ impl Render for CodeWorkbench {
         let side_preview = self.preview.side_preview_tab_id.clone();
         v_flex()
             .id("code-workbench-preview")
+            .relative()
             .size_full()
             .min_w_0()
             .bg(cx.theme().background)
@@ -14002,9 +18670,53 @@ impl Render for CodeWorkbench {
                 this.open_root_editor_find(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Replace, window, cx| {
-                this.open_root_editor_find(window, cx);
+                this.open_root_editor_find_with_replace(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenQuickOpen, window, cx| {
+                this.open_quick_open(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusWorkspaceSearch, _, cx| {
+                this.request_focus_workspace_search(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenDocumentOutline, window, cx| {
+                this.open_document_outline(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
+                this.toggle_line_comment_active(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatActiveFile, window, cx| {
+                this.format_active_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomEditorIn, _, cx| {
+                this.zoom_editor(Some(1), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomEditorOut, _, cx| {
+                this.zoom_editor(Some(-1), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomEditorReset, _, cx| {
+                this.zoom_editor(None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SendSelectionToChat, _, cx| {
+                this.send_selection_to_chat(cx);
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.conflict_diff.is_some() {
+                        this.close_conflict_diff_modal(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.outline_overlay.is_some() {
+                        this.close_document_outline(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.quick_open.is_some() {
+                        this.close_quick_open(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 // The find bar is the topmost dismissible layer over the
                 // document; a dialog that took the keyboard keeps its Escape.
                 if event.keystroke.key == "escape"
@@ -14273,6 +18985,15 @@ impl Render for CodeWorkbench {
                         self.render_preview_node(root, window, cx)
                     }),
             )
+            .when_some(self.render_quick_open_overlay(cx), |this, overlay| {
+                this.child(overlay)
+            })
+            .when_some(self.render_document_outline_overlay(cx), |this, overlay| {
+                this.child(overlay)
+            })
+            .when_some(self.render_conflict_diff_modal(cx), |this, modal| {
+                this.child(modal)
+            })
     }
 }
 
@@ -14336,8 +19057,43 @@ impl Render for PreviewWindowHost {
             }))
             .on_action(cx.listener(|this, _: &Replace, window, cx| {
                 this.workbench.update(cx, |workbench, cx| {
-                    workbench.open_root_editor_find(window, cx)
+                    workbench.open_root_editor_find_with_replace(true, window, cx)
                 });
+            }))
+            .on_action(cx.listener(|this, _: &OpenQuickOpen, window, cx| {
+                this.workbench
+                    .update(cx, |workbench, cx| workbench.open_quick_open(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenDocumentOutline, window, cx| {
+                this.workbench.update(cx, |workbench, cx| {
+                    workbench.open_document_outline(window, cx)
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
+                this.workbench.update(cx, |workbench, cx| {
+                    workbench.toggle_line_comment_active(window, cx)
+                });
+            }))
+            .on_action(cx.listener(|this, _: &FormatActiveFile, window, cx| {
+                this.workbench.update(cx, |workbench, cx| {
+                    workbench.format_active_file(window, cx)
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ZoomEditorIn, _, cx| {
+                this.workbench
+                    .update(cx, |workbench, cx| workbench.zoom_editor(Some(1), cx));
+            }))
+            .on_action(cx.listener(|this, _: &ZoomEditorOut, _, cx| {
+                this.workbench
+                    .update(cx, |workbench, cx| workbench.zoom_editor(Some(-1), cx));
+            }))
+            .on_action(cx.listener(|this, _: &ZoomEditorReset, _, cx| {
+                this.workbench
+                    .update(cx, |workbench, cx| workbench.zoom_editor(None, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SendSelectionToChat, _, cx| {
+                this.workbench
+                    .update(cx, |workbench, cx| workbench.send_selection_to_chat(cx));
             }))
             .child(self.workbench.clone())
     }
@@ -14347,11 +19103,18 @@ pub struct CodeRightRail {
     workbench: Entity<CodeWorkbench>,
     projection: CodeRightRailProjection,
     file_search_input: Entity<InputState>,
+    file_search_replace_input: Entity<InputState>,
+    file_search_include_input: Entity<InputState>,
+    file_search_exclude_input: Entity<InputState>,
+    file_search_drawer_open: bool,
+    file_search_path_prefix: Option<String>,
     file_search_mode: FileSearchMode,
     file_search_options: FileSearchOptions,
     file_search_results: Vec<FileSearchResult>,
     file_search_collapsed_paths: BTreeSet<String>,
+    file_search_content_collapsed_files: BTreeSet<String>,
     file_search_loading: bool,
+    file_search_replace_in_progress: bool,
     file_search_error: Option<String>,
     file_search_generation: u64,
     file_search_task: Option<Task<()>>,
@@ -14371,11 +19134,14 @@ pub struct CodeRightRail {
     inline_file_submitting: bool,
     file_tree_focus: FocusHandle,
     file_typeahead: String,
+    file_typeahead_at: Option<std::time::Instant>,
     file_clipboard: Option<FileClipboardEntry>,
     file_context_target: Option<(EntityId, String)>,
     file_context_pending_target: Option<FileContextMenuTarget>,
     file_drag_path: Option<String>,
     file_drop_target_path: Option<String>,
+    file_drag_expand_task: Option<Task<()>>,
+    file_drag_expand_path: Option<String>,
     selected_open_tool_id: Option<String>,
     _subscriptions: Vec<Subscription>,
     #[cfg(test)]
@@ -14393,6 +19159,27 @@ impl CodeRightRail {
                 "Search workspace files",
                 "搜索工作区文件",
                 "搜尋工作區檔案",
+            ))
+        });
+        let file_search_replace_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Replace with...",
+                "替换为...",
+                "取代為...",
+            ))
+        });
+        let file_search_include_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Include (e.g. *.rs, src/**)",
+                "包含 (如 *.rs, src/**)",
+                "包含 (如 *.rs, src/**)",
+            ))
+        });
+        let file_search_exclude_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Exclude (e.g. *.lock, dist/**)",
+                "排除 (如 *.lock, dist/**)",
+                "排除 (如 *.lock, dist/**)",
             ))
         });
         let inline_path_input =
@@ -14460,8 +19247,12 @@ impl CodeRightRail {
                     this.file_context_target = None;
                     this.file_context_pending_target = None;
                     this.file_clipboard = None;
+                    this.file_drag_expand_task = None;
+                    this.file_drag_expand_path = None;
                     this.file_search_results.clear();
                     this.file_search_collapsed_paths.clear();
+                    this.file_search_content_collapsed_files.clear();
+                    this.file_search_path_prefix = None;
                     this.file_search_error = None;
                     this.schedule_file_search(cx);
                     this.history_search_generation = this.history_search_generation.wrapping_add(1);
@@ -14473,8 +19264,40 @@ impl CodeRightRail {
                 this.sync_history_filter_controls(window, cx);
                 cx.notify();
             });
+        let workbench_event_subscription = cx.subscribe_in(
+            &workbench,
+            window,
+            |this, _, event: &CodeWorkbenchEvent, window, cx| {
+                if matches!(event, CodeWorkbenchEvent::FocusWorkspaceSearchRequested) {
+                    this.set_mode(RightRailMode::Files, cx);
+                    this.set_file_search_mode(FileSearchMode::Content, cx);
+                    let search_input = this.file_search_input.clone();
+                    window.defer(cx, move |window, cx| {
+                        search_input.update(cx, |input, cx| input.focus(window, cx));
+                    });
+                }
+            },
+        );
         let file_search_subscription = cx.subscribe_in(
             &file_search_input,
+            window,
+            |this, _, event, _, cx| match event {
+                InputEvent::Change => this.schedule_file_search(cx),
+                InputEvent::PressEnter { shift: false, .. } => this.start_file_search(cx),
+                _ => {}
+            },
+        );
+        let file_search_include_subscription = cx.subscribe_in(
+            &file_search_include_input,
+            window,
+            |this, _, event, _, cx| match event {
+                InputEvent::Change => this.schedule_file_search(cx),
+                InputEvent::PressEnter { shift: false, .. } => this.start_file_search(cx),
+                _ => {}
+            },
+        );
+        let file_search_exclude_subscription = cx.subscribe_in(
+            &file_search_exclude_input,
             window,
             |this, _, event, _, cx| match event {
                 InputEvent::Change => this.schedule_file_search(cx),
@@ -14569,11 +19392,18 @@ impl CodeRightRail {
             workbench,
             projection,
             file_search_input,
+            file_search_replace_input,
+            file_search_include_input,
+            file_search_exclude_input,
+            file_search_drawer_open: false,
+            file_search_path_prefix: None,
             file_search_mode: FileSearchMode::Name,
             file_search_options: FileSearchOptions::default(),
             file_search_results: Vec::new(),
             file_search_collapsed_paths: BTreeSet::new(),
+            file_search_content_collapsed_files: BTreeSet::new(),
             file_search_loading: false,
+            file_search_replace_in_progress: false,
             file_search_error: None,
             file_search_generation: 0,
             file_search_task: None,
@@ -14593,15 +19423,21 @@ impl CodeRightRail {
             inline_file_submitting: false,
             file_tree_focus,
             file_typeahead: String::new(),
+            file_typeahead_at: None,
             file_clipboard: None,
             file_context_target: None,
             file_context_pending_target: None,
             file_drag_path: None,
             file_drop_target_path: None,
+            file_drag_expand_task: None,
+            file_drag_expand_path: None,
             selected_open_tool_id: None,
             _subscriptions: vec![
                 workbench_subscription,
+                workbench_event_subscription,
                 file_search_subscription,
+                file_search_include_subscription,
+                file_search_exclude_subscription,
                 input_subscription,
                 file_mutation_subscription,
                 history_search_subscription,
@@ -14628,6 +19464,35 @@ impl CodeRightRail {
         self.file_search_input.update(cx, |input, cx| {
             input.set_placeholder(
                 locale::text("Search workspace files", "搜索工作区文件", "搜尋工作區檔案"),
+                window,
+                cx,
+            )
+        });
+        self.file_search_replace_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text("Replace with...", "替换为...", "取代為..."),
+                window,
+                cx,
+            )
+        });
+        self.file_search_include_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "Include (e.g. *.rs, src/**)",
+                    "包含 (如 *.rs, src/**)",
+                    "包含 (如 *.rs, src/**)",
+                ),
+                window,
+                cx,
+            )
+        });
+        self.file_search_exclude_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text(
+                    "Exclude (e.g. *.lock, dist/**)",
+                    "排除 (如 *.lock, dist/**)",
+                    "排除 (如 *.lock, dist/**)",
+                ),
                 window,
                 cx,
             )
@@ -14762,6 +19627,7 @@ impl CodeRightRail {
         self.file_search_mode = mode;
         self.file_search_results.clear();
         self.file_search_collapsed_paths.clear();
+        self.file_search_content_collapsed_files.clear();
         self.file_search_error = None;
         self.schedule_file_search(cx);
         cx.notify();
@@ -14782,10 +19648,36 @@ impl CodeRightRail {
             FileSearchOption::Regex => {
                 self.file_search_options.regex = !self.file_search_options.regex;
             }
+            FileSearchOption::Fuzzy => {
+                self.file_search_options.fuzzy = !self.file_search_options.fuzzy;
+            }
+            FileSearchOption::IncludeIgnored => {
+                self.file_search_options.include_ignored =
+                    !self.file_search_options.include_ignored;
+            }
         }
         self.file_search_results.clear();
         self.file_search_collapsed_paths.clear();
+        self.file_search_content_collapsed_files.clear();
         self.file_search_error = None;
+        self.schedule_file_search(cx);
+        cx.notify();
+    }
+
+    fn start_search_in_folder(
+        &mut self,
+        folder: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = folder.trim_matches('/').to_string();
+        self.file_search_path_prefix = (!normalized.is_empty()).then_some(normalized);
+        self.file_search_mode = FileSearchMode::Content;
+        self.file_search_drawer_open = true;
+        let search_input = self.file_search_input.clone();
+        window.defer(cx, move |window, cx| {
+            search_input.update(cx, |input, cx| input.focus(window, cx));
+        });
         self.schedule_file_search(cx);
         cx.notify();
     }
@@ -14798,6 +19690,7 @@ impl CodeRightRail {
         self.file_search_error = None;
         self.file_search_results.clear();
         self.file_search_collapsed_paths.clear();
+        self.file_search_content_collapsed_files.clear();
         self.file_search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -14817,6 +19710,7 @@ impl CodeRightRail {
         self.file_search_task = None;
         self.file_search_scroll.set_offset(point(px(0.0), px(0.0)));
         self.file_search_collapsed_paths.clear();
+        self.file_search_content_collapsed_files.clear();
         let query = self.file_search_input.read(cx).value().trim().to_string();
         if query.is_empty() {
             self.file_search_loading = false;
@@ -14845,13 +19739,20 @@ impl CodeRightRail {
         };
         let mode = self.file_search_mode;
         let options = self.file_search_options;
+        let include_globs = parse_search_glob_list(&self.file_search_include_input.read(cx).value());
+        let exclude_globs = parse_search_glob_list(&self.file_search_exclude_input.read(cx).value());
         let request = FileSearchRequest {
             workspace_id: workspace.id,
             query,
             include_content: mode == FileSearchMode::Content,
-            case_sensitive: mode == FileSearchMode::Content && options.case_sensitive,
-            whole_word: mode == FileSearchMode::Content && options.whole_word,
-            regex: mode == FileSearchMode::Content && options.regex,
+            case_sensitive: options.case_sensitive,
+            whole_word: options.whole_word,
+            regex: options.regex,
+            include_ignored: options.include_ignored,
+            path_prefix: self.file_search_path_prefix.clone(),
+            include_globs,
+            exclude_globs,
+            fuzzy: mode == FileSearchMode::Name && options.fuzzy,
             limit: Some(FILE_SEARCH_RESULT_LIMIT),
         };
         self.file_search_loading = true;
@@ -14897,9 +19798,194 @@ impl CodeRightRail {
         }));
     }
 
+    fn confirm_replace_in_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_search_replace_in_progress || self.file_search_mode != FileSearchMode::Content
+        {
+            return;
+        }
+        let query = self.file_search_input.read(cx).value().to_string();
+        if query.trim().is_empty() || self.file_search_results.is_empty() {
+            return;
+        }
+        let replacement = self.file_search_replace_input.read(cx).value().to_string();
+        let files = self
+            .file_search_results
+            .iter()
+            .map(|r| r.path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let match_count = self.file_search_results.len();
+        let file_count = files.len();
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let files = files.clone();
+            let query = query.clone();
+            let replacement = replacement.clone();
+            dialog
+                .title(locale::text(
+                    "Replace across files?",
+                    "跨文件批量替换？",
+                    "跨檔案批次取代？",
+                ))
+                .child(match locale::current_locale() {
+                    locale::ResolvedLocale::ZhCn => {
+                        format!("将在 {file_count} 个文件中替换 {match_count} 处匹配项，是否继续？")
+                    }
+                    locale::ResolvedLocale::ZhTw => {
+                        format!("將在 {file_count} 個檔案中取代 {match_count} 處相符項目，是否繼續？")
+                    }
+                    _ => format!(
+                        "Replace {match_count} occurrences across {file_count} files?"
+                    ),
+                })
+                .footer(
+                    DialogFooter::new()
+                        .child(DialogClose::new().child(
+                            Button::new("cancel-workspace-replace")
+                                .secondary()
+                                .label(locale::text("Cancel", "取消", "取消")),
+                        ))
+                        .child(DialogAction::new().child(
+                            Button::new("confirm-workspace-replace")
+                                .danger()
+                                .label(locale::text("Replace All", "全部替换", "全部取代")),
+                        )),
+                )
+                .on_ok(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.execute_replace_in_files(
+                            files.clone(),
+                            query.clone(),
+                            replacement.clone(),
+                            cx,
+                        );
+                    });
+                    true
+                })
+        });
+    }
+
+    fn execute_replace_in_files(
+        &mut self,
+        paths: Vec<String>,
+        query: String,
+        replacement: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (backend, workspace) = {
+            let workbench = self.workbench.read(cx);
+            (workbench.backend.clone(), workbench.workspace.clone())
+        };
+        let (Some(backend), Some(workspace)) = (backend, workspace) else {
+            return;
+        };
+        let options = self.file_search_options;
+        self.file_search_replace_in_progress = true;
+        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let mut updated_files = Vec::new();
+            let mut total_replacements = 0usize;
+            for path in paths {
+                let read = backend
+                    .file()
+                    .read_file(FileReadRequest {
+                        workspace_id: workspace.id.clone(),
+                        path: path.clone(),
+                        max_bytes: None,
+                    })
+                    .await
+                    .map_err(|e| format!("{path}: {}", e.message))?;
+                let Some(content) = read.content else {
+                    continue;
+                };
+                if read.truncated {
+                    continue;
+                }
+                let (next, count) = editor_commands::replace_all_matches(
+                    &content,
+                    &query,
+                    &replacement,
+                    options.case_sensitive,
+                    options.whole_word,
+                    options.regex,
+                )?;
+                if count == 0 || next == content {
+                    continue;
+                }
+                backend
+                    .file()
+                    .write_file(MutationRequest::new(FileWriteRequest {
+                        workspace_id: workspace.id.clone(),
+                        path: path.clone(),
+                        content: next,
+                        expected_revision: Some(read.content_revision),
+                        encoding: Some(read.encoding),
+                        line_ending: Some(read.line_ending),
+                        create_if_missing: false,
+                    }))
+                    .await
+                    .map_err(|e| format!("{path}: {}", e.message))?;
+                total_replacements += count;
+                updated_files.push(path);
+            }
+            Ok::<(Vec<String>, usize), String>((updated_files, total_replacements))
+        });
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.file_search_replace_in_progress = false;
+                match outcome {
+                    Ok(Ok((updated_files, total))) => {
+                        let file_count = updated_files.len();
+                        this.update_workbench(cx, |workbench, cx| {
+                            if let Some(generation) = workbench.workspace.as_ref().map(|w| w.generation) {
+                                for path in &updated_files {
+                                    if workbench.editors.buffers.contains_key(path) {
+                                        workbench.read_watched_file(path.clone(), generation, cx);
+                                    }
+                                }
+                            }
+                            workbench.pending_note = Some(match locale::current_locale() {
+                                locale::ResolvedLocale::ZhCn => {
+                                    format!("已在 {file_count} 个文件中替换 {total} 处")
+                                }
+                                locale::ResolvedLocale::ZhTw => {
+                                    format!("已在 {file_count} 個檔案中取代 {total} 處")
+                                }
+                                _ => format!("Replaced {total} occurrences in {file_count} files"),
+                            });
+                            cx.notify();
+                        });
+                        this.start_file_search(cx);
+                    }
+                    Ok(Err(error)) => {
+                        this.file_search_error = Some(error);
+                    }
+                    Err(error) => {
+                        this.file_search_error = Some(format!("replace failed: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn toggle_file_name_search_directory(&mut self, path: String, cx: &mut Context<Self>) {
         if !self.file_search_collapsed_paths.insert(path.clone()) {
             self.file_search_collapsed_paths.remove(&path);
+        }
+        cx.notify();
+    }
+
+    fn toggle_file_search_content_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self
+            .file_search_content_collapsed_files
+            .insert(path.clone())
+        {
+            self.file_search_content_collapsed_files.remove(&path);
         }
         cx.notify();
     }
@@ -15011,15 +20097,27 @@ impl CodeRightRail {
             self.cancel_inline_file_action(window, cx);
             return;
         }
-        if !valid_file_name(&name) {
-            self.inline_file_error = Some(
-                locale::text(
+        let valid = match &action {
+            InlineFileAction::CreateFile { .. } | InlineFileAction::CreateDirectory { .. } => {
+                valid_relative_create_path(&name)
+            }
+            InlineFileAction::Rename { .. } => valid_file_name(&name),
+        };
+        if !valid {
+            self.inline_file_error = Some(match &action {
+                InlineFileAction::Rename { .. } => locale::text(
                     "Enter a file name without path separators",
                     "请输入不含路径分隔符的文件名",
                     "請輸入不含路徑分隔符的檔案名稱",
                 )
                 .to_string(),
-            );
+                _ => locale::text(
+                    "Enter a valid relative file or folder path",
+                    "请输入有效的相对文件或文件夹路径",
+                    "請輸入有效的相對檔案或資料夾路徑",
+                )
+                .to_string(),
+            });
             self.defer_inline_path_input_focus(window, cx);
             cx.notify();
             return;
@@ -15060,7 +20158,9 @@ impl CodeRightRail {
         self.inline_file_submitting = true;
         self.inline_file_error = None;
         self.update_workbench(cx, move |workbench, cx| match action {
-            InlineFileAction::CreateFile { .. } => workbench.create_file(destination, cx),
+            InlineFileAction::CreateFile { .. } => {
+                workbench.create_file_with_parents(destination, cx)
+            }
             InlineFileAction::CreateDirectory { .. } => workbench.create_directory(destination, cx),
             InlineFileAction::Rename { source } => workbench.rename_path(source, destination, cx),
         });
@@ -15070,27 +20170,317 @@ impl CodeRightRail {
     fn on_file_tree_blur(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if !self.file_typeahead.is_empty() {
             self.file_typeahead.clear();
+            self.file_typeahead_at = None;
             cx.notify();
         }
+    }
+
+    fn selected_file_tree_paths(&self, cx: &App) -> Vec<String> {
+        let mut paths = self
+            .projection
+            .files
+            .selected_paths
+            .iter()
+            .filter(|p| !p.is_empty())
+            .cloned()
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            if let Some(primary) = self
+                .workbench
+                .read(cx)
+                .file_tree
+                .primary_selected_path()
+                .filter(|p| !p.is_empty())
+            {
+                paths.push(primary.to_string());
+            }
+        }
+        paths
+    }
+
+    fn selected_file_tree_items(&self, cx: &App) -> Vec<(String, String, FileEntryKind)> {
+        let paths = self.selected_file_tree_paths(cx);
+        let workbench = self.workbench.read(cx);
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let name = path.rsplit('/').next()?.to_string();
+                let kind = workbench
+                    .file_tree
+                    .entry(&path)
+                    .map(|e| e.kind)
+                    .unwrap_or(FileEntryKind::File);
+                Some((path, name, kind))
+            })
+            .collect()
     }
 
     fn on_file_tree_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.inline_file_action.is_some() {
             return;
         }
         let modifiers = event.keystroke.modifiers;
+        let cmd = modifiers.control || modifiers.platform;
+        if cmd && !modifiers.alt {
+            match event.keystroke.key.as_str() {
+                "c" => {
+                    let items = self.selected_file_tree_items(cx);
+                    if !items.is_empty() {
+                        self.set_file_clipboard_items(FileClipboardOperation::Copy, items, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "x" => {
+                    let items = self.selected_file_tree_items(cx);
+                    if !items.is_empty() {
+                        self.set_file_clipboard_items(FileClipboardOperation::Cut, items, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "v" => {
+                    if self.file_clipboard.is_some() {
+                        let target_dir = self.selected_target_directory(cx);
+                        self.paste_file_clipboard(target_dir, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "d" => {
+                    let paths = self.selected_file_tree_paths(cx);
+                    if !paths.is_empty() {
+                        self.update_workbench(cx, |workbench, cx| {
+                            workbench.duplicate_paths(paths, cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
         if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
             return;
         }
         match event.keystroke.key.as_str() {
-            "escape" if !self.file_typeahead.is_empty() => self.file_typeahead.clear(),
-            "backspace" if !self.file_typeahead.is_empty() => {
-                self.file_typeahead.pop();
+            "down" => {
+                self.file_typeahead.clear();
+                self.update_workbench(cx, |workbench, cx| {
+                    workbench.move_file_tree_selection(1, modifiers.shift, cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+            "up" => {
+                self.file_typeahead.clear();
+                self.update_workbench(cx, |workbench, cx| {
+                    workbench.move_file_tree_selection(-1, modifiers.shift, cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+            "home" => {
+                if let Some(first) = self.projection.files.rows.first().map(|r| r.path.clone()) {
+                    self.update_workbench(cx, |workbench, cx| {
+                        workbench.select_file_tree_row(first, modifiers.shift, false, cx);
+                        workbench
+                            .file_scroll
+                            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    });
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            "end" => {
+                let len = self.projection.files.rows.len();
+                if let Some(last) = self.projection.files.rows.last().map(|r| r.path.clone()) {
+                    self.update_workbench(cx, |workbench, cx| {
+                        workbench.select_file_tree_row(last, modifiers.shift, false, cx);
+                        workbench
+                            .file_scroll
+                            .scroll_to_item(len.saturating_sub(1), gpui::ScrollStrategy::Bottom);
+                    });
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            "right" => {
+                let primary = self
+                    .workbench
+                    .read(cx)
+                    .file_tree
+                    .primary_selected_path()
+                    .map(ToString::to_string);
+                if let Some(path) = primary {
+                    let row = self
+                        .projection
+                        .files
+                        .rows
+                        .iter()
+                        .find(|r| r.path == path || r.path_chain.contains(&path))
+                        .cloned();
+                    if let Some(row) = row
+                        && row.kind == FileEntryKind::Directory
+                    {
+                        if !self.projection.files.is_expanded(&row.path) {
+                            let chain = if row.path_chain.is_empty() {
+                                vec![row.path.clone()]
+                            } else {
+                                row.path_chain.clone()
+                            };
+                            self.update_workbench(cx, |workbench, cx| {
+                                workbench.toggle_directory_chain(chain, cx);
+                            });
+                        } else {
+                            self.update_workbench(cx, |workbench, cx| {
+                                workbench.move_file_tree_selection(1, false, cx);
+                            });
+                        }
+                        cx.stop_propagation();
+                    }
+                }
+                return;
+            }
+            "left" => {
+                let primary = self
+                    .workbench
+                    .read(cx)
+                    .file_tree
+                    .primary_selected_path()
+                    .map(ToString::to_string);
+                if let Some(path) = primary {
+                    let row = self
+                        .projection
+                        .files
+                        .rows
+                        .iter()
+                        .find(|r| r.path == path || r.path_chain.contains(&path))
+                        .cloned();
+                    if let Some(row) = row
+                        && row.kind == FileEntryKind::Directory
+                        && !row.path.is_empty()
+                        && self.projection.files.is_expanded(&row.path)
+                    {
+                        let chain = if row.path_chain.is_empty() {
+                            vec![row.path.clone()]
+                        } else {
+                            row.path_chain.clone()
+                        };
+                        self.update_workbench(cx, |workbench, cx| {
+                            workbench.toggle_directory_chain(chain, cx);
+                        });
+                    } else if let Some(parent) = self
+                        .workbench
+                        .read(cx)
+                        .file_tree
+                        .parent_of(&path)
+                    {
+                        self.update_workbench(cx, |workbench, cx| {
+                            workbench.select_file_tree_row(parent.clone(), false, false, cx);
+                            if let Some(index) = workbench.file_tree.visible_row_position(&parent) {
+                                workbench
+                                    .file_scroll
+                                    .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+                            }
+                        });
+                    }
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            "enter" | "space" => {
+                let key = event.keystroke.key.clone();
+                let primary = self
+                    .workbench
+                    .read(cx)
+                    .file_tree
+                    .primary_selected_path()
+                    .map(ToString::to_string);
+                if let Some(path) = primary {
+                    let row = self
+                        .projection
+                        .files
+                        .rows
+                        .iter()
+                        .find(|r| r.path == path || r.path_chain.contains(&path))
+                        .cloned();
+                    if let Some(row) = row {
+                        self.update_workbench(cx, |workbench, cx| {
+                            if row.kind == FileEntryKind::Directory {
+                                let chain = if row.path_chain.is_empty() {
+                                    vec![row.path.clone()]
+                                } else {
+                                    row.path_chain.clone()
+                                };
+                                workbench.toggle_directory_chain(chain, cx);
+                            } else {
+                                workbench.request_preview_panel(cx);
+                                workbench.open_file(row.path.clone(), key == "space", window, cx);
+                            }
+                            workbench.persist(cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                }
+                return;
+            }
+            "f2" => {
+                let primary = self
+                    .workbench
+                    .read(cx)
+                    .file_tree
+                    .primary_selected_path()
+                    .filter(|p| !p.is_empty())
+                    .map(ToString::to_string);
+                if let Some(source) = primary {
+                    let name = source.rsplit('/').next().unwrap_or(&source).to_string();
+                    self.begin_inline_file_action(
+                        InlineFileAction::Rename { source },
+                        name,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            "delete" => {
+                let paths = self.selected_file_tree_paths(cx);
+                if !paths.is_empty() {
+                    self.confirm_delete_paths(paths, modifiers.shift, window, cx);
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            "escape" if !self.file_typeahead.is_empty() => {
+                self.file_typeahead.clear();
+                self.file_typeahead_at = None;
+            }
+            "backspace" => {
+                if !self.file_typeahead.is_empty() {
+                    self.file_typeahead.pop();
+                    self.file_typeahead_at = (!self.file_typeahead.is_empty())
+                        .then_some(std::time::Instant::now());
+                    if !self.file_typeahead.is_empty() {
+                        let query = self.file_typeahead.clone();
+                        self.update_workbench(cx, |workbench, cx| {
+                            workbench.select_file_tree_typeahead(&query, cx);
+                        });
+                    }
+                } else {
+                    let paths = self.selected_file_tree_paths(cx);
+                    if !paths.is_empty() {
+                        self.confirm_delete_paths(paths, modifiers.shift, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
             }
             _ => {
                 let Some(value) = event.keystroke.key_char.as_deref() else {
@@ -15099,15 +20489,50 @@ impl CodeRightRail {
                 if value == " " || value.chars().any(char::is_control) {
                     return;
                 }
+                let now = std::time::Instant::now();
+                if self
+                    .file_typeahead_at
+                    .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_millis(800))
+                {
+                    self.file_typeahead.clear();
+                }
+                self.file_typeahead_at = Some(now);
                 self.file_typeahead.extend(
                     value
                         .chars()
                         .take(512usize.saturating_sub(self.file_typeahead.chars().count())),
                 );
+                let query = self.file_typeahead.clone();
+                self.update_workbench(cx, |workbench, cx| {
+                    workbench.select_file_tree_typeahead(&query, cx);
+                });
             }
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn selected_target_directory(&self, cx: &App) -> String {
+        let primary = self
+            .workbench
+            .read(cx)
+            .file_tree
+            .primary_selected_path()
+            .map(ToString::to_string);
+        let Some(path) = primary else {
+            return String::new();
+        };
+        let is_dir = self
+            .workbench
+            .read(cx)
+            .file_tree
+            .entry(&path)
+            .is_some_and(|e| e.kind == FileEntryKind::Directory);
+        if is_dir {
+            path
+        } else {
+            relative_parent_path(&path).to_string()
+        }
     }
 
     fn update_workbench(
@@ -15141,52 +20566,115 @@ impl CodeRightRail {
         }
     }
 
-    fn confirm_delete(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_delete_paths(
+        &mut self,
+        paths: Vec<String>,
+        permanent_default: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = paths
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return;
+        }
+        let can_trash = self.projection.files.is_local_authority && !permanent_default;
         let workbench = self.workbench.downgrade();
+        let count = paths.len();
+        let summary_target = if count == 1 {
+            paths[0].clone()
+        } else {
+            match locale::current_locale() {
+                locale::ResolvedLocale::ZhCn => format!("{count} 个选中项"),
+                locale::ResolvedLocale::ZhTw => format!("{count} 個選取項目"),
+                _ => format!("{count} selected items"),
+            }
+        };
         window.open_dialog(cx, move |dialog, _, _| {
-            let workbench = workbench.clone();
-            let path = path.clone();
-            dialog
-                .title(locale::text(
-                    "Delete workspace path?",
-                    "删除工作区路径？",
-                    "刪除工作區路徑？",
-                ))
-                .child(match locale::current_locale() {
-                    locale::ResolvedLocale::En => format!(
-                        "Delete {path}? Dirty editor content remains recoverable and is not silently closed."
-                    ),
+            let workbench_ok = workbench.clone();
+            let workbench_perm = workbench.clone();
+            let paths_ok = paths.clone();
+            let paths_perm = paths.clone();
+            let target = summary_target.clone();
+            let title = if can_trash {
+                locale::text("Move to Trash?", "移至回收站？", "移至垃圾桶？")
+            } else {
+                locale::text(
+                    "Delete permanently?",
+                    "永久删除？",
+                    "永久刪除？",
+                )
+            };
+            let body = if can_trash {
+                match locale::current_locale() {
                     locale::ResolvedLocale::ZhCn => format!(
-                        "删除 {path}？未保存的编辑器内容仍可恢复，不会被静默关闭。"
+                        "将 {target} 移至回收站？未保存的编辑器内容仍可恢复，不会被静默关闭。"
                     ),
                     locale::ResolvedLocale::ZhTw => format!(
-                        "刪除 {path}？未儲存的編輯器內容仍可復原，不會被靜默關閉。"
+                        "將 {target} 移至垃圾桶？未儲存的編輯器內容仍可復原，不會被靜默關閉。"
                     ),
                     _ => format!(
-                        "Delete {path}? Dirty editor content remains recoverable and is not silently closed."
+                        "Move {target} to Trash? Dirty editor content remains recoverable and is not silently closed."
                     ),
-                })
+                }
+            } else {
+                match locale::current_locale() {
+                    locale::ResolvedLocale::ZhCn => format!(
+                        "永久删除 {target}？此操作不可撤销。未保存的编辑器内容仍可恢复。"
+                    ),
+                    locale::ResolvedLocale::ZhTw => format!(
+                        "永久刪除 {target}？此操作無法復原。未儲存的編輯器內容仍可復原。"
+                    ),
+                    _ => format!(
+                        "Permanently delete {target}? This cannot be undone. Dirty editor content remains recoverable."
+                    ),
+                }
+            };
+            dialog
+                .title(title)
+                .child(body)
                 .footer(
                     DialogFooter::new()
-                        .child(
-                            DialogClose::new()
-                                .child(
-                                    Button::new("cancel-file-delete")
-                                        .secondary()
-                                        .label(locale::text("Cancel", "取消", "取消")),
-                                ),
-                        )
-                        .child(
-                            DialogAction::new().child(
-                                Button::new("confirm-file-delete")
-                                    .danger()
-                                    .label(locale::text("Delete", "删除", "刪除")),
-                            ),
-                        ),
+                        .child(DialogClose::new().child(
+                            Button::new("cancel-file-delete")
+                                .secondary()
+                                .label(locale::text("Cancel", "取消", "取消")),
+                        ))
+                        .when(can_trash, |footer| {
+                            footer.child(DialogClose::new().child(
+                                Button::new("confirm-file-delete-permanent")
+                                    .outline()
+                                    .label(locale::text(
+                                        "Delete Permanently",
+                                        "永久删除",
+                                        "永久刪除",
+                                    ))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = workbench_perm.update(cx, |workbench, cx| {
+                                            workbench.delete_paths(paths_perm.clone(), cx);
+                                        });
+                                    }),
+                            ))
+                        })
+                        .child(DialogAction::new().child(
+                            Button::new("confirm-file-delete")
+                                .danger()
+                                .label(if can_trash {
+                                    locale::text("Move to Trash", "移至回收站", "移至垃圾桶")
+                                } else {
+                                    locale::text("Delete", "删除", "刪除")
+                                }),
+                        )),
                 )
                 .on_ok(move |_, _, cx| {
-                    let _ = workbench.update(cx, |workbench, cx| {
-                        workbench.delete_path(path.clone(), cx)
+                    let _ = workbench_ok.update(cx, |workbench, cx| {
+                        if can_trash {
+                            workbench.trash_paths(paths_ok.clone(), cx);
+                        } else {
+                            workbench.delete_paths(paths_ok.clone(), cx);
+                        }
                     });
                     true
                 })
@@ -15280,12 +20768,30 @@ impl CodeRightRail {
         if path.is_empty() {
             return;
         }
-        self.file_clipboard = Some(FileClipboardEntry {
-            operation,
-            path,
-            name,
-            kind,
-        });
+        let items = if self.projection.files.selected_paths.contains(&path)
+            && self.projection.files.selected_paths.len() > 1
+        {
+            self.selected_file_tree_items(cx)
+        } else {
+            vec![(path, name, kind)]
+        };
+        self.set_file_clipboard_items(operation, items, cx);
+    }
+
+    fn set_file_clipboard_items(
+        &mut self,
+        operation: FileClipboardOperation,
+        items: Vec<(String, String, FileEntryKind)>,
+        cx: &mut Context<Self>,
+    ) {
+        let items = items
+            .into_iter()
+            .filter(|(p, _, _)| !p.is_empty())
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            return;
+        }
+        self.file_clipboard = Some(FileClipboardEntry { operation, items });
         cx.notify();
     }
 
@@ -15293,36 +20799,38 @@ impl CodeRightRail {
         let Some(clipboard) = self.file_clipboard.clone() else {
             return;
         };
-        if clipboard.path == target_directory
-            || path_is_equal_or_descendant(&target_directory, &clipboard.path)
-        {
-            return;
-        }
-        let destination = match clipboard.operation {
-            FileClipboardOperation::Cut => join_relative_path(&target_directory, &clipboard.name),
-            FileClipboardOperation::Copy => {
-                let workbench = self.workbench.read(cx);
-                unique_copy_destination(&target_directory, &clipboard.name, |candidate| {
-                    workbench.file_tree.contains_path(candidate)
-                })
-            }
-        };
-        if destination == clipboard.path {
-            return;
-        }
-        self.update_workbench(cx, |workbench, cx| match clipboard.operation {
+        match clipboard.operation {
             FileClipboardOperation::Cut => {
-                workbench.rename_path(clipboard.path.clone(), destination.clone(), cx)
+                let sources = clipboard
+                    .items
+                    .iter()
+                    .filter(|(p, _, _)| {
+                        p != &target_directory && !path_is_equal_or_descendant(&target_directory, p)
+                    })
+                    .map(|(p, _, _)| p.clone())
+                    .collect::<Vec<_>>();
+                if !sources.is_empty() {
+                    self.update_workbench(cx, |workbench, cx| {
+                        workbench.move_paths_to_dir(sources, target_directory.clone(), cx);
+                    });
+                }
+                self.file_clipboard = None;
             }
-            FileClipboardOperation::Copy => workbench.copy_path(
-                clipboard.path.clone(),
-                destination.clone(),
-                clipboard.kind == FileEntryKind::Directory,
-                cx,
-            ),
-        });
-        if clipboard.operation == FileClipboardOperation::Cut {
-            self.file_clipboard = None;
+            FileClipboardOperation::Copy => {
+                let sources = clipboard
+                    .items
+                    .iter()
+                    .filter(|(p, _, _)| {
+                        p != &target_directory && !path_is_equal_or_descendant(&target_directory, p)
+                    })
+                    .map(|(p, _, kind)| (p.clone(), *kind))
+                    .collect::<Vec<_>>();
+                if !sources.is_empty() {
+                    self.update_workbench(cx, |workbench, cx| {
+                        workbench.copy_paths_to_dir(sources, target_directory.clone(), cx);
+                    });
+                }
+            }
         }
         cx.notify();
     }
@@ -15330,6 +20838,8 @@ impl CodeRightRail {
     fn begin_file_drag(&mut self, path: String, cx: &mut Context<Self>) {
         self.file_drag_path = Some(path);
         self.file_drop_target_path = None;
+        self.file_drag_expand_task = None;
+        self.file_drag_expand_path = None;
         cx.notify();
     }
 
@@ -15339,23 +20849,58 @@ impl CodeRightRail {
         target_directory: String,
         cx: &mut Context<Self>,
     ) {
-        let destination = join_relative_path(&target_directory, drag.name.as_ref());
-        let valid = drag.path != target_directory
-            && destination != drag.path
-            && !path_is_equal_or_descendant(&target_directory, &drag.path)
-            && !self
-                .workbench
-                .read(cx)
-                .file_tree
-                .contains_path(&destination);
-        let next = valid.then_some(target_directory);
+        let sources: Vec<&str> = if drag.paths.is_empty() {
+            vec![drag.path.as_str()]
+        } else {
+            drag.paths.iter().map(String::as_str).collect()
+        };
+        let valid = sources.iter().all(|src| {
+            let name = src.rsplit('/').next().unwrap_or(src);
+            let destination = join_relative_path(&target_directory, name);
+            *src != target_directory
+                && destination != *src
+                && !path_is_equal_or_descendant(&target_directory, src)
+        });
+        let next = valid.then_some(target_directory.clone());
         if self.file_drop_target_path != next {
             self.file_drop_target_path = next;
             cx.notify();
         }
+        if valid
+            && !target_directory.is_empty()
+            && !self.projection.files.is_expanded(&target_directory)
+        {
+            if self.file_drag_expand_path.as_deref() != Some(target_directory.as_str()) {
+                self.file_drag_expand_path = Some(target_directory.clone());
+                let expand_path = target_directory;
+                self.file_drag_expand_task =
+                    Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(500))
+                            .await;
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.file_drag_expand_path.as_deref() == Some(expand_path.as_str())
+                                && cx.has_active_drag()
+                            {
+                                this.update_workbench(cx, |workbench, cx| {
+                                    if !workbench.file_tree.is_expanded(&expand_path) {
+                                        workbench.toggle_directory(expand_path.clone(), cx);
+                                    }
+                                });
+                            }
+                            this.file_drag_expand_task = None;
+                        });
+                    }));
+            }
+        } else if self.file_drag_expand_path.is_some() {
+            self.file_drag_expand_path = None;
+            self.file_drag_expand_task = None;
+        }
     }
 
     fn finish_file_drag(&mut self, cx: &mut Context<Self>) {
+        self.file_drag_expand_task = None;
+        self.file_drag_expand_path = None;
         let changed =
             self.file_drag_path.take().is_some() || self.file_drop_target_path.take().is_some();
         if changed {
@@ -15392,6 +20937,8 @@ impl CodeRightRail {
         menu: PopupMenu,
         target: FileContextMenuTarget,
         workspace_root: Option<PathBuf>,
+        selected_paths: BTreeSet<String>,
+        is_local_authority: bool,
         clipboard_available: bool,
         mutation_pending: bool,
         view: WeakEntity<Self>,
@@ -15419,6 +20966,21 @@ impl CodeRightRail {
             })
             .detach();
         let is_root = target.path.is_empty();
+        let effective_paths: Vec<String> = if !is_root
+            && selected_paths.contains(&target.path)
+            && selected_paths.len() > 1
+        {
+            selected_paths
+                .iter()
+                .filter(|p| !p.is_empty())
+                .cloned()
+                .collect()
+        } else if !is_root {
+            vec![target.path.clone()]
+        } else {
+            Vec::new()
+        };
+        let multi_count = effective_paths.len();
         let editor_available = file_can_open_in_editor(&target.path, target.kind);
         let tools = available_external_tools();
         let absolute_path = workspace_root.map(|root| {
@@ -15435,20 +20997,35 @@ impl CodeRightRail {
         let copy_view = view.clone();
         let paste_view = view.clone();
         let rename_view = view.clone();
-        let delete_view = view;
+        let delete_view = view.clone();
+        let search_folder_view = view;
+        let duplicate_controller = controller.clone();
+        let mention_controller = controller.clone();
         let new_file_parent = target.target_directory.clone();
         let new_folder_parent = target.target_directory.clone();
         let paste_directory = target.target_directory.clone();
+        let search_folder = target.target_directory.clone();
         let cut_target = target.clone();
         let copy_target = target.clone();
         let rename_source = target.path.clone();
         let rename_name = target.name.clone();
-        let delete_path = target.path.clone();
+        let duplicate_paths = effective_paths.clone();
+        let delete_paths = effective_paths.clone();
+        let mention_paths = effective_paths;
         let relative_path = target.path.clone();
         let file_name = target.name.clone();
+        let delete_label: SharedString = if multi_count > 1 {
+            match locale::current_locale() {
+                locale::ResolvedLocale::ZhCn => format!("删除 ({multi_count})").into(),
+                locale::ResolvedLocale::ZhTw => format!("刪除 ({multi_count})").into(),
+                _ => format!("Delete ({multi_count})").into(),
+            }
+        } else {
+            locale::text("Delete", "删除", "刪除").into()
+        };
         let mut menu = menu
-            .min_w(px(224.0))
-            .max_w(px(224.0))
+            .min_w(px(236.0))
+            .max_w(px(236.0))
             .item(
                 PopupMenuItem::new(locale::text("New File", "新建文件", "新建檔案"))
                     .icon(Icon::default().path("icons/vibex/file-plus.svg"))
@@ -15561,14 +21138,62 @@ impl CodeRightRail {
                     }),
             )
             .item(
-                PopupMenuItem::new(locale::text("Delete", "删除", "刪除"))
+                PopupMenuItem::new(delete_label)
                     .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                     .disabled(is_root || mutation_pending)
                     .on_click(move |_, window, cx| {
-                        let path = delete_path.clone();
-                        let _ = delete_view
-                            .update(cx, |this, cx| this.confirm_delete(path, window, cx));
+                        let paths = delete_paths.clone();
+                        let _ = delete_view.update(cx, |this, cx| {
+                            this.confirm_delete_paths(paths, false, window, cx)
+                        });
                     }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(locale::text("Duplicate", "创建副本", "建立副本"))
+                    .icon(Icon::default().path("icons/vibex/files.svg"))
+                    .disabled(is_root || mutation_pending)
+                    .on_click(move |_, _, cx| {
+                        let paths = duplicate_paths.clone();
+                        let _ = duplicate_controller.update(cx, |workbench, cx| {
+                            workbench.duplicate_paths(paths, cx)
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(locale::text(
+                    "Search in Folder...",
+                    "在文件夹中搜索...",
+                    "在資料夾中搜尋...",
+                ))
+                .icon(IconName::Search)
+                .on_click(move |_, window, cx| {
+                    let folder = search_folder.clone();
+                    let _ = search_folder_view.update(cx, |this, cx| {
+                        this.start_search_in_folder(folder, window, cx)
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new(locale::text(
+                    "Mention in Chat",
+                    "在对话中引用",
+                    "在對話中引用",
+                ))
+                .icon(Icon::default().path("icons/vibex/message-square.svg"))
+                .disabled(is_root)
+                .on_click(move |_, _, cx| {
+                    let mention = mention_paths
+                        .iter()
+                        .map(|p| format!("@{p}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !mention.is_empty() {
+                        let _ = mention_controller.update(cx, |workbench, cx| {
+                            workbench.emit_composer_reference(mention, true, cx)
+                        });
+                    }
+                }),
             )
             .separator();
 
@@ -15610,7 +21235,7 @@ impl CodeRightRail {
         let target_kind = target.kind;
         menu.submenu_with_icon(
             Some(Icon::new(IconName::ExternalLink)),
-            "Open In",
+            locale::text("Open In", "打开方式", "開啟方式"),
             window,
             cx,
             move |mut submenu, _, _| {
@@ -15662,6 +21287,7 @@ impl CodeRightRail {
                     .item(
                         PopupMenuItem::new(locale::text("Default App", "默认应用", "預設應用程式"))
                             .icon(IconName::ExternalLink)
+                            .disabled(!is_local_authority)
                             .on_click(move |_, _, cx| {
                                 let _ = default_controller.update(cx, |workbench, cx| {
                                     workbench.open_default_app(default_path.clone(), cx)
@@ -15685,6 +21311,7 @@ impl CodeRightRail {
                     .item(
                         PopupMenuItem::new(locale::text("Native Terminal", "本机终端", "本機終端"))
                             .icon(IconName::SquareTerminal)
+                            .disabled(!is_local_authority)
                             .on_click(move |_, _, cx| {
                                 let _ = native_controller.update(cx, |workbench, cx| {
                                     workbench.open_native_terminal(native_path.clone(), cx)
@@ -15698,6 +21325,7 @@ impl CodeRightRail {
                             "檔案管理器",
                         ))
                         .icon(IconName::FolderOpen)
+                        .disabled(!is_local_authority)
                         .on_click(move |_, _, cx| {
                             let _ = reveal_controller.update(cx, |workbench, cx| {
                                 workbench.reveal_in_file_manager(reveal_path.clone(), cx)
@@ -15712,13 +21340,15 @@ impl CodeRightRail {
                     let tool_controller = submenu_controller.clone();
                     let tool_path = submenu_path.clone();
                     let tool_id = tool.id.to_string();
-                    submenu = submenu.item(open_tool_menu_item(tool.id, tool.label).on_click(
-                        move |_, _, cx| {
-                            let _ = tool_controller.update(cx, |workbench, cx| {
-                                workbench.open_with_tool(tool_path.clone(), tool_id.clone(), cx)
-                            });
-                        },
-                    ));
+                    submenu = submenu.item(
+                        open_tool_menu_item(tool.id, tool.label)
+                            .disabled(!is_local_authority)
+                            .on_click(move |_, _, cx| {
+                                let _ = tool_controller.update(cx, |workbench, cx| {
+                                    workbench.open_with_tool(tool_path.clone(), tool_id.clone(), cx)
+                                });
+                            }),
+                    );
                 }
                 if tools.is_empty() {
                     submenu = submenu.item(
@@ -15739,6 +21369,16 @@ impl CodeRightRail {
         let query_present = !self.file_search_input.read(cx).value().is_empty();
         let mode = self.file_search_mode;
         let options = self.file_search_options;
+        let include_present = !self.file_search_include_input.read(cx).value().trim().is_empty();
+        let exclude_present = !self.file_search_exclude_input.read(cx).value().trim().is_empty();
+        let has_filters = self.file_search_path_prefix.is_some()
+            || include_present
+            || exclude_present
+            || options.include_ignored;
+        let drawer_open = self.file_search_drawer_open;
+        let replace_disabled = self.file_search_replace_in_progress
+            || self.file_search_results.is_empty()
+            || self.file_search_mode != FileSearchMode::Content;
         // The field and its inline search options are one `InputGroup`: the
         // group draws the border, background and focus ring around the whole
         // frame, and its addon buttons take the kit's compact in-field
@@ -15766,17 +21406,17 @@ impl CodeRightRail {
                         ),
                 )
             })
+            .child(
+                InputGroupButton::new("file-search-case-sensitive")
+                    .label("Aa")
+                    .selected(options.case_sensitive)
+                    .tooltip(locale::text("Match case", "区分大小写", "區分大小寫"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_file_search_option(FileSearchOption::CaseSensitive, cx)
+                    })),
+            )
             .when(mode == FileSearchMode::Content, |this| {
                 this.child(
-                    InputGroupButton::new("file-search-case-sensitive")
-                        .label("Aa")
-                        .selected(options.case_sensitive)
-                        .tooltip(locale::text("Match case", "区分大小写", "區分大小寫"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_file_search_option(FileSearchOption::CaseSensitive, cx)
-                        })),
-                )
-                .child(
                     InputGroupButton::new("file-search-whole-word")
                         .label("ab")
                         .selected(options.whole_word)
@@ -15785,20 +21425,45 @@ impl CodeRightRail {
                             this.toggle_file_search_option(FileSearchOption::WholeWord, cx)
                         })),
                 )
-                .child(
-                    InputGroupButton::new("file-search-regex")
-                        .label(".*")
-                        .selected(options.regex)
-                        .tooltip(locale::text(
-                            "Use regular expression",
-                            "使用正则表达式",
-                            "使用正規表示式",
-                        ))
+            })
+            .when(mode == FileSearchMode::Name, |this| {
+                this.child(
+                    InputGroupButton::new("file-search-fuzzy")
+                        .label("~")
+                        .selected(options.fuzzy)
+                        .tooltip(locale::text("Fuzzy match", "模糊匹配", "模糊比對"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_file_search_option(FileSearchOption::Regex, cx)
+                            this.toggle_file_search_option(FileSearchOption::Fuzzy, cx)
                         })),
                 )
             })
+            .child(
+                InputGroupButton::new("file-search-regex")
+                    .label(".*")
+                    .selected(options.regex)
+                    .tooltip(locale::text(
+                        "Use regular expression",
+                        "使用正则表达式",
+                        "使用正規表示式",
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_file_search_option(FileSearchOption::Regex, cx)
+                    })),
+            )
+            .child(
+                InputGroupButton::new("file-search-toggle-drawer")
+                    .icon(Icon::default().path("icons/vibex/funnel.svg"))
+                    .selected(drawer_open || has_filters)
+                    .tooltip(locale::text(
+                        "Filters & Replace",
+                        "筛选与批量替换",
+                        "篩選與批次取代",
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.file_search_drawer_open = !this.file_search_drawer_open;
+                        cx.notify();
+                    })),
+            )
             .child(
                 InputGroupButton::new("toggle-file-search-mode")
                     .label(mode.title())
@@ -15808,6 +21473,7 @@ impl CodeRightRail {
         v_flex()
             .w_full()
             .flex_none()
+            .gap_1p5()
             .p_2()
             .border_b_1()
             .border_color(cx.theme().border)
@@ -15836,6 +21502,105 @@ impl CodeRightRail {
                             .child(trailing),
                     ),
             )
+            .when_some(self.file_search_path_prefix.clone(), |this, prefix| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .max_w_full()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(cx.theme().primary.opacity(0.12))
+                                .text_xs()
+                                .text_color(cx.theme().primary)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(format!("in: {prefix}")),
+                                )
+                                .child(
+                                    Button::new("clear-file-search-prefix")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.file_search_path_prefix = None;
+                                            this.schedule_file_search(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(drawer_open, |this| {
+                this.when(mode == FileSearchMode::Content, |this| {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.file_search_replace_input).small()),
+                            )
+                            .child(
+                                Button::new("file-search-replace-all")
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(replace_disabled)
+                                    .label(if self.file_search_replace_in_progress {
+                                        locale::text("Replacing...", "替换中...", "取代中...")
+                                    } else {
+                                        locale::text("Replace All", "全部替换", "全部取代")
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_replace_in_files(window, cx);
+                                    })),
+                            ),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(Input::new(&self.file_search_include_input).small())
+                        .child(Input::new(&self.file_search_exclude_input).small())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    Button::new("file-search-include-ignored")
+                                        .xsmall()
+                                        .ghost()
+                                        .selected(options.include_ignored)
+                                        .label(locale::text(
+                                            "Include gitignored",
+                                            "包含忽略文件",
+                                            "包含忽略檔案",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_file_search_option(
+                                                FileSearchOption::IncludeIgnored,
+                                                cx,
+                                            )
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -15936,16 +21701,35 @@ impl CodeRightRail {
         &self,
         result: &FileSearchResult,
         count: usize,
-        cx: &Context<Self>,
+        collapsed: bool,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let descriptor = file_icon_descriptor(&result.name, result.kind);
+        let path = result.path.clone();
         h_flex()
+            .id(format!("file-content-search-header:{path}"))
             .h_8()
             .min_w_full()
             .flex_none()
-            .gap_2()
+            .items_center()
+            .gap_1p5()
             .px_2()
             .pt_1()
+            .rounded(cx.theme().radius)
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().muted.opacity(0.45)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_file_search_content_file(path.clone(), cx);
+            }))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall()
+                .text_color(cx.theme().muted_foreground),
+            )
             .child(file_tree_icon(descriptor.kind, false, cx))
             .child(
                 div()
@@ -16104,6 +21888,12 @@ impl CodeRightRail {
         }
         let results = self.file_search_results.clone();
         let search_scroll = self.file_search_scroll.clone();
+        let truncated = results.len() >= FILE_SEARCH_RESULT_LIMIT as usize;
+        let count_text = if truncated {
+            format!("{}+", results.len())
+        } else {
+            results.len().to_string()
+        };
         let file_count = results
             .iter()
             .map(|result| result.path.as_str())
@@ -16111,26 +21901,26 @@ impl CodeRightRail {
             .len();
         let summary = match (self.file_search_mode, locale::current_locale()) {
             (FileSearchMode::Name, locale::ResolvedLocale::En) => {
-                format!("{} matching items", results.len())
+                format!("{count_text} matching items")
             }
             (FileSearchMode::Name, locale::ResolvedLocale::ZhCn) => {
-                format!("{} 个匹配项", results.len())
+                format!("{count_text} 个匹配项")
             }
             (FileSearchMode::Name, locale::ResolvedLocale::ZhTw) => {
-                format!("{} 個符合項目", results.len())
+                format!("{count_text} 個符合項目")
             }
-            (FileSearchMode::Name, _) => format!("{} matching items", results.len()),
+            (FileSearchMode::Name, _) => format!("{count_text} matching items"),
             (FileSearchMode::Content, locale::ResolvedLocale::En) => {
-                format!("{} results in {} files", results.len(), file_count)
+                format!("{count_text} results in {file_count} files")
             }
             (FileSearchMode::Content, locale::ResolvedLocale::ZhCn) => {
-                format!("{} 个结果，位于 {} 个文件中", results.len(), file_count)
+                format!("{count_text} 个结果，位于 {file_count} 个文件中")
             }
             (FileSearchMode::Content, locale::ResolvedLocale::ZhTw) => {
-                format!("{} 個結果，位於 {} 個檔案中", results.len(), file_count)
+                format!("{count_text} 個結果，位於 {file_count} 個檔案中")
             }
             (FileSearchMode::Content, _) => {
-                format!("{} results in {} files", results.len(), file_count)
+                format!("{count_text} results in {file_count} files")
             }
         };
         let mut rows = Vec::new();
@@ -16149,15 +21939,23 @@ impl CodeRightRail {
                 }
                 let mut previous_path = None;
                 for (index, result) in results.into_iter().enumerate() {
+                    let collapsed = self
+                        .file_search_content_collapsed_files
+                        .contains(&result.path);
                     if previous_path.as_deref() != Some(result.path.as_str()) {
                         rows.push(self.render_file_search_content_header(
                             &result,
                             counts.get(&result.path).copied().unwrap_or(1),
+                            collapsed,
                             cx,
                         ));
                         previous_path = Some(result.path.clone());
                     }
-                    rows.push(self.render_file_search_content_result(index, result, &query, cx));
+                    if !collapsed {
+                        rows.push(
+                            self.render_file_search_content_result(index, result, &query, cx),
+                        );
+                    }
                 }
             }
         }
@@ -16230,11 +22028,76 @@ impl CodeRightRail {
         let blank_context_view = cx.weak_entity();
         let typeahead = self.file_typeahead.clone();
         let workspace_root = self.projection.files.workspace_root.clone();
+        let selected_paths = self.projection.files.selected_paths.clone();
+        let is_local_authority = self.projection.files.is_local_authority;
         let root_name = self.projection.files.root_name.clone();
         let scroll = self.projection.files.scroll.clone();
+        let file_scrollbar_handle = scroll.0.borrow().base_handle.clone();
         let clipboard_available = self.file_clipboard.is_some();
         let root_controller = self.workbench.downgrade();
+        let external_drop_controller = self.workbench.downgrade();
+        let external_drop_target = self
+            .projection
+            .files
+            .selected_directory_path
+            .clone()
+            .unwrap_or_default();
         let search_active = !self.file_search_input.read(cx).value().trim().is_empty();
+        let file_list_body = if item_count == 0 && loading {
+            skeleton_file_tree(cx)
+        } else if item_count == 0 {
+            rail_empty(
+                locale::text(
+                    "No workspace files",
+                    "工作区中没有文件",
+                    "工作區中沒有檔案",
+                ),
+                cx,
+            )
+        } else {
+            let list = uniform_list(
+                "code-workbench-file-rows",
+                item_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    let range = bounded_uniform_range(
+                        range,
+                        item_count,
+                        CODE_WORKBENCH_MAX_EAGER_ROWS,
+                    );
+                    range
+                        .filter_map(|index| {
+                            if create_insertion
+                                .is_some_and(|(insert_index, _)| index == insert_index)
+                            {
+                                let depth = create_insertion
+                                    .map(|(_, depth)| depth)
+                                    .unwrap_or_default();
+                                return Some(this.render_inline_file_row(depth, None, cx));
+                            }
+                            let row_index = if create_insertion
+                                .is_some_and(|(insert_index, _)| index > insert_index)
+                            {
+                                index.saturating_sub(1)
+                            } else {
+                                index
+                            };
+                            let row = this.projection.files.rows.get(row_index).cloned()?;
+                            Some(this.render_file_row(row, cx))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .with_width_from_item(Some(measurement_index))
+            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+            .track_scroll(&scroll)
+            .size_full();
+            div()
+                .relative()
+                .size_full()
+                .child(list)
+                .scrollbar(&file_scrollbar_handle, ScrollbarAxis::Both)
+                .into_any_element()
+        };
         v_flex()
             .size_full()
             .min_h_0()
@@ -16263,61 +22126,22 @@ impl CodeRightRail {
                     }))
                     .on_key_down(cx.listener(Self::on_file_tree_key_down))
                     .on_drag_move(cx.listener(Self::auto_scroll_file_tree))
-                    .child(if item_count == 0 && loading {
-                        skeleton_file_tree(cx)
-                    } else if item_count == 0 {
-                        rail_empty(
-                            locale::text(
-                                "No workspace files",
-                                "工作区中没有文件",
-                                "工作區中沒有檔案",
-                            ),
-                            cx,
-                        )
-                    } else {
-                        uniform_list(
-                            "code-workbench-file-rows",
-                            item_count,
-                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                                let range = bounded_uniform_range(
-                                    range,
-                                    item_count,
-                                    CODE_WORKBENCH_MAX_EAGER_ROWS,
+                    .when(is_local_authority, |this| {
+                        this.on_drop(move |paths: &ExternalPaths, _, cx| {
+                            let external: Vec<PathBuf> = paths.paths().to_vec();
+                            if external.is_empty() {
+                                return;
+                            }
+                            let _ = external_drop_controller.update(cx, |workbench, cx| {
+                                workbench.import_external_paths(
+                                    external,
+                                    external_drop_target.clone(),
+                                    cx,
                                 );
-                                range
-                                    .filter_map(|index| {
-                                        if create_insertion
-                                            .is_some_and(|(insert_index, _)| index == insert_index)
-                                        {
-                                            let depth = create_insertion
-                                                .map(|(_, depth)| depth)
-                                                .unwrap_or_default();
-                                            return Some(
-                                                this.render_inline_file_row(depth, None, cx),
-                                            );
-                                        }
-                                        let row_index = if create_insertion
-                                            .is_some_and(|(insert_index, _)| index > insert_index)
-                                        {
-                                            index.saturating_sub(1)
-                                        } else {
-                                            index
-                                        };
-                                        let row =
-                                            this.projection.files.rows.get(row_index).cloned()?;
-                                        Some(this.render_file_row(row, cx))
-                                    })
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .with_width_from_item(Some(measurement_index))
-                        .with_horizontal_sizing_behavior(
-                            ListHorizontalSizingBehavior::Unconstrained,
-                        )
-                        .track_scroll(&scroll)
-                        .size_full()
-                        .into_any_element()
+                            });
+                        })
                     })
+                    .child(file_list_body)
                     .when(!typeahead.is_empty(), |this| {
                         let label = match locale::current_locale() {
                             locale::ResolvedLocale::En => format!("Matching \"{typeahead}\""),
@@ -16368,6 +22192,8 @@ impl CodeRightRail {
                             menu,
                             target,
                             workspace_root.clone(),
+                            selected_paths.clone(),
+                            is_local_authority,
                             clipboard_available,
                             mutation_pending,
                             blank_context_view.clone(),
@@ -16474,6 +22300,7 @@ impl CodeRightRail {
         let row_kind = row.kind;
         let is_directory = row_kind == FileEntryKind::Directory;
         let is_root = path.is_empty();
+        let is_expanded = is_directory && self.projection.files.is_expanded(&path);
         let path_chain = if row.path_chain.is_empty() {
             vec![path.clone()]
         } else {
@@ -16501,10 +22328,12 @@ impl CodeRightRail {
             .file_context_target
             .as_ref()
             .is_some_and(|(_, target)| path_chain.contains(target));
+        let multi_selected = !is_root
+            && self.projection.files.selected_paths.contains(&path);
         let selected = if self.file_context_target.is_some() {
             context_active
         } else {
-            row.selected
+            row.selected || multi_selected
         };
         if row_rename_active && !is_directory {
             return self.render_inline_file_row(row.depth, Some(row.icon.kind), cx);
@@ -16517,6 +22346,34 @@ impl CodeRightRail {
             .any(|segment| file_name_match_range(&segment.name, &typeahead).is_some());
         let selected_directory = self.projection.files.selected_directory_path.clone();
         let text_color = file_tree_text_color(&row, cx);
+        let git_badge = row
+            .git
+            .filter(|git| git.signal != vibex_desktop_model::FileGitSignal::Ignored)
+            .map(|git| git.signal.short_label());
+        let is_cut = !is_root
+            && self.file_clipboard.as_ref().is_some_and(|clipboard| {
+                clipboard.operation == FileClipboardOperation::Cut
+                    && clipboard.contains_path(&path)
+            });
+        let tooltip_text = {
+            let mut parts = Vec::new();
+            parts.push(if is_root {
+                self.projection.files.root_name.clone()
+            } else {
+                path.clone()
+            });
+            if !is_directory
+                && let Some(size) = row.size_bytes
+            {
+                parts.push(format_editor_bytes(size));
+            }
+            if let Some(modified_ms) = row.modified_at_ms
+                && let Some(formatted) = format_file_modified_time(modified_ms)
+            {
+                parts.push(formatted);
+            }
+            SharedString::from(parts.join(" · "))
+        };
         let row_view = cx.weak_entity();
         let controller = self.workbench.downgrade();
         let click_controller = controller.clone();
@@ -16537,6 +22394,20 @@ impl CodeRightRail {
         } else {
             path.clone()
         };
+        let drag_paths: Vec<String> = if !is_root
+            && self.projection.files.selected_paths.contains(&drag_path)
+            && self.projection.files.selected_paths.len() > 1
+        {
+            self.projection
+                .files
+                .selected_paths
+                .iter()
+                .filter(|candidate| !candidate.is_empty())
+                .cloned()
+                .collect()
+        } else {
+            vec![drag_path.clone()]
+        };
         let drag_name = segments
             .iter()
             .find(|segment| segment.path == drag_path)
@@ -16544,6 +22415,7 @@ impl CodeRightRail {
             .unwrap_or_else(|| row.name.clone());
         let drag = FileRowDrag {
             path: drag_path,
+            paths: drag_paths,
             name: drag_name.into(),
             kind: row_kind,
         };
@@ -16595,6 +22467,7 @@ impl CodeRightRail {
                 let segment_move_path = segment.path.clone();
                 let segment_drag = FileRowDrag {
                     path: segment.path.clone(),
+                    paths: vec![segment.path.clone()],
                     name: segment.name.clone().into(),
                     kind: FileEntryKind::Directory,
                 };
@@ -16658,18 +22531,13 @@ impl CodeRightRail {
                         .on_drop(move |drag: &FileRowDrag, _, cx| {
                             let _ =
                                 segment_drop_view.update(cx, |this, cx| this.finish_file_drag(cx));
-                            if drag.path == segment_drop_path
-                                || path_is_equal_or_descendant(&segment_drop_path, &drag.path)
-                            {
-                                cx.stop_propagation();
-                                return;
-                            }
-                            let destination =
-                                join_relative_path(&segment_drop_path, drag.name.as_ref());
+                            let sources = if drag.paths.is_empty() {
+                                vec![drag.path.clone()]
+                            } else {
+                                drag.paths.clone()
+                            };
                             let _ = segment_drop_controller.update(cx, |workbench, cx| {
-                                if !workbench.file_tree.contains_path(&destination) {
-                                    workbench.rename_path(drag.path.clone(), destination, cx);
-                                }
+                                workbench.move_paths_to_dir(sources, segment_drop_path.clone(), cx);
                             });
                             cx.stop_propagation();
                         })
@@ -16734,6 +22602,15 @@ impl CodeRightRail {
         let row_drag_view = row_view.clone();
         let row_drop_view = row_view.clone();
         let row_move_directory = drop_directory.clone();
+        let leading_icon = if is_directory && is_expanded {
+            Icon::new(IconName::FolderOpen)
+                .small()
+                .text_color(cx.theme().primary.opacity(0.85))
+                .when(row.ignored, |icon| icon.opacity(0.35))
+                .into_any_element()
+        } else {
+            file_tree_icon(row.icon.kind, row.ignored, cx)
+        };
 
         let row_id = row.id.clone();
         h_flex()
@@ -16783,11 +22660,13 @@ impl CodeRightRail {
                         ))
                 },
             )
-            .when(row_dragging, |this| this.opacity(0.55))
+            .when(is_cut, |this| this.opacity(0.45))
+            .when(!is_cut && row_dragging, |this| this.opacity(0.55))
             .focusable()
             .tab_index(0)
             .aria_label(row.accessible_name.clone())
             .aria_selected(selected)
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
             .children(file_tree_guides(row.depth, cx))
             .when(!is_root && !row_rename_active, |this| {
                 this.on_drag(drag, move |drag, _, _, cx| {
@@ -16804,31 +22683,46 @@ impl CodeRightRail {
             )
             .on_drop(move |drag: &FileRowDrag, _, cx| {
                 let _ = row_drop_view.update(cx, |this, cx| this.finish_file_drag(cx));
-                if drag.path == drop_directory
-                    || path_is_equal_or_descendant(&drop_directory, &drag.path)
-                {
-                    return;
-                }
-                let destination = join_relative_path(&drop_directory, drag.name.as_ref());
-                if destination == drag.path {
-                    return;
-                }
+                let sources = if drag.paths.is_empty() {
+                    vec![drag.path.clone()]
+                } else {
+                    drag.paths.clone()
+                };
                 let _ = drop_controller.update(cx, |workbench, cx| {
-                    if !workbench.file_tree.contains_path(&destination) {
-                        workbench.rename_path(drag.path.clone(), destination, cx);
-                    }
+                    workbench.move_paths_to_dir(sources, drop_directory.clone(), cx);
                 });
             })
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(6.0))
+                    .items_center()
+                    .gap(px(5.0))
                     .pl(px(row.depth as f32 * FILE_TREE_INDENT))
                     .text_sm()
                     .font_medium()
                     .text_color(text_color)
-                    .child(file_tree_icon(row.icon.kind, row.ignored, cx))
+                    .child(if is_directory {
+                        div()
+                            .w(px(14.0))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(if is_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(cx.theme().muted_foreground.opacity(0.8)),
+                            )
+                            .into_any_element()
+                    } else {
+                        div().w(px(14.0)).flex_none().into_any_element()
+                    })
+                    .child(leading_icon)
                     .child(
                         h_flex()
                             .flex_1()
@@ -16849,6 +22743,18 @@ impl CodeRightRail {
                                 .xsmall()
                                 .text_color(cx.theme().warning),
                         )
+                    })
+                    .when_some(git_badge, |this, badge| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .pl_1p5()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(text_color)
+                                .child(badge),
+                        )
                     }),
             )
             .on_click(move |event, window, cx| {
@@ -16856,8 +22762,23 @@ impl CodeRightRail {
                     return;
                 }
                 focus.focus(window, cx);
+                let modifiers = event.modifiers();
+                let extend_range = modifiers.shift;
+                let toggle_multi = modifiers.platform || modifiers.control;
+                if extend_range || toggle_multi {
+                    let _ = click_controller.update(cx, |workbench, cx| {
+                        workbench.select_file_tree_row(
+                            click_path.clone(),
+                            extend_range,
+                            toggle_multi,
+                            cx,
+                        );
+                    });
+                    return;
+                }
                 let temporary = event.click_count() < 2;
                 let _ = click_controller.update(cx, |workbench, cx| {
+                    workbench.select_file_tree_row(click_path.clone(), false, false, cx);
                     if is_directory {
                         workbench.toggle_directory_chain(click_chain.clone(), cx);
                     } else {
@@ -19487,6 +25408,19 @@ impl CodeRightRail {
     fn render_file_header_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let workspace_available =
             self.projection.files.workspace_available && self.projection.workspace_root_available;
+        let is_local_authority = self.projection.files.is_local_authority;
+        let mutation_pending = self.projection.files.mutation_pending;
+        let has_active_file = self.projection.files.active_file_path.is_some();
+        let target_dir = self
+            .projection
+            .files
+            .selected_directory_path
+            .clone()
+            .unwrap_or_default();
+        let sort_mode = self.projection.files.sort_mode;
+        let show_hidden = self.projection.files.show_hidden;
+        let show_ignored = self.projection.files.show_ignored;
+        let auto_reveal = self.projection.files.auto_reveal_active_file;
         let tools = available_external_tools();
         let selected_tool_id = self.selected_open_tool_id.as_deref().filter(|selected| {
             matches!(
@@ -19504,129 +25438,382 @@ impl CodeRightRail {
         let primary_tool_id = selected_tool_id
             .unwrap_or(FILE_MANAGER_OPEN_TOOL_ID)
             .to_string();
+        let new_file_view = cx.weak_entity();
+        let new_file_dir = target_dir.clone();
+        let new_folder_view = cx.weak_entity();
+        let new_folder_dir = target_dir;
+        let collapse_controller = self.workbench.downgrade();
+        let refresh_controller = self.workbench.downgrade();
+        let reveal_controller = self.workbench.downgrade();
+        let view_menu_controller = self.workbench.downgrade();
         let primary_view = cx.weak_entity();
         let menu_view = cx.weak_entity();
         h_flex()
             .flex_none()
-            .overflow_hidden()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.70))
-            .bg(rail_surface(cx).opacity(0.30))
+            .items_center()
+            .gap_0p5()
             .child(
-                Button::new("open-workspace-default")
-                    .small()
+                Button::new("file-tree-new-file")
+                    .xsmall()
                     .ghost()
                     .compact()
-                    .rounded_none()
-                    .w_6()
-                    .px_0()
-                    .child(primary_icon)
-                    .tooltip(locale::text(
-                        "Open workspace with selected tool",
-                        "使用所选工具打开工作区",
-                        "使用所選工具開啟工作區",
-                    ))
-                    .disabled(!workspace_available)
-                    .on_click(move |_, _, cx| {
-                        let _ = primary_view.update(cx, |this, cx| {
-                            this.select_and_open_workspace_tool(primary_tool_id.clone(), cx)
+                    .icon(Icon::empty().path("icons/vibex/file-plus.svg"))
+                    .tooltip(locale::text("New File", "新建文件", "新增檔案"))
+                    .disabled(!workspace_available || mutation_pending)
+                    .on_click(move |_, window, cx| {
+                        let _ = new_file_view.update(cx, |this, cx| {
+                            this.begin_inline_create(new_file_dir.clone(), false, window, cx);
                         });
                     }),
             )
             .child(
-                Button::new("open-workspace-menu")
-                    .small()
+                Button::new("file-tree-new-folder")
+                    .xsmall()
                     .ghost()
                     .compact()
-                    .rounded_none()
-                    .border_l_1()
-                    .border_color(cx.theme().border.opacity(0.70))
-                    .icon(IconName::ChevronDown)
+                    .icon(Icon::empty().path("icons/vibex/folder-plus.svg"))
+                    .tooltip(locale::text("New Folder", "新建文件夹", "新增資料夾"))
+                    .disabled(!workspace_available || mutation_pending)
+                    .on_click(move |_, window, cx| {
+                        let _ = new_folder_view.update(cx, |this, cx| {
+                            this.begin_inline_create(new_folder_dir.clone(), true, window, cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("file-tree-collapse-all")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .icon(Icon::empty().path("icons/vibex/chevrons-down-up.svg"))
+                    .tooltip(locale::text("Collapse All", "折叠全部", "摺疊全部"))
+                    .disabled(!workspace_available)
+                    .on_click(move |_, _, cx| {
+                        let _ = collapse_controller.update(cx, |workbench, cx| {
+                            workbench.collapse_all_file_tree(cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("file-tree-refresh")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .icon(Icon::empty().path("icons/vibex/rotate-ccw.svg"))
+                    .tooltip(locale::text("Refresh Files", "刷新文件", "重新整理檔案"))
+                    .disabled(!workspace_available)
+                    .on_click(move |_, _, cx| {
+                        let _ = refresh_controller.update(cx, |workbench, cx| {
+                            workbench.refresh_file_tree(cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("file-tree-reveal-active")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .icon(Icon::empty().path("icons/vibex/crosshair.svg"))
                     .tooltip(locale::text(
-                        "Open workspace with",
-                        "选择工作区打开方式",
-                        "選擇工作區開啟方式",
+                        "Reveal Active File",
+                        "定位当前文件",
+                        "定位目前檔案",
+                    ))
+                    .disabled(!workspace_available || !has_active_file)
+                    .on_click(move |_, _, cx| {
+                        let _ = reveal_controller.update(cx, |workbench, cx| {
+                            workbench.reveal_active_file_in_tree(cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("file-tree-view-options")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .icon(IconName::Ellipsis)
+                    .tooltip(locale::text(
+                        "Sort & View Options",
+                        "排序与显示选项",
+                        "排序與顯示選項",
                     ))
                     .disabled(!workspace_available)
                     .dropdown_menu(move |menu, _, _| {
-                        let file_manager_view = menu_view.clone();
-                        let integrated_terminal_view = menu_view.clone();
-                        let native_terminal_view = menu_view.clone();
-                        let mut menu = menu
-                            .min_w(px(224.0))
-                            .max_w(px(224.0))
-                            .item(open_tool_menu_section_label(locale::text(
-                                "System", "系统", "系統",
-                            )))
+                        let c_reveal = view_menu_controller.clone();
+                        let c_hidden = view_menu_controller.clone();
+                        let c_ignored = view_menu_controller.clone();
+                        let c_name_asc = view_menu_controller.clone();
+                        let c_name_desc = view_menu_controller.clone();
+                        let c_modified = view_menu_controller.clone();
+                        let c_size = view_menu_controller.clone();
+                        let c_type = view_menu_controller.clone();
+                        menu.min_w(px(216.0))
                             .item(
                                 PopupMenuItem::new(locale::text(
-                                    "File Manager",
-                                    "文件管理器",
-                                    "檔案管理器",
+                                    "Auto-Reveal Active File",
+                                    "自动定位当前文件",
+                                    "自動定位目前檔案",
                                 ))
-                                .icon(IconName::FolderOpen)
+                                .checked(auto_reveal)
                                 .on_click(move |_, _, cx| {
-                                    let _ = file_manager_view.update(cx, |this, cx| {
-                                        this.select_and_open_workspace_tool(
-                                            FILE_MANAGER_OPEN_TOOL_ID.to_string(),
-                                            cx,
-                                        )
+                                    let _ = c_reveal.update(cx, |workbench, cx| {
+                                        workbench.toggle_auto_reveal_active_file(cx);
                                     });
                                 }),
                             )
                             .item(
-                                PopupMenuItem::new(locale::text("Terminal", "终端", "終端"))
-                                    .icon(IconName::SquareTerminal)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = integrated_terminal_view.update(cx, |this, cx| {
-                                            this.open_workspace_integrated_terminal(window, cx)
-                                        });
-                                    }),
+                                PopupMenuItem::new(locale::text(
+                                    "Show Hidden Files",
+                                    "显示隐藏文件",
+                                    "顯示隱藏檔案",
+                                ))
+                                .checked(show_hidden)
+                                .on_click(move |_, _, cx| {
+                                    let _ = c_hidden.update(cx, |workbench, cx| {
+                                        workbench.toggle_file_tree_show_hidden(cx);
+                                    });
+                                }),
                             )
                             .item(
                                 PopupMenuItem::new(locale::text(
-                                    "Native Terminal",
-                                    "本机终端",
-                                    "本機終端",
+                                    "Show Gitignored Files",
+                                    "显示 Git 忽略的文件",
+                                    "顯示 Git 忽略的檔案",
                                 ))
-                                .icon(IconName::SquareTerminal)
+                                .checked(show_ignored)
                                 .on_click(move |_, _, cx| {
-                                    let _ = native_terminal_view.update(cx, |this, cx| {
-                                        this.select_and_open_workspace_tool(
-                                            NATIVE_TERMINAL_OPEN_TOOL_ID.to_string(),
-                                            cx,
-                                        )
+                                    let _ = c_ignored.update(cx, |workbench, cx| {
+                                        workbench.toggle_file_tree_show_ignored(cx);
                                     });
                                 }),
                             )
                             .separator()
                             .item(open_tool_menu_section_label(locale::text(
-                                "Tools", "工具", "工具",
-                            )));
-                        for tool in tools {
-                            let tool_view = menu_view.clone();
-                            let tool_id = tool.id.to_string();
-                            menu = menu.item(open_tool_menu_item(tool.id, tool.label).on_click(
-                                move |_, _, cx| {
-                                    let _ = tool_view.update(cx, |this, cx| {
-                                        this.select_and_open_workspace_tool(tool_id.clone(), cx)
-                                    });
-                                },
-                            ));
-                        }
-                        if tools.is_empty() {
-                            menu = menu.item(
+                                "Sort By", "排序方式", "排序方式",
+                            )))
+                            .item(
                                 PopupMenuItem::new(locale::text(
-                                    "No installed IDE or project tool detected",
-                                    "未探测到已安装的 IDE 或项目工具",
-                                    "未探測到已安裝的 IDE 或專案工具",
+                                    "Name (A–Z)",
+                                    "名称 (A–Z)",
+                                    "名稱 (A–Z)",
                                 ))
-                                .disabled(true),
-                            );
-                        }
-                        menu
+                                .checked(sort_mode == FileTreeSortMode::NameAsc)
+                                .on_click(move |_, _, cx| {
+                                    let _ = c_name_asc.update(cx, |workbench, cx| {
+                                        workbench.set_file_tree_sort_mode(
+                                            FileTreeSortMode::NameAsc,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(locale::text(
+                                    "Name (Z–A)",
+                                    "名称 (Z–A)",
+                                    "名稱 (Z–A)",
+                                ))
+                                .checked(sort_mode == FileTreeSortMode::NameDesc)
+                                .on_click(move |_, _, cx| {
+                                    let _ = c_name_desc.update(cx, |workbench, cx| {
+                                        workbench.set_file_tree_sort_mode(
+                                            FileTreeSortMode::NameDesc,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(locale::text(
+                                    "Modified Time",
+                                    "修改时间",
+                                    "修改時間",
+                                ))
+                                .checked(sort_mode == FileTreeSortMode::ModifiedDesc)
+                                .on_click(move |_, _, cx| {
+                                    let _ = c_modified.update(cx, |workbench, cx| {
+                                        workbench.set_file_tree_sort_mode(
+                                            FileTreeSortMode::ModifiedDesc,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(locale::text(
+                                    "File Size",
+                                    "文件大小",
+                                    "檔案大小",
+                                ))
+                                .checked(sort_mode == FileTreeSortMode::SizeDesc)
+                                .on_click(move |_, _, cx| {
+                                    let _ = c_size.update(cx, |workbench, cx| {
+                                        workbench.set_file_tree_sort_mode(
+                                            FileTreeSortMode::SizeDesc,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(locale::text(
+                                    "File Type",
+                                    "文件类型",
+                                    "檔案類型",
+                                ))
+                                .checked(sort_mode == FileTreeSortMode::TypeAsc)
+                                .on_click(move |_, _, cx| {
+                                    let _ = c_type.update(cx, |workbench, cx| {
+                                        workbench.set_file_tree_sort_mode(
+                                            FileTreeSortMode::TypeAsc,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
                     }),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .ml_0p5()
+                    .overflow_hidden()
+                    .rounded(cx.theme().radius_lg)
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.70))
+                    .bg(rail_surface(cx).opacity(0.30))
+                    .child(
+                        Button::new("open-workspace-default")
+                            .small()
+                            .ghost()
+                            .compact()
+                            .rounded_none()
+                            .w_6()
+                            .px_0()
+                            .child(primary_icon)
+                            .tooltip(locale::text(
+                                "Open workspace with selected tool",
+                                "使用所选工具打开工作区",
+                                "使用所選工具開啟工作區",
+                            ))
+                            .disabled(!workspace_available || !is_local_authority)
+                            .on_click(move |_, _, cx| {
+                                let _ = primary_view.update(cx, |this, cx| {
+                                    this.select_and_open_workspace_tool(
+                                        primary_tool_id.clone(),
+                                        cx,
+                                    )
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("open-workspace-menu")
+                            .small()
+                            .ghost()
+                            .compact()
+                            .rounded_none()
+                            .border_l_1()
+                            .border_color(cx.theme().border.opacity(0.70))
+                            .icon(IconName::ChevronDown)
+                            .tooltip(locale::text(
+                                "Open workspace with",
+                                "选择工作区打开方式",
+                                "選擇工作區開啟方式",
+                            ))
+                            .disabled(!workspace_available)
+                            .dropdown_menu(move |menu, _, _| {
+                                let file_manager_view = menu_view.clone();
+                                let integrated_terminal_view = menu_view.clone();
+                                let native_terminal_view = menu_view.clone();
+                                let mut menu = menu
+                                    .min_w(px(224.0))
+                                    .max_w(px(224.0))
+                                    .item(open_tool_menu_section_label(locale::text(
+                                        "System", "系统", "系統",
+                                    )))
+                                    .item(
+                                        PopupMenuItem::new(locale::text(
+                                            "File Manager",
+                                            "文件管理器",
+                                            "檔案管理器",
+                                        ))
+                                        .icon(IconName::FolderOpen)
+                                        .disabled(!is_local_authority)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = file_manager_view.update(cx, |this, cx| {
+                                                this.select_and_open_workspace_tool(
+                                                    FILE_MANAGER_OPEN_TOOL_ID.to_string(),
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Terminal", "终端", "終端",
+                                        ))
+                                        .icon(IconName::SquareTerminal)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = integrated_terminal_view.update(
+                                                cx,
+                                                |this, cx| {
+                                                    this.open_workspace_integrated_terminal(
+                                                        window, cx,
+                                                    )
+                                                },
+                                            );
+                                        }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Native Terminal",
+                                            "本机终端",
+                                            "本機終端",
+                                        ))
+                                        .icon(IconName::SquareTerminal)
+                                        .disabled(!is_local_authority)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = native_terminal_view.update(cx, |this, cx| {
+                                                this.select_and_open_workspace_tool(
+                                                    NATIVE_TERMINAL_OPEN_TOOL_ID.to_string(),
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                    )
+                                    .separator()
+                                    .item(open_tool_menu_section_label(locale::text(
+                                        "Tools", "工具", "工具",
+                                    )));
+                                for tool in tools {
+                                    let tool_view = menu_view.clone();
+                                    let tool_id = tool.id.to_string();
+                                    menu = menu.item(
+                                        open_tool_menu_item(tool.id, tool.label)
+                                            .disabled(!is_local_authority)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = tool_view.update(cx, |this, cx| {
+                                                    this.select_and_open_workspace_tool(
+                                                        tool_id.clone(),
+                                                        cx,
+                                                    )
+                                                });
+                                            }),
+                                    );
+                                }
+                                if tools.is_empty() {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(locale::text(
+                                            "No installed IDE or project tool detected",
+                                            "未探测到已安装的 IDE 或项目工具",
+                                            "未探測到已安裝的 IDE 或專案工具",
+                                        ))
+                                        .disabled(true),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -20856,24 +27043,35 @@ fn read_local_preview_file(
     let bytes = &bytes[..bytes.len().min(FILE_PREVIEW_MAX_BYTES as usize)];
     let (content, mut encoding, mut line_ending) =
         if preview_kind == FilePreviewKind::Text || preview_kind == FilePreviewKind::Markdown {
-            let (bytes, encoding) = bytes
-                .strip_prefix(&[0xEF, 0xBB, 0xBF])
-                .map(|bytes| (bytes, FileEncoding::Utf8Bom))
-                .unwrap_or((bytes, FileEncoding::Utf8));
-            let content = if !truncated {
-                std::str::from_utf8(bytes).ok().map(str::to_string)
+            let (content, encoding) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                (decode_utf8_prefix(rest, truncated), FileEncoding::Utf8Bom)
+            } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+                let units = rest
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect::<Vec<_>>();
+                (
+                    Some(String::from_utf16_lossy(&units)),
+                    FileEncoding::Utf16Le,
+                )
+            } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+                let units = rest
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                    .collect::<Vec<_>>();
+                (
+                    Some(String::from_utf16_lossy(&units)),
+                    FileEncoding::Utf16Be,
+                )
+            } else if let Some(text) = decode_utf8_prefix(bytes, truncated) {
+                (Some(text), FileEncoding::Utf8)
+            } else if !bytes.contains(&0) {
+                (
+                    Some(bytes.iter().map(|&byte| char::from(byte)).collect()),
+                    FileEncoding::Latin1,
+                )
             } else {
-                let mut end = bytes.len();
-                loop {
-                    if end == 0 && !bytes.is_empty() {
-                        break None;
-                    }
-                    match std::str::from_utf8(&bytes[..end]) {
-                        Ok(content) => break Some(content.to_string()),
-                        Err(_) if end > 0 => end -= 1,
-                        Err(_) => break None,
-                    }
-                }
+                (None, FileEncoding::Binary)
             };
             let line_ending = content
                 .as_deref()
@@ -20916,6 +27114,23 @@ fn read_local_preview_file(
         line_ending,
         content_revision,
     })
+}
+
+fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<String> {
+    if !truncated {
+        return std::str::from_utf8(bytes).ok().map(str::to_string);
+    }
+    let mut end = bytes.len();
+    loop {
+        if end == 0 && !bytes.is_empty() {
+            return None;
+        }
+        match std::str::from_utf8(&bytes[..end]) {
+            Ok(content) => return Some(content.to_string()),
+            Err(_) if end > 0 => end -= 1,
+            Err(_) => return None,
+        }
+    }
 }
 
 fn read_local_file_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BackendError> {
@@ -21147,7 +27362,51 @@ fn scan_markdown_resources(source: &str, path: &str) -> MarkdownScan {
     MarkdownScan { images, links }
 }
 
+const EDITOR_LANGUAGE_CHOICES: &[(&str, &str)] = &[
+    ("text", "Plain Text"),
+    ("rust", "Rust"),
+    ("typescript", "TypeScript"),
+    ("tsx", "TSX"),
+    ("javascript", "JavaScript"),
+    ("jsx", "JSX"),
+    ("python", "Python"),
+    ("go", "Go"),
+    ("java", "Java"),
+    ("kotlin", "Kotlin"),
+    ("swift", "Swift"),
+    ("c", "C"),
+    ("cpp", "C++"),
+    ("csharp", "C#"),
+    ("ruby", "Ruby"),
+    ("php", "PHP"),
+    ("zig", "Zig"),
+    ("sql", "SQL"),
+    ("graphql", "GraphQL"),
+    ("proto", "Protobuf"),
+    ("json", "JSON"),
+    ("yaml", "YAML"),
+    ("toml", "TOML"),
+    ("markdown", "Markdown"),
+    ("html", "HTML"),
+    ("css", "CSS"),
+    ("bash", "Shell"),
+    ("dockerfile", "Dockerfile"),
+    ("diff", "Diff"),
+];
+
 fn language_for_path(path: &str) -> &'static str {
+    let file_name = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_ascii_lowercase);
+    if let Some(name) = file_name.as_deref() {
+        if name == "dockerfile" || name.starts_with("dockerfile.") {
+            return "dockerfile";
+        }
+        if name == "makefile" || name == "gnumakefile" {
+            return "bash";
+        }
+    }
     match Path::new(path)
         .extension()
         .and_then(|extension| extension.to_str())
@@ -21155,20 +27414,32 @@ fn language_for_path(path: &str) -> &'static str {
         .as_deref()
     {
         Some("rs") => "rust",
-        Some("ts") => "typescript",
+        Some("ts" | "mts" | "cts") => "typescript",
         Some("tsx") => "tsx",
         Some("js" | "mjs" | "cjs") => "javascript",
         Some("jsx") => "jsx",
-        Some("json" | "jsonl") => "json",
+        Some("json" | "jsonl" | "jsonc") => "json",
         Some("md" | "mdx" | "markdown") => "markdown",
         Some("toml") => "toml",
         Some("yaml" | "yml") => "yaml",
-        Some("py") => "python",
+        Some("py" | "pyi") => "python",
         Some("go") => "go",
         Some("java") => "java",
-        Some("css") => "css",
-        Some("html") => "html",
-        Some("sh" | "bash") => "bash",
+        Some("kt" | "kts") => "kotlin",
+        Some("swift") => "swift",
+        Some("c" | "h") => "c",
+        Some("cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh") => "cpp",
+        Some("cs") => "csharp",
+        Some("rb") => "ruby",
+        Some("php") => "php",
+        Some("zig") => "zig",
+        Some("sql") => "sql",
+        Some("graphql" | "gql") => "graphql",
+        Some("proto") => "proto",
+        Some("css" | "scss" | "less") => "css",
+        Some("html" | "htm" | "xml" | "svg") => "html",
+        Some("sh" | "bash" | "zsh" | "fish") => "bash",
+        Some("diff" | "patch") => "diff",
         _ => "text",
     }
 }
@@ -21186,6 +27457,8 @@ fn image_format_for_path(path: &str) -> Option<ImageFormat> {
         "webp" => Some(ImageFormat::Webp),
         "svg" => Some(ImageFormat::Svg),
         "bmp" => Some(ImageFormat::Bmp),
+        "ico" => Some(ImageFormat::Ico),
+        "tif" | "tiff" => Some(ImageFormat::Tiff),
         _ => None,
     }
 }
@@ -21250,6 +27523,9 @@ fn editor_encoding_label(encoding: FileEncoding) -> &'static str {
     match encoding {
         FileEncoding::Utf8 => "UTF-8",
         FileEncoding::Utf8Bom => "UTF-8 BOM",
+        FileEncoding::Utf16Le => "UTF-16 LE",
+        FileEncoding::Utf16Be => "UTF-16 BE",
+        FileEncoding::Latin1 => "Latin-1",
         FileEncoding::Binary => "Binary",
     }
 }
@@ -21438,6 +27714,7 @@ fn render_commit_patch_row(
     row: GitCommitPatchRow,
     hash: String,
     code_font_family: String,
+    code_font_size: u16,
     diff_row_height: f32,
     file_row_height: f32,
     wrap_lines: bool,
@@ -21526,7 +27803,7 @@ fn render_commit_patch_row(
                                 .flex_none()
                                 .gap_2()
                                 .font_family(code_font_family)
-                                .text_size(cx.theme().mono_font_size)
+                                .text_size(px(f32::from(code_font_size)))
                                 .font_weight(code_font_weight(cx))
                                 .child(
                                     div()
@@ -21561,13 +27838,19 @@ fn render_commit_patch_row(
                 }))
                 .into_any_element()
         }
-        GitCommitPatchRow::Diff(row) => {
-            render_diff_row(row, &code_font_family, diff_row_height, wrap_lines, cx)
-        }
+        GitCommitPatchRow::Diff(row) => render_diff_row(
+            row,
+            &code_font_family,
+            code_font_size,
+            diff_row_height,
+            wrap_lines,
+            cx,
+        ),
         GitCommitPatchRow::SplitDiff { left, right } => render_split_diff_row(
             left,
             right,
             &code_font_family,
+            code_font_size,
             diff_row_height,
             wrap_lines,
             cx,
@@ -21652,7 +27935,47 @@ fn diff_line_number(line: Option<u32>, cx: &Context<CodeWorkbench>) -> AnyElemen
         .into_any_element()
 }
 
-fn diff_line_content(text: String, wrap_lines: bool) -> AnyElement {
+fn diff_line_content(
+    prefix: &str,
+    content: String,
+    word_spans: &[vibex_desktop_model::WordDiffSpan],
+    wrap_lines: bool,
+    cx: &Context<CodeWorkbench>,
+) -> AnyElement {
+    let has_emphasis = word_spans
+        .iter()
+        .any(|span| span.kind != WordDiffKind::Equal && !span.text.is_empty());
+    let body: AnyElement = if has_emphasis {
+        let mut full = String::with_capacity(prefix.len() + content.len());
+        full.push_str(prefix);
+        let mut highlights = Vec::new();
+        for span in word_spans {
+            let start = full.len();
+            full.push_str(&span.text);
+            let end = full.len();
+            if start < end {
+                let bg = match span.kind {
+                    WordDiffKind::Added => Some(cx.theme().success.opacity(0.28)),
+                    WordDiffKind::Deleted => Some(cx.theme().danger.opacity(0.28)),
+                    WordDiffKind::Equal => None,
+                };
+                if let Some(bg) = bg {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            background_color: Some(bg),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+        StyledText::new(full)
+            .with_highlights(highlights)
+            .into_any_element()
+    } else {
+        format!("{prefix}{content}").into_any_element()
+    };
     div()
         .min_w_0()
         .flex_1()
@@ -21660,13 +27983,14 @@ fn diff_line_content(text: String, wrap_lines: bool) -> AnyElement {
         .when(!wrap_lines, |this| this.truncate())
         .px_3()
         .py(px(DIFF_LINE_VERTICAL_PADDING))
-        .child(text)
+        .child(body)
         .into_any_element()
 }
 
 fn render_diff_row(
     row: vibex_desktop_model::PreparedDiffRow,
     code_font_family: &str,
+    code_font_size: u16,
     diff_row_height: f32,
     wrap_lines: bool,
     cx: &Context<CodeWorkbench>,
@@ -21686,7 +28010,7 @@ fn render_diff_row(
         .items_stretch()
         .bg(background)
         .font_family(code_font_family.to_string())
-        .text_size(cx.theme().mono_font_size)
+        .text_size(px(f32::from(code_font_size)))
         .font_weight(code_font_weight(cx))
         .line_height(gpui::relative(1.5))
         .text_color(foreground)
@@ -21695,7 +28019,13 @@ fn render_diff_row(
         .child(diff_change_rail(kind, cx))
         .child(diff_line_number(row.row.old_line, cx))
         .child(diff_line_number(row.row.new_line, cx))
-        .child(diff_line_content(format!("{prefix}{content}"), wrap_lines))
+        .child(diff_line_content(
+            prefix,
+            content,
+            &row.word_spans,
+            wrap_lines,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -21705,18 +28035,14 @@ fn render_split_diff_row(
     left: Option<vibex_desktop_model::PreparedDiffRow>,
     right: Option<vibex_desktop_model::PreparedDiffRow>,
     code_font_family: &str,
+    code_font_size: u16,
     diff_row_height: f32,
     wrap_lines: bool,
     cx: &Context<CodeWorkbench>,
 ) -> AnyElement {
-    let kind = left
-        .as_ref()
-        .map(|row| row.row.kind)
-        .or_else(|| right.as_ref().map(|row| row.row.kind))
-        .unwrap_or(UnifiedDiffLineKind::Context);
-    let (background, foreground, _) = diff_row_palette(kind, cx);
     let left = left
         .map(|row| {
+            let (background, foreground, _) = diff_row_palette(row.row.kind, cx);
             render_split_diff_side(
                 row,
                 SplitDiffSide::Left,
@@ -21735,6 +28061,7 @@ fn render_split_diff_row(
         });
     let right = right
         .map(|row| {
+            let (background, foreground, _) = diff_row_palette(row.row.kind, cx);
             render_split_diff_side(
                 row,
                 SplitDiffSide::Right,
@@ -21758,7 +28085,7 @@ fn render_split_diff_row(
         .min_w_0()
         .items_stretch()
         .font_family(code_font_family.to_string())
-        .text_size(cx.theme().mono_font_size)
+        .text_size(px(f32::from(code_font_size)))
         .font_weight(code_font_weight(cx))
         .line_height(gpui::relative(1.5))
         .border_b_1()
@@ -21811,7 +28138,13 @@ fn render_split_diff_side(
         .text_color(foreground)
         .child(diff_change_rail(kind, cx))
         .child(diff_line_number(line, cx))
-        .child(diff_line_content(format!("{prefix}{content}"), wrap_lines))
+        .child(diff_line_content(
+            prefix,
+            content,
+            &row.word_spans,
+            wrap_lines,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -21819,6 +28152,118 @@ fn diff_row_height(code_font_size: u16) -> f32 {
     (f32::from(code_font_size.clamp(10, 24)) * 1.5 + DIFF_LINE_VERTICAL_PADDING * 2.0)
         .ceil()
         .max(DIFF_ROW_MIN_HEIGHT)
+}
+
+fn diff_split_pairs(
+    rows: &vibex_desktop_model::VirtualDiffRows,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut pairs = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let Some(row) = rows.row(i) else {
+            break;
+        };
+        match row.kind {
+            UnifiedDiffLineKind::Delete => {
+                let del_start = i;
+                while i < rows.len()
+                    && rows
+                        .row(i)
+                        .is_some_and(|r| r.kind == UnifiedDiffLineKind::Delete)
+                {
+                    i += 1;
+                }
+                let del_end = i;
+                let add_start = i;
+                while i < rows.len()
+                    && rows
+                        .row(i)
+                        .is_some_and(|r| r.kind == UnifiedDiffLineKind::Add)
+                {
+                    i += 1;
+                }
+                let add_end = i;
+                let count = (del_end - del_start).max(add_end - add_start);
+                for offset in 0..count {
+                    let left = (del_start + offset < del_end).then_some(del_start + offset);
+                    let right = (add_start + offset < add_end).then_some(add_start + offset);
+                    pairs.push((left, right));
+                }
+            }
+            UnifiedDiffLineKind::Add => {
+                pairs.push((None, Some(i)));
+                i += 1;
+            }
+            _ => {
+                pairs.push((Some(i), Some(i)));
+                i += 1;
+            }
+        }
+    }
+    pairs
+}
+
+fn diff_unified_hunk_starts(rows: &vibex_desktop_model::VirtualDiffRows) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut in_change = false;
+    for i in 0..rows.len() {
+        let changed = rows.row(i).is_some_and(|r| {
+            matches!(
+                r.kind,
+                UnifiedDiffLineKind::Add | UnifiedDiffLineKind::Delete
+            )
+        });
+        if changed && !in_change {
+            starts.push(i);
+        }
+        in_change = changed;
+    }
+    starts
+}
+
+fn diff_split_hunk_starts(
+    rows: &vibex_desktop_model::VirtualDiffRows,
+    pairs: &[(Option<usize>, Option<usize>)],
+) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut in_change = false;
+    for (idx, &(left, right)) in pairs.iter().enumerate() {
+        let changed = left.and_then(|i| rows.row(i)).is_some_and(|r| {
+            matches!(
+                r.kind,
+                UnifiedDiffLineKind::Add | UnifiedDiffLineKind::Delete
+            )
+        }) || right.and_then(|i| rows.row(i)).is_some_and(|r| {
+            matches!(
+                r.kind,
+                UnifiedDiffLineKind::Add | UnifiedDiffLineKind::Delete
+            )
+        });
+        if changed && !in_change {
+            starts.push(idx);
+        }
+        in_change = changed;
+    }
+    starts
+}
+
+fn diff_rows_to_patch(rows: &vibex_desktop_model::VirtualDiffRows) -> String {
+    let mut out = String::new();
+    for i in 0..rows.len() {
+        let Some(row) = rows.row(i) else {
+            continue;
+        };
+        let prefix = match row.kind {
+            UnifiedDiffLineKind::Add => "+",
+            UnifiedDiffLineKind::Delete => "-",
+            UnifiedDiffLineKind::Context => " ",
+            UnifiedDiffLineKind::Hunk | UnifiedDiffLineKind::Meta => "",
+        };
+        out.push_str(prefix);
+        out.push_str(&row.content);
+        out.push('\n');
+    }
+    out
 }
 
 fn file_name_search_tree_rows(
@@ -22031,6 +28476,173 @@ fn valid_file_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+fn valid_relative_create_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return false;
+    }
+    if trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    trimmed.split('/').all(valid_file_name)
+}
+
+fn parse_search_glob_list(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn format_file_modified_time(modified_ms: i64) -> Option<String> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as i64;
+    let delta_secs = now_ms.saturating_sub(modified_ms).max(0) / 1000;
+    let text = if delta_secs < 60 {
+        locale::text("just now", "刚刚", "剛剛").to_string()
+    } else if delta_secs < 3600 {
+        let mins = delta_secs / 60;
+        match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("{mins} 分钟前"),
+            locale::ResolvedLocale::ZhTw => format!("{mins} 分鐘前"),
+            _ => format!("{mins}m ago"),
+        }
+    } else if delta_secs < 86_400 {
+        let hours = delta_secs / 3600;
+        match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("{hours} 小时前"),
+            locale::ResolvedLocale::ZhTw => format!("{hours} 小時前"),
+            _ => format!("{hours}h ago"),
+        }
+    } else {
+        let days = delta_secs / 86_400;
+        match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("{days} 天前"),
+            locale::ResolvedLocale::ZhTw => format!("{days} 天前"),
+            _ => format!("{days}d ago"),
+        }
+    };
+    Some(text)
+}
+
+fn copy_external_fs_entry(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(src).map_err(|error| format!("inspect {}: {error}", src.display()))?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)
+            .map_err(|error| format!("create dir {}: {error}", dst.display()))?;
+        let entries = std::fs::read_dir(src)
+            .map_err(|error| format!("read dir {}: {error}", src.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read entry: {error}"))?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_external_fs_entry(&child_src, &child_dst)?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create dir {}: {error}", parent.display()))?;
+        }
+        std::fs::copy(src, dst)
+            .map(|_| ())
+            .map_err(|error| format!("copy {} to {}: {error}", src.display(), dst.display()))
+    }
+}
+
+fn byte_offset_for_line(text: &str, target_line: usize) -> usize {
+    if target_line == 0 {
+        return 0;
+    }
+    let mut current_line = 0usize;
+    for (idx, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            current_line += 1;
+            if current_line == target_line {
+                return idx + 1;
+            }
+        }
+    }
+    text.len()
+}
+
+fn split_path_and_line(input: &str) -> (&str, Option<usize>) {
+    if let Some((path, rest)) = input.rsplit_once(':')
+        && !rest.is_empty()
+        && rest.chars().all(|ch| ch.is_ascii_digit())
+        && let Ok(line) = rest.parse::<usize>()
+        && line > 0
+    {
+        return (path.trim(), Some(line));
+    }
+    (input.trim(), None)
+}
+
+fn quick_open_fuzzy_score(path: &str, query_lower: &str) -> Option<i32> {
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+    let lower = path.to_ascii_lowercase();
+    let file_name_start = lower.rfind('/').map(|i| i + 1).unwrap_or(0);
+    let mut query_chars = query_lower.chars().peekable();
+    let mut score = 0i32;
+    let mut prev_match_idx: Option<usize> = None;
+    for (idx, ch) in lower.char_indices() {
+        let Some(&target) = query_chars.peek() else {
+            break;
+        };
+        if ch == target {
+            query_chars.next();
+            score += 10;
+            if idx >= file_name_start {
+                score += 12;
+            }
+            if idx == 0
+                || idx == file_name_start
+                || matches!(
+                    lower.as_bytes().get(idx.saturating_sub(1)),
+                    Some(b'/' | b'_' | b'-' | b'.')
+                )
+            {
+                score += 18;
+            }
+            if prev_match_idx.is_some_and(|prev| prev + 1 == idx) {
+                score += 14;
+            }
+            prev_match_idx = Some(idx);
+        }
+    }
+    if query_chars.peek().is_some() {
+        return None;
+    }
+    if lower[file_name_start..].starts_with(query_lower) {
+        score += 40;
+    } else if lower.contains(query_lower) {
+        score += 20;
+    }
+    score -= (path.len() as i32) / 4;
+    Some(score)
+}
+
+fn rgba_image_to_render_image(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
+}
+
+fn rotate_rgba_quarter_turns(src: &image::RgbaImage, turns: u8) -> image::RgbaImage {
+    match turns % 4 {
+        0 => src.clone(),
+        1 => image::imageops::rotate90(src),
+        2 => image::imageops::rotate180(src),
+        _ => image::imageops::rotate270(src),
+    }
+}
+
 fn inline_path_placeholder(action: Option<&InlineFileAction>) -> &'static str {
     match action {
         Some(InlineFileAction::CreateFile { .. }) => {
@@ -22119,6 +28731,7 @@ fn file_can_open_in_editor(path: &str, kind: FileEntryKind) -> bool {
     )
 }
 
+#[cfg(test)]
 fn unique_copy_destination(parent: &str, name: &str, exists: impl Fn(&str) -> bool) -> String {
     let candidate = join_relative_path(parent, name);
     if !exists(&candidate) {

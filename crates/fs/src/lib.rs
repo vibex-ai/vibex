@@ -41,7 +41,11 @@ struct FileMutationGuard {
 }
 
 struct FileSearchMatcher {
-    regex: Regex,
+    regex: Option<Regex>,
+    fuzzy_query: Option<String>,
+    case_sensitive: bool,
+    include_globs: Vec<Regex>,
+    exclude_globs: Vec<Regex>,
 }
 
 impl FileSearchMatcher {
@@ -53,35 +57,154 @@ impl FileSearchMatcher {
                 "file search query must not be empty",
             ));
         }
-        let source = if request.regex {
-            query.to_string()
+        let use_fuzzy = request.fuzzy && !request.include_content && !request.regex;
+        let regex = if use_fuzzy {
+            None
         } else {
-            regex::escape(query)
+            let source = if request.regex {
+                query.to_string()
+            } else {
+                regex::escape(query)
+            };
+            let pattern = if request.whole_word {
+                format!(r"\b(?:{source})\b")
+            } else {
+                source
+            };
+            let compiled = RegexBuilder::new(&pattern)
+                .case_insensitive(!request.case_sensitive)
+                .size_limit(1024 * 1024)
+                .build()
+                .map_err(|_| {
+                    VibexError::validation(
+                        "file_search_invalid_regex",
+                        "search pattern is not a valid regular expression",
+                    )
+                })?;
+            Some(compiled)
         };
-        let pattern = if request.whole_word {
-            format!(r"\b(?:{source})\b")
-        } else {
-            source
-        };
-        let regex = RegexBuilder::new(&pattern)
-            .case_insensitive(!request.case_sensitive)
-            .size_limit(1024 * 1024)
-            .build()
-            .map_err(|_| {
-                VibexError::validation(
-                    "file_search_invalid_regex",
-                    "search pattern is not a valid regular expression",
-                )
-            })?;
-        Ok(Self { regex })
+        let include_globs = compile_glob_patterns(&request.include_globs);
+        let exclude_globs = compile_glob_patterns(&request.exclude_globs);
+        Ok(Self {
+            regex,
+            fuzzy_query: use_fuzzy.then(|| {
+                if request.case_sensitive {
+                    query.to_string()
+                } else {
+                    query.to_lowercase()
+                }
+            }),
+            case_sensitive: request.case_sensitive,
+            include_globs,
+            exclude_globs,
+        })
     }
 
     fn find(&self, value: &str) -> Option<std::ops::Range<usize>> {
-        self.regex
-            .find_iter(value)
-            .find(|matched| !matched.is_empty())
-            .map(|matched| matched.range())
+        if let Some(regex) = &self.regex {
+            return regex
+                .find_iter(value)
+                .find(|matched| !matched.is_empty())
+                .map(|matched| matched.range());
+        }
+        let needle = self.fuzzy_query.as_deref()?;
+        fuzzy_subsequence_span(value, needle, self.case_sensitive)
     }
+
+    fn matches_path_filters(&self, rel_path: &str, name: &str) -> bool {
+        if !self.exclude_globs.is_empty()
+            && self
+                .exclude_globs
+                .iter()
+                .any(|glob| glob.is_match(rel_path) || glob.is_match(name))
+        {
+            return false;
+        }
+        if !self.include_globs.is_empty()
+            && !self
+                .include_globs
+                .iter()
+                .any(|glob| glob.is_match(rel_path) || glob.is_match(name))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn compile_glob_patterns(patterns: &[String]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            glob_to_regex(trimmed)
+        })
+        .collect()
+}
+
+fn glob_to_regex(glob: &str) -> Option<Regex> {
+    let mut out = String::from("^");
+    let chars: Vec<char> = glob.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    i += 2;
+                    if i < chars.len() && chars[i] == '/' {
+                        i += 1;
+                        out.push_str("(?:.*/)?");
+                    } else {
+                        out.push_str(".*");
+                    }
+                } else {
+                    i += 1;
+                    out.push_str("[^/]*");
+                }
+            }
+            '?' => {
+                i += 1;
+                out.push_str("[^/]");
+            }
+            ch => {
+                i += 1;
+                out.push_str(&regex::escape(&ch.to_string()));
+            }
+        }
+    }
+    out.push('$');
+    RegexBuilder::new(&out).case_insensitive(true).build().ok()
+}
+
+fn fuzzy_subsequence_span(
+    haystack: &str,
+    needle: &str,
+    case_sensitive: bool,
+) -> Option<std::ops::Range<usize>> {
+    let mut needle_chars = needle.chars();
+    let mut target = needle_chars.next()?;
+    let mut first_byte: Option<usize> = None;
+    for (byte_idx, ch) in haystack.char_indices() {
+        let matched = if case_sensitive {
+            ch == target
+        } else {
+            ch.to_lowercase().next() == Some(target)
+        };
+        if matched {
+            if first_byte.is_none() {
+                first_byte = Some(byte_idx);
+            }
+            let end = byte_idx + ch.len_utf8();
+            match needle_chars.next() {
+                Some(next) => target = next,
+                None => return Some(first_byte.unwrap_or(0)..end),
+            }
+        }
+    }
+    None
 }
 
 impl FileMutationGuard {
@@ -667,12 +790,27 @@ impl WorkspaceFileService {
             .limit
             .unwrap_or(MAX_SEARCH_RESULTS as u32)
             .clamp(1, 500) as usize;
+        let base_dir = match request
+            .path_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|prefix| !prefix.is_empty())
+        {
+            Some(prefix) => self.resolve_existing_dir(prefix)?,
+            None => self.root.clone(),
+        };
+        let match_rel_path = !request.include_content
+            && (request.fuzzy || request.query.contains('/') || request.query.contains('\\'));
         let mut results = Vec::new();
+        let mut nested_ignores = Vec::new();
         self.search_dir(
-            &self.root,
+            &base_dir,
             &matcher,
             request.include_content,
+            request.include_ignored,
+            match_rel_path,
             limit,
+            &mut nested_ignores,
             &mut results,
         )?;
         Ok(results)
@@ -748,17 +886,38 @@ impl WorkspaceFileService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_dir(
         &self,
         dir: &Path,
         matcher: &FileSearchMatcher,
         include_content: bool,
+        include_ignored: bool,
+        match_rel_path: bool,
         limit: usize,
+        nested_ignores: &mut Vec<Gitignore>,
         results: &mut Vec<FileSearchResult>,
     ) -> VibexResult<()> {
         if results.len() >= limit {
             return Ok(());
         }
+        let pushed_nested = if !include_ignored && dir != self.root {
+            let candidate = dir.join(".gitignore");
+            if candidate.is_file() {
+                let mut builder = GitignoreBuilder::new(dir);
+                let _ = builder.add(&candidate);
+                if let Ok(gi) = builder.build() {
+                    nested_ignores.push(gi);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let read_dir = fs::read_dir(dir).map_err(|err| {
             VibexError::storage(
                 "file_search_read_failed",
@@ -787,31 +946,95 @@ impl WorkspaceFileService {
             let Ok(kind) = kind_for_path(&path) else {
                 continue;
             };
-            if !include_content && let Some(matched) = matcher.find(&name) {
-                results.push(FileSearchResult {
-                    workspace_id: self.workspace_id.clone(),
-                    path: self.relative_path(&path)?.unwrap_or_default(),
-                    name: name.clone(),
-                    kind,
-                    line: None,
-                    snippet: None,
-                    match_start: u32::try_from(matched.start).ok(),
-                    match_end: u32::try_from(matched.end).ok(),
-                    matched_text: Some(name[matched].to_string()),
-                    snippet_match_start: None,
-                    snippet_match_end: None,
-                });
+            let is_dir = kind == FileEntryKind::Directory;
+            if !include_ignored && self.is_path_ignored_with_nested(&path, is_dir, nested_ignores) {
+                continue;
             }
-            if kind == FileEntryKind::Directory {
-                self.search_dir(&path, matcher, include_content, limit, results)?;
+            let rel_path = self.relative_path(&path)?.unwrap_or_default();
+            if !include_content && matcher.matches_path_filters(&rel_path, &name) {
+                let matched_in_name = matcher.find(&name);
+                let matched_in_rel = if matched_in_name.is_none() && match_rel_path {
+                    matcher.find(&rel_path)
+                } else {
+                    None
+                };
+                if let Some(matched) = matched_in_name {
+                    results.push(FileSearchResult {
+                        workspace_id: self.workspace_id.clone(),
+                        path: rel_path.clone(),
+                        name: name.clone(),
+                        kind,
+                        line: None,
+                        snippet: None,
+                        match_start: u32::try_from(matched.start).ok(),
+                        match_end: u32::try_from(matched.end).ok(),
+                        matched_text: Some(name[matched].to_string()),
+                        snippet_match_start: None,
+                        snippet_match_end: None,
+                    });
+                } else if let Some(matched) = matched_in_rel {
+                    results.push(FileSearchResult {
+                        workspace_id: self.workspace_id.clone(),
+                        path: rel_path.clone(),
+                        name: name.clone(),
+                        kind,
+                        line: None,
+                        snippet: None,
+                        match_start: None,
+                        match_end: None,
+                        matched_text: Some(rel_path[matched].to_string()),
+                        snippet_match_start: None,
+                        snippet_match_end: None,
+                    });
+                }
+            }
+            if is_dir {
+                self.search_dir(
+                    &path,
+                    matcher,
+                    include_content,
+                    include_ignored,
+                    match_rel_path,
+                    limit,
+                    nested_ignores,
+                    results,
+                )?;
             // Never follow symlinks (or inspect special files) for content
             // search. A dangling link makes `metadata` fail, while a valid link
             // could otherwise make a workspace search read outside its root.
-            } else if include_content && kind == FileEntryKind::File && results.len() < limit {
+            } else if include_content
+                && kind == FileEntryKind::File
+                && results.len() < limit
+                && matcher.matches_path_filters(&rel_path, &name)
+            {
                 self.search_file_content(&path, matcher, limit, results)?;
             }
         }
+        if pushed_nested {
+            nested_ignores.pop();
+        }
         Ok(())
+    }
+
+    fn is_path_ignored_with_nested(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        nested_ignores: &[Gitignore],
+    ) -> bool {
+        let mut ignored = self
+            .ignore_matcher
+            .matched_path_or_any_parents(path, is_dir)
+            .is_ignore();
+        for gi in nested_ignores {
+            let m = gi.matched_path_or_any_parents(path, is_dir);
+            if m.is_ignore() {
+                ignored = true;
+            } else if m.is_whitelist() {
+                ignored = false;
+            }
+        }
+        ignored
     }
 
     fn search_file_content(
@@ -1189,10 +1412,54 @@ fn read_file_observation(path: &Path, max_bytes: u64) -> VibexResult<FileReadObs
 }
 
 fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<(String, FileEncoding)> {
-    let (bytes, encoding) = bytes
-        .strip_prefix(&[0xEF, 0xBB, 0xBF])
-        .map(|bytes| (bytes, FileEncoding::Utf8Bom))
-        .unwrap_or((bytes, FileEncoding::Utf8));
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return decode_utf8_slice(rest, truncated).map(|text| (text, FileEncoding::Utf8Bom));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let len = if truncated { rest.len() & !1 } else { rest.len() };
+        if len % 2 == 0 {
+            let units: Vec<u16> = rest[..len]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            if let Ok(text) = String::from_utf16(&units) {
+                return Some((text, FileEncoding::Utf16Le));
+            }
+        }
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let len = if truncated { rest.len() & !1 } else { rest.len() };
+        if len % 2 == 0 {
+            let units: Vec<u16> = rest[..len]
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            if let Ok(text) = String::from_utf16(&units) {
+                return Some((text, FileEncoding::Utf16Be));
+            }
+        }
+    }
+    if let Some(text) = decode_utf8_slice(bytes, truncated) {
+        return Some((text, FileEncoding::Utf8));
+    }
+    // Safe Latin-1 fallback: reject files with NUL bytes or binary control chars.
+    if !bytes.is_empty()
+        && bytes.iter().all(|&b| {
+            b == b'\t'
+                || b == b'\n'
+                || b == b'\r'
+                || b == 0x0C
+                || b == 0x1B
+                || (b >= 0x20 && b != 0x7F)
+        })
+    {
+        let text: String = bytes.iter().map(|&b| char::from(b)).collect();
+        return Some((text, FileEncoding::Latin1));
+    }
+    None
+}
+
+fn decode_utf8_slice(bytes: &[u8], truncated: bool) -> Option<String> {
     let mut end = bytes.len();
     while std::str::from_utf8(&bytes[..end]).is_err() {
         if !truncated || bytes.len().saturating_sub(end) >= 4 || end == 0 {
@@ -1200,9 +1467,7 @@ fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<(String, FileEnco
         }
         end -= 1;
     }
-    std::str::from_utf8(&bytes[..end])
-        .ok()
-        .map(|text| (text.to_string(), encoding))
+    std::str::from_utf8(&bytes[..end]).ok().map(str::to_string)
 }
 
 fn file_revision(path: &Path) -> VibexResult<String> {
@@ -1225,12 +1490,44 @@ fn encode_file_content(
         FileLineEnding::Crlf => normalized.replace('\n', "\r\n"),
         FileLineEnding::None | FileLineEnding::Lf | FileLineEnding::Mixed => normalized,
     };
-    let mut bytes = Vec::with_capacity(text.len().saturating_add(3));
-    if encoding == Some(FileEncoding::Utf8Bom) {
-        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    match encoding.unwrap_or(FileEncoding::Utf8) {
+        FileEncoding::Utf8 => Ok(text.into_bytes()),
+        FileEncoding::Utf8Bom => {
+            let mut bytes = Vec::with_capacity(text.len().saturating_add(3));
+            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            bytes.extend_from_slice(text.as_bytes());
+            Ok(bytes)
+        }
+        FileEncoding::Utf16Le => {
+            let mut bytes = Vec::with_capacity(text.len().saturating_mul(2).saturating_add(2));
+            bytes.extend_from_slice(&[0xFF, 0xFE]);
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        FileEncoding::Utf16Be => {
+            let mut bytes = Vec::with_capacity(text.len().saturating_mul(2).saturating_add(2));
+            bytes.extend_from_slice(&[0xFE, 0xFF]);
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_be_bytes());
+            }
+            Ok(bytes)
+        }
+        FileEncoding::Latin1 => {
+            let mut bytes = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                let code = ch as u32;
+                if code <= 0xFF {
+                    bytes.push(code as u8);
+                } else {
+                    bytes.push(b'?');
+                }
+            }
+            Ok(bytes)
+        }
+        FileEncoding::Binary => unreachable!("checked above"),
     }
-    bytes.extend_from_slice(text.as_bytes());
-    Ok(bytes)
 }
 
 fn normalize_text_line_endings(content: &str) -> String {
@@ -1510,10 +1807,13 @@ fn preview_kind(path: &Path) -> FilePreviewKind {
     match path
         .extension()
         .and_then(|value| value.to_str())
-        .unwrap_or_default()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
     {
-        "md" | "mdx" | "markdown" => FilePreviewKind::Markdown,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => FilePreviewKind::Image,
+        Some("md" | "mdx" | "markdown") => FilePreviewKind::Markdown,
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tif" | "tiff") => {
+            FilePreviewKind::Image
+        }
         _ => FilePreviewKind::Text,
     }
 }
@@ -1549,23 +1849,37 @@ fn binary_preview_kind(path: &Path) -> bool {
 }
 
 fn language_for_path(path: &Path) -> Option<String> {
-    let language = match path.extension().and_then(|value| value.to_str())? {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    let language = match ext.as_deref()? {
         "rs" => "rust",
-        "ts" => "typescript",
+        "ts" | "mts" | "cts" => "typescript",
         "tsx" => "typescriptreact",
-        "js" => "javascript",
+        "js" | "mjs" | "cjs" => "javascript",
         "jsx" => "javascriptreact",
-        "json" => "json",
-        "md" | "mdx" => "markdown",
+        "json" | "jsonc" | "jsonl" => "json",
+        "md" | "mdx" | "markdown" => "markdown",
         "toml" => "toml",
         "yaml" | "yml" => "yaml",
-        "css" => "css",
-        "html" => "html",
-        "py" => "python",
+        "css" | "scss" => "css",
+        "html" | "htm" | "xhtml" | "xml" => "html",
+        "py" | "pyi" => "python",
         "go" => "go",
         "java" => "java",
-        "kt" => "kotlin",
-        "sh" | "bash" => "shell",
+        "kt" | "kts" => "kotlin",
+        "sh" | "bash" | "zsh" => "shell",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "diff" | "patch" => "diff",
+        "lua" => "lua",
+        "php" => "php",
+        "rb" => "ruby",
+        "sql" => "sql",
+        "swift" => "swift",
+        "zig" => "zig",
         _ => return None,
     };
     Some(language.to_string())
@@ -1691,6 +2005,11 @@ pub fn run_files_smoke(root: impl AsRef<Path>) -> VibexResult<FileSmokeResult> {
         case_sensitive: false,
         whole_word: false,
         regex: false,
+        include_ignored: false,
+        path_prefix: None,
+        include_globs: Vec::new(),
+        exclude_globs: Vec::new(),
+        fuzzy: false,
         limit: Some(10),
     })?;
     Ok(FileSmokeResult {
@@ -1705,6 +2024,28 @@ pub fn run_files_smoke(root: impl AsRef<Path>) -> VibexResult<FileSmokeResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search_req(
+        workspace_id: WorkspaceId,
+        query: &str,
+        include_content: bool,
+        limit: Option<u32>,
+    ) -> FileSearchRequest {
+        FileSearchRequest {
+            workspace_id,
+            query: query.to_string(),
+            include_content,
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            include_ignored: false,
+            path_prefix: None,
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            fuzzy: false,
+            limit,
+        }
+    }
 
     #[test]
     fn rejects_path_traversal() {
@@ -1774,15 +2115,7 @@ mod tests {
             .unwrap();
         assert_eq!(tsx.language.as_deref(), Some("typescriptreact"));
         let hits = service
-            .search(&FileSearchRequest {
-                workspace_id,
-                query: "main.rs".to_string(),
-                include_content: false,
-                case_sensitive: false,
-                whole_word: false,
-                regex: false,
-                limit: Some(10),
-            })
+            .search(&search_req(workspace_id, "main.rs", false, Some(10)))
             .unwrap();
         assert_eq!(hits.len(), 1);
         cleanup(root);
@@ -1801,15 +2134,7 @@ mod tests {
         let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
 
         let hits = service
-            .search(&FileSearchRequest {
-                workspace_id,
-                query: "needle".to_string(),
-                include_content: true,
-                case_sensitive: false,
-                whole_word: false,
-                regex: false,
-                limit: Some(2),
-            })
+            .search(&search_req(workspace_id, "needle", true, Some(2)))
             .unwrap();
 
         assert_eq!(hits.len(), 2);
@@ -1849,15 +2174,7 @@ mod tests {
         let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
 
         let names = service
-            .search(&FileSearchRequest {
-                workspace_id: workspace_id.clone(),
-                query: "needle folder".to_string(),
-                include_content: false,
-                case_sensitive: false,
-                whole_word: false,
-                regex: false,
-                limit: Some(10),
-            })
+            .search(&search_req(workspace_id, "needle folder", false, Some(10)))
             .unwrap();
         assert_eq!(names.len(), 1);
         assert_eq!(names[0].kind, FileEntryKind::Directory);
@@ -1876,17 +2193,9 @@ mod tests {
         let workspace_id = WorkspaceId::new();
         let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
 
-        let case_sensitive = service
-            .search(&FileSearchRequest {
-                workspace_id: workspace_id.clone(),
-                query: "needle".to_string(),
-                include_content: true,
-                case_sensitive: true,
-                whole_word: false,
-                regex: false,
-                limit: Some(10),
-            })
-            .unwrap();
+        let mut req = search_req(workspace_id.clone(), "needle", true, Some(10));
+        req.case_sensitive = true;
+        let case_sensitive = service.search(&req).unwrap();
         assert_eq!(
             case_sensitive
                 .iter()
@@ -1901,17 +2210,10 @@ mod tests {
             assert_exact_snippet_match(result);
         }
 
-        let whole_word = service
-            .search(&FileSearchRequest {
-                workspace_id: workspace_id.clone(),
-                query: "needle".to_string(),
-                include_content: true,
-                case_sensitive: true,
-                whole_word: true,
-                regex: false,
-                limit: Some(10),
-            })
-            .unwrap();
+        let mut req = search_req(workspace_id.clone(), "needle", true, Some(10));
+        req.case_sensitive = true;
+        req.whole_word = true;
+        let whole_word = service.search(&req).unwrap();
         assert_eq!(
             whole_word
                 .iter()
@@ -1924,39 +2226,24 @@ mod tests {
             assert_exact_snippet_match(result);
         }
 
-        let regex = service
-            .search(&FileSearchRequest {
-                workspace_id: workspace_id.clone(),
-                query: r"^needle\d+$".to_string(),
-                include_content: true,
-                case_sensitive: true,
-                whole_word: false,
-                regex: true,
-                limit: Some(10),
-            })
-            .unwrap();
+        let mut req = search_req(workspace_id.clone(), r"^needle\d+$", true, Some(10));
+        req.case_sensitive = true;
+        req.regex = true;
+        let regex = service.search(&req).unwrap();
         assert_eq!(regex.len(), 1);
         assert_eq!(regex[0].line, Some(5));
         assert_eq!(regex[0].matched_text.as_deref(), Some("needle42"));
         assert_exact_snippet_match(&regex[0]);
 
-        let error = service
-            .search(&FileSearchRequest {
-                workspace_id,
-                query: "[".to_string(),
-                include_content: true,
-                case_sensitive: false,
-                whole_word: false,
-                regex: true,
-                limit: Some(10),
-            })
-            .unwrap_err();
+        let mut req = search_req(workspace_id, "[", true, Some(10));
+        req.regex = true;
+        let error = service.search(&req).unwrap_err();
         assert_eq!(error.code, "file_search_invalid_regex");
         cleanup(root);
     }
 
     #[test]
-    fn search_includes_gitignored_and_hidden_paths_but_skips_git_metadata() {
+    fn search_respects_gitignore_by_default_and_allows_opt_in_while_skipping_git_metadata() {
         let root = temp_root("search-ignored-hidden");
         fs::create_dir_all(root.join("ignored")).unwrap();
         fs::create_dir_all(root.join(".hidden")).unwrap();
@@ -1972,43 +2259,42 @@ mod tests {
         let workspace_id = WorkspaceId::new();
         let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
 
-        let name_paths = service
-            .search(&FileSearchRequest {
-                workspace_id: workspace_id.clone(),
-                query: "secret".to_string(),
-                include_content: false,
-                case_sensitive: false,
-                whole_word: false,
-                regex: false,
-                limit: Some(10),
-            })
+        let default_paths = service
+            .search(&search_req(workspace_id.clone(), "secret", false, Some(10)))
             .unwrap()
             .into_iter()
             .map(|result| result.path)
             .collect::<BTreeSet<_>>();
         assert_eq!(
-            name_paths,
+            default_paths,
+            BTreeSet::from([".hidden/secret.txt".to_string()])
+        );
+
+        let mut req_all = search_req(workspace_id.clone(), "secret", false, Some(10));
+        req_all.include_ignored = true;
+        let all_name_paths = service
+            .search(&req_all)
+            .unwrap()
+            .into_iter()
+            .map(|result| result.path)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            all_name_paths,
             BTreeSet::from([
                 ".hidden/secret.txt".to_string(),
                 "ignored/secret.txt".to_string(),
             ])
         );
 
+        let mut content_req = search_req(workspace_id, "needle", true, Some(10));
+        content_req.include_ignored = true;
         let content_paths = service
-            .search(&FileSearchRequest {
-                workspace_id,
-                query: "needle".to_string(),
-                include_content: true,
-                case_sensitive: false,
-                whole_word: false,
-                regex: false,
-                limit: Some(10),
-            })
+            .search(&content_req)
             .unwrap()
             .into_iter()
             .map(|result| result.path)
             .collect::<BTreeSet<_>>();
-        assert_eq!(content_paths, name_paths);
+        assert_eq!(content_paths, all_name_paths);
         cleanup(root);
     }
 
@@ -2025,15 +2311,7 @@ mod tests {
         let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
 
         let hits = service
-            .search(&FileSearchRequest {
-                workspace_id,
-                query: "needle".to_string(),
-                include_content: true,
-                case_sensitive: false,
-                whole_word: false,
-                regex: false,
-                limit: Some(10),
-            })
+            .search(&search_req(workspace_id, "needle", true, Some(10)))
             .unwrap();
 
         assert_eq!(hits.len(), 1);

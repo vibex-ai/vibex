@@ -55,7 +55,8 @@ impl EditorSaveTicket {
             path: self.path,
             content: self.content,
             create_if_missing: false,
-            expected_revision: Some(self.expected_revision),
+            expected_revision: (!self.expected_revision.is_empty())
+                .then_some(self.expected_revision),
             encoding: Some(self.encoding),
             line_ending: Some(self.line_ending),
         }
@@ -152,6 +153,36 @@ impl EditorBufferModel {
         true
     }
 
+    pub fn set_line_ending(&mut self, line_ending: FileLineEnding) -> bool {
+        if !self.editable() || self.line_ending == line_ending {
+            return false;
+        }
+        self.line_ending = line_ending;
+        self.local_revision = self.local_revision.saturating_add(1).max(1);
+        self.dirty = true;
+        self.last_error_code = None;
+        true
+    }
+
+    pub fn set_encoding(&mut self, encoding: FileEncoding) -> bool {
+        if !self.editable() || encoding == FileEncoding::Binary || self.encoding == encoding {
+            return false;
+        }
+        self.encoding = encoding;
+        self.local_revision = self.local_revision.saturating_add(1).max(1);
+        self.dirty = true;
+        self.last_error_code = None;
+        true
+    }
+
+    pub fn set_language(&mut self, language: Option<String>) -> bool {
+        if self.language == language {
+            return false;
+        }
+        self.language = language;
+        true
+    }
+
     pub fn begin_save(&mut self, request_id: u64) -> Option<EditorSaveTicket> {
         if !self.editable()
             || !self.dirty
@@ -170,6 +201,28 @@ impl EditorBufferModel {
             path: self.path.clone(),
             local_revision: self.local_revision,
             expected_revision: self.saved_revision.clone(),
+            content: self.content.clone(),
+            encoding: self.encoding,
+            line_ending: self.line_ending,
+        };
+        self.pending_save = Some(EditorPendingSave {
+            request_id,
+            local_revision: ticket.local_revision,
+            content: ticket.content.clone(),
+        });
+        self.last_error_code = None;
+        Some(ticket)
+    }
+
+    pub fn begin_force_save(&mut self, request_id: u64) -> Option<EditorSaveTicket> {
+        if self.availability != EditorBufferAvailability::Ready || self.pending_save.is_some() {
+            return None;
+        }
+        let ticket = EditorSaveTicket {
+            request_id,
+            path: self.path.clone(),
+            local_revision: self.local_revision,
+            expected_revision: String::new(),
             content: self.content.clone(),
             encoding: self.encoding,
             line_ending: self.line_ending,
@@ -374,6 +427,13 @@ impl EditorBufferRegistry {
         self.buffers
             .get_mut(&normalize_path(path))?
             .begin_save(self.next_request_id)
+    }
+
+    pub fn begin_force_save(&mut self, path: &str) -> Option<EditorSaveTicket> {
+        self.next_request_id = self.next_request_id.saturating_add(1).max(1);
+        self.buffers
+            .get_mut(&normalize_path(path))?
+            .begin_force_save(self.next_request_id)
     }
 
     pub fn move_path(&mut self, source: &str, destination: &str) {

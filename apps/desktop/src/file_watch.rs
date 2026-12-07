@@ -262,6 +262,133 @@ fn spawn_debouncer(
         .ok();
 }
 
+const DIR_WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Watches the workspace root and any currently expanded local directories
+/// (non-recursively) and emits debounced batches of directories whose children
+/// changed, skipping `.git` internal writes.
+pub struct DirectoryWatch {
+    watcher: RecommendedWatcher,
+    stream: Option<mpsc::UnboundedReceiver<BTreeSet<PathBuf>>>,
+    directories: BTreeSet<PathBuf>,
+}
+
+impl DirectoryWatch {
+    pub fn start(directories: BTreeSet<PathBuf>) -> Option<Self> {
+        let (raw_tx, raw_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
+        let watcher = RecommendedWatcher::new(
+            move |event| {
+                let _ = raw_tx.send(event);
+            },
+            Config::default(),
+        )
+        .ok()?;
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let mut watch = Self {
+            watcher,
+            stream: Some(event_rx),
+            directories: BTreeSet::new(),
+        };
+        watch.reconcile(directories);
+        spawn_directory_debouncer(raw_rx, event_tx);
+        Some(watch)
+    }
+
+    pub fn take_stream(&mut self) -> Option<mpsc::UnboundedReceiver<BTreeSet<PathBuf>>> {
+        self.stream.take()
+    }
+
+    pub fn reconcile(&mut self, directories: BTreeSet<PathBuf>) {
+        let next = directories
+            .into_iter()
+            .map(|dir| normalize(&dir))
+            .collect::<BTreeSet<_>>();
+        if self.directories == next {
+            return;
+        }
+        for dir in self.directories.difference(&next) {
+            let _ = self.watcher.unwatch(dir);
+        }
+        for dir in next.difference(&self.directories) {
+            if self
+                .watcher
+                .watch(dir, RecursiveMode::NonRecursive)
+                .is_err()
+            {
+                tracing::debug!(
+                    target: "vibex_desktop",
+                    path = %dir.display(),
+                    "Directory watch registration failed"
+                );
+            }
+        }
+        self.directories = next;
+    }
+}
+
+fn spawn_directory_debouncer(
+    raw: Receiver<notify::Result<Event>>,
+    events: mpsc::UnboundedSender<BTreeSet<PathBuf>>,
+) {
+    std::thread::Builder::new()
+        .name("vibex-dir-watch".to_string())
+        .spawn(move || {
+            loop {
+                let first = match raw.recv() {
+                    Ok(event) => event,
+                    Err(_) => return,
+                };
+                let mut batch = BTreeSet::<PathBuf>::new();
+                absorb_dir_event(first, &mut batch);
+                loop {
+                    match raw.recv_timeout(DIR_WATCH_DEBOUNCE) {
+                        Ok(event) => absorb_dir_event(event, &mut batch),
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            if !batch.is_empty() {
+                                let _ = events.send(batch);
+                            }
+                            return;
+                        }
+                    }
+                }
+                if !batch.is_empty() && events.send(batch).is_err() {
+                    return;
+                }
+            }
+        })
+        .ok();
+}
+
+fn absorb_dir_event(event: notify::Result<Event>, batch: &mut BTreeSet<PathBuf>) {
+    let Ok(event) = event else {
+        return;
+    };
+    match event.kind {
+        EventKind::Access(_) => return,
+        EventKind::Create(_)
+        | EventKind::Remove(_)
+        | EventKind::Modify(_)
+        | EventKind::Any
+        | EventKind::Other => {}
+    }
+    for path in event.paths {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        // Ignore `.git` metadata churn so git operations don't flood directory refreshes.
+        if path
+            .components()
+            .any(|component| component.as_os_str() == ".git")
+        {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            batch.insert(normalize(parent));
+        }
+    }
+}
+
 fn send_settled(
     events: &mpsc::UnboundedSender<Vec<WatchEvent>>,
     batch: BTreeMap<PathBuf, WatchEventKind>,

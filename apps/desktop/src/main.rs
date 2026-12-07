@@ -14,8 +14,8 @@ use vibex_desktop::single_instance::LaunchClaim;
 use vibex_desktop::{
     DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, app, assets,
     code_workbench::{CodeWorkbenchFixture, CodeWorkbenchFixtureKind},
-    first_frame_probe, hint_layer, selection_guard, single_instance, system_tray, terminal_surface,
-    theme,
+    first_frame_probe, hint_layer, locale, selection_guard, single_instance, system_tray,
+    terminal_surface, theme,
 };
 use vibex_desktop_model::{AppearanceUiState, ThemeMode};
 use vibex_terminal::run_terminal_feasibility;

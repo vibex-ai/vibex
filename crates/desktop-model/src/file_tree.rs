@@ -137,6 +137,21 @@ pub struct FileTreeSegment {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTreeSortMode {
+    #[default]
+    NameAsc,
+    NameDesc,
+    ModifiedDesc,
+    SizeDesc,
+    TypeAsc,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileExplorerRow {
@@ -159,6 +174,10 @@ pub struct FileExplorerRow {
     pub segments: Vec<FileTreeSegment>,
     #[serde(default)]
     pub path_chain: Vec<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub modified_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,7 +209,7 @@ impl FileTreeNode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileTreeProjection {
     workspace_id: Option<WorkspaceId>,
@@ -214,10 +233,43 @@ pub struct FileTreeProjection {
     git_states: BTreeMap<String, FileGitState>,
     pending: BTreeMap<String, PendingFileMutation>,
     query: String,
+    #[serde(default)]
+    sort_mode: FileTreeSortMode,
+    #[serde(default = "default_true")]
+    show_hidden: bool,
+    #[serde(default = "default_true")]
+    show_ignored: bool,
     #[serde(skip)]
     visible_rows: Arc<Vec<FileExplorerRow>>,
     #[serde(skip)]
     presentation_revision: u64,
+}
+
+impl Default for FileTreeProjection {
+    fn default() -> Self {
+        Self {
+            workspace_id: None,
+            root_name: default_file_tree_root_name(),
+            root_collapsed: false,
+            root_load_state: FileTreeLoadState::default(),
+            generation: 0,
+            load_generations: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            children_by_parent: BTreeMap::new(),
+            expanded_paths: BTreeSet::new(),
+            selected_paths: BTreeSet::new(),
+            selection_anchor: None,
+            selected_directory_path: None,
+            git_states: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            query: String::new(),
+            sort_mode: FileTreeSortMode::default(),
+            show_hidden: true,
+            show_ignored: true,
+            visible_rows: Arc::default(),
+            presentation_revision: 0,
+        }
+    }
 }
 
 impl FileTreeProjection {
@@ -868,8 +920,158 @@ impl FileTreeProjection {
         &self.visible_rows
     }
 
+    pub fn entry(&self, path: &str) -> Option<&FileTreeEntry> {
+        self.nodes.get(path).map(|node| &node.entry)
+    }
+
+    pub fn all_entries(&self) -> impl Iterator<Item = &FileTreeEntry> {
+        self.nodes.values().map(|node| &node.entry)
+    }
+
     pub fn visible_row(&self, index: usize) -> Option<&FileExplorerRow> {
         self.visible_rows.get(index)
+    }
+
+    pub fn sort_mode(&self) -> FileTreeSortMode {
+        self.sort_mode
+    }
+
+    pub fn set_sort_mode(&mut self, mode: FileTreeSortMode) -> bool {
+        if self.sort_mode == mode {
+            return false;
+        }
+        self.sort_mode = mode;
+        self.rebuild_children_index();
+        self.rebuild_visible_rows();
+        true
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    pub fn set_show_hidden(&mut self, show: bool) -> bool {
+        if self.show_hidden == show {
+            return false;
+        }
+        self.show_hidden = show;
+        self.rebuild_visible_rows();
+        true
+    }
+
+    pub fn show_ignored(&self) -> bool {
+        self.show_ignored
+    }
+
+    pub fn set_show_ignored(&mut self, show: bool) -> bool {
+        if self.show_ignored == show {
+            return false;
+        }
+        self.show_ignored = show;
+        self.rebuild_visible_rows();
+        true
+    }
+
+    pub fn collapse_all(&mut self) -> bool {
+        if self.expanded_paths.is_empty() && self.selected_directory_path.is_none() {
+            return false;
+        }
+        self.expanded_paths.clear();
+        self.selected_directory_path = None;
+        self.root_collapsed = false;
+        self.rebuild_visible_rows();
+        true
+    }
+
+    pub fn expand_all(&mut self) -> bool {
+        let mut changed = false;
+        if self.root_collapsed {
+            self.root_collapsed = false;
+            changed = true;
+        }
+        for (path, node) in &self.nodes {
+            if node.entry.kind == FileEntryKind::Directory
+                && self.expanded_paths.insert(path.clone())
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_visible_rows();
+        }
+        changed
+    }
+
+    pub fn primary_selected_path(&self) -> Option<&str> {
+        self.selection_anchor
+            .as_deref()
+            .filter(|path| self.selected_paths.contains(*path))
+            .or_else(|| self.selected_paths.iter().next().map(String::as_str))
+            .or(self.selected_directory_path.as_deref())
+    }
+
+    pub fn parent_of(&self, path: &str) -> Option<String> {
+        let path = normalize_relative_path(path);
+        if path.is_empty() {
+            return None;
+        }
+        self.nodes
+            .get(&path)
+            .and_then(|node| node.entry.parent_path.clone())
+            .or_else(|| parent_path(&path))
+    }
+
+    pub fn move_selection(&mut self, delta: isize, extend: bool) -> Option<String> {
+        let rows = &self.visible_rows;
+        if rows.is_empty() {
+            return None;
+        }
+        let current_index = self
+            .primary_selected_path()
+            .and_then(|path| {
+                rows.iter()
+                    .position(|row| row.path == path || row.path_chain.iter().any(|p| p == path))
+            })
+            .unwrap_or(0);
+        let next_index = if delta < 0 {
+            current_index.saturating_sub(delta.unsigned_abs())
+        } else {
+            current_index
+                .saturating_add(delta as usize)
+                .min(rows.len().saturating_sub(1))
+        };
+        let target = rows.get(next_index)?;
+        let target_path = target.path.clone();
+        if target_path.is_empty() {
+            self.selected_paths.clear();
+            self.selection_anchor = None;
+            self.selected_directory_path = Some(String::new());
+            self.rebuild_visible_rows();
+            return Some(String::new());
+        }
+        self.selected_directory_path = None;
+        self.select(&target_path, extend, false);
+        Some(target_path)
+    }
+
+    pub fn select_first_matching_substring(&mut self, query: &str) -> Option<String> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let target_path = self
+            .visible_rows
+            .iter()
+            .find(|row| !row.path.is_empty() && row.name.to_lowercase().contains(&needle))
+            .or_else(|| {
+                self.visible_rows
+                    .iter()
+                    .find(|row| !row.path.is_empty() && row.path.to_lowercase().contains(&needle))
+            })
+            .map(|row| row.path.clone())?;
+        self.selected_directory_path = None;
+        self.select(&target_path, false, false);
+        Some(target_path)
     }
 
     pub fn visible_row_position(&self, path: &str) -> Option<usize> {
@@ -890,16 +1092,54 @@ impl FileTreeProjection {
                 .or_default()
                 .push(node.entry.path.clone());
         }
+        let sort_mode = self.sort_mode;
         for siblings in self.children_by_parent.values_mut() {
             siblings.sort_by(|left, right| {
                 let left = &self.nodes[left];
                 let right = &self.nodes[right];
                 let left_dir = left.entry.kind == FileEntryKind::Directory;
                 let right_dir = right.entry.kind == FileEntryKind::Directory;
-                right_dir
-                    .cmp(&left_dir)
-                    .then_with(|| left.lower_name.cmp(&right.lower_name))
-                    .then_with(|| left.entry.path.cmp(&right.entry.path))
+                let dir_ord = right_dir.cmp(&left_dir);
+                dir_ord.then_with(|| match sort_mode {
+                    FileTreeSortMode::NameAsc => left
+                        .lower_name
+                        .cmp(&right.lower_name)
+                        .then_with(|| left.entry.path.cmp(&right.entry.path)),
+                    FileTreeSortMode::NameDesc => right
+                        .lower_name
+                        .cmp(&left.lower_name)
+                        .then_with(|| right.entry.path.cmp(&left.entry.path)),
+                    FileTreeSortMode::ModifiedDesc => right
+                        .entry
+                        .modified_at_ms
+                        .unwrap_or(i64::MIN)
+                        .cmp(&left.entry.modified_at_ms.unwrap_or(i64::MIN))
+                        .then_with(|| left.lower_name.cmp(&right.lower_name))
+                        .then_with(|| left.entry.path.cmp(&right.entry.path)),
+                    FileTreeSortMode::SizeDesc => right
+                        .entry
+                        .size_bytes
+                        .unwrap_or(0)
+                        .cmp(&left.entry.size_bytes.unwrap_or(0))
+                        .then_with(|| left.lower_name.cmp(&right.lower_name))
+                        .then_with(|| left.entry.path.cmp(&right.entry.path)),
+                    FileTreeSortMode::TypeAsc => {
+                        let left_ext = left
+                            .lower_name
+                            .rsplit_once('.')
+                            .map(|(_, ext)| ext)
+                            .unwrap_or("");
+                        let right_ext = right
+                            .lower_name
+                            .rsplit_once('.')
+                            .map(|(_, ext)| ext)
+                            .unwrap_or("");
+                        left_ext
+                            .cmp(right_ext)
+                            .then_with(|| left.lower_name.cmp(&right.lower_name))
+                            .then_with(|| left.entry.path.cmp(&right.entry.path))
+                    }
+                })
             });
         }
     }
@@ -940,6 +1180,8 @@ impl FileTreeProjection {
                     name: root_name,
                 }],
                 path_chain: vec![String::new()],
+                size_bytes: None,
+                modified_at_ms: None,
             });
         }
         if !self.root_collapsed {
@@ -955,12 +1197,28 @@ impl FileTreeProjection {
                 &self.pending,
                 &query,
                 matching_paths.as_ref(),
+                self.show_hidden,
+                self.show_ignored,
                 &mut rows,
             );
         }
         self.visible_rows = Arc::new(rows);
         self.presentation_revision = self.presentation_revision.saturating_add(1).max(1);
     }
+}
+
+fn node_passes_visibility_filter(
+    node: &FileTreeNode,
+    show_hidden: bool,
+    show_ignored: bool,
+) -> bool {
+    if !show_hidden && node.entry.hidden {
+        return false;
+    }
+    if !show_ignored && node.entry.ignored {
+        return false;
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -976,6 +1234,8 @@ fn append_visible_children(
     pending: &BTreeMap<String, PendingFileMutation>,
     query: &str,
     matching_paths: Option<&BTreeSet<String>>,
+    show_hidden: bool,
+    show_ignored: bool,
     rows: &mut Vec<FileExplorerRow>,
 ) {
     let Some(child_paths) = children.get(parent) else {
@@ -985,13 +1245,23 @@ fn append_visible_children(
         if rows.len() >= FILE_TREE_MAX_ROWS {
             return;
         }
-        if !nodes.contains_key(child_path) {
+        let Some(child_node) = nodes.get(child_path) else {
+            continue;
+        };
+        if !node_passes_visibility_filter(child_node, show_hidden, show_ignored) {
             continue;
         }
         if matching_paths.is_some_and(|paths| !paths.contains(child_path)) {
             continue;
         }
-        let path_chain = compact_directory_chain(child_path, nodes, children, matching_paths);
+        let path_chain = compact_directory_chain(
+            child_path,
+            nodes,
+            children,
+            matching_paths,
+            show_hidden,
+            show_ignored,
+        );
         let visible_path = path_chain.last().unwrap_or(child_path);
         let Some(visible_node) = nodes.get(visible_path) else {
             continue;
@@ -1068,6 +1338,8 @@ fn append_visible_children(
             accessible_name: format!("{display_name}{status}"),
             segments,
             path_chain: path_chain.clone(),
+            size_bytes: visible_node.entry.size_bytes,
+            modified_at_ms: visible_node.entry.modified_at_ms,
         });
 
         let selected_chain_index = selected_directory_path
@@ -1101,6 +1373,8 @@ fn append_visible_children(
                 pending,
                 query,
                 matching_paths,
+                show_hidden,
+                show_ignored,
                 rows,
             );
         }
@@ -1112,6 +1386,8 @@ fn compact_directory_chain(
     nodes: &BTreeMap<String, FileTreeNode>,
     children: &BTreeMap<String, Vec<String>>,
     matching_paths: Option<&BTreeSet<String>>,
+    show_hidden: bool,
+    show_ignored: bool,
 ) -> Vec<String> {
     let mut chain = vec![start_path.to_string()];
     let mut current_path = start_path;
@@ -1124,7 +1400,11 @@ fn compact_directory_chain(
         };
         let visible_children = child_paths
             .iter()
-            .filter(|path| matching_paths.is_none_or(|matching| matching.contains(*path)))
+            .filter(|path| {
+                nodes.get(path.as_str()).is_some_and(|node| {
+                    node_passes_visibility_filter(node, show_hidden, show_ignored)
+                }) && matching_paths.is_none_or(|matching| matching.contains(*path))
+            })
             .collect::<Vec<_>>();
         let [next_path] = visible_children.as_slice() else {
             break;

@@ -237,10 +237,11 @@ use crate::usage_hover::{
 use vibex_core::AgentSubscriptionQuota;
 
 use crate::actions::{
-    FocusSettingsSearch, GoToLineInEditor, NavigateBack, NavigateForward, NewSession,
-    OpenCommandPalette, OpenConversationFind, OpenRuntimeManager, OpenSettings, PairMobileDevice,
-    RedoImageEdit, RetryRuntime, SaveActiveFile, ToggleComposerMode, TogglePreview,
-    ToggleRightRail, ToggleSidebar, UndoImageEdit,
+    FocusSettingsSearch, FocusWorkspaceSearch, FormatActiveFile, GoToLineInEditor, NavigateBack,
+    NavigateForward, NewSession, OpenCommandPalette, OpenConversationFind, OpenDocumentOutline,
+    OpenQuickOpen, OpenRuntimeManager, OpenSettings, PairMobileDevice, RedoImageEdit, RetryRuntime,
+    SaveActiveFile, SendSelectionToChat, ToggleComposerMode, ToggleLineComment, TogglePreview,
+    ToggleRightRail, ToggleSidebar, UndoImageEdit, ZoomEditorIn, ZoomEditorOut, ZoomEditorReset,
 };
 
 use crate::activity_indicator::ActivityIndicator;
@@ -248,7 +249,7 @@ use crate::appearance_background;
 use crate::appearance_theme;
 use crate::assets::{agent_brand_asset, agent_brand_icon, model_brand_icon, window_icon};
 use crate::code_workbench::{
-    CodeRightRail, CodeWorkbench, CodeWorkbenchEvent, CodeWorkbenchPersistedState,
+    CodeRightRail, CodeWorkbench, CodeWorkbenchEvent, CodeWorkbenchPersistedState, FileRowDrag,
     PreviewWindowHost, RightRailMode,
 };
 use crate::directory_picker::{
@@ -12456,6 +12457,10 @@ struct CommandPaletteSection {
 /// bar, the toolbar, and the keyboard — not only from the palette.
 const COMMAND_PALETTE_ACTIONS: &[&str] = &[
     "new_session",
+    "open_quick_open",
+    "focus_workspace_search",
+    "open_document_outline",
+    "format_active_file",
     "open_settings",
     "open_runtime_manager",
     "open_conversation_find",
@@ -15027,9 +15032,10 @@ impl VibexWorkbench {
                 cx.notify();
             },
         ));
-        agent_subscriptions.push(cx.subscribe(
+        agent_subscriptions.push(cx.subscribe_in(
             &code_workbench,
-            |this, _, event: &CodeWorkbenchEvent, cx| match event {
+            window,
+            |this, _, event: &CodeWorkbenchEvent, window, cx| match event {
                 CodeWorkbenchEvent::LayoutChanged { fullscreen } => {
                     if this.preview_fullscreen_active != *fullscreen {
                         this.preview_fullscreen_active = *fullscreen;
@@ -15048,6 +15054,12 @@ impl VibexWorkbench {
                 }
                 CodeWorkbenchEvent::InlineUiSurfaceReady => {
                     cx.notify();
+                }
+                CodeWorkbenchEvent::InsertComposerReference { text, focus } => {
+                    this.insert_composer_text_reference(text.clone(), *focus, window, cx);
+                }
+                CodeWorkbenchEvent::FocusWorkspaceSearchRequested => {
+                    this.open_right_rail_mode(RightRailMode::Files, cx);
                 }
             },
         ));
@@ -57051,6 +57063,125 @@ impl VibexWorkbench {
             .update(cx, |workbench, cx| workbench.begin_goto_line(window, cx));
     }
 
+    fn on_open_quick_open(
+        &mut self,
+        _: &OpenQuickOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_workbench
+            .update(cx, |workbench, cx| workbench.open_quick_open(window, cx));
+    }
+
+    fn on_focus_workspace_search(
+        &mut self,
+        _: &FocusWorkspaceSearch,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_right_rail_mode(RightRailMode::Files, cx);
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.request_focus_workspace_search(cx);
+        });
+    }
+
+    fn on_open_document_outline(
+        &mut self,
+        _: &OpenDocumentOutline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.open_document_outline(window, cx);
+        });
+    }
+
+    fn on_toggle_line_comment(
+        &mut self,
+        _: &ToggleLineComment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.toggle_line_comment_active(window, cx);
+        });
+    }
+
+    fn on_format_active_file(
+        &mut self,
+        _: &FormatActiveFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.format_active_file(window, cx);
+        });
+    }
+
+    fn on_zoom_editor_in(&mut self, _: &ZoomEditorIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.code_workbench
+            .update(cx, |workbench, cx| workbench.zoom_editor(Some(1), cx));
+    }
+
+    fn on_zoom_editor_out(&mut self, _: &ZoomEditorOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.code_workbench
+            .update(cx, |workbench, cx| workbench.zoom_editor(Some(-1), cx));
+    }
+
+    fn on_zoom_editor_reset(
+        &mut self,
+        _: &ZoomEditorReset,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_workbench
+            .update(cx, |workbench, cx| workbench.zoom_editor(None, cx));
+    }
+
+    fn on_send_selection_to_chat(
+        &mut self,
+        _: &SendSelectionToChat,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.send_selection_to_chat(cx);
+        });
+    }
+
+    fn insert_composer_text_reference(
+        &mut self,
+        text: String,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(composer_input) = self.composer_input.clone() else {
+            return;
+        };
+        composer_input.update(cx, |input, cx| {
+            let existing = input.value();
+            let needs_leading_space = !existing.is_empty()
+                && !existing.ends_with(char::is_whitespace)
+                && !text.starts_with(char::is_whitespace);
+            let insertion = if needs_leading_space {
+                format!(" {text} ")
+            } else if text.ends_with('\n') || text.ends_with(' ') {
+                text
+            } else {
+                format!("{text} ")
+            };
+            input.replace(insertion, window, cx);
+            if focus {
+                input.focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
     fn set_theme(&mut self, mode: ModelThemeMode, window: &mut Window, cx: &mut Context<Self>) {
         self.ui_state.appearance.theme = mode;
         let backdrop = self.backdrop();
@@ -88273,6 +88404,28 @@ impl VibexWorkbench {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.add_composer_paths(paths, window, cx)
             }))
+            .on_drop(cx.listener(|this, drag: &FileRowDrag, window, cx| {
+                let paths: Vec<&str> = if drag.paths.is_empty() {
+                    vec![drag.path.as_str()]
+                } else {
+                    drag.paths.iter().map(String::as_str).collect()
+                };
+                let mentions = paths
+                    .into_iter()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| {
+                        if p.contains(' ') {
+                            format!("@\"{p}\"")
+                        } else {
+                            format!("@{p}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !mentions.is_empty() {
+                    this.insert_composer_text_reference(mentions, true, window, cx);
+                }
+            }))
             .when_some(composer_companion, |this, companion| {
                 let lane = div()
                     .w_full()
@@ -100494,6 +100647,15 @@ const FOUNDATION_SHORTCUTS: &[(&str, &str)] = &[
     ("navigate_forward", "alt-right"),
     ("undo_image_edit", UNDO_IMAGE_EDIT_SHORTCUT),
     ("redo_image_edit", REDO_IMAGE_EDIT_SHORTCUT),
+    ("open_quick_open", "cmd-p"),
+    ("focus_workspace_search", "cmd-shift-f"),
+    ("open_document_outline", "cmd-shift-."),
+    ("toggle_line_comment", "cmd-/"),
+    ("format_active_file", "alt-shift-f"),
+    ("zoom_editor_in", "cmd-="),
+    ("zoom_editor_out", "cmd--"),
+    ("zoom_editor_reset", "cmd-0"),
+    ("send_selection_to_chat", "cmd-l"),
 ];
 
 // The image editor mirrors the text-input undo/redo chords so muscle memory carries over, and the
@@ -100554,6 +100716,38 @@ fn shortcut_action_label(action: &str, strings: &'static Strings) -> &'static st
         "redo_image_edit" => {
             locale::text_for(locale, "Redo image edit", "重做图片编辑", "重做圖片編輯")
         }
+        "open_quick_open" => {
+            locale::text_for(locale, "Quick open file", "快速打开文件", "快速開啟檔案")
+        }
+        "focus_workspace_search" => {
+            locale::text_for(locale, "Search in files", "在文件中搜索", "在檔案中搜尋")
+        }
+        "open_document_outline" => {
+            locale::text_for(locale, "Go to symbol in file", "跳转到文件符号", "跳轉到檔案符號")
+        }
+        "toggle_line_comment" => {
+            locale::text_for(locale, "Toggle line comment", "切换行注释", "切換行註解")
+        }
+        "format_active_file" => {
+            locale::text_for(locale, "Format active file", "格式化当前文件", "格式化目前檔案")
+        }
+        "zoom_editor_in" => {
+            locale::text_for(locale, "Zoom editor in", "放大编辑器字号", "放大編輯器字型")
+        }
+        "zoom_editor_out" => {
+            locale::text_for(locale, "Zoom editor out", "缩小编辑器字号", "縮小編輯器字型")
+        }
+        "zoom_editor_reset" => {
+            locale::text_for(locale, "Reset editor zoom", "重置编辑器字号", "重設編輯器字型")
+        }
+        "send_selection_to_chat" => {
+            locale::text_for(
+                locale,
+                "Send selection to chat",
+                "发送选中内容到对话",
+                "傳送選取內容到對話",
+            )
+        }
         _ => locale::text_for(locale, "Shortcut", "快捷键", "快速鍵"),
     }
 }
@@ -100570,9 +100764,21 @@ fn shortcut_action_group(action: &str, strings: &'static Strings) -> &'static st
             locale::text_for(locale, "Workbench", "工作台", "工作台")
         }
         "toggle_composer_mode" => locale::text_for(locale, "Composer", "输入框", "輸入框"),
-        "open_settings" | "open_conversation_find" | "open_command_palette" => navigation(),
+        "open_settings"
+        | "open_conversation_find"
+        | "open_command_palette"
+        | "open_quick_open"
+        | "focus_workspace_search" => navigation(),
         "retry_runtime" => locale::text_for(locale, "Runtime", "运行时", "執行階段"),
-        "save_active_file" | "goto_line_in_editor" => {
+        "save_active_file"
+        | "goto_line_in_editor"
+        | "open_document_outline"
+        | "toggle_line_comment"
+        | "format_active_file"
+        | "zoom_editor_in"
+        | "zoom_editor_out"
+        | "zoom_editor_reset"
+        | "send_selection_to_chat" => {
             locale::text_for(locale, "Editor", "编辑器", "編輯器")
         }
         "navigate_back" | "navigate_forward" => navigation(),
@@ -102329,6 +102535,10 @@ fn command_palette_action_keywords(action: &'static str) -> Vec<&'static str> {
         "toggle_right_rail" => "panel files git",
         "navigate_back" => "history previous",
         "navigate_forward" => "history next",
+        "open_quick_open" => "file go to open path jump",
+        "focus_workspace_search" => "grep find files replace workspace",
+        "open_document_outline" => "symbol outline function struct jump",
+        "format_active_file" => "prettier rustfmt format document code",
         _ => "",
     });
     keywords
@@ -102352,6 +102562,10 @@ fn command_palette_action(action: &'static str) -> Option<Box<dyn gpui::Action>>
         "navigate_back" => Box::new(NavigateBack),
         "navigate_forward" => Box::new(NavigateForward),
         "pair_mobile_device" => Box::new(PairMobileDevice),
+        "open_quick_open" => Box::new(OpenQuickOpen),
+        "focus_workspace_search" => Box::new(FocusWorkspaceSearch),
+        "open_document_outline" => Box::new(OpenDocumentOutline),
+        "format_active_file" => Box::new(FormatActiveFile),
         _ => return None,
     })
 }
@@ -102388,6 +102602,10 @@ fn command_palette_action_icon(action: &'static str) -> Icon {
         "navigate_back" => Icon::new(IconName::ArrowLeft),
         "navigate_forward" => Icon::new(IconName::ArrowRight),
         "pair_mobile_device" => Icon::new(IconName::Network),
+        "open_quick_open" => Icon::new(IconName::File),
+        "focus_workspace_search" => Icon::new(IconName::Search),
+        "open_document_outline" => Icon::empty().path("icons/vibex/braces.svg"),
+        "format_active_file" => Icon::empty().path("icons/vibex/sparkles.svg"),
         _ => Icon::new(IconName::Asterisk),
     }
 }
@@ -117491,6 +117709,15 @@ impl Render for VibexWorkbench {
             .on_action(cx.listener(Self::on_retry_runtime))
             .on_action(cx.listener(Self::on_save_active_file))
             .on_action(cx.listener(Self::on_goto_line_in_editor))
+            .on_action(cx.listener(Self::on_open_quick_open))
+            .on_action(cx.listener(Self::on_focus_workspace_search))
+            .on_action(cx.listener(Self::on_open_document_outline))
+            .on_action(cx.listener(Self::on_toggle_line_comment))
+            .on_action(cx.listener(Self::on_format_active_file))
+            .on_action(cx.listener(Self::on_zoom_editor_in))
+            .on_action(cx.listener(Self::on_zoom_editor_out))
+            .on_action(cx.listener(Self::on_zoom_editor_reset))
+            .on_action(cx.listener(Self::on_send_selection_to_chat))
             .on_action(cx.listener(Self::on_navigate_back))
             .on_action(cx.listener(Self::on_navigate_forward))
             .on_action(cx.listener(Self::on_undo_image_edit))
@@ -118320,6 +118547,31 @@ fn bind_action(
         }
         "undo_image_edit" | "vibex::UndoImageEdit" => push!(UndoImageEdit, "vibex::UndoImageEdit"),
         "redo_image_edit" | "vibex::RedoImageEdit" => push!(RedoImageEdit, "vibex::RedoImageEdit"),
+        "open_quick_open" | "vibex::OpenQuickOpen" => {
+            push!(OpenQuickOpen, "vibex::OpenQuickOpen")
+        }
+        "focus_workspace_search" | "vibex::FocusWorkspaceSearch" => {
+            push!(FocusWorkspaceSearch, "vibex::FocusWorkspaceSearch")
+        }
+        "open_document_outline" | "vibex::OpenDocumentOutline" => {
+            push!(OpenDocumentOutline, "vibex::OpenDocumentOutline")
+        }
+        "toggle_line_comment" | "vibex::ToggleLineComment" => {
+            push!(ToggleLineComment, "vibex::ToggleLineComment")
+        }
+        "format_active_file" | "vibex::FormatActiveFile" => {
+            push!(FormatActiveFile, "vibex::FormatActiveFile")
+        }
+        "zoom_editor_in" | "vibex::ZoomEditorIn" => push!(ZoomEditorIn, "vibex::ZoomEditorIn"),
+        "zoom_editor_out" | "vibex::ZoomEditorOut" => {
+            push!(ZoomEditorOut, "vibex::ZoomEditorOut")
+        }
+        "zoom_editor_reset" | "vibex::ZoomEditorReset" => {
+            push!(ZoomEditorReset, "vibex::ZoomEditorReset")
+        }
+        "send_selection_to_chat" | "vibex::SendSelectionToChat" => {
+            push!(SendSelectionToChat, "vibex::SendSelectionToChat")
+        }
         _ => {}
     }
 }
@@ -118341,6 +118593,15 @@ fn action_name(action: &str) -> &'static str {
         "navigate_forward" => "vibex::NavigateForward",
         "undo_image_edit" => "vibex::UndoImageEdit",
         "redo_image_edit" => "vibex::RedoImageEdit",
+        "open_quick_open" => "vibex::OpenQuickOpen",
+        "focus_workspace_search" => "vibex::FocusWorkspaceSearch",
+        "open_document_outline" => "vibex::OpenDocumentOutline",
+        "toggle_line_comment" => "vibex::ToggleLineComment",
+        "format_active_file" => "vibex::FormatActiveFile",
+        "zoom_editor_in" => "vibex::ZoomEditorIn",
+        "zoom_editor_out" => "vibex::ZoomEditorOut",
+        "zoom_editor_reset" => "vibex::ZoomEditorReset",
+        "send_selection_to_chat" => "vibex::SendSelectionToChat",
         _ => "vibex::NoAction",
     }
 }

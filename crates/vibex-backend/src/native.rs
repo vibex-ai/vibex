@@ -1901,7 +1901,10 @@ impl FileBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime.files().list_tree(&request).map_err(Into::into)
+            runtime
+                .files()
+                .list_native_tree(&request)
+                .map_err(Into::into)
         })
     }
 
