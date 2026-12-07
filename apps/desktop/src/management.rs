@@ -106,7 +106,9 @@ use crate::terminal_transport::{
 use crate::theme;
 
 const MANAGEMENT_SIDEBAR_WIDTH: f32 = 368.0;
-const MANAGEMENT_WIDE_BREAKPOINT: f32 = 1024.0;
+const MANAGEMENT_SIDEBAR_MIN_WIDTH: f32 = 280.0;
+const MANAGEMENT_SIDEBAR_WIDTH_RATIO: f32 = 0.36;
+const MANAGEMENT_WIDE_BREAKPOINT: f32 = 720.0;
 /// The size both authoring dialogs open at: adding a Provider and composing a
 /// route group are two steps of one flow, so the window must not resize between
 /// them. The bounds keep a short window usable and a large one from turning a
@@ -2221,6 +2223,12 @@ pub struct ManagementCenter {
     selected_scheduled_task_id: Option<String>,
     compact_sidebar_height: f32,
     compact_sidebar_resize_drag: Option<ManagementSidebarResizeDragState>,
+    /// Last measured `(viewport_width, panel_width)` of the Config Center root.
+    ///
+    /// Sizing against the panel's own width keeps the layout responsive when
+    /// the host workbench docks or collapses its outer sidebar without changing
+    /// the window width.
+    layout_width: Option<(f32, f32)>,
     profile_editor_open: bool,
     editing_profile_id: Option<String>,
     /// The catalogue id a saved Provider remembers, held for this edit session.
@@ -3238,6 +3246,7 @@ impl ManagementCenter {
             selected_scheduled_task_id: None,
             compact_sidebar_height: MANAGEMENT_COMPACT_SIDEBAR_DEFAULT_HEIGHT,
             compact_sidebar_resize_drag: None,
+            layout_width: None,
             gateway: vibex_core::GatewaySnapshot::default(),
             providers: Vec::new(),
             provider_bindings: Vec::new(),
@@ -36362,7 +36371,9 @@ impl Render for ManagementCenter {
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
         let viewport_height = f32::from(viewport.height);
-        let wide = management_uses_wide_layout(viewport_width);
+        let available_width = self.effective_layout_width(viewport_width);
+        let wide = management_uses_wide_layout(available_width);
+        let sidebar_width = management_sidebar_width(available_width);
         let provider_sidebar =
             management_primary_section(self.navigation.active) == ManagementSection::Providers;
         let (compact_min_height, compact_max_height) =
@@ -36380,10 +36391,7 @@ impl Render for ManagementCenter {
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
             .when(wide, |sidebar| {
-                sidebar
-                    .w(px(MANAGEMENT_SIDEBAR_WIDTH))
-                    .h_full()
-                    .border_r_1()
+                sidebar.w(px(sidebar_width)).h_full().border_r_1()
             })
             .when(!wide, |sidebar| {
                 sidebar.w_full().h(px(compact_sidebar_height))
@@ -36432,21 +36440,21 @@ impl Render for ManagementCenter {
             || self.provider_workspace_detail_owns_scroll()
         {
             pane.id("management-provider-workspace-scroll")
-                .when(viewport_width < 640.0, |main| main.p_3())
-                .when(viewport_width >= 640.0, |main| main.p_4())
+                .when(available_width < 640.0, |main| main.p_3())
+                .when(available_width >= 640.0, |main| main.p_4())
                 .into_any_element()
         } else if provider_sidebar {
             pane.id("management-provider-workspace-scroll")
-                .when(viewport_width < 640.0, |main| main.p_3())
-                .when(viewport_width >= 640.0, |main| main.p_4())
+                .when(available_width < 640.0, |main| main.p_3())
+                .when(available_width >= 640.0, |main| main.p_4())
                 .track_scroll(&self.workspace_create_scroll)
                 .overflow_y_scroll()
                 .pinned_scrollbar(&self.workspace_create_scroll, ScrollbarAxis::Vertical)
                 .into_any_element()
         } else {
             pane.id("management-provider-workspace-scroll")
-                .when(viewport_width < 640.0, |main| main.p_3())
-                .when(viewport_width >= 640.0, |main| main.p_4())
+                .when(available_width < 640.0, |main| main.p_3())
+                .when(available_width >= 640.0, |main| main.p_4())
                 .overflow_y_scrollbar()
                 .into_any_element()
         };
@@ -36473,6 +36481,7 @@ impl Render for ManagementCenter {
                 .child(main)
                 .into_any_element()
         };
+        let layout_width_target = cx.entity().downgrade();
         div()
             .id("management-center")
             .relative()
@@ -36483,6 +36492,13 @@ impl Render for ManagementCenter {
             .text_color(cx.theme().foreground)
             .when(self.compact_sidebar_resize_drag.is_some(), |root| {
                 root.cursor_ns_resize()
+            })
+            .on_prepaint(move |bounds, window, cx| {
+                let viewport_width = f32::from(window.viewport_size().width);
+                let panel_width = f32::from(bounds.size.width);
+                let _ = layout_width_target.update(cx, |this, cx| {
+                    this.record_layout_width(viewport_width, panel_width, cx);
+                });
             })
             .child(layout)
     }
@@ -36500,11 +36516,59 @@ fn management_compact_sidebar_height_limits(viewport_height: f32) -> (f32, f32) 
     (MANAGEMENT_COMPACT_SIDEBAR_MIN_HEIGHT, max_height)
 }
 
-fn management_uses_wide_layout(viewport_width: f32) -> bool {
-    viewport_width >= MANAGEMENT_WIDE_BREAKPOINT
+fn management_uses_wide_layout(available_width: f32) -> bool {
+    available_width >= MANAGEMENT_WIDE_BREAKPOINT
+}
+
+fn management_sidebar_width(available_width: f32) -> f32 {
+    (available_width * MANAGEMENT_SIDEBAR_WIDTH_RATIO)
+        .round()
+        .clamp(MANAGEMENT_SIDEBAR_MIN_WIDTH, MANAGEMENT_SIDEBAR_WIDTH)
 }
 
 impl ManagementCenter {
+    fn effective_layout_width(&self, viewport_width: f32) -> f32 {
+        match self.layout_width {
+            Some((recorded_viewport, panel_width))
+                if (viewport_width - recorded_viewport).abs() < 1.0 =>
+            {
+                panel_width
+            }
+            _ => viewport_width,
+        }
+    }
+
+    fn record_layout_width(
+        &mut self,
+        viewport_width: f32,
+        panel_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !viewport_width.is_finite()
+            || viewport_width <= 0.0
+            || !panel_width.is_finite()
+            || panel_width <= 0.0
+        {
+            return;
+        }
+        let previous_width = self.effective_layout_width(viewport_width);
+        let previous_wide = management_uses_wide_layout(previous_width);
+        let previous_sidebar = management_sidebar_width(previous_width);
+        let previous_compact_padding = previous_width < 640.0;
+
+        self.layout_width = Some((viewport_width, panel_width));
+
+        let next_wide = management_uses_wide_layout(panel_width);
+        let next_sidebar = management_sidebar_width(panel_width);
+        let next_compact_padding = panel_width < 640.0;
+        if next_wide != previous_wide
+            || (next_wide && (next_sidebar - previous_sidebar).abs() >= 1.0)
+            || next_compact_padding != previous_compact_padding
+        {
+            cx.notify();
+        }
+    }
+
     /// Whether the section body scrolls a list of its own.
     fn section_body_owns_its_scroll(&self) -> bool {
         match management_primary_section(self.navigation.active) {
@@ -47097,9 +47161,17 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn management_keeps_side_by_side_layout_at_common_desktop_widths() {
-        assert!(!management_uses_wide_layout(1_023.0));
+        assert!(!management_uses_wide_layout(719.0));
+        assert!(management_uses_wide_layout(720.0));
+        assert!(management_uses_wide_layout(800.0));
         assert!(management_uses_wide_layout(1_024.0));
         assert!(management_uses_wide_layout(1_270.0));
+
+        assert_eq!(management_sidebar_width(720.0), MANAGEMENT_SIDEBAR_MIN_WIDTH);
+        assert_eq!(management_sidebar_width(800.0), 288.0);
+        assert_eq!(management_sidebar_width(900.0), 324.0);
+        assert_eq!(management_sidebar_width(1_024.0), MANAGEMENT_SIDEBAR_WIDTH);
+        assert_eq!(management_sidebar_width(1_440.0), MANAGEMENT_SIDEBAR_WIDTH);
     }
 
     #[test]
