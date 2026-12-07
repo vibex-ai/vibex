@@ -21,7 +21,7 @@ use vibex_core::{
     SetUiSurfacePinnedRequest, TimelinePayload, UiButtonKind, UiChartKind, UiGap,
     UiInteractionMode, UiNode, UiNodeKind, UiNumber, UiSemanticTone, UiSpecDocument,
     UiStackDirection, UiSurfaceActionPayload, UiSurfaceMode, UiSurfacePayload,
-    UiSurfaceQuoteReference, UiSurfaceStatus, format_ui_surface_quote_attachment,
+    UiSurfaceQuoteReference, UiSurfaceStatus, UiTableColumn, format_ui_surface_quote_attachment,
 };
 use vibex_desktop_model::{ComposerAttachment, TimelineRow};
 use vibex_ui::{
@@ -654,6 +654,25 @@ impl VibexWorkbench {
             self.timeline_scroll.scroll_to_reveal_item(turn_index);
         }
         cx.notify();
+    }
+
+    fn invalidate_ui_surface_turn_measurement(&mut self, surface_id: &str) {
+        let target_row_id = format!("ui-surface:{surface_id}");
+        let turns = self.conversation_turns_cached();
+        let turn_id = turns.iter().rev().find_map(|turn| {
+            let matches = turn.process_rows.iter().any(|row| {
+                row.kind == vibex_desktop_model::TimelineRowKind::UiSurface
+                    && (row.id == target_row_id
+                        || self.ui_surface_for_row(row).is_some_and(|resolved| {
+                            resolved.payload.surface_id.as_str() == surface_id
+                        }))
+            });
+            matches.then(|| turn.id.clone())
+        });
+        if let Some(turn_id) = turn_id {
+            self.invalidate_timeline_turn_measurement(&turn_id);
+            self.rebuild_timeline_sizes();
+        }
     }
 
     pub(super) fn render_pinned_ui_surfaces_strip(
@@ -1568,6 +1587,7 @@ impl VibexWorkbench {
                                         .entry(toggle_json_id.clone())
                                         .or_default();
                                     entry.show_raw_json = !entry.show_raw_json;
+                                    this.invalidate_ui_surface_turn_measurement(&toggle_json_id);
                                     cx.notify();
                                 })),
                         )
@@ -1585,6 +1605,7 @@ impl VibexWorkbench {
                                         .entry(collapse_id.clone())
                                         .or_default();
                                     entry.expanded_after_settled = false;
+                                    this.invalidate_ui_surface_turn_measurement(&collapse_id);
                                     cx.notify();
                                 })),
                         )
@@ -1783,6 +1804,7 @@ impl VibexWorkbench {
             .on_click(cx.listener(move |this, _, _, cx| {
                 let entry = this.ui_surface_forms.entry(expand_id.clone()).or_default();
                 entry.expanded_after_settled = true;
+                this.invalidate_ui_surface_turn_measurement(&expand_id);
                 cx.notify();
             }))
             .child(
@@ -2068,6 +2090,8 @@ impl VibexWorkbench {
                         .tone
                         .map(|tone| ui_tone_color(tone, cx))
                         .unwrap_or_else(|| cx.theme().foreground);
+                    let align_left =
+                        display_text_width(&item.value) > 40 || item.value.contains('\n');
                     h_flex()
                         .w_full()
                         .min_w_0()
@@ -2082,8 +2106,10 @@ impl VibexWorkbench {
                         })
                         .child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .max_w(relative(0.42))
                                 .text_xs()
+                                .line_height(relative(1.45))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(item.key.clone()),
                         )
@@ -2091,8 +2117,9 @@ impl VibexWorkbench {
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .text_right()
+                                .when(!align_left, |this| this.text_right())
                                 .text_xs()
+                                .line_height(relative(1.45))
                                 .font_medium()
                                 .text_color(value_color)
                                 .child(item.value.clone()),
@@ -2106,6 +2133,7 @@ impl VibexWorkbench {
                     .ui_surface_forms
                     .get(&surface_id_str)
                     .and_then(|form| form.selected_table_row(&table_node_id));
+                let col_weights = compute_table_column_weights(columns, rows);
                 v_flex()
                     .w_full()
                     .min_w_0()
@@ -2117,55 +2145,299 @@ impl VibexWorkbench {
                         h_flex()
                             .w_full()
                             .min_w_0()
+                            .items_start()
                             .bg(cx.theme().secondary.opacity(0.75))
                             .px_2p5()
                             .py_1p5()
                             .gap_2()
-                            .children(columns.iter().map(|col| {
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
+                            .children(columns.iter().enumerate().map(|(col_idx, col)| {
+                                let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
+                                flex_column_cell(weight)
+                                    .overflow_hidden()
                                     .text_xs()
+                                    .line_height(relative(1.4))
                                     .font_semibold()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(col.label.clone())
-                            })),
+                            }))
+                            .child(div().w(px(16.0)).flex_none()),
                     )
                     .children(rows.iter().enumerate().map(|(row_idx, row_cells)| {
                         let is_selected = selected_row_idx == Some(row_idx);
                         let sid = surface_id_str.clone();
                         let tid = table_node_id.clone();
-                        h_flex()
-                            .id(format!(
-                                "ui-table-row:{surface_id_str}:{table_node_id}:{row_idx}"
-                            ))
+                        let quote_ref =
+                            build_table_row_quote_reference(surface, columns, row_idx, row_cells);
+                        let copy_text = format_table_row_copy_text(columns, row_cells);
+                        let collapse_sid = surface_id_str.clone();
+                        let collapse_tid = table_node_id.clone();
+                        let row_detail_title = row_cells
+                            .iter()
+                            .find(|cell| !cell.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_default();
+
+                        v_flex()
                             .w_full()
                             .min_w_0()
                             .border_t_1()
                             .border_color(cx.theme().border.opacity(0.55))
-                            .px_2p5()
-                            .py_1p5()
-                            .gap_2()
-                            .cursor_pointer()
-                            .when(is_selected, |this| {
-                                this.bg(cx.theme().primary.opacity(0.12))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let form = this.ui_surface_forms.entry(sid.clone()).or_default();
-                                form.toggle_table_row(tid.clone(), row_idx);
-                                cx.notify();
-                            }))
-                            .children(columns.iter().enumerate().map(|(col_idx, _)| {
-                                let cell = row_cells.get(col_idx).cloned().unwrap_or_default();
-                                div()
+                            .child(
+                                h_flex()
+                                    .id(format!(
+                                        "ui-table-row:{surface_id_str}:{table_node_id}:{row_idx}"
+                                    ))
+                                    .w_full()
                                     .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground)
-                                    .child(cell)
-                            }))
+                                    .items_start()
+                                    .px_2p5()
+                                    .py_2()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .when(is_selected, |this| {
+                                        this.bg(cx.theme().primary.opacity(0.12))
+                                    })
+                                    .when(!is_selected, |this| {
+                                        this.hover(|style| {
+                                            style.bg(cx.theme().secondary.opacity(0.42))
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let form =
+                                            this.ui_surface_forms.entry(sid.clone()).or_default();
+                                        form.toggle_table_row(tid.clone(), row_idx);
+                                        this.invalidate_ui_surface_turn_measurement(&sid);
+                                        cx.notify();
+                                    }))
+                                    .children(columns.iter().enumerate().map(|(col_idx, _)| {
+                                        let weight =
+                                            col_weights.get(col_idx).copied().unwrap_or(1.0);
+                                        let cell =
+                                            row_cells.get(col_idx).cloned().unwrap_or_default();
+                                        flex_column_cell(weight)
+                                            .overflow_hidden()
+                                            .text_xs()
+                                            .line_height(relative(1.45))
+                                            .text_color(cx.theme().foreground)
+                                            .child(cell)
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(16.0))
+                                            .flex_none()
+                                            .pt(px(2.0))
+                                            .flex()
+                                            .justify_end()
+                                            .child(
+                                                Icon::new(if is_selected {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .size(px(12.0))
+                                                .text_color(if is_selected {
+                                                    cx.theme().primary
+                                                } else {
+                                                    cx.theme().muted_foreground.opacity(0.7)
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .when(is_selected, |this| {
+                                this.child(
+                                    v_flex()
+                                        .id(format!(
+                                            "ui-table-row-detail:{surface_id_str}:{table_node_id}:{row_idx}"
+                                        ))
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .border_t_1()
+                                        .border_color(cx.theme().primary.opacity(0.25))
+                                        .bg(cx.theme().background.opacity(0.85))
+                                        .px_3()
+                                        .py_2p5()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .min_w_0()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .flex_none()
+                                                                .rounded(px(4.0))
+                                                                .bg(cx.theme().primary.opacity(0.14))
+                                                                .px_1p5()
+                                                                .py(px(1.0))
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().primary)
+                                                                .child(format!(
+                                                                    "{} #{}",
+                                                                    locale::text(
+                                                                        "Details",
+                                                                        "详情",
+                                                                        "詳情",
+                                                                    ),
+                                                                    row_idx + 1
+                                                                )),
+                                                        )
+                                                        .when(
+                                                            !row_detail_title.is_empty(),
+                                                            |this| {
+                                                                this.child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .flex_1()
+                                                                        .truncate()
+                                                                        .text_xs()
+                                                                        .font_medium()
+                                                                        .text_color(
+                                                                            cx.theme()
+                                                                                .muted_foreground,
+                                                                        )
+                                                                        .child(row_detail_title),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_none()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new(format!(
+                                                                "ui-table-row-quote:{surface_id_str}:{table_node_id}:{row_idx}"
+                                                            ))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label(locale::text(
+                                                                "Quote row",
+                                                                "引用此行",
+                                                                "引用此行",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.quote_ui_surface_reference(
+                                                                        quote_ref.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            Button::new(format!(
+                                                                "ui-table-row-copy:{surface_id_str}:{table_node_id}:{row_idx}"
+                                                            ))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::Copy)
+                                                            .label(locale::text(
+                                                                "Copy",
+                                                                "复制",
+                                                                "複製",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            copy_text.clone(),
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            Button::new(format!(
+                                                                "ui-table-row-close:{surface_id_str}:{table_node_id}:{row_idx}"
+                                                            ))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label(locale::text(
+                                                                "Collapse",
+                                                                "收起",
+                                                                "收起",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let form = this
+                                                                        .ui_surface_forms
+                                                                        .entry(collapse_sid.clone())
+                                                                        .or_default();
+                                                                    form.toggle_table_row(
+                                                                        collapse_tid.clone(),
+                                                                        row_idx,
+                                                                    );
+                                                                    this.invalidate_ui_surface_turn_measurement(
+                                                                        &collapse_sid,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .w_full()
+                                                .min_w_0()
+                                                .gap_2()
+                                                .children(columns.iter().enumerate().map(
+                                                    |(col_idx, col)| {
+                                                        let value = row_cells
+                                                            .get(col_idx)
+                                                            .map(|s| s.trim())
+                                                            .filter(|s| !s.is_empty())
+                                                            .unwrap_or("—")
+                                                            .to_string();
+                                                        v_flex()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .when(col_idx > 0, |this| {
+                                                                this.pt_1p5()
+                                                                    .border_t_1()
+                                                                    .border_color(
+                                                                        cx.theme()
+                                                                            .border
+                                                                            .opacity(0.45),
+                                                                    )
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_semibold()
+                                                                    .text_color(
+                                                                        cx.theme().muted_foreground,
+                                                                    )
+                                                                    .child(col.label.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .min_w_0()
+                                                                    .text_xs()
+                                                                    .line_height(relative(1.55))
+                                                                    .text_color(
+                                                                        cx.theme().foreground,
+                                                                    )
+                                                                    .child(value),
+                                                            )
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            })
                     }))
                     .into_any_element()
             }
@@ -2510,6 +2782,7 @@ impl VibexWorkbench {
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             let form = this.ui_surface_forms.entry(sid.clone()).or_default();
                             form.set_active_tab(nid.clone(), tid.clone());
+                            this.invalidate_ui_surface_turn_measurement(&sid);
                             cx.notify();
                         }))
                     })
@@ -3503,5 +3776,178 @@ fn format_json_value(value: &serde_json::Value) -> String {
     }
 }
 
+fn display_text_width(text: &str) -> usize {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+fn compute_table_column_weights(columns: &[UiTableColumn], rows: &[Vec<String>]) -> Vec<f32> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, col)| {
+            let header_width = display_text_width(col.label.trim());
+            let mut max_cell_width = 0usize;
+            let mut sum_cell_width = 0usize;
+            let mut non_empty_count = 0usize;
+            for row in rows {
+                if let Some(cell) = row.get(col_idx) {
+                    let trimmed = cell.trim();
+                    if !trimmed.is_empty() {
+                        let w = display_text_width(trimmed);
+                        max_cell_width = max_cell_width.max(w);
+                        sum_cell_width += w;
+                        non_empty_count += 1;
+                    }
+                }
+            }
+            let avg_cell_width = if non_empty_count > 0 {
+                sum_cell_width as f32 / non_empty_count as f32
+            } else {
+                0.0
+            };
+            let blended_cell_width =
+                ((max_cell_width as f32) * 0.65 + avg_cell_width * 0.35).round() as usize;
+            let effective_width = blended_cell_width.max(header_width + 2).max(4);
+            (effective_width as f32).powf(0.8).clamp(4.0, 26.0)
+        })
+        .collect()
+}
+
+fn flex_column_cell(weight: f32) -> gpui::Div {
+    let mut cell = div().min_w_0();
+    cell.style().flex_grow = Some(weight.max(0.25));
+    cell.style().flex_shrink = Some(1.0);
+    cell.style().flex_basis = Some(px(0.0).into());
+    cell
+}
+
+fn build_table_row_quote_reference(
+    surface: &UiSurfacePayload,
+    columns: &[UiTableColumn],
+    row_idx: usize,
+    row_cells: &[String],
+) -> UiSurfaceQuoteReference {
+    let mut parts = Vec::new();
+    let mut selected_values = BTreeMap::new();
+    for (col_idx, col) in columns.iter().enumerate() {
+        let cell = row_cells.get(col_idx).map(String::as_str).unwrap_or("");
+        if !cell.is_empty() {
+            parts.push(format!("{}={cell}", col.label));
+        }
+        selected_values.insert(col.key.clone(), serde_json::Value::String(cell.to_string()));
+    }
+    let selected_summary = if parts.is_empty() {
+        format!("Row #{}", row_idx + 1)
+    } else {
+        format!("Row #{}: {}", row_idx + 1, parts.join(", "))
+    };
+    UiSurfaceQuoteReference {
+        surface_id: surface.surface_id.clone(),
+        revision: surface.revision,
+        title: surface.title.clone(),
+        origin_label: surface.origin_label.clone(),
+        selected_summary: Some(selected_summary),
+        selected_values,
+    }
+}
+
+fn format_table_row_copy_text(columns: &[UiTableColumn], row_cells: &[String]) -> String {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, col)| {
+            let value = row_cells
+                .get(col_idx)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("—");
+            format!("{}: {}", col.label, value)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[allow(dead_code)]
 fn _unused_map_guard(_: &BTreeMap<String, serde_json::Value>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_column_weights_give_long_prose_more_room_than_short_tags() {
+        let columns = vec![
+            UiTableColumn {
+                key: "priority".to_string(),
+                label: "优先级".to_string(),
+            },
+            UiTableColumn {
+                key: "topic".to_string(),
+                label: "优化点".to_string(),
+            },
+            UiTableColumn {
+                key: "pain".to_string(),
+                label: "现状痛点".to_string(),
+            },
+            UiTableColumn {
+                key: "plan".to_string(),
+                label: "建议方案".to_string(),
+            },
+        ];
+        let rows = vec![
+            vec![
+                "P0".to_string(),
+                "Bot 侧栏融入原生 Right Rail".to_string(),
+                "打开 Bot 检查器直接替换整个右侧栏，无法同时查看文件和记忆上下文。".to_string(),
+                "把 Bot 任务、记忆和工作区作为原生 Right Rail 标签页并存，点击即切。".to_string(),
+            ],
+            vec![
+                "P1".to_string(),
+                "记忆全宽编辑".to_string(),
+                "Memory 偏只读列表，缺乏沉浸式编辑与历史对比能力。".to_string(),
+                "右侧保持轻速查，点击某条记忆展开全宽编辑器并支持版本回溯。".to_string(),
+            ],
+        ];
+        let weights = compute_table_column_weights(&columns, &rows);
+        assert_eq!(weights.len(), 4);
+        assert!(
+            weights[0] < weights[1],
+            "short priority column should stay narrower than topic column: {weights:?}"
+        );
+        assert!(
+            weights[2] > weights[0] * 3.0 && weights[3] > weights[0] * 3.0,
+            "long prose columns should receive substantially wider share than P0 tag: {weights:?}"
+        );
+    }
+
+    #[test]
+    fn format_table_row_copy_text_preserves_full_values_and_empty_dash() {
+        let columns = vec![
+            UiTableColumn {
+                key: "priority".to_string(),
+                label: "优先级".to_string(),
+            },
+            UiTableColumn {
+                key: "plan".to_string(),
+                label: "建议方案".to_string(),
+            },
+            UiTableColumn {
+                key: "owner".to_string(),
+                label: "负责人".to_string(),
+            },
+        ];
+        let row = vec![
+            "P0".to_string(),
+            "完整展示每一行的所有文字，不再用省略号截断，支持点击查看详情并一键复制或引用。"
+                .to_string(),
+            String::new(),
+        ];
+        let text = format_table_row_copy_text(&columns, &row);
+        assert_eq!(
+            text,
+            "优先级: P0\n建议方案: 完整展示每一行的所有文字，不再用省略号截断，支持点击查看详情并一键复制或引用。\n负责人: —"
+        );
+    }
+}
