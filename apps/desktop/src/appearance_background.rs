@@ -20,8 +20,7 @@ use gpui::{
 };
 use sha2::{Digest, Sha256};
 use vibex_desktop_model::{
-    BACKGROUND_IMAGE_EXTENSIONS, BackgroundImageFit, BackgroundImageUiState,
-    background_image_file_name_is_valid,
+    BackgroundImageFit, BackgroundImageUiState, background_image_file_name_is_valid,
 };
 
 use crate::{locale, theme};
@@ -53,6 +52,27 @@ const BACKGROUND_IMAGE_MAX_ANIMATION_PIXELS: u64 = 48_000_000;
 
 /// The preview size the appearance page paints a stored image at.
 pub(crate) const BACKGROUND_IMAGE_THUMBNAIL_SIZE: f32 = 36.0;
+
+/// Maps a sniffed image format to the canonical extension stored in the managed
+/// background directory.
+///
+/// Only the raster/animated formats that GPUI's `img` element decodes (and that
+/// [`vibex_desktop_model::BACKGROUND_IMAGE_EXTENSIONS`] allows) are accepted.
+/// Determining the format from the file's magic bytes rather than the source
+/// path's extension lets mislabeled files — such as a JPEG or WebP saved with a
+/// `.png` extension — import cleanly, while keeping both the stored file name
+/// and the animation budget check aligned with the real encoding.
+fn canonical_extension(format: image::ImageFormat) -> Option<&'static str> {
+    match format {
+        image::ImageFormat::Png => Some("png"),
+        image::ImageFormat::Jpeg => Some("jpg"),
+        image::ImageFormat::WebP => Some("webp"),
+        image::ImageFormat::Gif => Some("gif"),
+        image::ImageFormat::Bmp => Some("bmp"),
+        image::ImageFormat::Tiff => Some("tiff"),
+        _ => None,
+    }
+}
 
 /// Where the image stored as `file_name` lives.
 pub(crate) fn path(home: &Path, file_name: &str) -> PathBuf {
@@ -97,13 +117,19 @@ pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
     if metadata.len() > BACKGROUND_IMAGE_MAX_SOURCE_BYTES {
         return Err("the selected image is larger than 32 MB".to_string());
     }
-    let extension = source
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .filter(|extension| BACKGROUND_IMAGE_EXTENSIONS.contains(&extension.as_str()))
-        .ok_or_else(|| "choose a PNG, JPEG, WebP, GIF, BMP, or TIFF image".to_string())?;
-    let (width, height) = image::image_dimensions(source)
+    let file = std::fs::File::open(source)
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    let reader = image::ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    let Some(format) = reader.format() else {
+        return Err("choose a PNG, JPEG, WebP, GIF, BMP, or TIFF image".to_string());
+    };
+    let Some(extension) = canonical_extension(format) else {
+        return Err("choose a PNG, JPEG, WebP, GIF, BMP, or TIFF image".to_string());
+    };
+    let (width, height) = reader
+        .into_dimensions()
         .map_err(|error| format!("unsupported or invalid image: {error}"))?;
     if width == 0
         || height == 0
@@ -113,7 +139,7 @@ pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
     {
         return Err("the selected image dimensions are too large".to_string());
     }
-    if let Some(frames) = animation_frames(source, &extension) {
+    if let Some(frames) = animation_frames(source, format) {
         let total = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|pixels| pixels.checked_mul(u64::from(frames)));
@@ -152,16 +178,16 @@ pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
 /// accepted format is a single still and reports `None`. The frames are decoded
 /// to count them, on the import's own task rather than the UI thread, and each
 /// one is dropped as it is counted.
-fn animation_frames(source: &Path, extension: &str) -> Option<u32> {
+fn animation_frames(source: &Path, format: image::ImageFormat) -> Option<u32> {
     use image::AnimationDecoder as _;
 
     let reader = std::io::BufReader::new(std::fs::File::open(source).ok()?);
-    let frames = match extension {
-        "gif" => image::codecs::gif::GifDecoder::new(reader)
+    let frames = match format {
+        image::ImageFormat::Gif => image::codecs::gif::GifDecoder::new(reader)
             .ok()?
             .into_frames()
             .count(),
-        "webp" => {
+        image::ImageFormat::WebP => {
             let decoder = image::codecs::webp::WebPDecoder::new(reader).ok()?;
             if !decoder.has_animation() {
                 return None;
@@ -473,7 +499,7 @@ mod tests {
         let source_dir = tempfile::tempdir().unwrap();
         let source = write_animated_gif(source_dir.path(), "loop.gif", 64, 40, 6);
 
-        assert_eq!(animation_frames(&source, "gif"), Some(6));
+        assert_eq!(animation_frames(&source, image::ImageFormat::Gif), Some(6));
         let file_name = import(&source, home.path()).unwrap();
         assert!(background_image_file_name_is_valid(&file_name));
         assert!(file_name.ends_with(".gif"), "{file_name} lost its format");
@@ -487,12 +513,12 @@ mod tests {
     fn a_still_image_reports_no_frames_to_budget() {
         let source_dir = tempfile::tempdir().unwrap();
         let still = write_png(source_dir.path(), "still.png", 32, 32);
-        assert_eq!(animation_frames(&still, "png"), None);
-        assert_eq!(animation_frames(&still, "bmp"), None);
+        assert_eq!(animation_frames(&still, image::ImageFormat::Png), None);
+        assert_eq!(animation_frames(&still, image::ImageFormat::Bmp), None);
 
         let broken = source_dir.path().join("broken.gif");
         std::fs::write(&broken, b"not a gif").unwrap();
-        assert_eq!(animation_frames(&broken, "gif"), None);
+        assert_eq!(animation_frames(&broken, image::ImageFormat::Gif), None);
     }
 
     /// An animation is bounded by its whole decoded size, not by its canvas: a
@@ -516,6 +542,95 @@ mod tests {
         // The same canvas with a handful of frames is inside it.
         let light = write_animated_gif(source_dir.path(), "light.gif", 400, 400, 12);
         assert!(import(&light, home.path()).is_ok());
+    }
+
+    /// Images saved with a mismatched `.png` extension (commonly JPEGs or WebPs
+    /// downloaded from the web) are detected by their magic bytes instead of
+    /// failing with "Invalid PNG signature", and stored under their real format.
+    #[test]
+    fn a_mislabeled_png_imports_using_its_detected_format() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+
+        let jpeg_as_png = source_dir.path().join("photo.png");
+        image::RgbImage::from_pixel(64, 40, image::Rgb([12, 34, 56]))
+            .save_with_format(&jpeg_as_png, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg_name = import(&jpeg_as_png, home.path()).unwrap();
+        assert!(background_image_file_name_is_valid(&jpeg_name));
+        assert!(
+            jpeg_name.ends_with(".jpg"),
+            "expected canonical .jpg extension, got {jpeg_name}"
+        );
+        assert!(path(home.path(), &jpeg_name).is_file());
+
+        let webp_as_png = source_dir.path().join("artwork.png");
+        image::RgbaImage::from_pixel(64, 40, image::Rgba([20, 40, 60, 255]))
+            .save_with_format(&webp_as_png, image::ImageFormat::WebP)
+            .unwrap();
+        let webp_name = import(&webp_as_png, home.path()).unwrap();
+        assert!(background_image_file_name_is_valid(&webp_name));
+        assert!(
+            webp_name.ends_with(".webp"),
+            "expected canonical .webp extension, got {webp_name}"
+        );
+        assert!(path(home.path(), &webp_name).is_file());
+    }
+
+    /// An animation disguised with a `.png` extension still pays for the
+    /// animation pixel budget and is stored under its real extension.
+    #[test]
+    fn a_mislabeled_animated_gif_still_enforces_the_animation_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+
+        let heavy = write_animated_gif(source_dir.path(), "heavy.png", 400, 400, 400);
+        let error = import(&heavy, home.path()).unwrap_err();
+        assert!(error.contains("720p"), "unexpected rejection: {error}");
+
+        let light = write_animated_gif(source_dir.path(), "light.png", 64, 40, 6);
+        let file_name = import(&light, home.path()).unwrap();
+        assert!(background_image_file_name_is_valid(&file_name));
+        assert!(
+            file_name.ends_with(".gif"),
+            "expected canonical .gif extension, got {file_name}"
+        );
+    }
+
+    /// A file carrying a PNG signature but truncated or corrupted payload is
+    /// still rejected as an invalid image, and every accepted canonical
+    /// extension stays registered in `BACKGROUND_IMAGE_EXTENSIONS`.
+    #[test]
+    fn corrupt_headers_are_rejected_and_canonical_extensions_are_valid() {
+        use vibex_desktop_model::BACKGROUND_IMAGE_EXTENSIONS;
+
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+
+        let corrupt_png = source_dir.path().join("corrupt.png");
+        std::fs::write(&corrupt_png, b"\x89PNG\r\n\x1a\nnot-a-valid-ihdr").unwrap();
+        let error = import(&corrupt_png, home.path()).unwrap_err();
+        assert!(
+            error.contains("unsupported or invalid image"),
+            "unexpected rejection: {error}"
+        );
+
+        for format in [
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+            image::ImageFormat::Gif,
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Tiff,
+        ] {
+            let ext = canonical_extension(format).expect("supported format must map to extension");
+            assert!(
+                BACKGROUND_IMAGE_EXTENSIONS.contains(&ext),
+                "{ext} must be accepted by BACKGROUND_IMAGE_EXTENSIONS"
+            );
+        }
+        assert_eq!(canonical_extension(image::ImageFormat::Ico), None);
+        assert_eq!(canonical_extension(image::ImageFormat::Avif), None);
     }
 
     /// An animated wallpaper loops only if its image element declares an id: the
