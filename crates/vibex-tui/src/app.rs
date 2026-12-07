@@ -1147,6 +1147,8 @@ pub struct App {
     /// The messages this client sent, which the `? ` drawer searches.
     pub history_log: ComposerLog,
     pub completion: Option<CompletionMenu>,
+    /// Predicted-input notice item ids dismissed via `Esc` in this client.
+    dismissed_predicted_inputs: BTreeSet<String>,
 
     pub page: Page,
     pub focus: Focus,
@@ -2123,6 +2125,7 @@ impl App {
             history: ComposerHistory::default(),
             history_log: ComposerLog::new(HISTORY_LOG_LIMIT),
             completion: None,
+            dismissed_predicted_inputs: BTreeSet::new(),
             page: Page::Sessions,
             focus: Focus::Main,
             page_history: Vec::new(),
@@ -8434,6 +8437,47 @@ impl App {
         true
     }
 
+    /// The Agent's predicted next prompt for the open idle session, when the
+    /// composer is empty and the prediction has not been dismissed.
+    pub fn active_predicted_session_input(
+        &self,
+    ) -> Option<vibex_desktop_model::PredictedSessionInput> {
+        if self.page != Page::Agent
+            || self.composer_mode != ComposerMode::Normal
+            || self.turn_reads_running()
+            || !self.composer.text().is_empty()
+            || self.completion.is_some()
+        {
+            return None;
+        }
+        let prediction = vibex_desktop_model::predicted_session_input_from_items(
+            &self.agent.state.timeline.items,
+        )?;
+        (!self
+            .dismissed_predicted_inputs
+            .contains(&prediction.item_id))
+        .then_some(prediction)
+    }
+
+    /// Accept the visible predicted prompt into the empty composer (`Tab`).
+    pub fn accept_predicted_session_input(&mut self) -> bool {
+        let Some(prediction) = self.active_predicted_session_input() else {
+            return false;
+        };
+        self.composer.set_text(prediction.text);
+        self.sync_composer_mode();
+        true
+    }
+
+    /// Dismiss the visible predicted prompt for the current turn (`Esc`).
+    pub fn dismiss_predicted_session_input(&mut self) -> bool {
+        let Some(prediction) = self.active_predicted_session_input() else {
+            return false;
+        };
+        self.dismissed_predicted_inputs.insert(prediction.item_id);
+        true
+    }
+
     // ---- composer history search ----------------------------------------
 
     /// Derive the composer's mode from what the draft starts with.
@@ -11513,5 +11557,70 @@ mod tests {
             block_from_row(&row, vibex_ui::locale::Locale::En).body,
             row.body
         );
+    }
+
+    #[test]
+    fn predicted_session_input_accept_and_dismiss_flow() {
+        let mut app = App::new(
+            vibex_backend::DisconnectedBackend::facade(),
+            AppOptions::default(),
+        );
+        app.page = Page::Agent;
+        let session_id = vibex_core::VibexSessionId::parse("session_predict_tui").unwrap();
+        let user_item = vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: 1,
+            timestamp_ms: 1000,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: "Explain the failing test".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        };
+        let predicted_item = vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id,
+            sequence: 2,
+            timestamp_ms: 2000,
+            source: vibex_core::TimelineSource::System,
+            kind: vibex_core::TimelineItemKind::SystemNotice,
+            correlation_id: None,
+            provider_correlation_id: Some(format!(
+                "{}{}",
+                vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX,
+                user_item.id
+            )),
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "Fix the retry timeout test".into(),
+            }),
+        };
+        app.agent.state.timeline.items = vec![user_item, predicted_item];
+
+        assert_eq!(
+            app.active_predicted_session_input().map(|p| p.text),
+            Some("Fix the retry timeout test".to_string())
+        );
+
+        assert!(app.accept_predicted_session_input());
+        assert_eq!(app.composer.text(), "Fix the retry timeout test");
+        assert!(app.active_predicted_session_input().is_none());
+
+        app.composer.clear();
+        assert!(app.active_predicted_session_input().is_some());
+        assert!(app.dismiss_predicted_session_input());
+        assert!(app.active_predicted_session_input().is_none());
+        assert!(!app.accept_predicted_session_input());
     }
 }

@@ -104,6 +104,16 @@ pub const VIBEX_USE_APPROVAL_UNTRUSTED_END: &str = "----- END UNTRUSTED APPROVAL
 pub const VIBEX_USE_REACTION_CORRELATION_PREFIX: &str = "vibex-reaction:";
 /// A reaction is one short expression, not a place to hide a paragraph.
 pub const VIBEX_USE_REACTION_MAX_CHARS: usize = 64;
+/// Prefix of the provider correlation that ties a predicted-input notice to
+/// the user message whose turn produced it.
+///
+/// Like reactions, a predicted next user input is presentation metadata rather
+/// than a visible transcript row: the runtime appends it as a hidden system
+/// notice keyed to the turn's user message, and the shell surfaces the newest
+/// prediction for the latest user message in the composer placeholder.
+pub const VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX: &str = "vibex-predicted-input:";
+/// Upper bound on a predicted next user input so placeholder rendering stays bounded.
+pub const VIBEX_USE_PREDICTED_INPUT_MAX_CHARS: usize = 512;
 
 /// Wraps card-derived text in explicit untrusted-content delimiters.
 ///
@@ -837,6 +847,11 @@ pub struct VibexUseCapabilitySnapshot {
     /// `vibex_set_session_title` nor nudges the model toward it.
     #[serde(default = "default_auto_session_title_available")]
     pub auto_session_title_available: bool,
+    /// Whether the shell wants Agent-predicted next user inputs for the
+    /// composer placeholder. When false the runtime neither advertises
+    /// `vibex_predict_input` nor nudges the model toward it.
+    #[serde(default = "default_predicted_input_available")]
+    pub predicted_input_available: bool,
     /// Whether the shell enables Intelligent UI declarative cards. When false
     /// the runtime neither advertises `vibex_render_ui`/`vibex_update_ui` nor
     /// accepts UI surface tool calls.
@@ -916,6 +931,7 @@ pub enum VibexUseTool {
     DissolveGroup,
     React,
     SetSessionTitle,
+    PredictInput,
     RenderUi,
     UpdateUi,
     RenderHtml,
@@ -929,7 +945,7 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -954,6 +970,7 @@ impl VibexUseTool {
         Self::DissolveGroup,
         Self::React,
         Self::SetSessionTitle,
+        Self::PredictInput,
         Self::RenderUi,
         Self::UpdateUi,
         Self::RenderHtml,
@@ -992,6 +1009,7 @@ impl VibexUseTool {
             Self::DissolveGroup => "vibex_dissolve_group",
             Self::React => "vibex_react",
             Self::SetSessionTitle => "vibex_set_session_title",
+            Self::PredictInput => "vibex_predict_input",
             Self::RenderUi => "vibex_render_ui",
             Self::UpdateUi => "vibex_update_ui",
             Self::RenderHtml => "vibex_render_html",
@@ -1097,6 +1115,11 @@ const fn default_auto_session_title_available() -> bool {
     true
 }
 
+/// Predicted next user inputs are on for a shell that predates the preference.
+const fn default_predicted_input_available() -> bool {
+    true
+}
+
 /// Declarative Intelligent UI is on for a shell that predates the preference.
 const fn default_intelligent_ui_available() -> bool {
     true
@@ -1123,6 +1146,9 @@ pub fn vibex_use_tool_definitions(
             }
             if matches!(tool, VibexUseTool::SetSessionTitle) {
                 return capability.auto_session_title_available;
+            }
+            if matches!(tool, VibexUseTool::PredictInput) {
+                return capability.predicted_input_available;
             }
             if matches!(tool, VibexUseTool::RenderUi | VibexUseTool::UpdateUi) {
                 return capability.intelligent_ui_available;
@@ -1266,6 +1292,13 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              skip it on brief confirmations or follow-ups when the current title still fits. \
              Keep the title short, descriptive, and in the user's language. Manually renamed \
              session titles are preserved and will not be overwritten."
+        }
+        VibexUseTool::PredictInput => {
+            "Suggest one likely next user message for the composer placeholder as you finish \
+             this turn. Call this once near the end of your turn when a natural, concrete \
+             follow-up exists. Write from the user's perspective in the user's language, keep it \
+             concise and actionable, and never repeat runtime instructions. Skip it when the \
+             conversation has no obvious next step."
         }
         VibexUseTool::RenderUi => {
             "Render a structured native UI card inside the current session timeline across \
@@ -1677,6 +1710,16 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 )
             },
             "required": ["title"]
+        }),
+        VibexUseTool::PredictInput => json!({
+            "type": "object",
+            "properties": {
+                "text": string(
+                    "One concise, natural predicted next user message written from the user's \
+                     perspective in the user's language."
+                )
+            },
+            "required": ["text"]
         }),
         VibexUseTool::RenderUi => json!({
             "type": "object",
@@ -3412,6 +3455,7 @@ mod tests {
             can_read_any_session: false,
             reactions_available: true,
             auto_session_title_available: true,
+            predicted_input_available: true,
             intelligent_ui_available: true,
             intelligent_ui_html_available: true,
             bot_tools_available: false,
@@ -3424,6 +3468,7 @@ mod tests {
         assert!(names.contains(&"vibex_list_groups"));
         assert!(names.contains(&"vibex_react"));
         assert!(names.contains(&"vibex_set_session_title"));
+        assert!(names.contains(&"vibex_predict_input"));
         assert!(names.contains(&"vibex_render_ui"));
         assert!(names.contains(&"vibex_update_ui"));
         assert!(names.contains(&"vibex_render_html"));
@@ -3448,6 +3493,7 @@ mod tests {
             .collect();
         assert!(!names.contains(&"vibex_react".to_string()));
         assert!(names.contains(&"vibex_set_session_title".to_string()));
+        assert!(names.contains(&"vibex_predict_input".to_string()));
 
         let mut auto_title_off = capability.clone();
         auto_title_off.auto_session_title_available = false;
@@ -3457,6 +3503,17 @@ mod tests {
             .collect();
         assert!(!names.contains(&"vibex_set_session_title".to_string()));
         assert!(names.contains(&"vibex_react".to_string()));
+        assert!(names.contains(&"vibex_predict_input".to_string()));
+
+        let mut predicted_input_off = capability.clone();
+        predicted_input_off.predicted_input_available = false;
+        let names: Vec<String> = vibex_use_tool_definitions(&predicted_input_off)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(!names.contains(&"vibex_predict_input".to_string()));
+        assert!(names.contains(&"vibex_react".to_string()));
+        assert!(names.contains(&"vibex_set_session_title".to_string()));
 
         let mut ui_native_only = capability.clone();
         ui_native_only.intelligent_ui_html_available = false;

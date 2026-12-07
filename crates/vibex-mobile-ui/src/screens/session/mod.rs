@@ -439,6 +439,14 @@ pub struct GoalView {
     pub can_clear: bool,
 }
 
+/// The Agent's predicted next prompt for the open session, shown as a tappable
+/// suggestion above the empty composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredictedInputView {
+    pub item_id: SharedString,
+    pub text: SharedString,
+}
+
 /// What the reader asked the goal to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoalControl {
@@ -738,6 +746,8 @@ pub struct SessionHost {
     /// The Agent's current plan and the session's goal.
     pub plan: Signal<Option<PlanView>>,
     pub goal: Signal<Option<GoalView>>,
+    /// The Agent's predicted next prompt for the open session.
+    pub predicted_input: Signal<Option<PredictedInputView>>,
     /// The prompts already sent in this session.
     pub history: Signal<Vec<ComposerHistoryEntry>>,
     pub history_open: Signal<bool>,
@@ -5608,6 +5618,81 @@ fn composer_notice(
         .child(action::link(action_label, on_press))
 }
 
+/// A compact one-tap suggestion bar above the empty composer for the Agent's
+/// predicted next prompt. Tapping the suggestion fills the draft; tapping the
+/// trailing close button dismisses it for the current turn.
+fn composer_predicted_input(
+    prediction: Signal<Option<PredictedInputView>>,
+    on_accept: impl Fn(SharedString) + 'static,
+    on_dismiss: impl Fn(SharedString) + 'static,
+) -> impl IntoElement {
+    let accept_prediction = prediction;
+    let dismiss_prediction = prediction;
+    view()
+        .test_id("composer-predicted-input")
+        .w_full()
+        .min_h(px(theme::ROUND_CONTROL))
+        .pl(px(surface::ROW_INSET))
+        .pr(px(theme::SPACING_XS))
+        .flex_row()
+        .items_center()
+        .gap(px(theme::SPACING_XS))
+        .rounded(px(theme::RADIUS_BUTTON))
+        .bg(theme::fill)
+        .child(
+            button()
+                .test_id("composer-predicted-input-accept")
+                .accessibility_label(copy::text(
+                    "Use suggested prompt",
+                    "填入建议提示词",
+                    "填入建議提示詞",
+                ))
+                .on_press(move || {
+                    if let Some(current) = accept_prediction.get_untracked() {
+                        on_accept(current.text);
+                    }
+                })
+                .flex_1()
+                .min_w(px(0.0))
+                .py(px(theme::SPACING_XS))
+                .flex_row()
+                .items_center()
+                .active(|style| style.opacity(0.6))
+                .child(
+                    text(move || {
+                        prediction.with(|current| {
+                            current
+                                .as_ref()
+                                .map(|item| item.text.clone())
+                                .unwrap_or_default()
+                        })
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(theme::font_caption()))
+                    .text_color(theme::text_secondary),
+                ),
+        )
+        .child(
+            button()
+                .test_id("composer-predicted-input-dismiss")
+                .accessibility_label(copy::text("Dismiss suggestion", "忽略建议", "忽略建議"))
+                .on_press(move || {
+                    if let Some(current) = dismiss_prediction.get_untracked() {
+                        on_dismiss(current.item_id);
+                    }
+                })
+                .size(px(theme::ROUND_CONTROL - 6.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .active(|style| style.opacity(0.6))
+                .child(svg(icon!("x")).size(px(14.0)).text_color(theme::text_muted)),
+        )
+}
+
 /// What can be added to the message being written: something attached to it,
 /// or an hour to hold it until.
 fn composer_add_sheet(
@@ -5729,6 +5814,7 @@ fn composer(
     let show_plan_goal = host.show_plan_goal;
     let plan = host.plan;
     let goal = host.goal;
+    let predicted_input = host.predicted_input;
     let queued = host.queued;
     let queue_paused = host.queue_paused;
     let queue_manual = host.queue_manual;
@@ -5754,6 +5840,7 @@ fn composer(
     let voice_holding = signal(false);
     let voice_zone = signal(VoiceGestureZone::FillDraft);
     let plan_open = signal(false);
+    let dismissed_predicted = signal::<Option<SharedString>>(None);
     let on_open_runtime: Rc<dyn Fn(RuntimePanel)> = {
         let open = host.on_open_runtime.clone();
         Rc::new(move |panel| {
@@ -5895,6 +5982,34 @@ fn composer(
         .child(when(
             move || show_plan_goal.get() && plan.get().is_some(),
             move || plan_bar(plan, plan_open),
+        ))
+        .child(when(
+            move || {
+                !running.get()
+                    && !sending.get()
+                    && !editing.get()
+                    && !needs_continue.get()
+                    && draft.with(String::is_empty)
+                    && attachments.with(Vec::is_empty)
+                    && predicted_input.with(|current| {
+                        current.as_ref().is_some_and(|item| {
+                            dismissed_predicted
+                                .with(|dismissed| dismissed.as_ref() != Some(&item.item_id))
+                        })
+                    })
+            },
+            move || {
+                composer_predicted_input(
+                    predicted_input,
+                    move |text| {
+                        draft.set(text.to_string());
+                        composer_input.focus();
+                    },
+                    move |item_id| {
+                        dismissed_predicted.set(Some(item_id));
+                    },
+                )
+            },
         ))
         .child(
             compose::card()

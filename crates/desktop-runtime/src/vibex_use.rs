@@ -39,9 +39,10 @@ use vibex_core::{
     VIBEX_USE_DEFAULT_READ_CHARS, VIBEX_USE_DEFAULT_READ_ITEMS, VIBEX_USE_IDEMPOTENCY_KEY_CHARS,
     VIBEX_USE_MAX_BATCH_REFS, VIBEX_USE_MAX_CONTEXT_REFS, VIBEX_USE_MAX_GROUP_MEMBERS,
     VIBEX_USE_MAX_LIVE_PANES, VIBEX_USE_MAX_READ_CHARS, VIBEX_USE_MAX_READ_ITEMS,
-    VIBEX_USE_MAX_WAIT_MS, VIBEX_USE_REACTION_CORRELATION_PREFIX, VIBEX_USE_REACTION_MAX_CHARS,
-    VIBEX_USE_SUMMARY_CHARS, VIBEX_USE_TITLE_CHARS, VibexError, VibexExecutionId, VibexOperationId,
-    VibexResult, VibexSessionId, VibexUseActor, VibexUseCapabilitySnapshot, VibexUseDelivery,
+    VIBEX_USE_MAX_WAIT_MS, VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, VIBEX_USE_REACTION_MAX_CHARS, VIBEX_USE_SUMMARY_CHARS,
+    VIBEX_USE_TITLE_CHARS, VibexError, VibexExecutionId, VibexOperationId, VibexResult,
+    VibexSessionId, VibexUseActor, VibexUseCapabilitySnapshot, VibexUseDelivery,
     VibexUseGroupSummary, VibexUseMention, VibexUseMentionKind, VibexUseOperation,
     VibexUseOperationResource, VibexUseOperationState, VibexUsePresentationCapability, VibexUseRef,
     VibexUseResourceKind, VibexUseRuntimeOption, VibexUseScope, VibexUseSessionSummary,
@@ -513,6 +514,7 @@ impl VibexUseService {
             can_read_any_session: false,
             reactions_available: self.manager.message_reactions_enabled(),
             auto_session_title_available: self.manager.auto_session_title_enabled(),
+            predicted_input_available: self.manager.predicted_input_enabled(),
             intelligent_ui_available: self.manager.intelligent_ui_mode().is_tier1_enabled(),
             intelligent_ui_html_available: self.manager.intelligent_ui_mode().is_tier2_enabled(),
             bot_tools_available: vibex_db::BotSessionRepository::get_by_session(
@@ -2852,6 +2854,83 @@ impl VibexUseService {
             "status": status,
             "sessionRef": VibexUseRef::session(&actor.session_id).as_uri(),
             "title": session.title,
+        }))
+    }
+
+    /// Record a predicted next user message for the composer placeholder.
+    ///
+    /// Like reactions, the prediction is stored as a hidden system notice whose
+    /// provider correlation names the newest user message in the session. That
+    /// automatically expires the prediction as soon as the user sends a new
+    /// message, without requiring a separate database table.
+    fn predict_input(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        if !self.manager.predicted_input_enabled() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "predicted session input is disabled",
+            ));
+        }
+        let raw_text = arguments
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                VibexError::validation(use_codes::REQUEST_INVALID, "text is required")
+            })?;
+        let text = self.manager.normalize_predicted_input(raw_text)?;
+        let mut conn = self.open()?;
+        let target_sequence = conn
+            .query_row(
+                "SELECT sequence FROM agent_timeline_items
+                 WHERE session_id = ?1 AND kind = 'user_message'
+                 ORDER BY sequence DESC LIMIT 1",
+                rusqlite::params![actor.session_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|_| {
+                VibexError::storage(
+                    "predicted_input_target_read_failed",
+                    "failed to find the user message for the predicted input",
+                )
+            })?;
+        let target = match target_sequence {
+            Some(sequence) => TimelineRepository::fetch_item(&conn, &actor.session_id, sequence)?,
+            None => None,
+        }
+        .filter(|item| item.kind == TimelineItemKind::UserMessage)
+        .ok_or_else(|| {
+            VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "the session has no user message to predict a follow-up for",
+            )
+        })?;
+        let correlation = format!(
+            "{VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX}{}",
+            target.id
+        );
+        let notice = TimelineRepository::append(
+            &mut conn,
+            &actor.session_id,
+            TimelineSource::System,
+            TimelinePayload::SystemNotice(SystemNoticePayload {
+                level: SystemNoticeLevel::Info,
+                message: text.clone(),
+            }),
+            None,
+            Some(&correlation),
+            TimelineRedactionState::None,
+        )?;
+        self.manager.publish_external_timeline_item(notice)?;
+        Ok(serde_json::json!({
+            "status": "predicted",
+            "sessionRef": VibexUseRef::session(&actor.session_id).as_uri(),
+            "messageId": target.id.to_string(),
+            "sequence": target.sequence,
+            "text": text,
         }))
     }
 
@@ -5396,6 +5475,7 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::DissolveGroup => self.dissolve_group(&actor, &arguments).await,
                 VibexUseTool::React => self.react(&actor, &arguments),
                 VibexUseTool::SetSessionTitle => self.set_session_title(&actor, &arguments),
+                VibexUseTool::PredictInput => self.predict_input(&actor, &arguments),
                 VibexUseTool::RenderUi => self.render_ui(&actor, &arguments).await,
                 VibexUseTool::RenderHtml => self.render_html(&actor, &arguments).await,
                 VibexUseTool::UpdateUi => self.update_ui(&actor, &arguments).await,

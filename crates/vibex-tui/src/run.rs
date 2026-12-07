@@ -1539,6 +1539,9 @@ fn handle_composer_key(
             if app.cancel_composer_history() {
                 return Ok(Some(false));
             }
+            if app.dismiss_predicted_session_input() {
+                return Ok(Some(false));
+            }
             // Otherwise `Esc` walks back out of the session, exactly as the
             // binding table advertises it. The draft is kept, so stepping out to
             // the session list costs nothing; `Ctrl+C` is what clears it.
@@ -1550,6 +1553,9 @@ fn handle_composer_key(
             if app.completion.is_some() {
                 let outcome = app.perform(Intent::CompletionAccept);
                 dispatch_all(worker, &outcome);
+                return Ok(Some(false));
+            }
+            if app.accept_predicted_session_input() {
                 return Ok(Some(false));
             }
         }

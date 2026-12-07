@@ -737,12 +737,55 @@ fn prompt_height(app: &App, width: u16) -> u16 {
     let text_width = usize::from(width)
         .saturating_sub(usize::from(BOX_EDGE_COLUMNS + 2))
         .saturating_sub(crate::glyphs::PROMPT_ARROW_WIDTH);
-    let rows = app
-        .composer
-        .display_row_count(text_width)
-        .min(MAX_COMPOSER_DRAFT_ROWS);
+    let rows = if app.composer.text().is_empty() {
+        if let Some(prediction) = app.active_predicted_session_input() {
+            predicted_placeholder_lines(
+                &prediction.text,
+                text_width,
+                MAX_COMPOSER_DRAFT_ROWS.min(3),
+            )
+            .len()
+            .max(1)
+        } else {
+            1
+        }
+    } else {
+        app.composer
+            .display_row_count(text_width)
+            .min(MAX_COMPOSER_DRAFT_ROWS)
+    };
     // One padding row on each side of the draft, followed by the context line.
     (rows as u16 + 3).max(4)
+}
+
+/// Wraps an Agent-predicted next prompt plus its `[Tab]` acceptance cue into
+/// at most `max_rows` visual rows of `width` columns.
+fn predicted_placeholder_lines(text: &str, width: usize, max_rows: usize) -> Vec<String> {
+    const TAB_CUE: &str = "  [Tab]";
+    let width = width.max(1);
+    let max_rows = max_rows.max(1);
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let full = format!("{collapsed}{TAB_CUE}");
+    let mut lines: Vec<String> = crate::text::wrap_text(&full, width)
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    if lines.is_empty() {
+        return vec![truncate_to_width(&full, width, "…")];
+    }
+    if lines.len() > max_rows {
+        lines.truncate(max_rows);
+        if let Some(last) = lines.last_mut() {
+            let cue_width = display_width(TAB_CUE);
+            if width > cue_width + 2 {
+                let prefix = truncate_to_width(last, width - cue_width, "…");
+                *last = format!("{prefix}{TAB_CUE}");
+            } else {
+                *last = truncate_to_width(last, width, "…");
+            }
+        }
+    }
+    lines
 }
 
 /// A one-line band summarising background work.
@@ -4956,28 +4999,50 @@ fn render_composer(
     let mut scroll = 0usize;
     app.regions.composer_scroll = 0;
     if app.composer.text().is_empty() {
-        // The placeholder explains the mode rather than the product: the mode is
-        // the thing the reader cannot guess from an empty box. In the ordinary
-        // mode the box is also where the draft's vocabulary is spelled out —
-        // the one place a reader looks when it is empty.
-        let placeholder = match app.composer_mode {
-            ComposerMode::Shell => strings.mode_shell().to_string(),
-            ComposerMode::HistorySearch => strings.composer_history().to_string(),
-            ComposerMode::Normal if running => {
-                format!("{} · Ctrl+S", strings.composer_steer())
-            }
-            ComposerMode::Normal => composer_vocabulary(strings),
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(prefix.to_string(), prefix_style),
-                Span::styled(
-                    truncate_to_width(&placeholder, width, "…"),
-                    Style::default().fg(theme.roles.gray),
-                ),
-            ])),
-            text_area,
-        );
+        if let Some(prediction) = app.active_predicted_session_input() {
+            let visible = usize::from(text_area.height).max(1);
+            let indent = " ".repeat(prompt_width);
+            let lines: Vec<Line<'static>> =
+                predicted_placeholder_lines(&prediction.text, width, visible)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, line)| {
+                        let gutter = if index == 0 {
+                            Span::styled(prefix.to_string(), prefix_style)
+                        } else {
+                            Span::raw(indent.clone())
+                        };
+                        Line::from(vec![
+                            gutter,
+                            Span::styled(line, Style::default().fg(theme.roles.gray)),
+                        ])
+                    })
+                    .collect();
+            frame.render_widget(Paragraph::new(lines), text_area);
+        } else {
+            // The placeholder explains the mode rather than the product: the mode is
+            // the thing the reader cannot guess from an empty box. In the ordinary
+            // mode the box is also where the draft's vocabulary is spelled out —
+            // the one place a reader looks when it is empty.
+            let placeholder = match app.composer_mode {
+                ComposerMode::Shell => strings.mode_shell().to_string(),
+                ComposerMode::HistorySearch => strings.composer_history().to_string(),
+                ComposerMode::Normal if running => {
+                    format!("{} · Ctrl+S", strings.composer_steer())
+                }
+                ComposerMode::Normal => composer_vocabulary(strings),
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(prefix.to_string(), prefix_style),
+                    Span::styled(
+                        truncate_to_width(&placeholder, width, "…"),
+                        Style::default().fg(theme.roles.gray),
+                    ),
+                ])),
+                text_area,
+            );
+        }
     } else {
         let chips = app.composer.chip_ranges();
         let selection = app.composer.selection();

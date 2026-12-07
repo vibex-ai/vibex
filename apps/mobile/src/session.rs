@@ -82,13 +82,13 @@ use vibex_mobile_ui::{
         ActivityDetail, ActivityGlyph, ActivityView, AttachmentItem, CommandEntry,
         ComposerHistoryEntry, ConversationState, EntryKind, GoalControl, GoalPhaseView, GoalView,
         MessageDelivery, PendingPermission, PendingQuestion, PermissionChoice, PermissionOption,
-        PlanStepState, PlanStepView, PlanView, QuestionAnswer, QuestionField, QuestionFieldKind,
-        QuestionOption, QuestionResponse, QueuedMessageView, RuntimeChoiceView, RuntimeFeatureView,
-        RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView, ScheduledSendView, SessionHost,
-        SessionState, SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView,
-        SidebarSectionKind, SidebarSectionView, SidebarSessionFilter, SidebarSessionFilters,
-        SidebarSessionSortMode, SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange,
-        VoiceComposerHost,
+        PlanStepState, PlanStepView, PlanView, PredictedInputView, QuestionAnswer, QuestionField,
+        QuestionFieldKind, QuestionOption, QuestionResponse, QueuedMessageView, RuntimeChoiceView,
+        RuntimeFeatureView, RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView,
+        ScheduledSendView, SessionHost, SessionState, SessionSummary, SessionTerminalHost,
+        SidebarRowKind, SidebarRowView, SidebarSectionKind, SidebarSectionView,
+        SidebarSessionFilter, SidebarSessionFilters, SidebarSessionSortMode, SidebarTree,
+        TimelineEntry, TokenUsageView, TurnFileChange, VoiceComposerHost,
     },
     screens::team::TeamTaskView,
     screens::terminal::TerminalChoice,
@@ -625,6 +625,7 @@ pub struct SessionService {
     find_open: Signal<bool>,
     plan: Signal<Option<PlanView>>,
     goal: Signal<Option<GoalView>>,
+    predicted_input: Signal<Option<PredictedInputView>>,
     history: Signal<Vec<ComposerHistoryEntry>>,
     history_open: Signal<bool>,
     queued: Signal<Vec<QueuedMessageView>>,
@@ -962,6 +963,7 @@ impl SessionService {
             find_open: signal(false),
             plan: signal(None),
             goal: signal(None),
+            predicted_input: signal(None),
             history: signal(Vec::new()),
             history_open: signal(false),
             queued: signal(Vec::new()),
@@ -1585,6 +1587,7 @@ impl SessionService {
             },
             plan: self.plan,
             goal: self.goal,
+            predicted_input: self.predicted_input,
             history: self.history,
             history_open: self.history_open,
             queued: self.queued,
@@ -3107,6 +3110,7 @@ impl SessionService {
         *self.question_request.borrow_mut() = None;
         self.plan.set(None);
         self.goal.set(None);
+        self.predicted_input.set(None);
         self.needs_continue.set(false);
         self.auto_continue_armed.set(false);
         self.schedule_open.set(false);
@@ -6175,6 +6179,11 @@ impl SessionService {
         };
         let plan = plan_view(&model.items);
         let goal = goal_view(&model.items);
+        let predicted_input = vibex_desktop_model::predicted_session_input_from_items(&model.items)
+            .map(|prediction| PredictedInputView {
+                item_id: SharedString::from(prediction.item_id),
+                text: SharedString::from(prediction.text),
+            });
         let editable = turns
             .iter()
             .rev()
@@ -6194,6 +6203,12 @@ impl SessionService {
         self.settle_pending_turn();
         self.plan.set(plan);
         self.goal.set(goal);
+        if self
+            .predicted_input
+            .with_untracked(|current| *current != predicted_input)
+        {
+            self.predicted_input.set(predicted_input);
+        }
         self.needs_continue.set(needs_continue);
         let blocked = active
             .as_deref()

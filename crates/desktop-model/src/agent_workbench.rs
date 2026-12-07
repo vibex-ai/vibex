@@ -392,6 +392,53 @@ impl AgentPlanProjection {
     }
 }
 
+/// An Agent-predicted next user input tied to the session's newest user turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredictedSessionInput {
+    pub item_id: String,
+    pub text: String,
+}
+
+/// Extracts the latest Agent-predicted next user input tied to the session's
+/// newest user message.
+///
+/// Tying each prediction notice to its turn's user message item id expires old
+/// suggestions automatically as soon as the user sends a new message.
+pub fn predicted_session_input_from_items(items: &[TimelineItem]) -> Option<PredictedSessionInput> {
+    let latest_user_id = items
+        .iter()
+        .filter(|item| item.kind == TimelineItemKind::UserMessage)
+        .max_by_key(|item| item.sequence)
+        .map(|item| item.id.as_str())?;
+
+    items
+        .iter()
+        .filter_map(|item| {
+            let TimelinePayload::SystemNotice(notice) = &item.payload else {
+                return None;
+            };
+            let target = item
+                .provider_correlation_id
+                .as_deref()?
+                .strip_prefix(vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX)?;
+            if target != latest_user_id {
+                return None;
+            }
+            let text = notice.message.trim();
+            (!text.is_empty()).then(|| {
+                (
+                    item.sequence,
+                    PredictedSessionInput {
+                        item_id: item.id.to_string(),
+                        text: text.to_string(),
+                    },
+                )
+            })
+        })
+        .max_by_key(|(sequence, _)| *sequence)
+        .map(|(_, prediction)| prediction)
+}
+
 pub fn current_agent_plan(items: &[TimelineItem]) -> Option<AgentPlanProjection> {
     let turn_anchor_sequence = items
         .iter()
@@ -1465,15 +1512,22 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
                 false,
                 false,
             )),
-            TimelinePayload::SystemNotice(notice) => rows.push(simple_row(
-                item,
-                format!("system:{}", item.id),
-                TimelineRowKind::SystemNotice,
-                format!("{:?}", notice.level),
-                notice.message.clone(),
-                false,
-                false,
-            )),
+            TimelinePayload::SystemNotice(notice) => {
+                if item.provider_correlation_id.as_deref().is_some_and(|id| {
+                    id.starts_with(vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX)
+                }) {
+                    continue;
+                }
+                rows.push(simple_row(
+                    item,
+                    format!("system:{}", item.id),
+                    TimelineRowKind::SystemNotice,
+                    format!("{:?}", notice.level),
+                    notice.message.clone(),
+                    false,
+                    false,
+                ));
+            }
             TimelinePayload::PermissionRequest(request) => {
                 let mut row = simple_row(
                     item,
@@ -4715,6 +4769,106 @@ mod tests {
             !by_human[0].body.contains("answered by the owning Agent"),
             "a human approval must not be attributed to an Agent: {:?}",
             by_human[0].body
+        );
+    }
+
+    #[test]
+    fn predicted_input_system_notices_are_omitted_from_timeline_rows() {
+        let mut predicted = item(
+            1,
+            None,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "Run the desktop tests".into(),
+            }),
+        );
+        predicted.provider_correlation_id = Some(format!(
+            "{}item_user_1",
+            vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX
+        ));
+        let visible = item(
+            2,
+            None,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "Regular notice".into(),
+            }),
+        );
+
+        let rows = timeline_rows(&[predicted, visible]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, TimelineRowKind::SystemNotice);
+        assert_eq!(rows[0].body, "Regular notice");
+    }
+
+    #[test]
+    fn predicted_session_input_from_items_follows_newest_user_turn() {
+        let user_one = item(
+            1,
+            None,
+            TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: "First prompt".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+        let mut first_prediction = item(
+            2,
+            None,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "First guess".into(),
+            }),
+        );
+        first_prediction.provider_correlation_id = Some(format!(
+            "{}{}",
+            vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX,
+            user_one.id
+        ));
+        let mut updated_prediction = item(
+            3,
+            None,
+            TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "Updated guess".into(),
+            }),
+        );
+        updated_prediction.provider_correlation_id = Some(format!(
+            "{}{}",
+            vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX,
+            user_one.id
+        ));
+
+        let extracted = predicted_session_input_from_items(&[
+            user_one.clone(),
+            first_prediction.clone(),
+            updated_prediction.clone(),
+        ]);
+        assert_eq!(
+            extracted,
+            Some(PredictedSessionInput {
+                item_id: updated_prediction.id.to_string(),
+                text: "Updated guess".into(),
+            })
+        );
+
+        let user_two = item(
+            4,
+            None,
+            TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: "Second prompt".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            predicted_session_input_from_items(&[
+                user_one,
+                first_prediction,
+                updated_prediction,
+                user_two,
+            ]),
+            None
         );
     }
 }

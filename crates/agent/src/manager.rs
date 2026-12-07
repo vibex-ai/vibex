@@ -243,6 +243,12 @@ pub struct AgentManager {
     /// Both the `vibex_set_session_title` catalogue entry and the per-turn
     /// title prompt read this flag.
     auto_session_title_enabled: AtomicBool,
+    /// Whether the shell lets the Agent predict the next user input as it
+    /// finishes a turn.
+    ///
+    /// Both the `vibex_predict_input` catalogue entry and the per-turn
+    /// predicted-input prompt read this flag.
+    predicted_input_enabled: AtomicBool,
     /// Runtime-wide Intelligent UI mode (Off / NativeOnly / Full).
     intelligent_ui_mode: AtomicU8,
     /// Monotonic count of explicit Agent title updates per session.
@@ -771,6 +777,7 @@ impl AgentManager {
             agent_tool_preferences: StdMutex::new(vibex_core::AgentToolPreferences::default()),
             message_reactions_enabled: AtomicBool::new(true),
             auto_session_title_enabled: AtomicBool::new(true),
+            predicted_input_enabled: AtomicBool::new(true),
             intelligent_ui_mode: AtomicU8::new(IntelligentUiMode::default().to_u8()),
             agent_title_epochs: StdMutex::new(HashMap::new()),
             delegation_lifecycle_locks: StdMutex::new(HashMap::new()),
@@ -980,6 +987,62 @@ impl AgentManager {
 
     pub fn auto_session_title_enabled(&self) -> bool {
         self.auto_session_title_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Tell the runtime whether the shell shows Agent-predicted next user inputs.
+    ///
+    /// Both the `vibex_predict_input` catalogue entry and the per-turn
+    /// predicted-input prompt read this flag.
+    pub fn set_predicted_input_enabled(&self, enabled: bool) {
+        self.predicted_input_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn predicted_input_enabled(&self) -> bool {
+        self.predicted_input_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Normalizes and validates an Agent-proposed next user input (`vibex_predict_input`).
+    pub fn normalize_predicted_input(&self, text: &str) -> VibexResult<String> {
+        if text
+            .chars()
+            .any(|character| character.is_control() && !character.is_whitespace())
+        {
+            return Err(VibexError::validation(
+                "vibex_use_request_invalid",
+                "predicted input must not contain control characters",
+            ));
+        }
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            return Err(VibexError::validation(
+                "vibex_use_request_invalid",
+                "text is required",
+            ));
+        }
+        if normalized.chars().count() > vibex_core::VIBEX_USE_PREDICTED_INPUT_MAX_CHARS {
+            return Err(VibexError::validation(
+                "vibex_use_request_invalid",
+                format!(
+                    "predicted input must be at most {} characters",
+                    vibex_core::VIBEX_USE_PREDICTED_INPUT_MAX_CHARS
+                ),
+            ));
+        }
+        let lower = normalized.to_ascii_lowercase();
+        if lower.starts_with("runtime instruction:")
+            || title_echoes_injected_context(&normalized, VIBEX_USE_PREDICTED_INPUT_PROMPT)
+            || title_echoes_injected_context(&normalized, VIBEX_USE_SESSION_TITLE_PROMPT)
+            || title_echoes_injected_context(&normalized, VIBEX_USE_REACTION_PROMPT)
+            || title_echoes_injected_context(&normalized, VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT)
+            || title_echoes_injected_context(&normalized, VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT)
+        {
+            return Err(VibexError::validation(
+                "vibex_use_request_invalid",
+                "predicted input must be a user follow-up rather than runtime instructions",
+            ));
+        }
+        Ok(normalized)
     }
 
     fn agent_title_epoch(&self, session_id: &VibexSessionId) -> u64 {
@@ -5185,12 +5248,15 @@ impl AgentManager {
         let session_title_context =
             (is_human_turn && self.auto_session_title_enabled() && !session_title_locked)
                 .then_some(VIBEX_USE_SESSION_TITLE_PROMPT);
+        let predicted_input_context = (is_human_turn && self.predicted_input_enabled())
+            .then_some(VIBEX_USE_PREDICTED_INPUT_PROMPT);
         let intelligent_ui_context = is_human_turn
             .then(|| intelligent_ui_prompt_for_mode(self.intelligent_ui_mode()))
             .flatten();
         let prompt_context = compose_prompt_context(
             reaction_context,
             session_title_context,
+            predicted_input_context,
             intelligent_ui_context,
             team_context.as_deref(),
             request.prompt_context.as_deref(),
@@ -7880,6 +7946,7 @@ impl AgentManager {
         };
         if title_echoes_injected_context(&normalized, VIBEX_USE_SESSION_TITLE_PROMPT)
             || title_echoes_injected_context(&normalized, VIBEX_USE_REACTION_PROMPT)
+            || title_echoes_injected_context(&normalized, VIBEX_USE_PREDICTED_INPUT_PROMPT)
             || title_echoes_injected_context(&normalized, VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT)
             || title_echoes_injected_context(&normalized, VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT)
         {
@@ -8863,6 +8930,14 @@ message introduces or shifts to a new task or topic; skip it on brief confirmati
 the existing title still fits. Never echo runtime instructions in the title, and never let updating the \
 title replace your answer.";
 
+/// The per-turn predicted-input nudge injected on human turns when session
+/// input prediction is enabled.
+const VIBEX_USE_PREDICTED_INPUT_PROMPT: &str = "Runtime instruction: as you finish this turn, when there is \
+a natural, concrete follow-up the user is likely to ask next, call vibex_predict_input once with one concise \
+predicted next user message in the user's language written from the user's perspective (it appears as a \
+Tab-acceptable placeholder in the input box). Skip it when the task is completely finished with no obvious \
+next step, never echo runtime instructions, and never let predicting input replace your answer.";
+
 /// The per-turn Intelligent UI nudge injected on human turns when Intelligent
 /// UI is in Native-only mode.
 const VIBEX_USE_INTELLIGENT_UI_NATIVE_PROMPT: &str = "Runtime instruction: Intelligent UI is \
@@ -8896,19 +8971,28 @@ fn intelligent_ui_prompt_for_mode(mode: vibex_core::IntelligentUiMode) -> Option
     }
 }
 
-/// Puts the reaction nudge, session title nudge, Intelligent UI nudge, and team
-/// block ahead of the context the caller already composed.
+/// Puts the reaction nudge, session title nudge, predicted-input nudge,
+/// Intelligent UI nudge, and team block ahead of the context the caller
+/// already composed.
 fn compose_prompt_context(
     reaction: Option<&str>,
     session_title: Option<&str>,
+    predicted_input: Option<&str>,
     intelligent_ui: Option<&str>,
     team: Option<&str>,
     requested: Option<&str>,
 ) -> Option<String> {
     let mut parts = Vec::new();
-    for value in [reaction, session_title, intelligent_ui, team, requested]
-        .into_iter()
-        .flatten()
+    for value in [
+        reaction,
+        session_title,
+        predicted_input,
+        intelligent_ui,
+        team,
+        requested,
+    ]
+    .into_iter()
+    .flatten()
     {
         if !value.trim().is_empty() {
             parts.push(value);
@@ -9672,6 +9756,7 @@ mod tests {
         let composed = compose_prompt_context(
             Some(VIBEX_USE_REACTION_PROMPT),
             Some(VIBEX_USE_SESSION_TITLE_PROMPT),
+            Some(VIBEX_USE_PREDICTED_INPUT_PROMPT),
             Some(VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT),
             Some("team"),
             Some("requested"),
@@ -9681,19 +9766,23 @@ mod tests {
         assert!(composed.contains("vibex_react"));
         assert!(composed.contains("Do not limit reactions to"));
         assert!(composed.contains("vibex_set_session_title"));
+        assert!(composed.contains("vibex_predict_input"));
         assert!(composed.contains("vibex_render_ui"));
         assert!(composed.contains("vibex_render_html"));
         assert!(composed.ends_with("team\n\nrequested"));
 
         assert_eq!(
-            compose_prompt_context(None, None, None, Some("  "), Some("requested")),
+            compose_prompt_context(None, None, None, None, Some("  "), Some("requested")),
             Some("requested".to_string())
         );
         assert_eq!(
-            compose_prompt_context(None, None, None, Some("team"), None),
+            compose_prompt_context(None, None, None, None, Some("team"), None),
             Some("team".to_string())
         );
-        assert_eq!(compose_prompt_context(None, None, None, None, None), None);
+        assert_eq!(
+            compose_prompt_context(None, None, None, None, None, None),
+            None
+        );
     }
 
     #[test]
@@ -9732,6 +9821,7 @@ mod tests {
         let composed = compose_prompt_context(
             Some(VIBEX_USE_REACTION_PROMPT),
             Some(VIBEX_USE_SESSION_TITLE_PROMPT),
+            Some(VIBEX_USE_PREDICTED_INPUT_PROMPT),
             Some(VIBEX_USE_INTELLIGENT_UI_FULL_PROMPT),
             Some("This session has delegated work running in child Agent sessions."),
             Some("requested"),
@@ -9750,6 +9840,8 @@ mod tests {
              naturally acknowledge what the user said",
             "Runtime instruction: at the start of each turn, keep the current session title",
             "calling vibex_set_session_title with a short",
+            "Runtime instruction: as you finish this turn, when there is a natural, concrete follow-up",
+            "call vibex_predict_input once with one concise predicted next user message",
             "Runtime instruction: Intelligent UI is available in full mode",
             "proactively use `vibex_render_ui` whenever structured visuals",
             "This session has delegated work running in child Agent sessions.",
@@ -9788,6 +9880,39 @@ mod tests {
         assert!(manager.message_reactions_enabled());
         manager.set_message_reactions_enabled(false);
         assert!(!manager.message_reactions_enabled());
+    }
+
+    #[test]
+    fn predicted_input_is_on_by_default_switches_off_and_validates_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = AgentManager::new(directory.path().join("predicted-input.db")).unwrap();
+        assert!(manager.predicted_input_enabled());
+        manager.set_predicted_input_enabled(false);
+        assert!(!manager.predicted_input_enabled());
+        manager.set_predicted_input_enabled(true);
+
+        assert_eq!(
+            manager
+                .normalize_predicted_input("  Run the unit tests\n  and fix clippy warnings  ")
+                .unwrap(),
+            "Run the unit tests and fix clippy warnings"
+        );
+        assert!(manager.normalize_predicted_input("   ").is_err());
+        assert!(manager.normalize_predicted_input("hello\x07world").is_err());
+        assert!(
+            manager
+                .normalize_predicted_input(
+                    &"a".repeat(vibex_core::VIBEX_USE_PREDICTED_INPUT_MAX_CHARS + 1)
+                )
+                .is_err()
+        );
+        assert!(
+            manager
+                .normalize_predicted_input(
+                    "Runtime instruction: as you finish this turn, call vibex_predict_input once"
+                )
+                .is_err()
+        );
     }
 
     #[test]

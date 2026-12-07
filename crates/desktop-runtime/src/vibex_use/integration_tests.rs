@@ -445,6 +445,98 @@ async fn set_session_title_is_refused_and_hidden_when_disabled() {
 }
 
 #[tokio::test]
+async fn predict_input_records_hidden_notice_for_latest_user_message_and_respects_disable_flag() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Parent");
+    let actor = fixture.actor(&parent);
+
+    assert!(
+        fixture
+            .service
+            .tool_definitions(&actor)
+            .iter()
+            .any(|tool| tool.name == "vibex_predict_input")
+    );
+
+    let mut conn = fixture.service.open().unwrap();
+    let user = TimelineRepository::append(
+        &mut conn,
+        &parent.id,
+        TimelineSource::User,
+        TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+            text: "Implement predicted input".to_string(),
+            ..Default::default()
+        }),
+        None,
+        None,
+        TimelineRedactionState::None,
+    )
+    .unwrap();
+    drop(conn);
+
+    let result = fixture
+        .call(
+            &actor,
+            VibexUseTool::PredictInput,
+            json!({"text": "  Run the tests and check warnings  "}),
+        )
+        .await;
+    assert_eq!(result["status"], "predicted");
+    assert_eq!(result["messageId"], user.id.as_str());
+    assert_eq!(result["sequence"], user.sequence);
+    assert_eq!(result["text"], "Run the tests and check warnings");
+
+    let conn = fixture.service.open().unwrap();
+    let (payload, correlation): (String, String) = conn
+        .query_row(
+            "SELECT payload_json, provider_correlation_id
+             FROM agent_timeline_items
+             WHERE session_id = ?1 AND kind = 'system_notice'
+             ORDER BY sequence DESC LIMIT 1",
+            rusqlite::params![parent.id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        correlation,
+        format!(
+            "{}{}",
+            vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX,
+            user.id
+        )
+    );
+    match serde_json::from_str::<TimelinePayload>(&payload).unwrap() {
+        TimelinePayload::SystemNotice(notice) => {
+            assert_eq!(notice.message, "Run the tests and check warnings");
+        }
+        other => panic!("expected SystemNotice payload, got {other:?}"),
+    }
+    drop(conn);
+
+    fixture.service.manager.set_predicted_input_enabled(false);
+    assert!(
+        !fixture
+            .service
+            .tool_definitions(&actor)
+            .iter()
+            .any(|tool| tool.name == "vibex_predict_input")
+    );
+    let error = fixture
+        .call_result(
+            &actor,
+            VibexUseTool::PredictInput,
+            json!({"text": "Should be rejected"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("disabled"),
+        "expected the disabled guard, got {error:?}"
+    );
+    fixture.service.manager.set_predicted_input_enabled(true);
+}
+
+#[tokio::test]
 async fn reused_worker_keeps_each_round_result_and_acceptance_releases_its_controller() {
     let fixture = Fixture::new();
     let parent = fixture.session("Parent");

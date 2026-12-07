@@ -184,24 +184,25 @@ use vibex_desktop_model::{
     MIN_EDITOR_AUTOSAVE_DELAY_MS, MessageSendKey, NavigationHistory, NetworkProxyMode,
     NetworkProxyUiState, NewSessionLocation, NewSessionProjectTicket, NewSessionSubmissionStage,
     NewSessionTransport, NewSessionWorkspaceState, PhoneLivePreviewRoute, PhoneUiState,
-    PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode,
-    ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
-    SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SessionContentWidthMode,
-    SessionGroupLayout, SessionGroupPane, SessionGroupSplitPosition, SessionGroupUiState,
-    SessionUiState, SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
-    SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
-    SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
-    SidebarProjectProjection, SidebarQueuedSend, SidebarScheduledSend, SidebarSessionSort,
-    SidebarState, SidebarUiState, SidebarWorkspaceProjection, StartupDestination, TerminalOpenMode,
-    TerminalWorkingDirectory, ThemeMode as ModelThemeMode, ThrottledUiStateWriter,
-    TimelineAnchorSpan, TimelineConversationTurn, TimelineDelegationProjection,
-    TimelineFollowState, TimelineModel, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
-    UiStateStore, UnifiedDiffLineKind, WorkbenchRoute, WorkspaceContextProjection,
-    WorkspaceLayoutState, WorkspaceStateScope, WorktreeLifecycleDisplayState,
-    active_collaborations, clamp_editor_autosave_delay_ms, complete_string_order,
-    composer_trigger_at, current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
-    has_managed_child_agent_delegations, is_runtime_model_favorite, move_string_relative,
-    move_strings_relative, ordered_agent_ids, parse_unified_diff, runtime_auth_source_use_count,
+    PredictedSessionInput, PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT,
+    ReasoningDisplayMode, ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection,
+    RuntimeModelFavorite, SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
+    SessionContentWidthMode, SessionGroupLayout, SessionGroupPane, SessionGroupSplitPosition,
+    SessionGroupUiState, SessionUiState, SidebarHierarchyMode, SidebarMutationOutcome,
+    SidebarMutationRejection, SidebarOrganizationItem, SidebarOrganizationScope,
+    SidebarOrganizationState, SidebarOrganizationView, SidebarProjectAppearance,
+    SidebarProjectLogo, SidebarProjectLogoColor, SidebarProjectProjection, SidebarQueuedSend,
+    SidebarScheduledSend, SidebarSessionSort, SidebarState, SidebarUiState,
+    SidebarWorkspaceProjection, StartupDestination, TerminalOpenMode, TerminalWorkingDirectory,
+    ThemeMode as ModelThemeMode, ThrottledUiStateWriter, TimelineAnchorSpan,
+    TimelineConversationTurn, TimelineDelegationProjection, TimelineFollowState, TimelineModel,
+    TimelineProcessActivityGroup, TimelineRow, TimelineRowKind, UiStateStore, UnifiedDiffLineKind,
+    WorkbenchRoute, WorkspaceContextProjection, WorkspaceLayoutState, WorkspaceStateScope,
+    WorktreeLifecycleDisplayState, active_collaborations, clamp_editor_autosave_delay_ms,
+    complete_string_order, composer_trigger_at, current_active_goal, current_agent_plan,
+    custom_worktree_path_is_absolute, has_managed_child_agent_delegations,
+    is_runtime_model_favorite, move_string_relative, move_strings_relative, ordered_agent_ids,
+    parse_unified_diff, predicted_session_input_from_items, runtime_auth_source_use_count,
     runtime_selection_use_count, sidebar_project_custom_logo_file_is_valid,
     sidebar_project_items_for_workspace_with_sort, sidebar_project_items_with_sort,
     sidebar_project_projections_with_workspace_order_and_sort, sidebar_root_items, split_share,
@@ -3099,6 +3100,10 @@ struct ComposerGeometry {
     /// input draws. A full box never overwrites the figure — its input is wider
     /// and reading that would flip the density back to the bar.
     slim_input_width: Option<(f32, f32)>,
+    /// Measured input width while the composer is in full mode, paired with
+    /// the surface width that frame painted, so wrapped placeholder lines fit
+    /// the full box cleanly without stale slim-bar measurements.
+    full_input_width: Option<(f32, f32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -5272,6 +5277,83 @@ fn composer_slim_input_width(
         - COMPOSER_SLIM_PRIMARY_ACTION_SIZE
         - runtime_control_width)
         .max(120.0)
+}
+
+/// The width the full composer box gives its input slot, for wrapping long
+/// placeholder suggestions into explicit lines.
+fn composer_full_input_width(surface_width: f32, measured: Option<(f32, f32)>) -> f32 {
+    if let Some((measured_surface_width, input_width)) = measured
+        && input_width > 0.0
+        && (measured_surface_width - surface_width).abs() <= 0.5
+    {
+        return (input_width - 4.0).max(120.0);
+    }
+    // Full mode insets: px_3() on both sides (24px), 1px border on each side
+    // (2px), gap_2() between textarea and trailing button column (8px), the
+    // trailing attach/expand column (COMPOSER_SLIM_ROW_CONTROL_SIZE), plus a
+    // small safety margin so wrapped placeholder glyphs never clip.
+    (surface_width - 24.0 - 2.0 - 8.0 - COMPOSER_SLIM_ROW_CONTROL_SIZE - 4.0).max(120.0)
+}
+
+/// Wraps plain text at `wrap_width` into newline-delimited lines and reports
+/// the total visual row count.
+///
+/// `gpui-base`'s `Textarea` splits placeholder strings only on explicit `\n`
+/// characters rather than soft-wrapping them, so long predicted inputs wrap
+/// through GPUI's `LineWrapper` here before reaching `set_placeholder`.
+fn composer_wrap_plain_text(
+    text: &str,
+    wrap_width: f32,
+    font: &gpui::Font,
+    font_size: f32,
+    cx: &App,
+) -> (String, usize) {
+    let wrap_width = px(wrap_width.max(1.0));
+    let mut line_wrapper = cx.text_system().line_wrapper(font.clone(), px(font_size));
+    let mut lines: Vec<&str> = Vec::new();
+    for raw_line in text.split('\n') {
+        let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line_str.is_empty() {
+            lines.push("");
+            continue;
+        }
+        let fragments = [gpui::LineFragment::text(line_str)];
+        let mut start = 0usize;
+        for boundary in
+            line_wrapper.wrap_line(&fragments, wrap_width, gpui::IndentAdjustment::NoIndent)
+        {
+            if boundary.ix > start
+                && boundary.ix <= line_str.len()
+                && line_str.is_char_boundary(boundary.ix)
+            {
+                let segment = if start > 0 {
+                    line_str[start..boundary.ix].trim()
+                } else {
+                    line_str[start..boundary.ix].trim_end()
+                };
+                lines.push(segment);
+                start = boundary.ix;
+            }
+        }
+        if start < line_str.len() {
+            let segment = if start > 0 {
+                line_str[start..].trim_start()
+            } else {
+                line_str
+            };
+            lines.push(segment);
+        } else if lines.is_empty() {
+            lines.push(line_str);
+        }
+    }
+    let row_count = lines.len().max(1);
+    (lines.join("\n"), row_count)
+}
+
+/// Formats a predicted follow-up input for display inside the composer
+/// placeholder, keeping the raw text clean when Tab accepts it.
+fn format_predicted_input_placeholder(text: &str) -> String {
+    format!("{text}  [Tab]")
 }
 
 /// The width the slim row's run-configuration control takes, for the estimate.
@@ -7795,6 +7877,12 @@ pub struct SessionView {
     /// view so a group's panes never share one probe, and rebuilt only when the
     /// draft, its inline tokens, the measuring width, or the font moves.
     composer_density_probe: Option<ComposerDensityProbe>,
+    /// The placeholder string last applied to `composer_input`, so
+    /// `render_composer` updates the textarea only when the predicted follow-up
+    /// or its wrapped layout actually changes.
+    composer_applied_placeholder: SharedString,
+    /// Predicted input timeline item ids dismissed via Escape in this session.
+    dismissed_predicted_inputs: BTreeSet<String>,
     composer_goal_editing: bool,
     composer_plan_expanded: Option<ComposerPlanIdentity>,
     dismissed_composer_plans: BTreeSet<ComposerPlanIdentity>,
@@ -7965,6 +8053,8 @@ impl SessionView {
             composer_expanded: false,
             composer_surface_session: None,
             composer_density_probe: None,
+            composer_applied_placeholder: SharedString::default(),
+            dismissed_predicted_inputs: BTreeSet::new(),
             composer_goal_editing: false,
             composer_plan_expanded: None,
             dismissed_composer_plans: BTreeSet::new(),
@@ -16671,6 +16761,9 @@ impl VibexWorkbench {
                                 );
                                 runtime.agent().manager().set_auto_session_title_enabled(
                                     this.ui_state.session.auto_update_session_title,
+                                );
+                                runtime.agent().manager().set_predicted_input_enabled(
+                                    this.ui_state.session.predict_session_input,
                                 );
                                 crate::system_tray::update_locale(this.resolved_locale(), cx);
                             } else {
@@ -33344,6 +33437,7 @@ impl VibexWorkbench {
         let session_id = self.view_session_id.clone();
         self.composer_subscription = Some(subscribe_composer_input(&input, session_id, window, cx));
         self.composer_input = Some(input.clone());
+        self.composer_applied_placeholder = SharedString::from(placeholder);
         if let Some(session_id) = self.view_session_id.clone() {
             self.restore_composer_draft(&session_id, &input, window, cx);
         }
@@ -40284,9 +40378,61 @@ impl VibexWorkbench {
         }
     }
 
+    /// Active predicted follow-up input for the borrowed session, if the
+    /// session is idle, a prediction exists for the latest user turn, and the
+    /// reader has not dismissed it with Escape.
+    fn active_predicted_session_input(&self) -> Option<PredictedSessionInput> {
+        if !self.ui_state.session.predict_session_input {
+            return None;
+        }
+        if agent_turn_is_active(self.agent_turn_pending, self.live_agent_session_state()) {
+            return None;
+        }
+        let prediction = predicted_session_input_from_items(&self.timeline.items)?;
+        if self.dismissed_predicted_inputs.contains(&prediction.item_id) {
+            return None;
+        }
+        Some(prediction)
+    }
+
+    /// `Tab` on the session composer: the suggestion popup owns `Tab` while it
+    /// is open; otherwise, when the composer is empty and an AI-predicted
+    /// follow-up is shown as the placeholder, `Tab` fills it into the draft.
+    fn capture_composer_tab_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_suggestions_active(ComposerTarget::Session) {
+            self.capture_composer_suggestion_action(
+                ComposerTarget::Session,
+                ComposerSuggestionAction::Apply,
+                window,
+                cx,
+            );
+            return;
+        }
+        if self.view_session_id.is_none() || self.agent_action_pending {
+            return;
+        }
+        let Some(input) = self.composer_input_entity() else {
+            return;
+        };
+        let (composing, empty_draft) = input.update(cx, |input, cx| {
+            let composing = EntityInputHandler::marked_text_range(input, window, cx).is_some();
+            let empty_draft = input.value().is_empty();
+            (composing, empty_draft)
+        });
+        if composing || !empty_draft {
+            return;
+        }
+        let Some(prediction) = self.active_predicted_session_input() else {
+            return;
+        };
+        self.apply_composer_history_text(InputContent::new(prediction.text), window, cx);
+        cx.stop_propagation();
+    }
+
     /// Escape on the session composer. The suggestion popup dismisses first;
-    /// only once it is gone does Escape end a history recall and put the
-    /// preserved draft back.
+    /// next Escape ends a history recall and puts the preserved draft back;
+    /// finally, on an empty composer with an AI-predicted follow-up, Escape
+    /// dismisses the predicted placeholder for that turn.
     fn capture_composer_escape_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.composer_suggestions_active(ComposerTarget::Session) {
             self.capture_composer_suggestion_action(
@@ -40299,6 +40445,15 @@ impl VibexWorkbench {
         }
         if self.cancel_composer_history_recall(window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        let empty_draft = self
+            .composer_input_entity()
+            .is_some_and(|input| input.read(cx).value().is_empty());
+        if empty_draft && let Some(prediction) = self.active_predicted_session_input() {
+            self.dismissed_predicted_inputs.insert(prediction.item_id);
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -57256,6 +57411,7 @@ impl VibexWorkbench {
             input.update(cx, |input, cx| {
                 input.set_placeholder(strings.message_agent, window, cx)
             });
+            self.composer_applied_placeholder = SharedString::from(strings.message_agent);
         }
         self.new_session_input.update(cx, |input, cx| {
             input.set_placeholder(strings.new_session_prompt_placeholder, window, cx)
@@ -88152,23 +88308,76 @@ impl VibexWorkbench {
             &composer_input,
             composer_draft.as_str(),
             composer_slim_width,
-            (composer_probe_font, composer_probe_font_size),
+            (composer_probe_font.clone(), composer_probe_font_size),
             &composer_agent_identities,
             cx,
         );
-        // The surface's height still follows the input's own wrapped rows: the
-        // box it reserves has to fit the rows the painted input actually draws.
-        let composer_rows = {
-            let input = composer_input.read(cx);
-            composer_wrapped_rows(input, composer_draft.as_str())
-        };
+        let active_predicted_input = self.active_predicted_session_input();
+        let predicted_placeholder_formatted = active_predicted_input
+            .as_ref()
+            .map(|prediction| format_predicted_input_placeholder(&prediction.text));
+        let (predicted_placeholder_slim_text, predicted_placeholder_slim_rows) =
+            if composer_draft_is_empty
+                && let Some(formatted) = predicted_placeholder_formatted.as_deref()
+            {
+                let (wrapped, rows) = composer_wrap_plain_text(
+                    formatted,
+                    (composer_slim_width - 4.0).max(120.0),
+                    &composer_probe_font,
+                    composer_probe_font_size,
+                    cx,
+                );
+                (Some(wrapped), rows)
+            } else {
+                (None, 1)
+            };
         let composer_density = composer_density(
-            composer_density_rows,
-            composer_draft_is_empty,
+            composer_density_rows.max(predicted_placeholder_slim_rows),
+            composer_draft_is_empty && predicted_placeholder_slim_rows <= 1,
             composer_attachments_empty,
             self.composer_expanded,
         );
         let composer_is_slim = composer_density == ComposerDensity::Slim;
+        let (desired_placeholder, placeholder_rows) =
+            if let Some(formatted) = predicted_placeholder_formatted.as_deref() {
+                if composer_is_slim {
+                    let text = predicted_placeholder_slim_text
+                        .unwrap_or_else(|| formatted.to_string());
+                    (SharedString::from(text), 1)
+                } else {
+                    let composer_full_width = composer_full_input_width(
+                        composer_surface_width,
+                        self.composer_geometry.full_input_width,
+                    );
+                    let (wrapped, rows) = composer_wrap_plain_text(
+                        formatted,
+                        composer_full_width,
+                        &composer_probe_font,
+                        composer_probe_font_size,
+                        cx,
+                    );
+                    (SharedString::from(wrapped), rows)
+                }
+            } else {
+                (SharedString::from(self.strings().message_agent), 1)
+            };
+        if self.composer_applied_placeholder != desired_placeholder {
+            let placeholder = desired_placeholder.clone();
+            composer_input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+            self.composer_applied_placeholder = desired_placeholder;
+        }
+        // The surface's height still follows the input's own wrapped rows: the
+        // box it reserves has to fit the rows the painted input actually draws
+        // (or the wrapped predicted follow-up placeholder while the draft is
+        // still empty).
+        let composer_rows = if composer_draft_is_empty {
+            placeholder_rows
+        } else {
+            let input = composer_input.read(cx);
+            composer_wrapped_rows(input, composer_draft.as_str())
+        };
         // The surface's attach and expand controls answer the pointer the way
         // the footer's instruments do: a step darker at rest, the foreground's
         // ink under it. Both densities share one fade key per control, so a
@@ -88856,14 +89065,20 @@ impl VibexWorkbench {
                                                                         // box's input is wider, and
                                                                         // reading it would flip the
                                                                         // answer back to the bar.
+                                                                        let input_width =
+                                                                            f32::from(
+                                                                                bounds
+                                                                                    .size
+                                                                                    .width,
+                                                                            );
                                                                         if input_is_slim {
-                                                                            let input_width =
-                                                                                f32::from(
-                                                                                    bounds
-                                                                                        .size
-                                                                                        .width,
-                                                                                );
                                                                             geometry.slim_input_width =
+                                                                                Some((
+                                                                                    input_surface_width,
+                                                                                    input_width,
+                                                                                ));
+                                                                        } else {
+                                                                            geometry.full_input_width =
                                                                                 Some((
                                                                                     input_surface_width,
                                                                                     input_width,
@@ -89001,12 +89216,7 @@ impl VibexWorkbench {
                                             ))
                                             .capture_action(cx.listener(
                                                 |this, _: &InputIndentInline, window, cx| {
-                                                    this.capture_composer_suggestion_action(
-                                                        ComposerTarget::Session,
-                                                        ComposerSuggestionAction::Apply,
-                                                        window,
-                                                        cx,
-                                                    )
+                                                    this.capture_composer_tab_action(window, cx)
                                                 },
                                             ))
                                             .capture_action(cx.listener(
@@ -105940,6 +106150,22 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    /// Turn Agent-predicted next user inputs on or off for the session composer.
+    fn set_predict_session_input(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.session.predict_session_input = enabled;
+            if let Some(runtime) = this.runtime.as_ref() {
+                runtime
+                    .agent()
+                    .manager()
+                    .set_predicted_input_enabled(enabled);
+            }
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn set_notifications_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.desktop_behavior.notifications_enabled = enabled;
@@ -106043,9 +106269,11 @@ impl FoundationSettings {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.composer.message_send_key = key;
             if let Some(input) = this.composer_input_entity() {
+                let placeholder = this.strings().message_agent;
                 input.update(cx, |input, cx| {
-                    input.set_placeholder(this.strings().message_agent, window, cx);
+                    input.set_placeholder(placeholder, window, cx);
                 });
+                this.composer_applied_placeholder = SharedString::from(placeholder);
             }
             this.queue_ui_state();
             cx.notify();
@@ -107575,6 +107803,18 @@ impl FoundationSettings {
                 .on_click(cx.listener(|this, enabled, _, cx| {
                     this.set_auto_update_session_title(*enabled, cx)
                 }));
+        let predict_session_input_switch =
+            Switch::new("session-predict-input")
+                .small()
+                .checked(session.predict_session_input)
+                .tooltip(locale::text(
+                    "Predict next input",
+                    "预测下一步输入",
+                    "預測下一步輸入",
+                ))
+                .on_click(cx.listener(|this, enabled, _, cx| {
+                    this.set_predict_session_input(*enabled, cx)
+                }));
         let turn_preview_rail_switch =
             Switch::new("session-turn-preview-rail")
                 .small()
@@ -107932,6 +108172,21 @@ impl FoundationSettings {
                                 "選擇 Enter 或 Cmd/Ctrl+Enter 傳送訊息。",
                             ),
                             send_key_control,
+                            stacked,
+                            cx,
+                        ),
+                        setting_row(
+                            locale::text(
+                                "Predict next input",
+                                "预测下一步输入",
+                                "預測下一步輸入",
+                            ),
+                            locale::text(
+                                "Show an Agent-suggested follow-up in the empty composer after each turn. Press Tab to fill it, or Escape to dismiss.",
+                                "在每轮对话结束后，在空输入框中显示 Agent 预测的下一步输入提示。按 Tab 填入，按 Escape 隐藏。",
+                                "在每輪對話結束後，於空輸入框中顯示 Agent 預測的下一步輸入提示。按 Tab 填入，按 Escape 隱藏。",
+                            ),
+                            predict_session_input_switch,
                             stacked,
                             cx,
                         ),
@@ -145000,6 +145255,119 @@ mod tests {
         assert_eq!(
             user_message_reaction_from_items(&item_ids, &[first, second]).as_deref(),
             Some("🫶")
+        );
+    }
+
+    #[test]
+    fn predict_session_input_is_on_by_default_and_wired_in_session_settings() {
+        let state = DesktopUiStateV1::default();
+        assert!(state.session.predict_session_input);
+
+        let source = include_str!("app.rs");
+        assert!(source.contains("set_predict_session_input"));
+        assert!(source.contains("ui_state.session.predict_session_input"));
+        assert!(source.contains("agent().manager().set_predicted_input_enabled"));
+
+        let session = source
+            .split_once("    fn render_session_page(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_archived_page("))
+            .map(|(body, _)| body)
+            .expect("session settings should remain inspectable");
+        assert!(session.contains("session-predict-input"));
+        assert!(session.contains("Press Tab to fill it, or Escape to dismiss"));
+    }
+
+    #[test]
+    fn predicted_session_input_follows_newest_user_turn() {
+        let session_id = VibexSessionId::new();
+        let user_item = |sequence: i64, text: &str| TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms: 0,
+            source: TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: Default::default(),
+            payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: text.to_string(),
+                ..Default::default()
+            }),
+        };
+        let notice = |sequence: i64, correlation: String, message: &str| TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms: 0,
+            source: TimelineSource::System,
+            kind: vibex_core::TimelineItemKind::SystemNotice,
+            correlation_id: None,
+            provider_correlation_id: Some(correlation),
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: Default::default(),
+            payload: TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: message.to_string(),
+            }),
+        };
+
+        // No user message, no prediction.
+        assert!(predicted_session_input_from_items(&[]).is_none());
+
+        let first_user = user_item(1, "Run the tests");
+        let reaction = notice(
+            2,
+            format!("{VIBEX_USE_REACTION_CORRELATION_PREFIX}{}", first_user.id),
+            "👍",
+        );
+        let first_prediction = notice(
+            3,
+            format!(
+                "{}{}",
+                vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX,
+                first_user.id
+            ),
+            "Fix the failing test",
+        );
+        let updated_prediction = notice(
+            4,
+            format!(
+                "{}{}",
+                vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX,
+                first_user.id
+            ),
+            "Run clippy next",
+        );
+
+        let extracted = predicted_session_input_from_items(&[
+            first_user.clone(),
+            reaction.clone(),
+            first_prediction.clone(),
+            updated_prediction.clone(),
+        ])
+        .expect("latest prediction for the newest user message should be extracted");
+        assert_eq!(extracted.item_id, updated_prediction.id.to_string());
+        assert_eq!(extracted.text, "Run clippy next");
+        assert_eq!(
+            format_predicted_input_placeholder(&extracted.text),
+            "Run clippy next  [Tab]"
+        );
+
+        // Once the user sends a newer message, the previous turn's prediction expires.
+        let second_user = user_item(5, "Run clippy next");
+        assert!(
+            predicted_session_input_from_items(&[
+                first_user,
+                reaction,
+                first_prediction,
+                updated_prediction,
+                second_user,
+            ])
+            .is_none()
         );
     }
 

@@ -1791,6 +1791,10 @@ pub struct SessionUiState {
     /// each turn based on the user's latest message.
     #[serde(default = "default_auto_update_session_title")]
     pub auto_update_session_title: bool,
+    /// Whether the Agent may predict a likely next user message as it finishes
+    /// a turn so the composer can offer it as a Tab-acceptable placeholder.
+    #[serde(default = "default_predict_session_input")]
+    pub predict_session_input: bool,
 }
 
 impl SessionUiState {
@@ -1853,6 +1857,7 @@ impl Default for SessionUiState {
             dismissed_permission_alerts: BTreeMap::new(),
             auto_archive_after_days: None,
             auto_update_session_title: default_auto_update_session_title(),
+            predict_session_input: default_predict_session_input(),
         }
     }
 }
@@ -1874,6 +1879,10 @@ const fn default_enhanced_file_operation_display() -> bool {
 }
 
 const fn default_auto_update_session_title() -> bool {
+    true
+}
+
+const fn default_predict_session_input() -> bool {
     true
 }
 
@@ -3212,6 +3221,20 @@ mod tests {
         )
         .expect("an explicit off survives");
         assert!(!disabled.auto_update_session_title);
+    }
+
+    #[test]
+    fn predict_session_input_defaults_on_and_decodes_from_older_state() {
+        let legacy: SessionUiState =
+            serde_json::from_str(r#"{"contentWidth":"standard","turnPreviewRail":true}"#)
+                .expect("an older session state omits predictSessionInput");
+        assert!(legacy.predict_session_input);
+
+        let disabled: SessionUiState = serde_json::from_str(
+            r#"{"contentWidth":"standard","turnPreviewRail":true,"predictSessionInput":false}"#,
+        )
+        .expect("an explicit off survives");
+        assert!(!disabled.predict_session_input);
     }
 
     #[test]

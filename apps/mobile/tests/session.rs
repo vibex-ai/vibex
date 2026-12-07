@@ -1478,6 +1478,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_toggle_find: Rc::new(move || find_open.update(|open| *open = !*open)),
         plan,
         goal,
+        predicted_input: signal(None),
         history,
         history_open,
         queued,
@@ -4866,4 +4867,58 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     app.press("role:button[Sessions]").unwrap();
     app.wait_for("Bots").unwrap();
     app.wait_for("Needs you · 1").unwrap();
+}
+
+#[component]
+fn PredictedInputShell() -> impl IntoElement {
+    let host = host_with(None, None);
+    host.predicted_input.set(Some(
+        vibex_mobile_ui::screens::session::PredictedInputView {
+            item_id: SharedString::from("item_pred_1"),
+            text: SharedString::from("Run cargo test -p vibex-mobile-ui"),
+        },
+    ));
+    on_back_press(session::handle_back);
+    session::session(host)
+}
+
+#[test]
+fn predicted_input_bar_accepts_into_draft_and_dismisses() {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<PredictedInputShell>())).unwrap();
+    app.wait_for("Run cargo test -p vibex-mobile-ui").unwrap();
+
+    // Tapping the suggestion fills the draft and hides the bar.
+    app.press("id:composer-predicted-input-accept").unwrap();
+    app.wait_for_gone(
+        "id:composer-predicted-input",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+}
+
+#[component]
+fn PredictedInputDismissShell() -> impl IntoElement {
+    let host = host_with(None, None);
+    host.predicted_input.set(Some(
+        vibex_mobile_ui::screens::session::PredictedInputView {
+            item_id: SharedString::from("item_pred_2"),
+            text: SharedString::from("Open the git diff view"),
+        },
+    ));
+    on_back_press(session::handle_back);
+    session::session(host)
+}
+
+#[test]
+fn predicted_input_bar_dismiss_hides_suggestion() {
+    let mut app =
+        Headless::start(EngineConfig::new(Root::of::<PredictedInputDismissShell>())).unwrap();
+    app.wait_for("Open the git diff view").unwrap();
+
+    app.press("id:composer-predicted-input-dismiss").unwrap();
+    app.wait_for_gone(
+        "id:composer-predicted-input",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
 }
