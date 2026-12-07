@@ -66,7 +66,7 @@ const HISTORY_PREVIEW_FOLDER_LIMIT: usize = 3;
 const PALETTE_COLLAPSED_ROWS: usize = 2;
 
 pub(crate) const WELCOME_CAROUSEL_INTERVAL: Duration = Duration::from_secs(4);
-const WELCOME_SHOWCASE_HEIGHT: f32 = 256.0;
+const WELCOME_SHOWCASE_HEIGHT: f32 = 262.0;
 const WELCOME_MARQUEE_SLOT_WIDTH: f32 = 34.0;
 const WELCOME_MARQUEE_MAX_FPS: f32 = 30.0;
 
@@ -124,9 +124,21 @@ impl WelcomeShowcaseSurface {
 
     pub fn headline(self) -> &'static str {
         match self {
-            Self::Desktop => locale::text("Vibex Desktop", "Vibex 桌面端", "Vibex 桌面端"),
-            Self::Mobile => locale::text("Vibex Mobile", "Vibex 移动端", "Vibex 行動端"),
-            Self::Tui => locale::text("Vibex TUI", "Vibex TUI 端", "Vibex TUI 端"),
+            Self::Desktop => locale::text(
+                "Native all-in-one workbench",
+                "原生全功能工作台",
+                "原生全功能工作台",
+            ),
+            Self::Mobile => locale::text(
+                "Stay in control anywhere",
+                "随时随地掌控会话",
+                "隨時隨地掌控會話",
+            ),
+            Self::Tui => locale::text(
+                "Keyboard-first terminal flow",
+                "全键盘终端体验",
+                "全鍵盤終端體驗",
+            ),
         }
     }
 
@@ -141,19 +153,19 @@ impl WelcomeShowcaseSurface {
     pub fn summary(self) -> &'static str {
         match self {
             Self::Desktop => locale::text(
-                "Native GPU-accelerated workbench with multi-agent sessions, inline diffs, and built-in terminal.",
-                "原生 GPU 加速工作台，多 Agent 并行协作、内置文件变更与终端，一屏掌控全流程。",
-                "原生 GPU 加速工作台，支援多 Agent 並行協作、內建檔案變更與終端機，一屏掌控全流程。",
+                "GPU-accelerated workspace for multi-agent sessions, inline Git diffs, and built-in terminal.",
+                "原生 GPU 加速界面，支持多 Agent 并行协作，一屏集成文件浏览、Git 变更与内置终端。",
+                "原生 GPU 加速介面，支援多 Agent 並行協作，一屏整合檔案瀏覽、Git 變更與內建終端機。",
             ),
             Self::Mobile => locale::text(
-                "Pair with your desktop over E2E encryption to follow turns, approve actions, and browse files anywhere.",
-                "扫码直连电脑端，端到端加密同步会话，随时查看进展、审批操作、浏览文件与终端。",
-                "掃碼直連電腦端，端對端加密同步工作階段，隨時查看進展、核准操作、瀏覽檔案與終端機。",
+                "Pair over E2E encryption to follow live turns, approve tool calls, and browse files on the go.",
+                "扫码端到端加密直连电脑端，离开工位也能实时跟进对话、审批操作与浏览代码。",
+                "掃碼端對端加密直連電腦端，離開工位也能即時跟進對話、核准操作與瀏覽程式碼。",
             ),
             Self::Tui => locale::text(
-                "Keyboard-first terminal interface with borderless transcript and instant shortcuts, locally or over SSH.",
-                "全键盘驱动的终端界面，无边界对话流与快捷键导航，本地或 SSH 远程皆可秒开。",
-                "全鍵盤驅動的終端介面，無邊界對話流與快捷鍵導覽，本機或 SSH 遠端皆可秒開。",
+                "Borderless transcript and instant keyboard shortcuts built for local terminals and SSH sessions.",
+                "无边界对话流与全套快捷键导航，轻量瞬时启动，本地终端或 SSH 远程都能顺手操作。",
+                "無邊界對話流與全套快捷鍵導覽，輕量瞬時啟動，本機終端機或 SSH 遠端都能順手操作。",
             ),
         }
     }
@@ -2787,14 +2799,22 @@ fn render_showcase_pane(
 }
 
 /// Step 1 showcase: rotating Desktop / Mobile / TUI surface preview +
-/// icon-only switcher bar + synced surface caption + borderless scrolling
-/// marquee of all 16 Agents.
+/// segmented switcher + borderless synced caption + scrolling marquee of
+/// all 16 Agents.
 fn render_welcome_showcase(
     workbench: &VibexWorkbench,
     pane_bg: Hsla,
     cx: &mut Context<VibexWorkbench>,
 ) -> AnyElement {
     let active_surface = workbench.onboarding.welcome_showcase_surface;
+    let is_dark = cx.theme().is_dark();
+    let active_mode = if is_dark {
+        GpuiThemeMode::Dark
+    } else {
+        GpuiThemeMode::Light
+    };
+    let palette = theme::active_theme(active_mode);
+    let border = theme::semantic_color_for(palette, "border");
     let muted_fg = cx.theme().muted_foreground;
 
     let preview = match active_surface {
@@ -2824,13 +2844,13 @@ fn render_welcome_showcase(
 
     v_flex()
         .size_full()
-        .gap(px(14.0))
+        .gap(px(12.0))
         .child(
             v_flex()
                 .w_full()
                 .flex_1()
                 .justify_center()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .child(
                     div()
                         .w_full()
@@ -2840,8 +2860,19 @@ fn render_welcome_showcase(
                         .justify_center()
                         .child(preview),
                 )
-                .child(surface_switcher)
-                .child(surface_caption),
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(10.0))
+                        .child(surface_switcher)
+                        .child(surface_caption),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .bg(border.opacity(if is_dark { 0.34 } else { 0.50 })),
         )
         .child(ecosystem_strip)
         .into_any_element()
@@ -2859,45 +2890,47 @@ fn render_welcome_surface_switcher(
     };
     let palette = theme::active_theme(active_mode);
     let card = theme::semantic_color_for(palette, "card");
-    let muted = theme::semantic_color_for(palette, "muted");
     let border = theme::semantic_color_for(palette, "border");
-    let primary = cx.theme().primary;
+    let fg = cx.theme().foreground;
     let muted_fg = cx.theme().muted_foreground;
 
     h_flex()
         .id("onboarding-welcome-surface-switcher")
         .w_full()
         .items_center()
-        .gap(px(6.0))
-        .p(px(5.0))
-        .rounded(px(12.0))
-        .bg(card)
+        .gap(px(3.0))
+        .p(px(3.0))
+        .rounded(px(10.0))
+        .bg(fg.opacity(if is_dark { 0.06 } else { 0.055 }))
         .border_1()
-        .border_color(border.opacity(if is_dark { 0.60 } else { 0.80 }))
+        .border_color(border.opacity(if is_dark { 0.30 } else { 0.42 }))
         .children(WelcomeShowcaseSurface::ALL.into_iter().map(|surface| {
             let active = surface == active_surface;
             let label = SharedString::from(surface.label());
-            let icon_color = if active { primary } else { muted_fg };
-            let active_bg = primary.opacity(if is_dark { 0.18 } else { 0.12 });
-            let active_border = primary.opacity(if is_dark { 0.42 } else { 0.34 });
-            let hover_bg = muted.opacity(if is_dark { 0.72 } else { 0.85 });
+            let content_color = if active { fg } else { muted_fg };
+            let active_border = border.opacity(if is_dark { 0.62 } else { 0.72 });
+            let hover_bg = fg.opacity(if is_dark { 0.05 } else { 0.04 });
 
-            div()
+            h_flex()
                 .id(SharedString::from(format!(
                     "onboarding-welcome-surface-{}",
                     surface.id()
                 )))
                 .flex_1()
-                .h(px(32.0))
-                .rounded(px(8.0))
-                .flex()
+                .min_w_0()
+                .h(px(30.0))
+                .px(px(6.0))
+                .gap(px(5.0))
+                .rounded(px(7.5))
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .aria_label(label.clone())
-                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                 .when(active, |this| {
-                    this.bg(active_bg).border_1().border_color(active_border)
+                    this.bg(card)
+                        .border_1()
+                        .border_color(active_border)
+                        .shadow_xs()
                 })
                 .when(!active, |this| {
                     this.border_1()
@@ -2913,8 +2946,18 @@ fn render_welcome_surface_switcher(
                 .child(
                     Icon::default()
                         .path(surface.icon_path())
-                        .size(px(15.5))
-                        .text_color(icon_color),
+                        .size(px(13.5))
+                        .flex_none()
+                        .text_color(content_color),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .when(active, |this| this.font_medium())
+                        .text_color(content_color)
+                        .child(label),
                 )
                 .into_any_element()
         }))
@@ -2923,30 +2966,17 @@ fn render_welcome_surface_switcher(
 
 fn render_welcome_surface_caption(active_surface: WelcomeShowcaseSurface, cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
-    let active_mode = if is_dark {
-        GpuiThemeMode::Dark
-    } else {
-        GpuiThemeMode::Light
-    };
-    let palette = theme::active_theme(active_mode);
-    let card = theme::semantic_color_for(palette, "card");
-    let border = theme::semantic_color_for(palette, "border");
-    let primary = cx.theme().primary;
     let fg = cx.theme().foreground;
     let muted_fg = cx.theme().muted_foreground;
 
     v_flex()
         .id("onboarding-welcome-surface-caption")
         .w_full()
-        .min_h(px(66.0))
-        .justify_center()
-        .gap(px(4.0))
-        .px(px(12.0))
-        .py(px(8.5))
-        .rounded(px(10.0))
-        .bg(card.opacity(if is_dark { 0.56 } else { 0.72 }))
-        .border_1()
-        .border_color(border.opacity(if is_dark { 0.44 } else { 0.66 }))
+        .min_h(px(58.0))
+        .px(px(4.0))
+        .pt(px(1.0))
+        .justify_start()
+        .gap(px(4.5))
         .child(
             h_flex()
                 .w_full()
@@ -2954,35 +2984,32 @@ fn render_welcome_surface_caption(active_surface: WelcomeShowcaseSurface, cx: &A
                 .justify_between()
                 .gap(px(8.0))
                 .child(
-                    h_flex()
+                    div()
                         .min_w_0()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().size(px(6.0)).flex_none().rounded_full().bg(primary))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .font_semibold()
-                                .text_color(fg)
-                                .child(active_surface.headline()),
-                        ),
+                        .truncate()
+                        .text_size(px(13.0))
+                        .font_semibold()
+                        .text_color(fg)
+                        .child(active_surface.headline()),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(9.5))
-                        .font_family(assets::BUNDLED_CODE_FAMILY)
-                        .text_color(muted_fg.opacity(0.85))
+                        .px(px(7.0))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(fg.opacity(if is_dark { 0.08 } else { 0.055 }))
+                        .text_size(px(10.0))
+                        .font_medium()
+                        .text_color(muted_fg)
                         .child(active_surface.platform_badge()),
                 ),
         )
         .child(
             div()
                 .w_full()
-                .text_size(px(11.0))
-                .line_height(px(15.5))
+                .text_size(px(11.5))
+                .line_height(px(17.5))
                 .text_color(muted_fg)
                 .child(active_surface.summary()),
         )
@@ -6475,19 +6502,16 @@ mod tests {
             vibex_ui::locale::Locale::PtBr,
             vibex_ui::locale::Locale::Ru,
         ];
-        for key in ["Vibex Desktop", "Vibex Mobile", "Vibex TUI"] {
-            assert!(
-                vibex_ui::locale_copy::row_for(key).is_some(),
-                "missing locale_copy row for onboarding surface title `{key}`"
-            );
-        }
         for key in [
             "Welcome to Vibex",
             "Multi-Agent Collaboration",
             "Build a Bot Team",
-            "Native GPU-accelerated workbench with multi-agent sessions, inline diffs, and built-in terminal.",
-            "Pair with your desktop over E2E encryption to follow turns, approve actions, and browse files anywhere.",
-            "Keyboard-first terminal interface with borderless transcript and instant shortcuts, locally or over SSH.",
+            "Native all-in-one workbench",
+            "Stay in control anywhere",
+            "Keyboard-first terminal flow",
+            "GPU-accelerated workspace for multi-agent sessions, inline Git diffs, and built-in terminal.",
+            "Pair over E2E encryption to follow live turns, approve tool calls, and browse files on the go.",
+            "Borderless transcript and instant keyboard shortcuts built for local terminals and SSH sessions.",
             "16+ Agents Supported",
             "Get started",
             "Make Vibex yours",
